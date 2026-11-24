@@ -2,9 +2,9 @@
 // 合法住址清单收它）。住这里的是「模型一行成为的一切」与一次请求的协议面：`Model` 纯记录、
 // `createModel` 与行 helpers、`Context`、事件协议（`AssistantMessageEvent`）、
 // `AssistantMessageEventStream` 类型与工厂、`RetrySettings`、端口选项族，以及消息词汇的三个纯构造器
-// （`createSystemMessage` / `getInitialSystemMessage` / `toToolDeclaration`）。它们被编排层、context
-// 子包、llm 包的传输机械与未来的 infra 实现共同消费——被多个包消费、没有单一属主的定义归根
-// （ADR-0033 的内核规则）；`Model` 自此退化为纯记录：不持传输引用、没有 stream 方法，「怎么发送」
+// （`createSystemMessage` / `getInitialSystemMessage` / `toToolDeclaration` / `getSystemMessageText`）。
+// 它们被编排层、context 子包与 infra 的传输机械（票 02 起 llm 机械住 packages/infra/src/llm/）共同
+// 消费——被多个包消费、没有单一属主的定义归根（ADR-0033 的内核规则）；`Model` 自此退化为纯记录：不持传输引用、没有 stream 方法，「怎么发送」
 // 是注入的 `ModelPort`（根 model-port.ts）的契约，不是模型自己的能力。
 import type {
 	Api,
@@ -22,6 +22,7 @@ import type {
 	Tool,
 	ToolCall,
 } from "./types.ts";
+import { contentText } from "./types.ts";
 
 // ============================================================================
 // 事件协议与流（自 llm/utils/event-stream.ts 归根——domain 的 outer 流、unconfigured 占位流、
@@ -199,6 +200,11 @@ export function createSystemMessage(systemPrompt: string | undefined): SystemMes
 export function getInitialSystemMessage(messages: readonly Message[]): SystemMessage | undefined {
 	const first = messages[0];
 	return first?.role === "system" ? first : undefined;
+}
+
+/** 把 system message 渲染成它携带的 prompt 文本（原 `llm/utils/text.ts`——词汇半随票 02 归根）。 */
+export function getSystemMessageText(message: SystemMessage): string {
+	return contentText(message.content);
 }
 
 /** 在做会话记录比较或持久化之前，剥掉工具上的可执行字段和纯展示字段。 */

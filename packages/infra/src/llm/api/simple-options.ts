@@ -1,7 +1,6 @@
-// 从 pi-ai（0.99.2）vendor 而来。@ts-nocheck 让仓库根目录更严格的配置放过本文件，而进入
-// packages/domain 的每次 import 仍然被完整检查。
-// @ts-nocheck
-import type { Model } from "../../model-wire.ts";
+// 从 pi-ai（0.99.2）vendor 而来（票 02 随机械半搬 infra）。票 02 试拆 @ts-nocheck：本文件通过
+// 仓库的严格检查，不再需要豁免——词法与流程零改动，只有文件头的这段话换了个说法。
+import type { Model } from "@my-agent/domain";
 import type { Api, Context, SimpleStreamOptions, StreamOptions } from "../types.ts";
 import { estimateContextTokens } from "../utils/estimate.ts";
 

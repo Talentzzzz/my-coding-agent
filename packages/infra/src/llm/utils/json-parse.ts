@@ -1,5 +1,7 @@
 // 从 pi-ai（0.99.2）vendor 而来。@ts-nocheck 让仓库根目录更严格的配置放过本文件，而进入
-// packages/domain 的每次 import 仍然被完整检查。
+
+// 票 02 试拆 @ts-nocheck：2 处严格项错误（vendor 体的松散窄化，修牌就要改机械体，
+// 违反「机械体逐字节不动」铁律），故保留。
 // @ts-nocheck
 import { parse as partialParse } from "partial-json";
 

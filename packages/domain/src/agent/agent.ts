@@ -1,10 +1,10 @@
 import { resolve as resolvePath } from "node:path";
-import {
-	isContextOverflow,
-	type RetryCallbacks,
-	retryAssistantCall,
-	validateToolArguments,
-} from "./llm/index.ts";
+// 重试分类/退避泵、ContextOverflow 判别与工具参数校验是编排层骑在机械上的三件工具：定义随票 02
+// 的搬家从 llm 子包收拢到 agent 根（消费者只有编排层，R2 不辖 agent 根文件）；传输机械本体已搬
+// packages/infra/src/llm/。
+import { isContextOverflow } from "./overflow.ts";
+import { type RetryCallbacks, retryAssistantCall } from "./retry.ts";
+import { validateToolArguments } from "./validation.ts";
 // 编排的类型之家（2026-11-22 类型归拢）：本文件的导出类型——AgentConfig、运行契约、工具链、
 // 悬空调用、两个装配 options——连同事件面、快照、live 半、设置组合一起住根 types.ts 的编排节；
 // 这里集中取用。单主子包的类型（hooks 契约、会话行、重试策略）从各自的包导入（ADR-0043）。
@@ -92,7 +92,7 @@ import { truncate } from "./tool/truncate.ts";
 import { buildSystemPrompt } from "./systemprompt/index.ts";
 import { InstructionsManager } from "./instructions/index.ts";
 import { SkillManager } from "./skill/index.ts";
-import { ModelManager } from "./llm/model-manager.ts";
+import { ModelManager } from "./model-manager.ts";
 import { createAgentState, createLive } from "./agent-state.ts";
 import {
 	createSession,

@@ -1,10 +1,10 @@
-import type { AgentRepository } from "../agent-repository.ts";
+import type { AgentRepository } from "./agent-repository.ts";
 // 模型行的公开词汇（`ModelConfig` / `ModelOption`）与档位自 2026-11-22 类型归拢起住根 types.ts
 // （被 case/protocol 与 infra 消费）；本文件从内核取用——R2 下子包向上的相对 import 只许指到它。
-import { DEFAULT_GLOBAL_SETTINGS, type ModelConfig } from "../types.ts";
+import { DEFAULT_GLOBAL_SETTINGS, type ModelConfig } from "./types.ts";
 // 重试策略与「一行成为的一切」随票 01 的词汇半归根共享内核（agent/model-wire.ts，R2 清单收它）。
-import type { RetrySettings } from "../model-wire.ts";
-import { coerceModelConfig } from "../model-wire.ts";
+import type { RetrySettings } from "./model-wire.ts";
+import { coerceModelConfig } from "./model-wire.ts";
 
 /**
  * 模型簇的持有者：目录里的行、默认指向的行、「内置默认已种下」的标记，以及重试策略。一并住着

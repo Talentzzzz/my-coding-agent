@@ -1,10 +1,9 @@
-// 从 pi-ai（0.99.2）vendor 而来。@ts-nocheck 让仓库根目录更严格的配置放过本文件，而进入
-// packages/domain 的每次 import 仍然被完整检查。
-// @ts-nocheck
+// 从 pi-ai（0.99.2）vendor 而来。票 02 试拆 @ts-nocheck：本文件通过仓库的严格检查，不再需要
+// 豁免——词法与流程零改动，只有文件头的这段话换了个说法。
 import { Compile } from "typebox/compile";
 import type { TLocalizedValidationError } from "typebox/error";
 import { Value } from "typebox/value";
-import type { Tool, ToolCall } from "../types.ts";
+import type { Tool, ToolCall } from "./types.ts";
 
 const validatorCache = new WeakMap<object, ReturnType<typeof Compile>>();
 const TYPEBOX_KIND = Symbol.for("TypeBox.Kind");

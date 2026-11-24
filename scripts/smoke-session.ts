@@ -31,9 +31,8 @@ import {
 	type AssistantMessage,
 	type ModelPort,
 	type Context,
-	type SimpleStreamOptions,
 } from "@my-agent/domain";
-import { AgentFileStore } from "@my-agent/infra";
+import { AgentFileStore, type SimpleStreamOptions } from "@my-agent/infra";
 
 // 单端口构造（ADR-0036）：一只 AgentFileStore 满足全部六份存储声明，账本操作与设置种入同住一
 // 个对象，各消费方各取自己用到的那几行。

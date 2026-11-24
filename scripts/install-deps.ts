@@ -24,7 +24,6 @@ const workspaces = [
 	"packages/desktop",
 	"packages/app",
 	"packages/trigger",
-	"packages/case",
 	"packages/domain",
 	"packages/infra",
 	".",
