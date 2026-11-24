@@ -24,16 +24,20 @@ import {
 	fileDiff,
 	isCacheProbablyExpired,
 	isClearedToolResult,
-	type ModelPort,
 	ModelManager,
 	prepareCompaction,
 	resolvePath,
 	SessionManager,
 	shouldCompact,
 	spillPathFor,
+	SUMMARIZATION_PROMPT,
+	SUMMARIZATION_SYSTEM_PROMPT,
 	trimmableMessageIds,
+	UPDATE_SUMMARIZATION_PROMPT,
 	fillTools,
+	createSessionAgent,
 	openAgent,
+	type AgentSessionEvent,
 	type Tool,
 	type FileDiff,
 	type Message,
@@ -42,6 +46,7 @@ import {
 	compactionSummaryOf,
 } from "@my-agent/domain";
 import { AgentFileStore, sessionStatePath, sessionPath } from "@my-agent/infra";
+import { createFakeModelPort, type FakeModelPort } from "./fake-model-port.ts";
 
 // 单端口装配（ADR-0036 的「一只 AgentRepository」）：账本操作、发现半与设置族同住一只
 // AgentFileStore，指临时 store（spec §5.2）；各站点按自己的 home 就地构造。
@@ -50,14 +55,11 @@ const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-tools--store-"));
 const sessionStore = new AgentFileStore({ home: join(root, "agent-home-defaults"), storeDir: storeRoot });
 /** The ledger's operations are the service's methods, so a script holds one to call them on. */
 const sessionManager = new SessionManager({ agentRepository: sessionStore });
-// 占位假端口（spec：模型端口，Testing Decisions——票 03 会按 canned 断言扩）：本 smoke 不经
-// ContextManager.prepare 驱动摘要，只垫住两端口构造签名；压缩全链的假 transport 覆盖在 smoke-session。
-const fakeModelPort: ModelPort = {
-	complete: async () => {
-		throw new Error("smoke-tools 不经假端口补全");
-	},
-};
-const contextManager = new ContextManager({ agentRepository: sessionStore, modelPort: fakeModelPort });
+// canned 假端口（spec：模型端口，Testing Decisions；假件先例 fake-model-port.ts）：记录请求面、
+// 可编程 stopReason 与正文。直接构造 ContextManager 的本实例只垫住两端口构造签名（spill 判定不经
+// 端口）；压缩的请求字节与失败出口断言在 exerciseCannedCompaction 里经编排层驱动同一只假件。
+const fakeModelPort = createFakeModelPort();
+const contextManager = new ContextManager({ agentRepository: sessionStore, modelPort: fakeModelPort.port });
 // One table for the whole script: the six built-ins are instances now, and a fresh table per lookup
 // would be a different six every time (ADR-0011).
 const toolManager = createToolManager({ agentRepository: new AgentFileStore({ home: join(root, "agent-home-tools"), storeDir: join(root, "agent-home-tools", "sessions") }) });
@@ -318,6 +320,9 @@ try {
 
 	process.stdout.write("stale tool results\n");
 	await exercisePruning();
+
+	process.stdout.write("canned compaction\n");
+	await exerciseCannedCompaction();
 
 	process.stdout.write("tool argument trimming\n");
 	exerciseTrimToolCallArgs();
@@ -1102,6 +1107,135 @@ async function exercisePruning(): Promise<void> {
 		ledgerLines(fixture).some((line) => JSON.stringify(line).includes("body 0 ")),
 	);
 }
+
+/**
+ * The canned model port's compaction contract: the summary request's bytes and budget, and every
+ * exit a summary can take.
+ *
+ * What the checks pin, all through the orchestration layer (`createSessionAgent` 的 modelPort 注入
+ * + `maybeCompact` + 订阅)：the recorded request face matches the shipped constants byte for byte
+ * ——同一常量来源，本脚本里没有会漂移的硬编码副本；the budget is 80% of the 16384 reserve capped
+ * by the model row; and the failure branches — length、error、aborted、toolCall 妄图、空摘要 ——
+ * each leave the ledger untouched behind a `compaction_failed`, while an aborted run（signal 已
+ * 中止）根本不是失败：不发事件的判定住在编排层，context 只报告结果。
+ */
+async function exerciseCannedCompaction(): Promise<void> {
+	const now = Date.now();
+	const question = (text: string, at: number): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: at });
+	// 标准语料：一整轮已结束的问答加一个进行中的问题——切口永远落在轮与轮之间，摘要收走第一轮。
+	const u1 = "第一问 " + "x".repeat(1_500);
+	const a1 = "第一答 " + "y".repeat(1_500);
+	const u2 = "第二问 " + "z".repeat(1_500);
+	const u3 = "第三问 " + "w".repeat(1_500);
+	const seedOverThreshold = (session: Session): { secondQuestionId: string } => {
+		sessionManager.appendMessage(session, question(u1, 1));
+		sessionManager.appendMessage(session, answerMessage(a1, 2));
+		return { secondQuestionId: sessionManager.appendMessage(session, question(u2, 3)).id };
+	};
+	// 预算与文本都是对同一常量来源断言的：包装格式与序列化格式钉在这里，三段 prompt 文本本体
+	// 用出货的常量（经 domain 根门面以 smoke 缝身份转出），谁改了字节两边都会看见。
+	const expectedFirstPrompt = `<conversation>\n[User]: ${u1}\n\n[Assistant]: ${a1}\n</conversation>\n\n${SUMMARIZATION_PROMPT}`;
+
+	/** 一只 canned 假端口的编排层：临时 home 种一行模型（窗口 33_500 → 触发线 500），账本落 storeRoot。 */
+	async function cannedAgent(fake: FakeModelPort, maxTokens: number): Promise<{
+		agent: ReturnType<typeof createSessionAgent>;
+		session: Session;
+		id: string;
+		fixture: string;
+		announced: AgentSessionEvent[];
+	}> {
+		const home = join(root, `canned-home-${cannedHomes++}`);
+		await mkdir(home, { recursive: true });
+		const store = new AgentFileStore({ home, storeDir: storeRoot });
+		new ModelManager({ agentRepository: store }).replaceRows([
+			{ name: "canned", baseUrl: "http://127.0.0.1:1/v1", apiKey: "unused", id: "canned-model", contextWindow: 33_500, maxTokens },
+		]);
+		const session = createSession(root, storeRoot);
+		// 票 01 的注入点按它的文档注释服役：「smoke 要注入假端口时递它」。既有调用点零改形，
+		// 这一處是 canned 断言的新调用点。
+		const agent = createSessionAgent({ agentRepository: store, modelPort: fake.port });
+		const announced: AgentSessionEvent[] = [];
+		agent.subscribe(session.sessionId, { event: (event) => announced.push(event) });
+		return { agent, session, id: session.sessionId, fixture: session.sessionFileAbsPath ?? "", announced };
+	}
+	let cannedHomes = 0;
+
+	// 成功路径 + 精修路径：两次压缩的请求面逐字节、预算逐分支，entry 落两条，视图重载读回。
+	const fakeA = createFakeModelPort();
+	fakeA.program([
+		{ stopReason: "stop", text: "第一版摘要" },
+		{ stopReason: "stop", text: "第二版摘要" },
+	]);
+	const a = await cannedAgent(fakeA, 8_192);
+	const { secondQuestionId } = seedOverThreshold(a.session);
+	await a.agent.maybeCompact(a.id, now);
+
+	check("the summary request carries the shipped system prompt", fakeA.requests[0]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT, JSON.stringify(fakeA.requests[0]?.systemPrompt?.slice(0, 60)));
+	check("the summary request's prompt is the serialized conversation and the shipped prompt, byte for byte", fakeA.requests[0]?.prompt === expectedFirstPrompt, fakeA.requests[0]?.prompt.slice(-120));
+	check("and its budget is the row's own cap", fakeA.requests[0]?.maxTokens === 8_192, String(fakeA.requests[0]?.maxTokens));
+	check("the compaction is announced with the canned summary", a.announced.length === 1 && a.announced[0]?.type === "compaction" && a.announced[0].summary === "第一版摘要" && a.announced[0].summarized === 2, JSON.stringify(a.announced));
+	check("naming the turn it kept", a.announced[0]?.type === "compaction" && a.announced[0].firstKeptEntryId === secondQuestionId, `${a.announced[0]?.type === "compaction" ? a.announced[0].firstKeptEntryId : ""} vs ${secondQuestionId}`);
+	check("one compaction entry is on the ledger", ledgerLines(a.fixture).filter((line) => line.type === "compaction").length === 1, JSON.stringify(ledgerLines(a.fixture).map((line) => line.type)));
+
+	// 精修：压缩后再长出一轮、重新过线——上一次的摘要以 <previous-summary> 旅行，prompt 换第三段。
+	sessionManager.appendMessage(fillSession(a.fixture, sessionStore), question(u3, 4));
+	await a.agent.maybeCompact(a.id, now);
+	check("the refinement request updates the previous summary", fakeA.requests[1]?.prompt === `<conversation>\n[User]: ${u2}\n</conversation>\n\n<previous-summary>\n第一版摘要\n</previous-summary>\n\n${UPDATE_SUMMARIZATION_PROMPT}`, fakeA.requests[1]?.prompt.slice(0, 120));
+	check("with the same system prompt and budget", fakeA.requests[1]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT && fakeA.requests[1]?.maxTokens === 8_192, String(fakeA.requests[1]?.maxTokens));
+	check("two compactions announced, no failure", a.announced.filter((event) => event.type === "compaction").length === 2 && a.announced.every((event) => event.type !== "compaction_failed"), JSON.stringify(a.announced.map((event) => event.type)));
+	check("two entries on the ledger", ledgerLines(a.fixture).filter((line) => line.type === "compaction").length === 2);
+	const reloadedA = fillSession(a.fixture, sessionStore);
+	check("a reload reads the newest checkpoint", compactionSummaryText(reloadedA.messages[0]) === "第二版摘要", String(compactionSummaryText(reloadedA.messages[0])));
+	check("and the turn it kept", reloadedA.messages.length === 2 && JSON.stringify(reloadedA.messages[1]).includes("第三问"), JSON.stringify(reloadedA.messages.map((message) => message.role)));
+
+	// 预算的另一分支：行上限比 80% × 16384 大时，预算落在 13107——独立字面量，不是同式重算。
+	const fakeB = createFakeModelPort();
+	fakeB.program([{ stopReason: "stop", text: "预算摘要" }]);
+	const b = await cannedAgent(fakeB, 200_000);
+	seedOverThreshold(b.session);
+	await b.agent.maybeCompact(b.id, now);
+	check("the budget is 80% of the 16384 reserve when the row allows it", fakeB.requests[0]?.maxTokens === 13_107, String(fakeB.requests[0]?.maxTokens));
+
+	// 失败出口：五个分支各写一条 compaction_failed、一个 entry 都不写、袋子原样；同一个 aborted
+	// 剧本在 signal 已中止时一个事件都不发—— suppression 的判据是 signal，不是 stopReason。
+	const fakeC = createFakeModelPort();
+	fakeC.program([
+		{ stopReason: "length" },
+		{ stopReason: "error", errorMessage: "canned 供应商错误" },
+		{ stopReason: "aborted" },
+		{ stopReason: "stop", toolCall: true },
+		{ stopReason: "stop", text: "" },
+		{ stopReason: "aborted" },
+	]);
+	const c = await cannedAgent(fakeC, 8_192);
+	seedOverThreshold(c.session);
+	const viewBefore = JSON.stringify(fillSession(c.fixture, sessionStore).messages);
+	await c.agent.maybeCompact(c.id, now); // length
+	await c.agent.maybeCompact(c.id, now); // error
+	await c.agent.maybeCompact(c.id, now); // aborted，signal 未中止
+	await c.agent.maybeCompact(c.id, now); // toolCall 妄图
+	await c.agent.maybeCompact(c.id, now); // 空摘要
+	const controller = new AbortController();
+	controller.abort();
+	await c.agent.maybeCompact(c.id, now, controller.signal); // 同一 aborted 剧本，signal 已中止
+	const failures = c.announced.flatMap((event) => (event.type === "compaction_failed" ? [event.message] : []));
+	check(
+		"each failed summary reports itself and nothing is announced for an aborted run",
+		JSON.stringify(failures) === JSON.stringify([
+			"Summarization failed: generation hit the token cap and the summary is incomplete",
+			"Summarization failed: canned 供应商错误",
+			"Summarization aborted",
+			"Summarization attempted to call a tool",
+			"Summarization returned an empty summary",
+		]),
+		JSON.stringify(c.announced.map((event) => event.type)),
+	);
+	check("and no compaction is announced for any of them", c.announced.every((event) => event.type !== "compaction"), JSON.stringify(c.announced.map((event) => event.type)));
+	check("the ledger keeps no compaction entry", ledgerLines(c.fixture).filter((line) => line.type === "compaction").length === 0, JSON.stringify(ledgerLines(c.fixture).map((line) => line.type)));
+	check("the session view is exactly what it was", JSON.stringify(fillSession(c.fixture, sessionStore).messages) === viewBefore);
+	check("every failed attempt asked byte-for-byte the same request", fakeC.requests.length === 6 && fakeC.requests.every((request) => request.prompt === expectedFirstPrompt && request.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT && request.maxTokens === 8_192), String(fakeC.requests.length));
+}
+
 
 /**
  * The heavy bodies a `write` or an `edit` carried are in the files they changed, so the recorded
