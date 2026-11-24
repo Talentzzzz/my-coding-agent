@@ -1,24 +1,24 @@
-// smoke 驱动的剧本化 transport：一个从队列里作答而不是从网络作答的 `ChatTransport`，因此流式、
+// smoke 驱动的剧本化模型端口：一个从队列里作答而不是从网络作答的 `ModelPort`，因此流式、
 // 队列、steering、重试与 compaction 都能在没有 provider key 的前提下测到。各 smoke 使用：
 // `node scripts/smoke-session.ts`。
 //
 // 它住在 scripts/ 而不是 `packages/domain/src/agent/llm` 下那份 vendored transport 里，因为它是本应用
 // 的测试替身，不是别人的。
 // pi-ai 自带一个 faux provider，但它建立在本应用已不再有的 provider registry 之上——它把自己
-// 注册进一个 `Models` 集合，而那正是被移除的那层间接。剩下要 fake 的是一台 transport，所以
-// 这个替身就是一个带两个方法的对象。
+// 注册进一个 `Models` 集合，而那正是被移除的那层间接。剩下要 fake 的是一台模型端口，所以
+// 这个替身就是一个单方法（`request`）的对象（票 01：`ChatTransport` 随端口统一消亡）。
 import {
 	createAssistantMessageEventStream,
 	getSystemMessageText,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
-	type ChatTransport,
 	type Context,
 	type ImageContent,
 	type Message,
 	type Model,
+	type ModelPort,
+	type ModelPortRequestOptions,
 	type ThinkingLevel,
-	type SimpleStreamOptions,
 	type TextContent,
 	type ThinkingContent,
 	type ToolCall,
@@ -101,7 +101,7 @@ export interface FakeState {
 
 export type FakeResponseFactory = (
 	context: Context,
-	options: SimpleStreamOptions | undefined,
+	options: ModelPortRequestOptions | undefined,
 	fakeState: FakeState,
 	model: Model<string>,
 ) => AssistantMessage | Promise<AssistantMessage>;
@@ -116,8 +116,8 @@ export interface FakeTransportOptions {
 }
 
 export interface FakeTransport {
-	/** 交给 `openAgent({ api })`。 */
-	chatTransport: ChatTransport;
+	/** 交给 `openAgent({ modelPort })` / `createSessionAgent({ modelPort })`。 */
+	modelPort: ModelPort;
 	fakeState: FakeState;
 	setResponses(responses: FakeResponseStep[]): void;
 	appendResponses(responses: FakeResponseStep[]): void;
@@ -360,14 +360,14 @@ export function createFakeTransport(options: FakeTransportOptions = {}): FakeTra
 	const resolveResponse = async (
 		step: FakeResponseStep,
 		context: Context,
-		streamOptions: SimpleStreamOptions | undefined,
+		streamOptions: ModelPortRequestOptions | undefined,
 		model: Model<string>,
 	): Promise<AssistantMessage> => {
 		const resolved = typeof step === "function" ? await step(context, streamOptions, fakeState, model) : step;
 		return withUsageEstimate(cloneMessage(resolved, model), context);
 	};
 
-	const stream = (model: Model<string>, context: Context, streamOptions?: SimpleStreamOptions) => {
+	const stream = (model: Model<string>, context: Context, streamOptions?: ModelPortRequestOptions) => {
 		const assistantMessageEventStream = createAssistantMessageEventStream();
 		const step = pendingResponses.shift();
 		fakeState.callCount++;
@@ -400,8 +400,8 @@ export function createFakeTransport(options: FakeTransportOptions = {}): FakeTra
 	};
 
 	return {
-		chatTransport: {
-			stream: (model, context, streamOptions) => stream(model, context, streamOptions),
+		modelPort: {
+			request: (model, context, options) => stream(model, context, options),
 		},
 		fakeState,
 		setResponses(responses: FakeResponseStep[]) {

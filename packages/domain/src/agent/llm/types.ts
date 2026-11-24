@@ -1,15 +1,18 @@
 // 从 pi-ai（0.99.2）vendor 而来。@ts-nocheck 让仓库根目录更严格的配置放过本文件，而进入
-// packages/domain 的每次 import 仍然被完整检查。
+// packages/domain 的每次 import 仍然被检查。
 //
-// 分层重构步 4（§2.3）之后本文件只装传输机械：`Context`、`ChatTransport`、流选项族、事件协议与
-// 模型分发形状。消息词汇、`Tool`、模型事实族被其他子包消费，已收编进 agent 根 `types.ts`（共享
-// 内核，守卫 R2）——下面的转发块让本包内部的既有 import 面（`./types.ts` / `../types.ts`）原样
-// 工作，名字与根内核是同一批符号。
+// 分层重构步 4（§2.3）之后本文件只装传输机械：流选项族、模型分发形状与遥测的不透明形状。词汇半
+// ——`Context`、事件协议（`AssistantMessageEvent`）、`AssistantMessageEventStream`、`Model` 纯记录、
+// `RetrySettings`、兼容性设置——随端口统一归根共享内核（`../model-wire.ts`，票 01）；消息词汇、
+// `Tool`、模型事实族早已独占在 agent 根 `types.ts`。下面的转发块让本包机械的既有 import 面
+// （`./types.ts`）原样工作，名字与根内核是同一批符号。`ChatTransport` 接口随端口统一消亡——
+// 唯一的正路是根 `model-port.ts` 的 `ModelPort.request`。
 // @ts-nocheck
 /** 遥测的不透明父 context；遥测不在本裁剪构建的范围之内。 */
 export type TelemetryContext = Record<string, unknown>;
 
-// —— 共享内核转发（定义独占在 ../types.ts，这里只递名字给传输机械的既有 import 面）——
+// —— 共享内核转发（定义独占在 ../types.ts 与 ../model-wire.ts，这里只递名字给传输机械的既有
+// import 面）——
 export type {
 	Api,
 	AssistantMessage,
@@ -44,42 +47,19 @@ export type {
 	UserMessage,
 } from "../types.ts";
 
-import type { AnthropicOptions } from "./api/anthropic-messages.ts";
-import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
-// 上面的转发块不把名字带进本模块作用域；本文件自己的类型（`Context` / `AssistantMessageEvent` /
-// `ImageModel` 一族）引用内核词汇，从这里显式取。
-import type {
-	Api,
-	AssistantMessage,
-	CacheRetention,
-	Message,
-	ModelCost,
-	ModelInputLimits,
-	StopReason,
-	SystemMessage,
-	Tool,
-	ToolCall,
-} from "../types.ts";
+export type {
+	AnthropicMessagesCompat,
+	AssistantMessageEvent,
+	AssistantMessageEventStream,
+	Context,
+	Model,
+	RetrySettings,
+} from "../model-wire.ts";
+export { createAssistantMessageEventStream } from "../model-wire.ts";
 
-export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
+import type { AssistantMessageEventStream } from "../model-wire.ts";
 
 export type Transport = "sse" | "websocket" | "websocket-cached" | "auto";
-
-/**
- * 供应商调用失败时的重试策略。
- *
- * 定义住本文件（ADR-0043 自根 types.ts 迁入）：所有权随模型簇归 `ModelManager`（ADR-0028 修正，
- * 2026-11-20）——`models.json` 的 `retry` 键，持有者自己的规范化器（`retryOr`）住在
- * model-manager.ts。根 types.ts 的设置形状（GlobalSettings / SettingsPatch）按需 type-only 导入。
- */
-export interface RetrySettings {
-	enabled: boolean;
-	maxRetries: number;
-	/** 每次尝试的延迟为 `baseDelayMs * 2^(attempt-1)`。 */
-	baseDelayMs: number;
-	/** 单次计算出的延迟的上限。 */
-	maxAgentDelayMs: number;
-}
 
 /** provider 范围的环境变量覆盖。这些值优先于 process.env。 */
 export type ProviderEnv = Record<string, string>;
@@ -204,15 +184,6 @@ export type ApiStreamOptions<TApi extends Api> = TApi extends keyof ApiOptionsMa
 	? ApiOptionsMap[TApi]
 	: StreamOptions & Record<string, unknown>;
 
-/**
- * 一个 API 实现模块的统一流契约：`src/api/` 下的每个模块都导出一个 `stream`。host 把其中之一交给
- * 发送请求的东西。这是无类型的分发形状；每个 API 的选项类型定义在实现模块自身上，经
- * `ApiStreamOptions` 到达它。
- */
-export interface ChatTransport {
-	stream(model: Model<Api>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream;
-}
-
 // 传给 stream() 的统一选项。thinking level 刻意不在其中：它搭在模型上，这样一个对象同时说明哪个
 // 端点回答、被要求多用力地想，wire 上没有第二个可以读取强度的地方。
 export interface SimpleStreamOptions extends StreamOptions {
@@ -225,7 +196,7 @@ export interface SimpleStreamOptions extends StreamOptions {
 // 契约：
 // - 接收归一化的会话记录：system prompt 和工具住在开头的 system 消息里，从不在 context 本身上。
 // - 必须返回一个 AssistantMessageEventStream。
-// - 传输的 stream() 在请求缺认证时可以同步抛出。一旦流被返回，请求/模型/运行时失败应编码进
+// - 实现的 stream() 在请求缺认证时可以同步抛出。一旦流被返回，请求/模型/运行时失败应编码进
 //   那个流。
 // - 错误终止必须产生一个 stopReason 为 "error" 或 "aborted" 并带 errorMessage 的 AssistantMessage，
 //   经流协议发出。
@@ -238,47 +209,6 @@ export type StreamFunction<TApi extends Api = Api, TOptions extends StreamOption
 export type ToolChoice = "auto" | "none";
 
 /**
- * 一次请求所带的 context：对话消息、作为显式开头消息的 system prompt、以及请求携带的工具。
- * 传输读取每个工具的声明字段、不在它们上面调用任何东西；引擎传递同样的可执行形状。
- */
-export interface Context {
-	messages: Message[];
-	system?: SystemMessage;
-	/** 本次请求携带的工具。空数组合法；省略字段不合法。 */
-	tools: Tool[];
-}
-
-/**
- * AssistantMessageEventStream 的事件协议。
- *
- * 成功的流先发 `start` 再发部分更新，并以 `done` 终止。请求装配在生成开始之前失败时，流可以直接以
- * `error` 终止；`start` 之后，失败同样以 `error` 终止。直接调用 `stream()` 在请求缺认证时同步抛出。
- * 更新和 `done` 绝不出现在 `start` 之前。
- *
- * `partial` 是共享的「目前为止的响应」活助手，不是事件时刻的快照。text 和 thinking block 在各自的
- * `*_start` 事件发出时为空，只随对应的 `*_delta` 事件增长，直到权威的 `*_end`。被涂黑的 thinking
- * 可能在开始时就完整，不发任何 delta。`toolcall_start` 时的 tool call 参数因 provider 而异；
- * `toolcall_delta` 携带后续的 JSON 更新。
- */
-export type AssistantMessageEvent =
-	| { type: "start"; partial: AssistantMessage }
-	| { type: "text_start"; contentIndex: number; partial: AssistantMessage }
-	| { type: "text_delta"; contentIndex: number; delta: string; partial: AssistantMessage }
-	| { type: "text_end"; contentIndex: number; content: string; partial: AssistantMessage }
-	| { type: "thinking_start"; contentIndex: number; partial: AssistantMessage }
-	| { type: "thinking_delta"; contentIndex: number; delta: string; partial: AssistantMessage }
-	| { type: "thinking_end"; contentIndex: number; content: string; partial: AssistantMessage }
-	| { type: "toolcall_start"; contentIndex: number; partial: AssistantMessage }
-	| { type: "toolcall_delta"; contentIndex: number; delta: string; partial: AssistantMessage }
-	| { type: "toolcall_end"; contentIndex: number; toolCall: ToolCall; partial: AssistantMessage }
-	| {
-			type: "done";
-			reason: Extract<StopReason, "stop" | "length" | "toolUse">;
-			message: AssistantMessage;
-	  }
-	| { type: "error"; reason: Extract<StopReason, "aborted" | "error">; error: AssistantMessage };
-
-/**
  * 本构建从不驱动的模型类型。
  *
  * 上游 pi-ai 还携带图像生成和结构化分类器的传输，这三对名字是它们幸存的全部：下面 `ModelTypeMap`
@@ -288,30 +218,6 @@ export type KnownImageApi = "openrouter-images";
 export type ImageApi = KnownImageApi | (string & {});
 export type KnownClassifierApi = "typesafe-system-one" | "cloudflare-workers-ai-system-one" | "llama-cpp-classify";
 export type ClassifierApi = KnownClassifierApi | (string & {});
-
-/** Anthropic Messages 兼容 API 的兼容性设置。 */
-export interface AnthropicMessagesCompat {
-	/**
-	 * provider 是否接受 per-tool 的 `eager_input_streaming`。
-	 * 为 false 时，Anthropic provider 省略 `tools[].eager_input_streaming`，对启用工具的请求发送
-	 * 旧版 `fine-grained-tool-streaming-2025-05-14` beta header。
-	 * 默认：true。
-	 */
-	supportsEagerToolInputStreaming?: boolean;
-	/** provider 是否支持 Anthropic 的长缓存保留（`cache_control.ttl: "1h"`）。默认：true。 */
-	supportsLongCacheRetention?: boolean;
-	/**
-	 * provider 是否支持工具定义上的 Anthropic 风格 `cache_control` 标记。为 false 时，
-	 * `cache_control` 从工具参数中省略。一些 Anthropic 兼容 provider（如 Fireworks）不支持工具上的
-	 * 这个字段，可能拒绝或忽略它。
-	 * 默认：true。
-	 */
-	supportsCacheControlOnTools?: boolean;
-	/** 是否把空的 thinking 签名按 `signature: ""` 重放，而不是把 thinking 转成文本。默认：false。 */
-	allowEmptySignature?: boolean;
-	/** provider 是否支持 Anthropic 的严格工具 schema。默认：false；生成的 Anthropic 模型显式启用。 */
-	supportsStrictTools?: boolean;
-}
 
 /**
  * 图像生成模型：只能与 `generateImages()` 一起使用。
@@ -371,10 +277,4 @@ export type ModelType = keyof ModelTypeMap;
 /** 任何 catalog 能列出的东西。 */
 export type AnyModel = ModelTypeMap[ModelType];
 
-/**
- * Chat 模型：可与 `stream()` 等一起使用。
- *
- * 上游把它声明为 interface。这里是一个 class（见 `./model.ts`），让模型能自己发送请求而不是被递给
- * 别的什么东西去发；形状相同，这正是上面每个签名对着它写而无需改动的原因。
- */
-import type { Model } from "./model.ts";
+import type { AnthropicOptions } from "./api/anthropic-messages.ts";

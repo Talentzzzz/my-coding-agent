@@ -5,6 +5,9 @@
 // `compactionSummaryOf` 住根 types.ts 共享内核（infra、context、session 三处消费）。
 import { compactionSummaryOf, contentText, type AssistantMessage, type Message, type ModelConfig, type ThinkingLevel, type Usage } from "../types.ts";
 import type { ModelPort } from "../model-port.ts";
+// 摘要调用的新形状（票 01：端口统一——`complete` 的一次性契约消亡，收干事件流降为消费方自己的
+// 用法）：`Model` 纯记录、`Context` 与 system 消息构造器随词汇半归根共享内核（R2 清单收它）。
+import { createModel, createSystemMessage, type Context } from "../model-wire.ts";
 
 /**
  * 一次压缩的产物，随时可用 `ContextManager.recordCompaction` 写入。
@@ -141,10 +144,12 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
  * 压缩会话记录：摘要一切已结束的内容，报告要保留的 turn。
  *
  * 摘要由 session 正在用的同一个模型生成，所以代价是一次请求。模型值（配置行 + 档位）与取消点由
- * 编排层解析成值递入，补全经注入的模型端口（`ModelPort`，spec：模型端口——Summarize 接缝退场后
- * 的正路）；三段 prompt 文本、预算与失败判别逐字节逐分支不变。这里什么都不写：调用方把结果交给
- * `ContextManager.recordCompaction`，这让盘上的账本成为所发生之事的唯一记录，袋的对齐数组由
- * 记录动词返回的视图整体替换（ADR-0035）。
+ * 编排层解析成值递入，请求经注入的模型端口（`ModelPort`，票 01：端口统一——`request` 返回事件流，
+ * 摘要在这里收干；原 `complete` 的一次性契约随端口统一消亡）；请求面——messages 的构造、system
+ * 消息、`cacheRetention: "none"`、预算——与原 `modelPortOf.complete` 实现内固定的那套逐字节逐分支
+ * 一致，`cacheRetention` 自端口的固定契约降为本调用方的实参。三段 prompt 文本、预算与失败判别
+ * 逐字节逐分支不变。这里什么都不写：调用方把结果交给 `ContextManager.recordCompaction`，这让盘上
+ * 的账本成为所发生之事的唯一记录，袋的对齐数组由记录动词返回的视图整体替换（ADR-0035）。
  */
 export async function compact(
 	messages: readonly Message[],
@@ -158,14 +163,28 @@ export async function compact(
 	const preparation = prepareCompaction(messages, messageIds);
 	if (!preparation) return undefined;
 
-	const response = await modelPort.complete({
-		model,
-		...(thinkingLevel === undefined ? {} : { thinkingLevel }),
-		systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
-		prompt: summarizationPrompt(preparation),
-		maxTokens: summarizationMaxTokens(maxTokens),
-		...(signal === undefined ? {} : { signal }),
-	});
+	// 端口收模型纯记录：一次性的摘要在用到它的这一行从配置行现造（「一行 → 一个模型」的
+	// `createModel` 纪律），密钥、端点、窗口与档位随这次请求的值走。
+	const summaryModel = createModel(model, thinkingLevel);
+	const summaryContext: Context = {
+		messages: [
+			{ role: "user", content: [{ type: "text", text: summarizationPrompt(preparation) }], timestamp: Date.now() },
+		],
+		system: createSystemMessage(SUMMARIZATION_SYSTEM_PROMPT),
+		tools: [],
+	};
+	const response = await modelPort
+		.request(summaryModel, summaryContext, {
+			// 行的密钥，在这里说出而不是只由模型携带：这是唯一不经引擎的一次调用，而把密钥
+			// 抄进 options 的正是引擎。
+			apiKey: summaryModel.apiKey,
+			maxTokens: summarizationMaxTokens(maxTokens),
+			// 一次性的补全不会再发第二次，为它付缓存的费用买不到任何东西——由调用方实参说出，
+			// 不再固定在实现内（票 01）。
+			cacheRetention: "none",
+			...(signal === undefined ? {} : { signal }),
+		})
+		.result();
 
 	const failure = summarizationFailure(response);
 	if (failure) throw new Error(failure);

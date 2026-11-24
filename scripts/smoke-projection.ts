@@ -75,7 +75,7 @@ const ROW: ModelConfig = {
 };
 
 const fake = createFakeTransport();
-const agent = createSessionAgent({ chatTransport: fake.chatTransport, agentRepository: store });
+const agent = createSessionAgent({ modelPort: fake.modelPort, agentRepository: store });
 agent.replaceModels([ROW]);
 
 try {
@@ -276,7 +276,7 @@ try {
 
 	// 一个全新的编排层：它的表随进程而空——这正是重启的样子——停在门口的行的
 	// pending 只能来自快照的标记。
-	const cold = createSessionAgent({ chatTransport: fake.chatTransport, agentRepository: store });
+	const cold = createSessionAgent({ modelPort: fake.modelPort, agentRepository: store });
 	const coldRows = await cold.rows();
 	const coldParked = coldRows.find((row) => row.id === parkedId);
 	check("the parked session's cold row is pending", coldParked?.pending === true, JSON.stringify(coldParked));

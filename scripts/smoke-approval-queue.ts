@@ -14,7 +14,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAssistantMessageEventStream, type ChatTransport, type Message } from "@my-agent/domain";
+import { createAssistantMessageEventStream, type ModelPort, type Message } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import {
 	createSession,
@@ -77,13 +77,13 @@ function indexOfText(agent: Agent, role: Message["role"], text: string): number 
  * 剧本化 transport 在引擎一问就答，run 不留任何在途窗口——而"run 流式中收下的消息"正是本文件
  * 唯一关心的形状。abort 会结束 hold，如同真正的 transport 尊重自己的 signal。
  */
-function gatedApi(holds: number[]): { chatTransport: ChatTransport; release(index: number): void; held(index: number): boolean } {
-	const inner = fake.chatTransport.stream.bind(fake.chatTransport);
+function gatedApi(holds: number[]): { modelPort: ModelPort; release(index: number): void; held(index: number): boolean } {
+	const inner = fake.modelPort.request.bind(fake.modelPort);
 	let calls = 0;
 	const pending = new Map<number, () => void>();
 	const released = new Set<number>();
-	const chatTransport: ChatTransport = {
-		stream: (model, context, options) => {
+	const modelPort: ModelPort = {
+		request: (model, context, options) => {
 			calls += 1;
 			const nth = calls;
 			if (holds.includes(nth) && !released.has(nth)) {
@@ -104,7 +104,7 @@ function gatedApi(holds: number[]): { chatTransport: ChatTransport; release(inde
 		},
 	};
 	return {
-		chatTransport,
+		modelPort,
 		release: (index) => {
 			released.add(index);
 			pending.get(index)?.();
@@ -126,7 +126,7 @@ const BIRTH_TEXT = "the smoke's birth message";
 /** 每个 openSession 递自己的临时 home：各持有者的文件都落在这里，随 root 一起清理。 */
 let homeSeq = 0;
 
-async function openSession(overrides: { approval?: Record<string, boolean>; chatTransport?: ChatTransport } = {}): Promise<Agent> {
+async function openSession(overrides: { approval?: Record<string, boolean>; modelPort?: ModelPort } = {}): Promise<Agent> {
 	// 设置归属重构（spec §8）后内存后端退场，分层重构步 5 后 home 也不在 domain 的知识里：审批映射
 	// 与模型行先种进临时 home 的真实文件（tools.json / models.json），一只 AgentRepository
 	// （ADR-0036）就地造好、注入给 openAgent——与生产同一条构造路，只是实现指到了无人问津的
@@ -140,7 +140,7 @@ async function openSession(overrides: { approval?: Record<string, boolean>; chat
 	modelManager.replaceRows(rows);
 	const agent = await openAgent({
 		session,
-		chatTransport: overrides.chatTransport ?? fake.chatTransport,
+		modelPort: overrides.modelPort ?? fake.modelPort,
 		agentRepository: agentStore,
 	});
 	// 会话随第一条消息出生（ADR-0021），而编排层按 id 现开文件：这里直接对袋追加一条 user
@@ -169,7 +169,7 @@ process.stdout.write("\na message queued before the gate survives the park and i
 {
 	// 持住第 1 个请求：prompt 自己的那个。下面的一切都发生在该请求在途期间。
 	const gate = gatedApi([1]);
-	const agent = await openSession({ approval: { read: true }, chatTransport: gate.chatTransport });
+	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([
 		fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })),
 		fakeAssistantMessage("after the grant"),
@@ -232,7 +232,7 @@ process.stdout.write("\nan abandoned approval drops what was queued, and settle 
 
 {
 	const gate = gatedApi([1]);
-	const agent = await openSession({ approval: { read: true }, chatTransport: gate.chatTransport });
+	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("never reached")]);
 
 	void agent.prompt(sidOf(agent), "read the notes", { selection });

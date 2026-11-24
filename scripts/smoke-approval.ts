@@ -176,7 +176,7 @@ fake.setResponses([
 // its gate is the map `seedApprovalGate` put on the temp home's files.
 const settingsHome = await seedApprovalGate(root, rows);
 const agent = createSessionAgent({
-	chatTransport: fake.chatTransport,
+	modelPort: fake.modelPort,
 	agentRepository: rigPorts(settingsHome),
 });
 // Mounted the way the smoke rigs mount one, so every request below goes through the real orchestrator.
@@ -715,7 +715,7 @@ const restartHome = await mkdtemp(join(tmpdir(), "my-agent-approval-restart-home
 // 经 MY_AGENT_HOME 读到的同一布局。
 new ModelManager({ agentRepository: new AgentFileStore({ home: restartHome, storeDir: join(restartHome, "sessions") }) }).replaceRows(rows);
 const restartFake = createFakeTransport();
-const first = await start({ workDirAbsPath: restartRoot, port: 0, chatTransport: restartFake.chatTransport, settingsHome: restartHome });
+const first = await start({ workDirAbsPath: restartRoot, port: 0, modelPort: restartFake.modelPort, settingsHome: restartHome });
 let restartSessionId = "";
 try {
 	// Startup selects nothing now, so the session this half drives is the one an explicit creation
@@ -890,7 +890,7 @@ async function openRig(): Promise<Rig> {
 	// stay out of it.
 	const settingsHome = await seedApprovalGate(root, rows);
 	const agent = createSessionAgent({
-		chatTransport: transport.chatTransport,
+		modelPort: transport.modelPort,
 		agentRepository: rigPorts(settingsHome),
 	});
 	// The graph first, the mount second: the row learns the mounted session the way the real
@@ -955,7 +955,7 @@ async function openCrossRig(): Promise<CrossRig> {
 	// approval map and the rows are seeded onto temp-home files first, the same way openRig's are.
 	const settingsHome = await seedApprovalGate(root, rows);
 	const agent = createSessionAgent({
-		chatTransport: transport.chatTransport,
+		modelPort: transport.modelPort,
 		agentRepository: rigPorts(settingsHome),
 	});
 	const sessions: Mounted[] = [];

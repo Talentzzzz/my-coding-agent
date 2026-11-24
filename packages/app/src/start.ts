@@ -1,4 +1,4 @@
-import { createSessionAgent } from "@my-agent/domain";
+import { createModelPort, createSessionAgent } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
 import {
 	createServer,
@@ -50,11 +50,11 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 	});
 
 	// 一个进程一个编排层：订阅表、baseline 交付、行折算与命令面都在它身上（ADR-0047），组合根只
-	// 负责把端口翻成实现、把 transport 递进去。
+	// 负责把端口翻成实现、把模型端口递进去。缺省 `createModelPort()` 是组合根自己的选择（票 02 起
+	// 从 @my-agent/infra 来），与 domain 级缺省不同性质——smoke 递假端口时透传。
 	const agent = createSessionAgent({
 		agentRepository,
-		...(options.chatTransport === undefined ? {} : { chatTransport: options.chatTransport }),
-		...(options.modelPort === undefined ? {} : { modelPort: options.modelPort }),
+		modelPort: options.modelPort ?? createModelPort(),
 	});
 
 	// controller 与 mux 面对同一件东西：编排层本身；两个标量是服务器自己的默认值。

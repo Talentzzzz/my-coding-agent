@@ -18,7 +18,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAssistantMessageEventStream, type ChatTransport, type Message } from "@my-agent/domain";
+import { createAssistantMessageEventStream, type ModelPort, type Message } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import {
 	createToolManager,
@@ -90,13 +90,13 @@ function requestRoles(context: { messages: readonly Message[] }): string[] {
  * 会结束 hold：signal 正是真 transport 尊重的东西，让剧本回答随它放行正是让 run 以被中止消息
  * 落定、如同经由真网络一样的办法。
  */
-function gatedApi(holds: number[]): { chatTransport: ChatTransport; release(index: number): void; held(index: number): boolean } {
-	const inner = fake.chatTransport.stream.bind(fake.chatTransport);
+function gatedApi(holds: number[]): { modelPort: ModelPort; release(index: number): void; held(index: number): boolean } {
+	const inner = fake.modelPort.request.bind(fake.modelPort);
 	let calls = 0;
 	const pending = new Map<number, () => void>();
 	const released = new Set<number>();
-	const chatTransport: ChatTransport = {
-		stream: (model, context, options) => {
+	const modelPort: ModelPort = {
+		request: (model, context, options) => {
 			calls += 1;
 			const nth = calls;
 			if (holds.includes(nth) && !released.has(nth)) {
@@ -117,7 +117,7 @@ function gatedApi(holds: number[]): { chatTransport: ChatTransport; release(inde
 		},
 	};
 	return {
-		chatTransport,
+		modelPort,
 		release: (index) => {
 			released.add(index);
 			pending.get(index)?.();
@@ -149,7 +149,7 @@ const BIRTH_TEXT = "the smoke's birth message";
 /** 每个 openSession 递自己的临时 home：各持有者的文件都落在这里，随 root 一起清理。 */
 let homeSeq = 0;
 
-async function openSession(overrides: { approval?: Record<string, boolean>; chatTransport?: ChatTransport } = {}): Promise<Agent> {
+async function openSession(overrides: { approval?: Record<string, boolean>; modelPort?: ModelPort } = {}): Promise<Agent> {
 	// 设置归属重构（spec §8）后内存后端退场，分层重构步 5 后 home 也不在 domain 的知识里：审批映射
 	// 与模型行先种进临时 home 的真实文件，一只 AgentRepository（ADR-0036）就地造好、注入给
 	// openAgent——与生产同一条构造路，只是实现指到了无人问津的目录（会话文件对仍指 storeRoot）。
@@ -162,7 +162,7 @@ async function openSession(overrides: { approval?: Record<string, boolean>; chat
 	modelManager.replaceRows(rows);
 	const agent = await openAgent({
 		session,
-		chatTransport: overrides.chatTransport ?? fake.chatTransport,
+		modelPort: overrides.modelPort ?? fake.modelPort,
 		agentRepository: agentStore,
 	});
 	// 会话随第一条消息出生（ADR-0021），而编排层按 id 现开文件：这里直接对袋追加一条 user
@@ -421,7 +421,7 @@ process.stdout.write("\naborting a recovery run leaves the recovered call with i
 {
 	// 持住恢复 run 的请求——第二次调用，在被提示的 run 自己那次之后。
 	const gate = gatedApi([2]);
-	const agent = await openSession({ approval: { read: true }, chatTransport: gate.chatTransport });
+	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("after the grant")]);
 	await agent.prompt(sidOf(agent), "read the notes", { selection });
 	await agent.settle(sidOf(agent));
@@ -458,7 +458,7 @@ process.stdout.write("\na message steered into a recovery run is taken at the ta
 {
 	// 持住恢复 run 的请求——第二次调用，在被提示的 run 自己那次之后。
 	const gate = gatedApi([2]);
-	const agent = await openSession({ approval: { read: true }, chatTransport: gate.chatTransport });
+	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("answered both")]);
 	await agent.prompt(sidOf(agent), "read the notes", { selection });
 	await agent.settle(sidOf(agent));

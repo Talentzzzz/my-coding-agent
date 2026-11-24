@@ -6,19 +6,19 @@ export { Type } from "typebox";
 // 凭据 store、OAuth 机制、以及在这一切之间路由的 provider 注册表，都是被删除而不是仅仅不可达
 // ——见 docs/architecture.md。pi-ai 仍被保留下来的部分是模型已知之后的一切：组装请求、流式接收
 // 回答、把一次失败归类为可重试。
-export type { AnthropicEffort, AnthropicOptions, AnthropicThinkingDisplay } from "./api/anthropic-messages.ts";
+//
+// 词汇半（Context / 事件协议 / 事件流与工厂 / Model 纯记录 / RetrySettings / 端口选项族）随票 01
+// 归根共享内核（../model-wire.ts，经 ./types.ts 的转发块继续可达）；`ChatTransport` 接口与
+// `modelPortOf(chatTransport)` 工厂随端口统一消亡——唯一正路是根 model-port.ts 的
+// `ModelPort.request`，实现是本包的 `createModelPort()`（临时出口经根 index 转出，票 02 随机械
+// 搬 infra）。
 export { anthropicMessages } from "./api/anthropic-messages.ts";
-// `ModelConfig` 自 2026-11-22 类型归拢起住根 types.ts（模型行的公开事实，被 case/infra 消费）；
-// 这里转发类型名，让本包对外的名字不变。
-export { Model } from "./model.ts";
-export type { ModelConfig } from "../types.ts";
+export type { AnthropicEffort, AnthropicOptions, AnthropicThinkingDisplay } from "./api/anthropic-messages.ts";
 export * from "./types.ts";
 export * from "./utils/assistant-message-frame.ts";
-export * from "./utils/event-stream.ts";
 export * from "./utils/json-parse.ts";
 export * from "./utils/overflow.ts";
 export * from "./utils/retry.ts";
 export { getSystemMessageText } from "./utils/text.ts";
-export * from "./utils/transcript.ts";
 export * from "./utils/typebox-helpers.ts";
 export * from "./utils/validation.ts";

@@ -7,9 +7,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { request } from "node:http";
-import { createAssistantMessageEventStream, type ChatTransport, type Message, type ModelConfig } from "@my-agent/domain";
+import { createAssistantMessageEventStream, type ModelPort, type Message, type ModelConfig } from "@my-agent/domain";
 import { start } from "@my-agent/app";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
+import { createFakeModelPort } from "./fake-model-port.ts";
 import {
 	CURRENT_SESSION_VERSION,
 	type Agent,
@@ -203,18 +204,18 @@ const vetoRows: ModelConfig[] = [
  * 「运行还在飞」因此是事实而不是猜测。abort 信号也放行——真正的 transport 尊重自己的 signal；
  * 被放行后剧本照常流完，被停下的轮次在磁盘上是一轮完整的轮次。
  */
-function vetoGate(): { chatTransport: ChatTransport; held(): boolean; sawAbort(): boolean; release(): void } {
+function vetoGate(): { modelPort: ModelPort; held(): boolean; sawAbort(): boolean; release(): void } {
 	const fake = createFakeTransport();
 	fake.setResponses([fakeAssistantMessage("被删除打断前的最后一条回答")]);
-	const inner = fake.chatTransport.stream.bind(fake.chatTransport);
+	const inner = fake.modelPort.request.bind(fake.modelPort);
 	let held = false;
 	let aborted = false;
 	let release!: () => void;
 	const released = new Promise<void>((done) => {
 		release = done;
 	});
-	const chatTransport: ChatTransport = {
-		stream: (model, context, options) => {
+	const modelPort: ModelPort = {
+		request: (model, context, options) => {
 			const outer = createAssistantMessageEventStream();
 			void (async () => {
 				held = true;
@@ -239,7 +240,7 @@ function vetoGate(): { chatTransport: ChatTransport; held(): boolean; sawAbort()
 		},
 	};
 	return {
-		chatTransport,
+		modelPort,
 		held: () => held,
 		sawAbort: () => aborted,
 		// 供排错用：从外面强制放行，正常路径里只有 abort 信号会到。
@@ -247,9 +248,10 @@ function vetoGate(): { chatTransport: ChatTransport; held(): boolean; sawAbort()
 	};
 }
 
-// 单端口装配（ADR-0036 的「一只 AgentRepository」）：表面只收一只组合实现，home → 实现的翻译
-// 在构造处——会话文件对与设置族同住 settingsDefaults 这一只。
-const agent = createSessionAgent({ agentRepository: settingsDefaults });
+// 这些会话只测设置与簿记、从不发请求；端口必填（票 01）后由一只独立的 canned 假端口占位——
+// 意外的请求以一条错误消息完成，而不是向真实端点出发。
+const spareModelPort = createFakeModelPort().port;
+const agent = createSessionAgent({ agentRepository: settingsDefaults, modelPort: spareModelPort });
 
 try {
 	process.stdout.write("one session per id\n");
@@ -514,7 +516,7 @@ try {
 		new ModelManager({ agentRepository: settingsStore }).replaceRows([]);
 		const session = createSession(settingsRoot, join(settingsRoot, "sessions"));
 		const sessionId = session.sessionId;
-		const options = { session, agentRepository: settingsStore };
+		const options = { session, agentRepository: settingsStore, modelPort: spareModelPort };
 		const known = ["read", "write", "edit", "glob", "grep", "bash"];
 		// 活会话的袋在第一条消息后作废：有文件就读，还没有就返回出生时的那只（它仍是 live 半上唯一
 		// 的一份，ADR-0013）。重放走本 rig 自己的 store——会话落在这里，不在全局 store。
@@ -1058,7 +1060,7 @@ try {
 	{
 		// 设置归属重构（spec §8）：门面接缝退场；单端口之下模型目录与设置同住一只 AgentFileStore，
 		// home 里从未写过 models.json，模型目录就是空的。
-		const agent = createSessionAgent({ agentRepository: settingsDefaults });
+		const agent = createSessionAgent({ agentRepository: settingsDefaults, modelPort: spareModelPort });
 		const session = createSession(tmpdir(), storeRoot);
 		// The door is class-private (`hold` / `createAndPrompt` are the verbs a caller spells);
 		// this block exercises the table itself — first-come-wins, membership, the delete exit — so it
@@ -1091,7 +1093,7 @@ try {
 		new ModelManager({ agentRepository: vetoStore }).replaceRows(vetoRows);
 		const agent = await openAgent({
 			session,
-			chatTransport: gate.chatTransport,
+			modelPort: gate.modelPort,
 			agentRepository: vetoStore,
 		});
 

@@ -2,10 +2,11 @@
 // 独占性地住在这里——消息与 tool result 的词汇、`Tool` 与 `ToolRunContext`、模型事实族，以及无自然
 // 属主的政策常量（`ARG_TRIM_TOOLS` 一族、压缩检查点标签 `COMPACTION_SUMMARY_*`）。单主子包的类型
 // 住该包自己的 types.ts（ADR-0043）：会话行/分支族在 session、hooks 契约在 hooks、diff 报告在
-// tool、重试策略在 llm——编排层与上层从属主导入。子包只准 import 本模块、node 内建与外部依赖
-// （守卫 R2），互不 import；根允许保留对子包的 type-only 边（`AssistantMessageEvent` / `Context` /
-// `Model` 自 llm、`BashSettings` / `ModeSettings` 自 tool、`ContextManager` 自 context、
-// `BranchGraph` 自 session、hooks 契约自 hooks、`RetrySettings` 自 llm）。
+// tool——编排层与上层从属主导入。子包只准 import 本模块、根 agent-repository.ts、根 model-port.ts、
+// 根 model-wire.ts（票 01 的词汇半：事件协议、`Context`、`Model` 纯记录、`RetrySettings`——参照
+// wire.ts 先例的根文件，R2 清单收它）、node 内建与外部依赖，互不 import（守卫 R2）；根允许保留对
+// 子包的 type-only 边（`BashSettings` / `ModeSettings` 自 tool、`ContextManager` 自 context、
+// `BranchGraph` 自 session、hooks 契约自 hooks）。
 //
 // 引擎的契约也住在这里：一次运行发布什么，以及恢复遍以什么形状作答。这些类型曾住在 `packages/loop`；
 // 引擎随 ADR-0016 并回编排层，而运行递给会话自己的订阅者的形状就住这里，归拢成一个模块。
@@ -23,9 +24,10 @@ import type { AgentRepository } from "./agent-repository.ts";
 import type { ContextManager } from "./context/manager.ts";
 import type { HookEvent, HookResult, Hooks } from "./hooks/types.ts";
 import type { ModelPort } from "./model-port.ts";
-import type { AssistantMessageEvent, AnthropicMessagesCompat, ChatTransport, Context } from "./llm/types.ts";
-import type { RetrySettings } from "./llm/types.ts";
-import type { Model } from "./llm/model.ts";
+// 词汇半随票 01 归根共享内核：事件协议、`Context`、`Model` 纯记录与兼容性设置住 `model-wire.ts`
+// （R2 清单收它，参照 wire.ts 先例）。
+import type { AnthropicMessagesCompat, AssistantMessageEvent, Context, Model } from "./model-wire.ts";
+import type { RetrySettings } from "./model-wire.ts";
 import type { ModelManager } from "./llm/model-manager.ts";
 import type { PendingMessageQueue } from "./queues.ts";
 import type { BranchGraph, SessionRow } from "./session/types.ts";
@@ -34,8 +36,8 @@ import type { SessionManager } from "./session/session-manager.ts";
 import type { BashSettings, ModeSettings, ToolManager } from "./tool/manager.ts";
 import type { Static, TSchema } from "typebox";
 
-// session 子包要引用在飞的模型类型（`Live.model`、快照的已解析模型）而不得 import llm 子包（R2）——
-// 类型经这里转发，定义仍独占在 `llm/model.ts`。
+// session 子包要引用在飞的模型类型（`Live.model`、快照的已解析模型）而不得 import 其他根文件（R2）
+// ——类型经这里转发，定义随票 01 的词汇半独占在 `model-wire.ts`（`Model` 已是纯记录）。
 export type { Model };
 
 // ============================================================================
@@ -1205,13 +1207,12 @@ export interface AgentConfig {
 	 */
 	agentRepository: AgentRepository;
 	/**
-	 * 本会话每个请求走的传输层。
+	 * 请求真正离开的地方：模型端口（根 model-port.ts，票 01——`ChatTransport` 随端口统一消亡）。
 	 *
-	 * 模型是发起请求用的东西，传输层是发送它的方式，所以每个模型都用装配它时的那条传输层构造，之后
-	 * 每一个都从行重新派生。由工厂解析（`anthropicMessages`，本应用唯一会说的一种）而不是在这里给
-	 * 默认值，因为 smoke 会递入脚本化的。
+	 * 引擎与摘要对着同一条端口发请求；重试泵骑在 `request` 返回的事件流上。端口必填——domain 造不出
+	 * 实现（票 02 起 infra 提供），组合根注入、smoke 递假端口，谁想发就注入。
 	 */
-	chatTransport: ChatTransport;
+	modelPort: ModelPort;
 }
 
 /** 调用方构建一个会话必须提供的东西。其余都在这里查明（自 agent.ts 收编）。 */
@@ -1232,13 +1233,11 @@ export interface OpenAgentOptions {
 	 */
 	session: Session;
 	/**
-	 * 本会话每个请求走的传输层。
-	 *
-	 * 真实进程里省略，表示 Anthropic Messages。smoke 传脚本化的传输层，让运行可以在没有供应商密钥
-	 * 的情况下被驱动。只有编排层的构造读它——装配从不发送任何东西，这正是它不在
+	 * 本会话发请求用的模型端口（根 model-port.ts，票 01）。smoke 传假端口，让运行可以在没有供应商
+	 * 密钥的情况下被驱动。只有编排层的构造读它——装配从不发送任何东西，这正是它不在
 	 * {@link AssembleAgentStateOptions} 里的原因。
 	 */
-	chatTransport?: ChatTransport;
+	modelPort: ModelPort;
 	/**
 	 * 本次装配用来解析工具的表。
 	 *
@@ -1284,14 +1283,12 @@ export interface CreateSessionAgentOptions {
 	 * 与项目指示收集。
 	 */
 	agentRepository: AgentRepository;
-	/** 该编排层发出的每个请求走的传输层。默认 Anthropic Messages。 */
-	chatTransport?: ChatTransport;
 	/**
-	 * 子包调模型的端口（spec：模型端口，Implementation Decision 3）。缺席时缺省
-	 * `modelPortOf(chatTransport ?? anthropicMessages)`——与传输层的既有缺省是同一性质的 wart
-	 * （`?? anthropicMessages` 的清算另立 spec），本票不单独修。smoke 要注入假端口时递它。
+	 * 该编排层的每个请求走的模型端口（根 model-port.ts，票 01）——必填：domain 造不出实现，缺省
+	 * 推导（`modelPortOf(chatTransport ?? anthropicMessages)`，ADR-0052 明文挂账的 wart）随端口统一
+	 * 整体消亡。组合根构造实现注入（与存储端口同一性质）；smoke 要注入假端口时递它。
 	 */
-	modelPort?: ModelPort;
+	modelPort: ModelPort;
 	/** 仅测试的接缝：调用方自己的工具表，取代六个内置工具。 */
 	toolManager?: ToolManager;
 }
@@ -1494,9 +1491,10 @@ export function resolvePath(pathInput: string, baseDirInput: string = process.cw
  */
 export const DEFAULT_BASH_SETTINGS: BashSettings = { defaultTimeoutMs: 120_000, maxTimeoutMs: 3_600_000 };
 
-// `RetrySettings` 住 llm 子包自己的 types.ts（ADR-0043）：所有权随模型簇归 `ModelManager`
-// （ADR-0028 修正，2026-11-20），`models.json` 的 `retry` 键，持有者自己的规范化器（`retryOr`）
-// 住在 model-manager.ts。本模块按需 type-only 导入（下面的 GlobalSettings / SettingsPatch）。
+// `RetrySettings` 随票 01 的词汇半住根 model-wire.ts（曾住 llm 子包自己的 types.ts，ADR-0043）：
+// 所有权随模型簇归 `ModelManager`（ADR-0028 修正，2026-11-20），`models.json` 的 `retry` 键，
+// 持有者自己的规范化器（`retryOr`）住在 model-manager.ts。本模块按需 type-only 导入
+// （下面的 GlobalSettings / SettingsPatch）。
 
 /**
  * 内置默认模式的名字，设置从不存储它。
