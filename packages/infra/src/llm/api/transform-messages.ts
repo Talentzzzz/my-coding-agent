@@ -1,9 +1,8 @@
 // 从 pi-ai（0.99.2）vendor 而来，按本仓库裁剪——裁掉了什么、为什么见 `transformMessages`。
 // 从上游重新 vendor 意味着重新应用这些裁剪。
-// @ts-nocheck 让仓库根目录更严格的配置放过本文件，而进入 packages/domain 的每次 import 仍然被
-// 完整检查。
-// @ts-nocheck
-import type { Model } from "../../model-wire.ts";
+// 票 02：本文件随机械半搬 infra；试拆 @ts-nocheck 通过仓库的严格检查，不再需要豁免——词法与
+// 流程零改动，只有文件头的这段话换了个说法。
+import type { Model } from "@my-agent/domain";
 import type {
 	Api,
 	AssistantMessage,

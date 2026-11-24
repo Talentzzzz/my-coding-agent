@@ -8,9 +8,10 @@
 //   R1b 成员禁令——trigger 不得拼写的成员访问：原 `check-server-facade` 的
 //       bannedMembers 面随 server 包退役迁到这里继续扫（spec §6；ADR-0012/0023 族——会话操作
 //       走 Agent 公开面，hold 簿记对传输层与应用层零感知）。
-//   R2  子包隔离——domain/src/agent/ 的八个子包（context / hooks / instructions / llm / session /
-//       skill / systemprompt / tool）只准 import 根 types.ts、根 agent-repository.ts、根
-//       model-port.ts、根 model-wire.ts（票 01 的词汇半）、自己包内的文件、node 内建与外部依赖；互不
+//   R2  子包隔离——domain/src/agent/ 的七个子包（context / hooks / instructions / session /
+//       skill / systemprompt / tool；llm 子包随票 02 的机械半搬 infra 消亡）只准 import 根
+//       types.ts、根 agent-repository.ts、根 model-port.ts、根 model-wire.ts（票 01 的词汇半）、
+//       自己包内的文件、node 内建与外部依赖；互不
 //       import，哪怕单向（spec §6 R2、§2.2；context 子包 2026-11-22 自
 //       session 拆出，ADR-0037；曾并入 session，ADR-0031；prompt 包并入，ADR-0032；同日再拆成
 //       systemprompt / instructions，ADR-0038——两者的组合点住编排层 `agent.ts` 的
@@ -135,7 +136,7 @@ function normalize(path: string): string {
 // （ADR-0039、ADR-0042），也能 import tool 包的
 // `truncate` 做写边界的兜底（折进 `agent.ts` 的写边界一节，ADR-0041）。
 const domainAgentDir = resolve(packagesRoot, "domain", "src", "agent");
-const subpackageDirs = ["context", "hooks", "instructions", "llm", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
+const subpackageDirs = ["context", "hooks", "instructions", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
 const rootTypesFile = normalize(resolve(domainAgentDir, "types.ts"));
 const rootRepositoryFile = normalize(resolve(domainAgentDir, "agent-repository.ts"));
 const rootModelPortFile = normalize(resolve(domainAgentDir, "model-port.ts"));

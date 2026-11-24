@@ -7,8 +7,8 @@
 // 「只收值」是 ADR-0050 精神的延续：`model` 是 {@link Model} 纯记录——config 决定的字段加上档位，
 // 不持传输引用、没有 stream 方法；`context` 是消息 + 开头 system 消息 + 工具声明。端口不解析设置
 // （ADR-0013）：调用方在用到端口的那一行从目录现查配置行、从设置现取档位，「用哪个模型」是编排层
-// 解析成值递入的设置事实。实现住 llm 包（本票仍是 domain 的现状延续，根 index 的临时工厂
-// `createModelPort` 随票 02 的机械搬家迁往 infra，端口面与消费者不动）。
+// 解析成值递入的设置事实。实现住 infra（票 02：机械半搬 infra，`createModelPort()` 与
+// AgentFileStore 同构）——domain 只声明端口，组合根构造注入，端口面与消费者不动。
 import type { Context, Model, ModelPortRequestOptions } from "./model-wire.ts";
 import type { AssistantMessageEventStream } from "./model-wire.ts";
 

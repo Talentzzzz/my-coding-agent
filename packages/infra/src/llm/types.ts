@@ -1,63 +1,45 @@
-// 从 pi-ai（0.99.2）vendor 而来。@ts-nocheck 让仓库根目录更严格的配置放过本文件，而进入
-// packages/domain 的每次 import 仍然被检查。
-//
-// 分层重构步 4（§2.3）之后本文件只装传输机械：流选项族、模型分发形状与遥测的不透明形状。词汇半
-// ——`Context`、事件协议（`AssistantMessageEvent`）、`AssistantMessageEventStream`、`Model` 纯记录、
-// `RetrySettings`、兼容性设置——随端口统一归根共享内核（`../model-wire.ts`，票 01）；消息词汇、
-// `Tool`、模型事实族早已独占在 agent 根 `types.ts`。下面的转发块让本包机械的既有 import 面
-// （`./types.ts`）原样工作，名字与根内核是同一批符号。`ChatTransport` 接口随端口统一消亡——
-// 唯一的正路是根 `model-port.ts` 的 `ModelPort.request`。
+// 从 pi-ai（0.99.2）vendor 而来，票 02 随机械半自 domain 的 llm 包搬入 infra（网络归 infra，
+// 同 fs）。@ts-nocheck 让仓库更严格的配置放过本文件（票 02 试拆：4 处严格项错误——vendor 的
+// 按 `api` 字符串分发的松散窄化，修牌就要改机械体，违反「机械体逐字节不动」铁律；进入本包的
+// 每次 import 仍被完整检查）。
 // @ts-nocheck
+//
+// 本文件只装传输机械：流选项族、模型分发形状与遥测的不透明形状。词汇半——`Context`、事件协议
+// （`AssistantMessageEvent`）、`AssistantMessageEventStream`、`Model` 纯记录、`RetrySettings`、
+// 兼容性设置——归根共享内核（@my-agent/domain 的 model-wire.ts，票 01）；消息词汇、`Tool`、
+// 模型事实族住 domain 根 types.ts。下面的转发块让机械的既有 import 面（`../types.ts`）原样
+// 工作，名字与 domain 内核是同一批符号（infra → domain 是 R1 允许方向）。`ChatTransport` 接口
+// 随端口统一消亡——唯一的正路是 domain 根 model-port.ts 的 `ModelPort.request`，实现是本包
+// ../model-port.ts 的 `createModelPort()`。
 /** 遥测的不透明父 context；遥测不在本裁剪构建的范围之内。 */
 export type TelemetryContext = Record<string, unknown>;
 
-// —— 共享内核转发（定义独占在 ../types.ts 与 ../model-wire.ts，这里只递名字给传输机械的既有
-// import 面）——
+// —— 共享内核转发（定义独占在 @my-agent/domain，这里只递名字给传输机械的既有 import 面）——
 export type {
 	Api,
 	AssistantMessage,
+	AssistantMessageEvent,
 	CacheRetention,
-	ConstrainedSamplingConfig,
+	Context,
 	ImageContent,
-	ToolExecutionMode,
-	JsonValue,
-	KnownApi,
 	Message,
-	ModelCost,
-	ModelCostRates,
-	ModelCostTier,
-	ModelImageInputLimits,
-	ModelImageResizeOptions,
-	ModelInputLimits,
-	ModelPromptCache,
-	NestedToolCallRecord,
-	NestedToolCalls,
 	StopReason,
-	SystemMessage,
 	TextContent,
 	ThinkingContent,
 	ThinkingLevel,
 	Tool,
 	ToolCall,
-	ToolResult,
 	ToolResultMessage,
-	ToolRunContext,
-	ToolUpdateCallback,
 	Usage,
-	UserMessage,
-} from "../types.ts";
+} from "@my-agent/domain";
 
-export type {
-	AnthropicMessagesCompat,
-	AssistantMessageEvent,
+import type {
+	Api,
 	AssistantMessageEventStream,
+	CacheRetention,
 	Context,
 	Model,
-	RetrySettings,
-} from "../model-wire.ts";
-export { createAssistantMessageEventStream } from "../model-wire.ts";
-
-import type { AssistantMessageEventStream } from "../model-wire.ts";
+} from "@my-agent/domain";
 
 export type Transport = "sse" | "websocket" | "websocket-cached" | "auto";
 

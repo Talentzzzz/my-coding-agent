@@ -1,5 +1,8 @@
 // 从 pi-ai（0.99.2）vendor 而来。@ts-nocheck 让仓库根目录更严格的配置放过本文件，而进入
-// packages/domain 的每次 import 仍然被完整检查。
+// packages/infra 的每次 import 仍然被完整检查。
+// 票 02 试拆 @ts-nocheck：40 处严格项错误（vendor 体的松散窄化，如
+// noUncheckedIndexedAccess 下的 content[index] 与 ProviderHeaders 的 null 流转）——修牌就要改机械
+// 体，违反「机械体逐字节不动」铁律，故保留。
 // @ts-nocheck
 import Anthropic from "@anthropic-ai/sdk";
 import type {
@@ -12,7 +15,7 @@ import type {
 	BetaRawMessageStreamEvent as RawMessageStreamEvent,
 	BetaRefusalStopDetails as RefusalStopDetails,
 } from "@anthropic-ai/sdk/resources/beta/messages/messages.js";
-import type { Model } from "../../model-wire.ts";
+import type { Model } from "@my-agent/domain";
 import type {
 	Api,
 	AssistantMessage,
@@ -31,13 +34,12 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "../types.ts";
-import { AssistantMessageEventStream, getInitialSystemMessage } from "../../model-wire.ts";
+import { AssistantMessageEventStream, getInitialSystemMessage, getSystemMessageText } from "@my-agent/domain";
 import { headersToRecord } from "../utils/headers.ts";
 import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
 import { getPiUserAgent } from "../utils/pi-user-agent.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
-import { getSystemMessageText } from "../utils/text.ts";
 
 import {
 	getJsonSchemaToolParameters,

@@ -28,7 +28,7 @@ import type { ModelPort } from "./model-port.ts";
 // （R2 清单收它，参照 wire.ts 先例）。
 import type { AnthropicMessagesCompat, AssistantMessageEvent, Context, Model } from "./model-wire.ts";
 import type { RetrySettings } from "./model-wire.ts";
-import type { ModelManager } from "./llm/model-manager.ts";
+import type { ModelManager } from "./model-manager.ts";
 import type { PendingMessageQueue } from "./queues.ts";
 import type { BranchGraph, SessionRow } from "./session/types.ts";
 import type { Session } from "./session/types.ts";
@@ -1520,7 +1520,7 @@ export interface GlobalSettings {
 	 * 新会话打开在哪一行：`name`，或会话记录记录的 `<name>/<model-id>` ref。
 	 *
 	 * 两种写法都接受，因为设置面板写第一种，修复脚本写第二种。undefined 不是「没有模型」：装配会
-	 * 回落到 `DEFAULT_MODEL_NAME`（`packages/domain/src/agent/llm/model-manager.ts`），只有连那一行都没有的机器才打开
+	 * 回落到 `DEFAULT_MODEL_NAME`（`packages/domain/src/agent/model-manager.ts`），只有连那一行都没有的机器才打开
 	 * 在第一行上。
 	 */
 	model?: string;
