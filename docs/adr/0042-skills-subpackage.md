@@ -8,6 +8,11 @@ smoke-modes / smoke-api 全绿）
 的单端口形状（指存储域——端口归一按外界分两份：盘一个、模型一个
 `ModelPort`，[0052](0052-model-port-and-context-convergence.md)）同形。
 
+**注记（2026-11-24，[0053](0053-model-port-the-only-road.md)）**：上文「与 0036 的单端口形状
+同形」的对照两侧如今完全对称——`AgentFileStore` 之于 `AgentRepository`、infra 的
+`createModelPort()` 之于 `ModelPort`；模型端口的实现半与 llm 传输机械随 ADR-0053 住进 infra，
+「端口归一按外界分两份」的纪律不变。
+
 ## 背景
 
 仓库一直把 skills 写在「未构建」里（`README.md` 的状态节、`docs/architecture.md` 的

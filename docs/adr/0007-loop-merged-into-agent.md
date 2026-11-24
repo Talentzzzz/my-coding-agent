@@ -11,6 +11,11 @@
 取代者：[0016](0016-loop-is-orchestration.md)（部分，2026-11-13——上句往返的终点：决定 1/2 恢复原状，
 引擎再次是 `Agent` 的方法；决定 3–9 与其余结论不动）
 
+**注记（2026-11-24，[0053](0053-model-port-the-only-road.md)）**：被裁过的那份副本（llm 的
+传输机械）的住址从 domain 改住 infra——`packages/infra/src/llm/`，与 fs 归 infra 同一条纪律
+（网络也归 infra）；裁剪纪律本身不变（一条 wire、上游对照早已放弃、本仓库自维护），ModelPort
+的实现半随之住 infra 的 `createModelPort()`。
+
 设计过程见 `.scratch/loop-into-agent/`（形状在 2026-11-02 的设计对话与 01/02 号票敲定，
 本 ADR 只记合拢后的决定）。
 

@@ -12,6 +12,17 @@
 [0049](0049-spill-decision-into-context-manager.md) 的两个时机一个主语、
 [0051](0051-compaction-measures-whole-request.md) 的整请求计量。
 
+**注记（2026-11-24，[0053](0053-model-port-the-only-road.md)）**：决定 1 的「一个方法
+`complete(request): Promise<AssistantMessage>`——一次性补全、**不流式**」契约与
+`cacheRetention: "none"` 固定在实现内，已被 ADR-0053 **显式取代**：端口统一为流式的
+`request(model, context, options?): AssistantMessageEventStream`，`complete` 与
+`modelPortOf(chatTransport)` 工厂随之消亡，「一次性」降为摘要消费方自己的用法
+（`await stream.result()`）、`cacheRetention` 降为摘要调用方的实参；取代理由（pumpAttempts
+的三件事全骑在流上）与「不流式」的结局记录在 0053 的决策记录里。0052 的其余内容——兄弟端口
+身份、不挂 `AgentRepository`、「只收值」（不收 `Model` 对象、不收 `ChatTransport`）、无重试
+循环、context 包公开面收敛、R2 合法住址清单收根 `model-port.ts`——**原样有效**；本文按落地
+时的原文保留，未改写。
+
 ## 背景
 
 两件事，同一次讨论里暴露。
