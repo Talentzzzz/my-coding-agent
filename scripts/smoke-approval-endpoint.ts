@@ -60,7 +60,7 @@ const settingsHome = await mkdtemp(join(tmpdir(), "my-agent-approval-endpoint-ho
 const agentRepository = new AgentFileStore({ home: settingsHome, storeDir: storeRoot });
 createToolManager({ agentRepository }).applyToolDefaults({ approval: { read: true } });
 new ModelManager({ agentRepository }).replaceRows(rows);
-const agent = createSessionAgent({ chatTransport: fake.chatTransport, agentRepository });
+const agent = createSessionAgent({ modelPort: fake.modelPort, agentRepository });
 
 // 按编排层的入口挂载 session 的方式来挂——停在门口的入口就是下面这些检查要驱动的对象——
 // 所以 controller 面对的是真正的编排层。

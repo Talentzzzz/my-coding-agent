@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall, type FakeResponseStep } from "./fake-transport.ts";
 import {
+	createAssistantMessageEventStream,
 	compactionThresholdFor,
 	CURRENT_SESSION_VERSION,
 	createSession,
@@ -28,7 +29,7 @@ import {
 	type ToolManager,
 	type ModelConfig,
 	type AssistantMessage,
-	type ChatTransport,
+	type ModelPort,
 	type Context,
 	type SimpleStreamOptions,
 } from "@my-agent/domain";
@@ -116,27 +117,33 @@ interface Gate {
  * gate is applied before the session is built, because `Agent` captures the transport when it is
  * constructed.
  */
-function gatedTransport(hold = 1): { chatTransport: ChatTransport; gate: Gate } {
-	const call = fake.chatTransport.stream.bind(fake.chatTransport);
+function gatedTransport(hold = 1): { modelPort: ModelPort; gate: Gate } {
+	const call = fake.modelPort.request.bind(fake.modelPort);
 	let held = 0;
 	let calls = 0;
 	const releases: (() => void)[] = [];
 
-	// The gate holds the call before the fake stream is built, so the wrapper must wait — an async
-	// body behind the sync-returning `stream` shape. Call sites await the result, which a thenable
-	// survives, so both shapes behave the same at runtime; the cast is the declared shape only.
-	type StreamArgs = Parameters<ChatTransport["stream"]>;
-	const stream = (async (model: StreamArgs[0], context: StreamArgs[1], options: StreamArgs[2]) => {
+	// The gate holds the call before the fake stream is built. The port contract returns a stream
+	// synchronously (once a stream is handed back, failure travels inside it), so the delay moves
+	// inside the stream: the wrapper returns immediately, and the fake stream is only built once the
+	// gate releases — the run sees no events until then, exactly like a held call.
+	const request = (model: Parameters<typeof call>[0], context: Parameters<typeof call>[1], options: Parameters<typeof call>[2]) => {
 		calls += 1;
-		if (held < hold) {
-			held += 1;
-			await new Promise<void>((resolve) => releases.push(resolve));
-		}
-		return call(model, context, options);
-	}) as unknown as ChatTransport["stream"];
+		const outer = createAssistantMessageEventStream();
+		void (async () => {
+			if (held < hold) {
+				held += 1;
+				await new Promise<void>((resolve) => releases.push(resolve));
+			}
+			const inner = call(model, context, options);
+			for await (const event of inner) outer.push(event);
+			outer.end(await inner.result());
+		})();
+		return outer;
+	};
 
 	return {
-		chatTransport: { stream },
+		modelPort: { request },
 		gate: {
 			release: () => {
 				for (const resolve of releases.splice(0)) resolve();
@@ -222,7 +229,7 @@ const NO_GATES: Record<string, boolean> = { read: false, write: false, edit: fal
 /** What one run is driven through: which rows a session reads, and which transport it sends over. */
 interface RunOptions {
 	models?: readonly ModelConfig[];
-	chatTransport?: ChatTransport;
+	modelPort?: ModelPort;
 }
 
 /**
@@ -317,7 +324,7 @@ async function openSession(
 	}
 	const agent = await openAgent({
 		session,
-		chatTransport: run.chatTransport ?? fake.chatTransport,
+		modelPort: run.modelPort ?? fake.modelPort,
 		agentRepository: homeJson,
 		toolManager,
 	});
@@ -462,8 +469,8 @@ function toolResultTexts(agent: Agent): string[] {
 async function exerciseFollowUp(): Promise<void> {
 	process.stdout.write("followUp\n");
 	fake.setResponses([fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
-	const { chatTransport: chatTransport, gate } = gatedTransport();
-	const agent = await openSession({}, { chatTransport: chatTransport });
+	const { modelPort: modelPort, gate } = gatedTransport();
+	const agent = await openSession({}, { modelPort: modelPort });
 	// Counted from here rather than asserted absolutely: the queue is shared by every exercise, so
 	// what this check is about is the calls this run made.
 	const base = fake.fakeState.callCount;
@@ -517,8 +524,8 @@ async function exerciseSteerVersusFollowUp(): Promise<void> {
 
 	for (const scenario of scenarios) {
 		fake.setResponses([fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
-		const { chatTransport: chatTransport, gate } = gatedTransport();
-		const agent = await openSession({}, { chatTransport: chatTransport });
+		const { modelPort: modelPort, gate } = gatedTransport();
+		const agent = await openSession({}, { modelPort: modelPort });
 
 		const running = agent.prompt(sidOf(agent), "question one");
 		await whenStreaming(agent, gate);
@@ -567,8 +574,8 @@ async function exerciseAcceptedOrder(): Promise<void> {
 	process.stdout.write("accepted message order\n");
 	const sent: SentRequest[] = [];
 	recordRequests(sent, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
-	const { chatTransport: chatTransport, gate } = gatedTransport();
-	const agent = await openSession({}, { chatTransport: chatTransport });
+	const { modelPort: modelPort, gate } = gatedTransport();
+	const agent = await openSession({}, { modelPort: modelPort });
 
 	const running = agent.prompt(sidOf(agent), "question one");
 	await whenStreaming(agent, gate);
@@ -621,8 +628,8 @@ async function exerciseAcceptedOrder(): Promise<void> {
 async function exerciseAbortDropsUnconsumed(): Promise<void> {
 	process.stdout.write("abort drops the unconsumed queue\n");
 	fake.setResponses([fakeAssistantMessage("an answer that never lands")]);
-	const { chatTransport: chatTransport, gate } = gatedTransport();
-	const agent = await openSession({}, { chatTransport: chatTransport });
+	const { modelPort: modelPort, gate } = gatedTransport();
+	const agent = await openSession({}, { modelPort: modelPort });
 
 	const running = agent.prompt(sidOf(agent), "question before the abort");
 	await whenStreaming(agent, gate);
@@ -649,8 +656,8 @@ async function exerciseQueueMode(): Promise<void> {
 	process.stdout.write("one-at-a-time\n");
 	const base = fake.fakeState.callCount;
 	fake.setResponses([fakeAssistantMessage("answer one"), fakeAssistantMessage("answer two"), fakeAssistantMessage("answer three")]);
-	const { chatTransport: chatTransport, gate } = gatedTransport(2);
-	const agent = await openSession({ followUpMode: "one-at-a-time" }, { chatTransport: chatTransport });
+	const { modelPort: modelPort, gate } = gatedTransport(2);
+	const agent = await openSession({ followUpMode: "one-at-a-time" }, { modelPort: modelPort });
 
 	const running = agent.prompt(sidOf(agent), "turn one");
 	await whenStreaming(agent, gate);
@@ -697,8 +704,8 @@ async function gateHeld(gate: Gate, held = 2, ms = 5_000): Promise<void> {
 async function exerciseLiveStates(): Promise<void> {
 	process.stdout.write("live states\n");
 	fake.setResponses([fakeAssistantMessage("only answer"), fakeAssistantMessage("queued answer")]);
-	const { chatTransport: chatTransport, gate } = gatedTransport();
-	const agent = await openSession({}, { chatTransport: chatTransport });
+	const { modelPort: modelPort, gate } = gatedTransport();
+	const agent = await openSession({}, { modelPort: modelPort });
 
 	const queuedSeen: number[] = [];
 	const streamingSeen: boolean[] = [];
@@ -742,8 +749,8 @@ function labelOf(event: AgentSessionEvent): string {
 async function exerciseEventStream(): Promise<void> {
 	process.stdout.write("session events\n");
 	fake.setResponses([fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
-	const { chatTransport: chatTransport, gate } = gatedTransport();
-	const agent = await openSession({}, { chatTransport: chatTransport });
+	const { modelPort: modelPort, gate } = gatedTransport();
+	const agent = await openSession({}, { modelPort: modelPort });
 
 	const seen: AgentSessionEvent[] = [];
 	onSessionEvent(agent, (event) => seen.push(event));
@@ -1076,7 +1083,7 @@ async function exerciseAfterToolHook(): Promise<void> {
 	new ModelManager({ agentRepository: replayHomeJson }).replaceRows(rows);
 	const replayed = await openAgent({
 		session: reopenedFile,
-		chatTransport: fake.chatTransport,
+		modelPort: fake.modelPort,
 		agentRepository: replayHomeJson,
 	});
 	// 这个会话的文件由上面的练习亲手写就，没有经 `openSession` 的出生消息——没有可滤的出生条目，
@@ -2054,21 +2061,21 @@ async function exerciseModelFromRow(): Promise<void> {
 	process.stdout.write("the model comes from the row\n");
 
 	const sent: { key: string | undefined; baseUrl: string; id: string; alsoInOptions: string | undefined }[] = [];
-	const chatTransport: ChatTransport = {
-		stream: (model, context, options) => {
+	const modelPort: ModelPort = {
+		request: (model, context, options) => {
 			sent.push({
 				key: model.apiKey,
 				baseUrl: model.baseUrl,
 				id: model.id,
 				alsoInOptions: options?.apiKey,
 			});
-			return fake.chatTransport.stream(model, context, options);
+			return fake.modelPort.request(model, context, options);
 		},
 	};
 
 	const keyedRows: ModelConfig[] = [{ ...ROW, name: "keyed", apiKey: "first-key", baseUrl: "http://127.0.0.1:1/v1" }];
 	fake.setResponses([fakeAssistantMessage("answered")]);
-	const agent = await openSession({}, { models: keyedRows, chatTransport: chatTransport });
+	const agent = await openSession({}, { models: keyedRows, modelPort: modelPort });
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "hello"));
 	check("the model carries the row's key", sent[0]?.key === "first-key", String(sent[0]?.key));
 	check(
@@ -2126,7 +2133,7 @@ async function exerciseModelSelection(): Promise<void> {
 	const thinkerRows: ModelConfig[] = [{ ...ROW, name: "thinker", id: "claude-sonnet-4-5" }];
 	const scripted = createFakeTransport();
 	scripted.setResponses([fakeAssistantMessage("first")]);
-	const agent = await openSession({}, { models: thinkerRows, chatTransport: scripted.chatTransport });
+	const agent = await openSession({}, { models: thinkerRows, modelPort: scripted.modelPort });
 
 	check("a session opens at off, because nothing has been asked for", agent.snapshot(sidOf(agent)).thinkingLevel === "off", agent.snapshot(sidOf(agent)).thinkingLevel);
 
@@ -2329,8 +2336,8 @@ async function exerciseBranching(): Promise<void> {
 	await agent.close(sidOf(agent));
 
 	// --- A move while a run is in flight would file the turn under the wrong branch ---------------
-	const { chatTransport: chatTransport, gate } = gatedTransport(1);
-	const busy = await openSession({}, { chatTransport: chatTransport });
+	const { modelPort: modelPort, gate } = gatedTransport(1);
+	const busy = await openSession({}, { modelPort: modelPort });
 	recordRequests([], [fakeAssistantMessage("slow answer")]);
 	const running = busy.prompt(sidOf(busy), "hold the turn");
 	await whenStreaming(busy, gate);

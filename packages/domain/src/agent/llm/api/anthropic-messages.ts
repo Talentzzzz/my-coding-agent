@@ -12,19 +12,17 @@ import type {
 	BetaRawMessageStreamEvent as RawMessageStreamEvent,
 	BetaRefusalStopDetails as RefusalStopDetails,
 } from "@anthropic-ai/sdk/resources/beta/messages/messages.js";
-import type { Model } from "../model.ts";
+import type { Model } from "../../model-wire.ts";
 import type {
 	Api,
 	AssistantMessage,
 	CacheRetention,
-	ChatTransport,
 	ImageContent,
 	Message,
 	ThinkingLevel,
 	ProviderHeaders,
 	SimpleStreamOptions,
 	StopReason,
-	StreamFunction,
 	StreamOptions,
 	Context,
 	TextContent,
@@ -33,14 +31,13 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "../types.ts";
-import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { AssistantMessageEventStream, getInitialSystemMessage } from "../../model-wire.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
 import { getPiUserAgent } from "../utils/pi-user-agent.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { getSystemMessageText } from "../utils/text.ts";
-import { getInitialSystemMessage } from "../utils/transcript.ts";
 
 import {
 	getJsonSchemaToolParameters,
@@ -425,8 +422,8 @@ async function* iterateAnthropicEvents(
  * 请求认证在这里检查，让缺 key 在流存在之前同步失败；流一旦返回，所有失败都作为事件经它传递。
  * `buildBaseOptions` 把 `max_tokens` 收窄到 context 剩下的空间。
  */
-export const stream: StreamFunction<"anthropic-messages", SimpleStreamOptions> = (
-	model: Model<"anthropic-messages">,
+export const stream = (
+	model: Model,
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
@@ -1132,10 +1129,11 @@ function mapStopReason(
 }
 
 /**
- * 本模块作为一个 `ChatTransport`：host 把请求交给的唯一东西。
+ * 本模块作为一个可调用的传输实现：端口实现（`llm/model-port.ts` 的 `createModelPort`）与 smoke
+ * 直接驱动的唯一入口。
  *
  * 上游 pi-ai 经 `api/anthropic-messages.lazy.ts` 到达这里，它推迟模块加载，让从不发送 Anthropic
  * 请求的 host 不用为 SDK 付代价。本应用总是会发——它不说别的协议——所以配对就是一个普通对象，
  * 上面的 import 是静态的。
  */
-export const anthropicMessages: ChatTransport = { stream };
+export const anthropicMessages = { stream };

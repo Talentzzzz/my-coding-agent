@@ -1,54 +1,40 @@
-// 模型端口的归一文件（spec：模型端口与 context 包收敛，Implementation Decision 2）：与存储端口
-// agent-repository.ts 并排、同级的第二份端口声明。名字是 ModelPort 不是 ModelRepository——它不
-// 仓储任何东西；也不设 ports 包（ADR-0034/0036 的纪律不变）：端口归一按外界分两份，盘一个、模型
-// 一个（ADR-0036 的注记）。「子包调模型」从此是一条机器检查的正路：check-layering 的 R2 合法住址
-// 清单收这份文件，子包 import 它与 import 根 types.ts 同一性质。
+// 模型端口的归一文件（spec：模型端口与 context 包收敛；票 01：端口统一——ModelPort 吸收
+// ChatTransport）：与存储端口 agent-repository.ts 并排、同级的第二份端口声明。名字是 ModelPort
+// 不是 ModelRepository——它不仓储任何东西；也不设 ports 包（ADR-0034/0036 的纪律不变）：端口归一
+// 按外界分两份，盘一个、模型一个（ADR-0036 的注记）。「子包调模型」从此是一条机器检查的正路：
+// check-layering 的 R2 合法住址清单收这份文件，子包 import 它与 import 根 types.ts 同一性质。
 //
-// 「只收值」是 ADR-0050 精神的延续：请求不收 `Model` 对象、不收 `ChatTransport`——调用方在用到
-// 端口的那一行从目录现查配置行、从设置现取档位，端口不解析设置（ADR-0013）。「用哪个模型」是编排
-// 层解析成值递入的设置事实。实现与缺省住 llm 包的 {@link modelPortOf} 工厂（实现半仍住 domain 的
-// 现状延续；llm 拆分落地后工厂随实现半搬 infra，端口面与消费者不动）。
-import type { AssistantMessage, ModelConfig, ThinkingLevel } from "./types.ts";
+// 「只收值」是 ADR-0050 精神的延续：`model` 是 {@link Model} 纯记录——config 决定的字段加上档位，
+// 不持传输引用、没有 stream 方法；`context` 是消息 + 开头 system 消息 + 工具声明。端口不解析设置
+// （ADR-0013）：调用方在用到端口的那一行从目录现查配置行、从设置现取档位，「用哪个模型」是编排层
+// 解析成值递入的设置事实。实现住 llm 包（本票仍是 domain 的现状延续，根 index 的临时工厂
+// `createModelPort` 随票 02 的机械搬家迁往 infra，端口面与消费者不动）。
+import type { Context, Model, ModelPortRequestOptions } from "./model-wire.ts";
+import type { AssistantMessageEventStream } from "./model-wire.ts";
 
-/**
- * 一次补全的请求：只有值，没有对象。
- *
- * 字段就是编排层在调用点手里现成的那些设置事实——与 {@link Summarize} 曾收的形状同族，加上模型
- * 行与档位。窄端口：未来的第二个消费者出现再扩，不预置 tools/stream。
- */
-export interface ModelRequest {
-	/** 模型配置行（`models.json` 的一行）：端点、密钥与模型自己的事实。 */
-	model: ModelConfig;
-	/** 请求被要求的思考强度；缺席即「不要思考」（与 `off` 是同一个请求，ADR-0013 的档位纪律）。 */
-	thinkingLevel?: ThinkingLevel;
-	/** system prompt 正文；空串或缺席即不带。 */
-	systemPrompt?: string;
-	/** user prompt 正文：这一次请求唯一的一条消息。 */
-	prompt: string;
-	/** 本次请求允许的最大输出 token 数。 */
-	maxTokens: number;
-	/** 取消点。abort 不抛出，由实现折成 `stopReason: "aborted"` 的终局消息。 */
-	signal?: AbortSignal;
-}
+// 窄选项族的定义随词汇半住 model-wire.ts；端口契约是它的唯一消费者，经这里递名字。
+export type { ModelPortRequestOptions };
 
 /**
  * domain 对模型的端口：兄弟端口，不挂在 {@link AgentRepository} 上（决策记录见 spec Further Notes
  * ——AgentRepository 的接口文档是承重墙，塞进 HTTP 会让每个读接口的人问「为什么文件仓储会发请求」
  * ；模型不是第五个存储域）。
  *
- * 语义契约（一次性补全）：
+ * 语义契约（唯一正路、流式返回——ADR-0052 的「一次性补全、不流式」被本契约显式取代，取代注记由
+ * 票 03 落 ADR；流式是产品事实：引擎的重试泵骑在流上、UI 的逐字渲染消费事件流，砍流式就是砍产品）：
  *
- * - **不流式**：内部收干事件流、只回终局消息——调用方拿到的是完整的 {@link AssistantMessage}，
- *   看不到 partial。
- * - **无工具声明**：请求不带 `tools`，模型不会发起工具调用。
- * - **无重试循环**：一次请求就是一次尝试；失败以 `stopReason: "error"` 的终局消息作答（或抛出，
- *   若传输层在装配期就拒绝），重试策略归引擎、不归端口。
- * - **`cacheRetention: "none"` 固定在实现内**：一次性的补全不会再发第二次，为它付缓存的费用买
- *   不到任何东西；调用方无从选择。
- * - **取消经 signal**：abort 照旧折成 `stopReason: "aborted"` 的终局消息——与引擎同一出口，
- *   端口不发明第二种失败形状。
+ * - **流式返回**：返回 {@link AssistantMessageEventStream}，事件协议（start / partial /
+ *   toolcall_* / done / error）随传输机械逐字节不变。「收干事件流、只取终局消息」降为消费方自己的
+ *   用法——摘要调用方 `await stream.result()`。
+ * - **取消经 signal**：abort 折成 `stopReason: "aborted"` 的终局消息——与引擎同一出口，端口不发明
+ *   第二种失败形状。
+ * - **无重试循环**：一次请求就是一次尝试；失败以 `stopReason: "error"` 的终局消息作答（或同步抛出，
+ *   若实现在装配期就拒绝），重试策略归引擎、不归端口。
+ * - **流契约**：`request` 在缺认证时可同步抛出；一旦流被返回，请求/模型/运行时失败编码进那个流。
+ *   错误终止必须产生一个 stopReason 为 "error" 或 "aborted" 并带 errorMessage 的 AssistantMessage，
+ *   经流协议发出。
  */
 export interface ModelPort {
-	/** 一次性补全：发出请求，等终局消息。 */
-	complete(request: ModelRequest): Promise<AssistantMessage>;
+	/** 发出一次请求，返回事件流。引擎泵事件、摘要收干——消费方各取所需。 */
+	request(model: Model, context: Context, options?: ModelPortRequestOptions): AssistantMessageEventStream;
 }

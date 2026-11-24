@@ -31,8 +31,8 @@ export interface ContextManagerOptions {
  *
  * 模型与取消点重新收值（对 ADR-0050 字面的显式反转——当年移出 `Model` 与 `signal` 的理由是「回调
  * 闭包拿着」，Summarize 接缝退场后值必须旅行；0050 的「只收值」精神保留）：收配置行与档位，不收
- * `Model` 对象、不收 `ChatTransport`。「摘要用哪个模型」照旧由编排层从会话现行 `resolvedSettings`
- * 解析成值递入，端口不解析设置（ADR-0013 纪律不变）。
+ * `ChatTransport`（该接口已随端口统一消亡，票 01）。「摘要用哪个模型」照旧由编排层从会话现行
+ * `resolvedSettings` 解析成值递入，端口不解析设置（ADR-0013 纪律不变）。
  */
 export interface ContextRequest {
 	view: SessionLedgerView;

@@ -10,7 +10,8 @@
 //       走 Agent 公开面，hold 簿记对传输层与应用层零感知）。
 //   R2  子包隔离——domain/src/agent/ 的八个子包（context / hooks / instructions / llm / session /
 //       skill / systemprompt / tool）只准 import 根 types.ts、根 agent-repository.ts、根
-//       model-port.ts、自己包内的文件、node 内建与外部依赖；互不 import，哪怕单向（spec §6 R2、§2.2；context 子包 2026-11-22 自
+//       model-port.ts、根 model-wire.ts（票 01 的词汇半）、自己包内的文件、node 内建与外部依赖；互不
+//       import，哪怕单向（spec §6 R2、§2.2；context 子包 2026-11-22 自
 //       session 拆出，ADR-0037；曾并入 session，ADR-0031；prompt 包并入，ADR-0032；同日再拆成
 //       systemprompt / instructions，ADR-0038——两者的组合点住编排层 `agent.ts` 的
 //       `prepareRequest`（ADR-0039 取消了根上的中间文件），所以没有新增跨包边；hooks 子包同日自
@@ -21,7 +22,7 @@
 //       消费的定义独占在根——
 //       types.ts（共享内核）与 agent-repository.ts（六份端口声明的归一文件，ADR-0034）与
 //       model-port.ts（模型端口的归一文件，spec：模型端口）——所以
-//       子包向上的相对 import 只许指到这三处。
+//       子包向上的相对 import 只许指到这四处（票 01 起词汇半归根 model-wire.ts）。
 //
 // R3  domain 禁 fs（随步 5 激活）——domain/src/agent/ 不 import node:fs / node:fs/promises，
 //      node:child_process 同题；例外 tool/ 包（用户工作目录事实，spec §4.5）。存储走注入的端口：
@@ -127,9 +128,9 @@ function normalize(path: string): string {
 	return path.replaceAll("\\", "/");
 }
 
-// R2 的扫描面：domain/src/agent/ 下的八个子包目录，与子包向上的三处合法住址（根 types.ts、根
+// R2 的扫描面：domain/src/agent/ 下的八个子包目录，与子包向上的四处合法住址（根 types.ts、根
 // agent-repository.ts——端口归一文件，ADR-0034；根 model-port.ts——模型端口的归一文件，spec：
-// 模型端口）。agent 根不是子包：`agent.ts` 从不被任何子包
+// 模型端口；根 model-wire.ts——模型词汇的内核文件，票 01）。agent 根不是子包：`agent.ts` 从不被任何子包
 // import，所以它能同时 import 三个 prompt 子包（systemprompt / instructions / skill）、把它们串起来
 // （ADR-0039、ADR-0042），也能 import tool 包的
 // `truncate` 做写边界的兜底（折进 `agent.ts` 的写边界一节，ADR-0041）。
@@ -138,6 +139,9 @@ const subpackageDirs = ["context", "hooks", "instructions", "llm", "session", "s
 const rootTypesFile = normalize(resolve(domainAgentDir, "types.ts"));
 const rootRepositoryFile = normalize(resolve(domainAgentDir, "agent-repository.ts"));
 const rootModelPortFile = normalize(resolve(domainAgentDir, "model-port.ts"));
+// 票 01（端口统一）的词汇半归根共享内核：参照 wire.ts 先例另立的根文件（`Model` 纯记录、事件协议
+// 与流、`Context`、`RetrySettings`、端口选项族、行 helpers），R2 合法住址清单同步收它。
+const rootModelWireFile = normalize(resolve(domainAgentDir, "model-wire.ts"));
 
 // R3 的扫描面（随步 5 激活）：domain 禁 node:fs 一族 import（fs / fs/promises），node:child_process
 // 同题——存储走注入的端口（SessionRepository / 三份 home-json / ToolResultsRepository /
@@ -181,20 +185,21 @@ for (const module of MODULES) {
 				if (into !== undefined) {
 					findings.push(`${where}:${lineOf(text, offset)} 相对 import 跨进 ${into} ——跨包一律走包名`);
 				}
-				// R2：子包的相对 import 只许落在自己包内、根 types.ts、根 agent-repository.ts 或根
-				// model-port.ts——其余一切（别的子包、agent 根的其他文件）都是被禁的边。
-				const owningSubpackage = subpackageOf(path);
-				if (
-					owningSubpackage !== undefined
-					&& target !== rootTypesFile
-					&& target !== rootRepositoryFile
-					&& target !== rootModelPortFile
-					&& !target.startsWith(`${owningSubpackage}/`)
-				) {
-					findings.push(
-						`${where}:${lineOf(text, offset)} ${specifier} ——子包只准 import 根 types.ts、根 agent-repository.ts、根 model-port.ts、自己包内、node 内建与外部依赖（R2）`,
-					);
-				}
+			// R2：子包的相对 import 只许落在自己包内、根 types.ts、根 agent-repository.ts、根
+			// model-port.ts 或根 model-wire.ts——其余一切（别的子包、agent 根的其他文件）都是被禁的边。
+			const owningSubpackage = subpackageOf(path);
+			if (
+				owningSubpackage !== undefined
+				&& target !== rootTypesFile
+				&& target !== rootRepositoryFile
+				&& target !== rootModelPortFile
+				&& target !== rootModelWireFile
+				&& !target.startsWith(`${owningSubpackage}/`)
+			) {
+				findings.push(
+					`${where}:${lineOf(text, offset)} ${specifier} ——子包只准 import 根 types.ts、根 agent-repository.ts、根 model-port.ts、根 model-wire.ts、自己包内、node 内建与外部依赖（R2）`,
+				);
+			}
 				continue;
 			}
 			const target = moduleOfSpecifier(specifier);

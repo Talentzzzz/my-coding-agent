@@ -103,7 +103,7 @@ async function openRig(): Promise<Rig> {
 	// 两个存储域的翻译在这里。
 	const transport = createFakeTransport();
 	const agent = createSessionAgent({
-		chatTransport: transport.chatTransport,
+		modelPort: transport.modelPort,
 		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: storeRoot }),
 	});
 	agent.replaceModels([ROW]);

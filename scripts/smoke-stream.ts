@@ -99,7 +99,7 @@ async function openRig(): Promise<Rig> {
 	const transport = createFakeTransport({ tokensPerSecond: TOKENS_PER_SECOND });
 	// 单端口装配（ADR-0036 的「一只 AgentRepository」）：表面只收一只组合实现，home 与 store
 	const agent = createSessionAgent({
-		chatTransport: transport.chatTransport,
+		modelPort: transport.modelPort,
 		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: join(root, "sessions") }),
 	});
 	agent.replaceModels(rows);

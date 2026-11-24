@@ -27,7 +27,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { createServer as createTcpServer } from "node:net";
 import { spawn } from "node:child_process";
-import type { ChatTransport } from "@my-agent/domain";
+import { createAssistantMessageEventStream, type ModelPort } from "@my-agent/domain";
 import type { BootedServer } from "@my-agent/app";
 import type { WireClient } from "./wire/client.ts";
 
@@ -90,26 +90,34 @@ async function freePort(): Promise<number> {
 const workDir = await mkdtemp(join(tmpdir(), "my-agent-boot-"));
 const fake = createFakeTransport();
 fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" }))]);
-// 最坏情况自己的 prompt，且仅它，会挂起：其他各节的调用都照常通过。
-const chatTransport: ChatTransport = {
-	stream: (model, context, options) => {
-		if (!JSON.stringify(context.messages).includes("read the notes")) {
-			return fake.chatTransport.stream(model, context, options);
-		}
-		return new Promise((resolve) => {
-			const timer = setTimeout(() => resolve(fake.chatTransport.stream(model, context, options)), 60_000);
-			options?.signal?.addEventListener(
-				"abort",
-				() => {
-					clearTimeout(timer);
-					resolve(fake.chatTransport.stream(model, context, options));
-				},
-				{ once: true },
-			);
-		});
+// 最坏情况自己的 prompt，且仅它，会挂起：其他各节的调用都照常通过。端口契约同步返回流——延迟
+// 挪进流里：返回的桥流在 60 秒（或 abort）之前不产出任何事件，被 hold 的调用正是这样被看到的。
+const modelPort: ModelPort = {
+	request: (model, context, options) => {
+		const outer = createAssistantMessageEventStream();
+		const relay = async () => {
+			if (JSON.stringify(context.messages).includes("read the notes")) {
+				await new Promise<void>((resolve) => {
+					const timer = setTimeout(resolve, 60_000);
+					options?.signal?.addEventListener(
+						"abort",
+						() => {
+							clearTimeout(timer);
+							resolve();
+						},
+						{ once: true },
+					);
+				});
+			}
+			const answer = fake.modelPort.request(model, context, options);
+			for await (const event of answer) outer.push(event);
+			outer.end(await answer.result());
+		};
+		void relay();
+		return outer;
 	},
 };
-const server: BootedServer = await start({ workDirAbsPath: workDir, port: 0, chatTransport: chatTransport });
+const server: BootedServer = await start({ workDirAbsPath: workDir, port: 0, modelPort: modelPort });
 
 try {
 	process.stdout.write(`booted on ${server.url} (port ${server.port})\n`);
@@ -212,7 +220,7 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("a pinned boot lands on the pinned id\n");
 	const pinnedWorkDir = await mkdtemp(join(tmpdir(), "my-agent-boot-pin-"));
-	const pinned = await start({ workDirAbsPath: pinnedWorkDir, port: 0, chatTransport: fake.chatTransport, sessionId: "pinned-session" });
+	const pinned = await start({ workDirAbsPath: pinnedWorkDir, port: 0, modelPort: fake.modelPort, sessionId: "pinned-session" });
 	try {
 		const answer = (await (await fetch(`${pinned.url}/api/sessions/current`)).json()) as { sessionId: string | null };
 		check("the pin is the landing", answer.sessionId === "pinned-session", String(answer.sessionId));

@@ -1,30 +1,31 @@
 import { resolve as resolvePath } from "node:path";
 import {
-	anthropicMessages,
-	type AssistantMessage,
-	type AssistantMessageEventStream,
-	type ChatTransport,
-	type Context,
-	createAssistantMessageEventStream,
-	createSystemMessage,
 	isContextOverflow,
-	type JsonValue,
-	type Message,
 	type RetryCallbacks,
 	retryAssistantCall,
-	type SimpleStreamOptions,
-	toToolDeclaration,
-	type Tool,
-	type ToolCall,
-	type ToolResult,
-	type ToolResultMessage,
-	type ToolUpdateCallback,
-	type Usage,
 	validateToolArguments,
 } from "./llm/index.ts";
 // 编排的类型之家（2026-11-22 类型归拢）：本文件的导出类型——AgentConfig、运行契约、工具链、
 // 悬空调用、两个装配 options——连同事件面、快照、live 半、设置组合一起住根 types.ts 的编排节；
 // 这里集中取用。单主子包的类型（hooks 契约、会话行、重试策略）从各自的包导入（ADR-0043）。
+// 词汇半（一行成为的一切、事件流与工厂、消息构造器）随票 01 归根共享内核（model-wire.ts，R2
+// 清单收它）；端口契约与窄选项族住根 model-port.ts。llm 包只剩机械（anthropic-messages、重试分类、
+// 校验）与 ModelManager。
+import {
+	createAssistantMessageEventStream,
+	createModel,
+	createSystemMessage,
+	DEFAULT_MODEL_NAME,
+	type AssistantMessageEventStream,
+	type Context,
+	type Model,
+	type ModelChoice,
+	normalizeThinkingLevel,
+	rowFor,
+	rowOrPlaceholder,
+	toToolDeclaration,
+} from "./model-wire.ts";
+import { type ModelPort, type ModelPortRequestOptions } from "./model-port.ts";
 import type {
 	ActiveTools,
 	AgentConfig,
@@ -33,10 +34,13 @@ import type {
 	AgentSessionEvent,
 	AgentState,
 	AssembleAgentStateOptions,
+	AssistantMessage,
 	ConfigPatch,
 	CreateSessionAgentOptions,
 	DanglingToolCall,
 	GlobalSettings,
+	JsonValue,
+	Message,
 	MessageDelta,
 	ModelConfig,
 	ModelSelection,
@@ -54,19 +58,25 @@ import type {
 	SubscriptionSink,
 	SnapshotInput,
 	ThinkingLevel,
+	Tool,
+	ToolCall,
 	ToolCallAnswer,
 	ToolCallOutcome,
+	ToolResult,
 	ToolResultContent,
+	ToolResultMessage,
 	ToolRunContext,
 	ToolChain,
+	ToolUpdateCallback,
 	RunInput,
 	RunRecoveryOptions,
 	RunStart,
+	Usage,
 	UsageTotals,
 } from "./types.ts";
 import { DEFAULT_MODE_NAME, describeToolCall } from "./types.ts";
 import type { HookEvent, HookResult, Hooks } from "./hooks/types.ts";
-import type { RetrySettings } from "./llm/types.ts";
+import type { RetrySettings } from "./model-wire.ts";
 import type { SessionRow } from "./session/types.ts";
 import { ContextManager } from "./context/manager.ts";
 import { estimateTextTokens } from "./context/compaction.ts";
@@ -82,17 +92,6 @@ import { truncate } from "./tool/truncate.ts";
 import { buildSystemPrompt } from "./systemprompt/index.ts";
 import { InstructionsManager } from "./instructions/index.ts";
 import { SkillManager } from "./skill/index.ts";
-import {
-	createModel,
-	DEFAULT_MODEL_NAME,
-	type Model,
-	type ModelChoice,
-	normalizeThinkingLevel,
-	rowFor,
-	rowOrPlaceholder,
-	unconfiguredStream,
-} from "./llm/model-manager.ts";
-import { modelPortOf } from "./llm/model-port.ts";
 import { ModelManager } from "./llm/model-manager.ts";
 import { createAgentState, createLive } from "./agent-state.ts";
 import {
@@ -184,8 +183,11 @@ export class Agent {
 	private readonly contextManager: ContextManager;
 	/** domain 对存储的唯一端口（ADR-0036）：归档经写边界落盘，项目指示经 `InstructionsManager` 收取。 */
 	private readonly agentRepository: AgentRepository;
-	/** 请求真正离开的地方：传输层，重试策略包上它之前的那个。 */
-	private readonly chatTransport: ChatTransport;
+	/**
+	 * 请求真正离开的地方：模型端口的唯一正路（根 model-port.ts，票 01——`ChatTransport` 随端口统一
+	 * 消亡）。重试泵骑在它返回的流上；「谁想发就注入」，必填、无缺省推导（组合根的差事）。
+	 */
+	private readonly modelPort: ModelPort;
 	/**
 	 * 每个会话的全体订阅者，按 id（ADR-0047：hub 退场后这张表住编排层）。
 	 *
@@ -219,7 +221,7 @@ export class Agent {
 		this.instructionsManager = new InstructionsManager(config.agentRepository);
 		this.hooks = config.hooks;
 		this.agentRepository = config.agentRepository;
-		this.chatTransport = config.chatTransport;
+		this.modelPort = config.modelPort;
 		// 这里不构建任何 per-session 的东西：状态由 `open` 在这些服务之上装配，id 在每个方法的开头
 		// 对着下面的表现取。这里也不构建任何运行期对象：一次运行持有的一切都是它自己的局部变量。
 	}
@@ -1156,23 +1158,12 @@ export class Agent {
 		live.retrying = false;
 		live.retryAttempt = 0;
 
-		// 运行的发送策略骑在这一运行每个模型构造时所用的请求对象上。引擎从不知晓它：它向自己持有的
-		// 模型要一条流，模型经它应答——所以重试、以及「这个模型背后没有行」的答案，发生在一切可能
-		// 报告它们的东西之下。
-		const chatTransport: ChatTransport = {
-			stream: (model, context, options) => {
-				const assistantMessageEventStream = createAssistantMessageEventStream();
-				// 有意不 await：运行拥有流的生命周期，无法重试的失败作为流上的 error 事件回来，而不是
-				// 作为流函数的 rejection（引擎的契约本来就禁止它）。
-				void this.pumpAttempts(agentState, session, assistantMessageEventStream, model as Model, context, options);
-				return assistantMessageEventStream;
-			},
-		};
-
 		try {
 			// 会话记录 与工具按运行构建——引擎不保有自己的状态——而且实际发出的那个请求反正会被
-			// 填充链重建两者。引擎的取走点读的是本会话自己的队列，所以不需要任何接线。
-			await this.runEngine(runInput, chatTransport);
+			// 填充链重建两者。引擎的取走点读的是本会话自己的队列，所以不需要任何接线。请求经构造收进
+			// 的模型端口发出（票 01：per-run 的 transport 包装随端口统一退场——重试泵直接骑在
+			// `this.modelPort.request` 返回的流上）。
+			await this.runEngine(runInput);
 		} finally {
 			// 在运行的最后一刻被接受的消息——引擎已经决定不再找了之后——躺在一条无人会取走的队列上，
 			// 所以在这里丢弃，而不是带进之后的某次运行。寻常的结束路径到这一步已经清空两条列表，这
@@ -1212,6 +1203,25 @@ export class Agent {
 	}
 
 	/**
+	 * 引擎的编排半：把一次模型端口请求变成本次运行的那条流。
+	 *
+	 * 每次请求开一条 outer 流，重试泵骑在它上面（{@link Agent.pumpAttempts}）。有意不 await 泵：
+	 * 运行拥有流的生命周期，无法重试的失败作为流上的 error 事件回来，而不是作为流函数的 rejection
+	 * （引擎的契约本来就禁止它）。
+	 */
+	private requestAssistantStream(
+		agentState: AgentState,
+		session: Session,
+		model: Model,
+		context: Context,
+		options: ModelPortRequestOptions | undefined,
+	): AssistantMessageEventStream {
+		const assistantMessageEventStream = createAssistantMessageEventStream();
+		void this.pumpAttempts(agentState, session, assistantMessageEventStream, model, context, options);
+		return assistantMessageEventStream;
+	}
+
+	/**
 	 * 引擎：一个入口、一个出口，对着现状的 context。
 	 *
 	 * 这段身体曾是 `packages/loop` 跑的东西，后来是 `Agent` 以自己方法跑的东西（ADR-0007），又抽成
@@ -1226,7 +1236,7 @@ export class Agent {
 	 * 轮次进入的位置——要么是恢复：它对着现状的 会话记录 打开，第一个动作是对上一次运行留下的
 	 * 悬空调用做恢复遍。返回运行产出的消息。
 	 */
-	private async runEngine(runInput: RunInput, chatTransport: ChatTransport): Promise<Message[]> {
+	private async runEngine(runInput: RunInput): Promise<Message[]> {
 		const { agentState, start, session } = runInput;
 		// 这次运行的值——目录与 bash 超时——收集一次、由运行发出的每次调用携带：它们是按请求的事实，
 		// 如今作为一个值旅行，而不是被某个工具实例闭包（ADR-0011）。
@@ -1250,7 +1260,7 @@ export class Agent {
 		// 即使运行死在第一个请求之前，合成的失败仍点着一个真实的模型。live 半上的槽位，是栈外快照读取
 		// 它的方式，而不是回头去目录。
 		const resolved = this.resolvedSettings(session);
-		let model: Model = createModel(resolved.model.config, resolved.model.thinkingLevel, chatTransport);
+		let model: Model = createModel(resolved.model.config, resolved.model.thinkingLevel);
 		live.model = model;
 		const emit: AgentEventSink = (event) => this.dispatchEvent(agentState, session, event);
 
@@ -1349,7 +1359,7 @@ export class Agent {
 
 					// 按请求的填充链（ADR-0005 §2）：收养实时的行，记录选择，把账本重放成视图，超窗则
 					// 压缩，用实时的工具与审批答案构建 prompt，交回请求——在这里构建、用一次、丢弃。
-					const requestUpdate = await this.prepareRequest(chatTransport, currentContext, signal, agentState, session, instructionsSection, skills.section);
+					const requestUpdate = await this.prepareRequest(currentContext, signal, agentState, session, instructionsSection, skills.section);
 					if (requestUpdate) {
 						currentContext = requestUpdate.context ?? currentContext;
 						model = requestUpdate.model ?? model;
@@ -1368,8 +1378,11 @@ export class Agent {
 					// 应答全凭它高兴。在这里结束，与流中途被 abort 的结束相同，只是早到一步。
 					if (signal?.aborted === true) throw signal.reason ?? new Error("The run was aborted");
 
-					// 流式读取 assistant 响应。
-					const message = await streamAssistantResponse(currentContext, model, signal, emit);
+				// 流式读取 assistant 响应。请求经构造收进的模型端口发出：编排半在这里——每次请求开一条
+				// outer 流、重试泵骑在它上面——而「发什么、发到哪」是端口的契约。
+				const message = await streamAssistantResponse(currentContext, model, signal, emit, (requestModel, requestContext, requestOptions) =>
+					this.requestAssistantStream(agentState, session, requestModel, requestContext, requestOptions),
+				);
 					newMessages.push(message);
 
 					if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -1555,7 +1568,6 @@ export class Agent {
 	 * 发送的唯一请求对象。这里没有任何东西活得比请求久。
 	 */
 	private async prepareRequest(
-		chatTransport: ChatTransport,
 		context: Context,
 		signal: AbortSignal | undefined,
 		agentState: AgentState,
@@ -1566,9 +1578,9 @@ export class Agent {
 		// 本次请求所用的两半组合，在任何东西读它之前现算，因为下面的压缩决策是按模型的上下文窗口
 		// 计量的，而从片刻之前的窗口取的阈值会压缩错 会话记录。这正是「一次编辑无需重开任何东西即
 		// 生效」的全部：端点、wire id、窗口、密钥在这里、从目录读，从不在会话装配时捕获。消失的行
-		// ——被删的，或在正被使用时改名的——让选择保持原样，替它作答的是 `unconfiguredStream`。
+		// ——被删的，或在正被使用时改名的——让选择保持原样，替它作答的是下面的占位流。
 		const resolved = this.resolvedSettings(session);
-		const model = createModel(resolved.model.config, resolved.model.thinkingLevel, chatTransport);
+		const model = createModel(resolved.model.config, resolved.model.thinkingLevel);
 		// 本次请求所用的选择在这里、在由它构建请求的时刻抵达 会话记录——出生即第一条消息的会话由
 		// 这次请求记录。它跑在下面的压缩决策之前，后者按本模型的窗口计量整份请求。
 		this.recordSelection(session, this.modelCatalog(), {
@@ -1684,9 +1696,9 @@ export class Agent {
 		outer: AssistantMessageEventStream,
 		model: Model,
 		context: Context,
-		options: SimpleStreamOptions | undefined,
+		options: ModelPortRequestOptions | undefined,
 	): Promise<void> {
-		const chatTransport = this.chatTransport;
+		const modelPort = this.modelPort;
 		const live = agentState.live;
 		let started = false;
 		const produce = async (): Promise<AssistantMessage> => {
@@ -1694,7 +1706,7 @@ export class Agent {
 			const inner =
 				this.modelCatalog().find((userModel) => userModel.name === model.name) === undefined
 					? unconfiguredStream(model)
-					: await chatTransport.stream(model, context, options);
+					: modelPort.request(model, context, options);
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") continue;
 				if (event.type === "start") {
@@ -2522,23 +2534,30 @@ type FinalizedToolCallEntry = ToolCallOutcome | (() => Promise<ToolCallOutcome>)
 /**
  * 从模型流式读取一条 assistant 响应，进 会话记录、出 sink。
  *
- * 模型自带传输层——运行那个包着重试的——所以这里问的是被递入的模型，请求以该模型携带的密钥认证。
- * 工具作为参数、而不是作为消息抵达请求，所以这次请求提供的集合在这里声明：`toToolDeclaration`
- * 保留名字、描述与 schema，丢掉其余。system prompt 留在调用方放它的地方——开头的 system 消息——
- * 请求不带显式 `system` 时传输层从那里读。
+ * 请求经模型端口发出（票 01：模型不再自带传输，编排层把「开 outer 流 + 泵重试」的编排半以
+ * `requestStream` 递进来）。工具作为参数、而不是作为消息抵达请求，所以这次请求提供的集合在这里
+ * 声明：`toToolDeclaration` 保留名字、描述与 schema，丢掉其余。system prompt 留在调用方放它的地方
+ * ——开头的 system 消息——请求不带显式 `system` 时传输从那里读。
  */
 async function streamAssistantResponse(
 	context: Context,
 	model: Model,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
+	requestStream: (
+		model: Model,
+		context: Context,
+		options: ModelPortRequestOptions | undefined,
+	) => AssistantMessageEventStream,
 ): Promise<AssistantMessage> {
 	const requestContext: Context = {
 		messages: context.messages,
 		tools: context.tools.map((tool) => toToolDeclaration(tool)),
 	};
 
-	const assistantMessageEventStream = await model.stream(requestContext, {
+	const assistantMessageEventStream = requestStream(model, requestContext, {
+		// 行的密钥，在这里说出而不是只由模型携带：这是唯一不经引擎的一次调用，而把密钥
+		// 抄进 options 的正是引擎。
 		apiKey: model.apiKey,
 		signal,
 	});
@@ -3333,6 +3352,43 @@ const NO_USAGE: Usage = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
+/** 占位模型作答所用的全零 usage：流的内容与占位流同源，形状与任何传输层的流一致。 */
+const UNCONFIGURED_USAGE: AssistantMessage["usage"] = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+/**
+ * 会自己解释的答案（编排层的占位流：catalog 检查住编排层，票 01 自 model-manager.ts 随词汇搬家
+ * 归位——它依赖事件流工厂，工厂已归根共享内核）。
+ *
+ * 手写而成，因为没有请求可发：无行会话的全部意义，就是在用户正盯着看的会话记录里，以一句
+ * 用户能照着行动的话失败。它的形状与任何传输层的流一致，引擎读它如同读一次真实的失败。
+ */
+export function unconfiguredStream(model: Model): AssistantMessageEventStream {
+	const assistantMessageEventStream = createAssistantMessageEventStream();
+	const message: AssistantMessage = {
+		role: "assistant",
+		content: [],
+		api: model.api,
+		model: model.id,
+		usage: UNCONFIGURED_USAGE,
+		stopReason: "error",
+		errorMessage: "No model is configured yet. Open Settings and add one, then pick it for this session.",
+		timestamp: Date.now(),
+	};
+	// 异步推送，让在流结束之前就挂上来的调用方——引擎正是——能像看到传输层的失败那样看到它。
+	queueMicrotask(() => {
+		assistantMessageEventStream.push({ type: "error", reason: "error", error: message });
+		assistantMessageEventStream.end();
+	});
+	return assistantMessageEventStream;
+}
+
 /** 一次抛了异常的流函数，以引擎结束运行的那个形状。 */
 function failureMessage(model: Model, error: unknown): AssistantMessage {
 	return {
@@ -3775,23 +3831,20 @@ export function createSessionAgent(options: CreateSessionAgentOptions): Agent {
 	// 只解析一次并交给编排层，它是读取一次运行可执行集合的唯一表，也是命令收窄的唯一表：在这里做
 	// 第二次解析，会让调用方自己的工具到达其中一者而到不了另一者。
 	const toolManager = options.toolManager ?? createToolManager({ agentRepository: options.agentRepository });
-	// 模型端口与传输层同一次解析：缺席时按同一条缺省推导造出（spec：模型端口，Implementation
-	// Decision 3——`?? anthropicMessages` 是同一性质的 wart，随 llm 拆分票清算）。它的现役消费者是
-	// 上下文阶梯的摘要（Implementation Decision 4/6：Summarize 接缝退场，编排层只解析设置值递入）。
-	const modelPort = options.modelPort ?? modelPortOf(options.chatTransport ?? anthropicMessages);
 	const agent = new Agent({
 		// 账本服务与各设置簇持有者（spec §8）：各持同一个端口（ADR-0036 的一只对象），消费方各取自己
 		// 用到的那几行。它们什么都不持有，每次读取都是对端口背后存储的一次新读。
 		sessionManager: new SessionManager({ agentRepository: options.agentRepository }),
-		// 上下文阶梯的服务（ADR-0037）：同一个端口、同一份装配纪律，只认「这一次请求装什么」；摘要
+		// 上下文阶梯的服务（ADR-0037）：同一个模型端口、同一份装配纪律，只认「这一次请求装什么」；摘要
 		// 经它构造时收进的模型端口（与 SessionManager 的两端口构造纪律同形）。
-		contextManager: new ContextManager({ agentRepository: options.agentRepository, modelPort }),
+		contextManager: new ContextManager({ agentRepository: options.agentRepository, modelPort: options.modelPort }),
 		modelManager: new ModelManager({ agentRepository: options.agentRepository }),
 		toolManager,
 		hooks,
-		// 进程唯一的装配处：传输层在这里解析而不是在编排层内部给默认值，让一次运行能离开进程的每条
-		// 路都由一个文件决定。
-		chatTransport: options.chatTransport ?? anthropicMessages,
+		// 模型端口的唯一正路（票 01）：必填、无缺省推导——domain 造不出实现，缺省推导
+		// （`?? anthropicMessages`，ADR-0052 明文挂账的 wart）随端口统一整体消亡；组合根构造实现注入
+		// （与存储端口同一性质），smoke 递假端口。谁想发就注入。
+		modelPort: options.modelPort,
 		// 压缩与填充的算法半是 context 包的服务（ADR-0037，2026-11-21 曾并入 session、ADR-0031）：
 		// 编排层持有一个无属性实例，每步的记录经同一个端口写 entry。
 		// prompt 装配在 prepareRequest 里就地串起 systemprompt + instructions 两个子包（ADR-0038；
@@ -3839,7 +3892,7 @@ export async function openAgent(options: OpenAgentOptions): Promise<Agent> {
 	const agent = createSessionAgent({
 		agentRepository: options.agentRepository,
 		...(options.toolManager === undefined ? {} : { toolManager: options.toolManager }),
-		...(options.chatTransport === undefined ? {} : { chatTransport: options.chatTransport }),
+		modelPort: options.modelPort,
 	});
 	// 状态在这里进入编排层的表，走的是 hub 用的同一扇门——它如今是类私有的
 	// （`assembleAgentStateBySession`）：调用方拼得出的动词是 `createAndPrompt` 与删除动词

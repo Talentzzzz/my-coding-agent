@@ -48,6 +48,10 @@ import {
 import { AgentFileStore, sessionStatePath, sessionPath } from "@my-agent/infra";
 import { createFakeModelPort, type FakeModelPort } from "./fake-model-port.ts";
 
+// 不发请求的编排层调用点（设置与生命周期测试）用的占位端口：端口必填（票 01）后，意外的请求以
+// 一条错误消息完成，而不是向真实端点出发。
+const spareModelPort = createFakeModelPort().port;
+
 // 单端口装配（ADR-0036 的「一只 AgentRepository」）：账本操作、发现半与设置族同住一只
 // AgentFileStore，指临时 store（spec §5.2）；各站点按自己的 home 就地构造。
 const root = await mkdtemp(join(tmpdir(), "my-agent-tools-"));
@@ -620,6 +624,7 @@ async function exerciseSettings(): Promise<void> {
 	sessionManager.appendMessage(state, { role: "user", content: [{ type: "text", text: "settings route birth" }], timestamp: 1 });
 	const agent = await openAgent({
 		session: state,
+		modelPort: spareModelPort,
 		...portsOf(agentDir),
 	});
 	const id = state.sessionId;
@@ -714,6 +719,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	new ModelManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: join(lifecycleHome, "sessions") }) }).replaceRows([configured]);
 	const agent = await openAgent({
 		session: state,
+		modelPort: spareModelPort,
 		...portsOf(lifecycleHome),
 	});
 	const id = state.sessionId;
@@ -761,6 +767,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	// same directory both open on the settings defaults.
 	const reopened = await openAgent({
 		session: reloaded,
+		modelPort: spareModelPort,
 		...portsOf(lifecycleHome),
 	});
 	check("reopening opens on the settings defaults", reopened.getApprovals(reloaded.sessionId).bash === false, JSON.stringify(reopened.getApprovals(reloaded.sessionId)));
@@ -769,6 +776,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	sessionManager.appendMessage(otherState, { role: "user", content: [{ type: "text", text: "another session's first words" }], timestamp: 1 });
 	const other = await openAgent({
 		session: otherState,
+		modelPort: spareModelPort,
 		...portsOf(lifecycleHome),
 	});
 	check(
@@ -1037,6 +1045,7 @@ async function exercisePruning(): Promise<void> {
 	new ModelManager({ agentRepository: new AgentFileStore({ home: compactionHome, storeDir: join(compactionHome, "sessions") }) }).replaceRows([configured]);
 	const agent = await openAgent({
 		session: store2,
+		modelPort: spareModelPort,
 		...portsOf(compactionHome),
 	});
 	// 订阅是编排层自己的动词（ADR-0047）：播报的三种事件各记一笔，其余不关心。

@@ -116,7 +116,7 @@ async function openRig(): Promise<Rig> {
 	// 两个存储域的翻译在这里——模型行与设置落进本 smoke 自己的临时 home，不再是机器自己的。
 	const transport = createFakeTransport({ tokensPerSecond: TOKENS_PER_SECOND });
 	const agent = createSessionAgent({
-		chatTransport: transport.chatTransport,
+		modelPort: transport.modelPort,
 		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: join(root, "sessions") }),
 	});
 	agent.replaceModels(rows);

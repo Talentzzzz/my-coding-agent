@@ -46,7 +46,7 @@ export type {
 	Hooks,
 } from "./agent/hooks/types.ts";
 // 模型行的公开词汇（ModelConfig / ModelOption / ModelInput / ModelSelection）与档位随类型归拢住
-// 共享内核；`ModelChoice` 留守 model-manager.ts——包对外的名字不变。
+// 共享内核；`ModelChoice` 随票 01 的词汇半归根 model-wire.ts——包对外的名字不变。
 export {
 	type ModelConfig,
 	type ModelInput,
@@ -56,19 +56,21 @@ export {
 } from "./agent/types.ts";
 export type { AgentEvent } from "./agent/types.ts";
 export type { Message } from "./agent/types.ts";
-// core 之外的调用方仍会直接点名的传输层出口：server 持有 `ChatTransport`，
-// smoke 则像引擎那样驱动流和模型。消息与工具词汇自分层重构步 4 起定义在共享内核
-// （agent/types.ts，§2.3）；传输机械仍住 llm。
+export type { AssistantMessage } from "./agent/types.ts";
+export { contentText } from "./agent/types.ts";
+// core 之外的调用方仍会直接点名的出口：smoke 像引擎那样驱动流和模型。消息与工具词汇自分层重构步 4
+// 起定义在共享内核（agent/types.ts，§2.3）；词汇半（事件流与工厂、`Context`）随票 01 归根
+// model-wire.ts，传输机械仍住 llm。`ChatTransport` 随端口统一消亡——唯一正路是 `ModelPort.request`。
 export {
-	anthropicMessages,
-	createAssistantMessageEventStream,
 	getSystemMessageText,
-	type AssistantMessage,
-	type AssistantMessageEventStream,
-	type ChatTransport,
-	type Context,
 	type SimpleStreamOptions,
 } from "./agent/llm/index.ts";
+export { anthropicMessages } from "./agent/llm/index.ts";
+export {
+	createAssistantMessageEventStream,
+	type AssistantMessageEventStream,
+	type Context,
+} from "./agent/model-wire.ts";
 export {
 	type ImageContent,
 	type TextContent,
@@ -103,18 +105,22 @@ export {
 	type QueueMode,
 	type SettingsPatch,
 } from "./agent/types.ts";
-export type { RetrySettings } from "./agent/llm/types.ts";
+export type { RetrySettings } from "./agent/model-wire.ts";
 // 端口声明（分层重构 spec §4；ADR-0034 起归一成 agent 根的一份 agent-repository.ts，ADR-0036 起
 // 只剩一个接口）：domain 对存储只认自己声明的端口，infra 实现、组合根注入。
 export {
 	UnknownSessionError,
 	type AgentRepository,
 } from "./agent/agent-repository.ts";
-// 模型端口的归一文件（spec：模型端口）：domain 对模型的兄弟端口，与存储端口并排、同级。接口
-// 声明住 agent 根的 model-port.ts；实现与缺省住 llm 包的 `modelPortOf(chatTransport)` 工厂——
-// 实现半仍住 domain 的现状延续，llm 拆分落地后随实现半搬 infra，端口面与消费者不动。
-export type { ModelPort, ModelRequest } from "./agent/model-port.ts";
-export { modelPortOf } from "./agent/llm/model-port.ts";
+// 模型端口的归一文件（spec：模型端口；票 01：端口统一——`ModelPort.request(model, context, options)`
+// 是唯一正路）：domain 对模型的兄弟端口，与存储端口并排、同级。接口声明住 agent 根的 model-port.ts；
+// 实现半仍是 domain 内 llm 包的临时接线（根 index 的临时工厂 `createModelPort`），llm 拆分落地后
+// 随实现半搬 infra，端口面与消费者不动。
+export type { ModelPort } from "./agent/model-port.ts";
+export type { ModelPortRequestOptions } from "./agent/model-wire.ts";
+// 临时出口（票 01：端口统一——本票仍在 domain 内）：从 api 机械造端口。票 02 随机械搬 infra 后
+// 这个出口改指 `@my-agent/infra`，消费方（app 组合根）的名字不变。
+export { createModelPort } from "./agent/llm/model-port.ts";
 // ProjectInstructionFile 是 `collect` 的返回形状，与端口一并转出（类型本身住 instructions 子包的
 // types.ts，ADR-0038）；`PROJECT_INSTRUCTION_FILES` 是认哪些文件名的政策，infra 的收集实现按它走
 // ——加一家约定只改这一行。`InstructionsManager` 是这一段文本的唯一生产者：收取（转发端口的
@@ -195,8 +201,8 @@ export { createHooks } from "./agent/hooks/index.ts";
 export { boundToolContent, MAX_TOOL_RESULT_BYTES } from "./agent/agent.ts";
 export type { ToolResultContent } from "./agent/types.ts";
 // 模型行的公开词汇（ModelConfig / ModelOption / ModelInput / ModelSelection）与档位随类型归拢住
-// 根 types.ts；持有者与一行成为的一切（构造、查找、占位）仍在 model-manager.ts——包对外的名字
-// 不变。
+// 根 types.ts；「一行成为的一切」随票 01 的词汇半归根共享内核（model-wire.ts）——包对外的名字
+// 不变。`unconfiguredStream`（占位流）是编排逻辑，随词汇搬家住编排层（agent.ts）。
 export {
 	coerceModelConfig,
 	getSupportedThinkingLevels,
@@ -208,11 +214,11 @@ export {
 	DEFAULT_MODEL_NAME,
 	NEW_MODEL_DEFAULTS,
 	normalizeThinkingLevel,
-	Model,
+	type Model,
 	placeholderModel,
-	unconfiguredStream,
 	type ModelChoice,
-} from "./agent/llm/model-manager.ts";
+} from "./agent/model-wire.ts";
+export { unconfiguredStream } from "./agent/agent.ts";
 // 设置组合的四个纯函数自 2026-11-22 起住编排层（原 settings.ts，ADR-0040）：调用方只有
 // `Agent.resolvedSettings` 与装配的 `assemble`，但 smoke-settings / smoke-sessions 也直接驱动这条
 // 解析链，所以公开面照旧从本文件出。

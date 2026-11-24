@@ -23,7 +23,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { start } from "@my-agent/app";
-import { createAssistantMessageEventStream, type ChatTransport } from "@my-agent/domain";
+import { createAssistantMessageEventStream, type ModelPort } from "@my-agent/domain";
 import { setRemoveGate } from "@my-agent/infra";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 
@@ -197,7 +197,7 @@ async function readSession(base: string, id: string): Promise<GatedRead> {
  * 「应答先于收尾」是事实而不是猜测。
  */
 function holdGate(): {
-	chatTransport: ChatTransport;
+	modelPort: ModelPort;
 	arm(): void;
 	held(): boolean;
 	sawAbort(): boolean;
@@ -205,7 +205,7 @@ function holdGate(): {
 } {
 	const fake = createFakeTransport();
 	fake.setResponses([fakeAssistantMessage("出生那轮的普通回答"), fakeAssistantMessage("被删除打断前的最后一条回答")]);
-	const inner = fake.chatTransport.stream.bind(fake.chatTransport);
+	const inner = fake.modelPort.request.bind(fake.modelPort);
 	let armed = false;
 	let holding = false;
 	let aborted = false;
@@ -213,8 +213,8 @@ function holdGate(): {
 	const released = new Promise<void>((done) => {
 		release = done;
 	});
-	const chatTransport: ChatTransport = {
-		stream: (model, context, options) => {
+	const modelPort: ModelPort = {
+		request: (model, context, options) => {
 			const outer = createAssistantMessageEventStream();
 			options?.signal?.addEventListener(
 				"abort",
@@ -236,7 +236,7 @@ function holdGate(): {
 		},
 	};
 	return {
-		chatTransport,
+		modelPort,
 		arm: () => {
 			armed = true;
 		},
@@ -414,7 +414,7 @@ async function gatedDeletes(): Promise<void> {
 		{
 			const gate = holdGate();
 			await seedModelRow(home);
-			const http = await start({ workDirAbsPath: workDir, port: 0, settingsHome: home, chatTransport: gate.chatTransport });
+			const http = await start({ workDirAbsPath: workDir, port: 0, settingsHome: home, modelPort: gate.modelPort });
 			try {
 				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "出生的那条消息" });
 				const id = String(born.payload.sessionId ?? "");
@@ -467,7 +467,7 @@ async function gatedDeletes(): Promise<void> {
 			const fake = createFakeTransport();
 			fake.setResponses([fakeAssistantMessage("出生那轮的普通回答"), fakeAssistantMessage(fakeToolCall("bash", { command: "echo parked" }))]);
 			await seedModelRow(home);
-			const http = await start({ workDirAbsPath: workDir, port: 0, settingsHome: home, chatTransport: fake.chatTransport });
+			const http = await start({ workDirAbsPath: workDir, port: 0, settingsHome: home, modelPort: fake.modelPort });
 			try {
 				const quieted = await localCall("PATCH", `${http.url}/api/settings`, { patch: { approval: { bash: true } } });
 				if (quieted.status !== 200) fail(`patching the approval baseline answered ${quieted.status}, expected 200`);
