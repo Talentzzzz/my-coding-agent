@@ -186,21 +186,21 @@ for (const module of MODULES) {
 				if (into !== undefined) {
 					findings.push(`${where}:${lineOf(text, offset)} 相对 import 跨进 ${into} ——跨包一律走包名`);
 				}
-			// R2：子包的相对 import 只许落在自己包内、根 types.ts、根 agent-repository.ts、根
-			// model-port.ts 或根 model-wire.ts——其余一切（别的子包、agent 根的其他文件）都是被禁的边。
-			const owningSubpackage = subpackageOf(path);
-			if (
-				owningSubpackage !== undefined
-				&& target !== rootTypesFile
-				&& target !== rootRepositoryFile
-				&& target !== rootModelPortFile
-				&& target !== rootModelWireFile
-				&& !target.startsWith(`${owningSubpackage}/`)
-			) {
-				findings.push(
-					`${where}:${lineOf(text, offset)} ${specifier} ——子包只准 import 根 types.ts、根 agent-repository.ts、根 model-port.ts、根 model-wire.ts、自己包内、node 内建与外部依赖（R2）`,
-				);
-			}
+				// R2：子包的相对 import 只许落在自己包内、根 types.ts、根 agent-repository.ts、根
+				// model-port.ts 或根 model-wire.ts——其余一切（别的子包、agent 根的其他文件）都是被禁的边。
+				const owningSubpackage = subpackageOf(path);
+				if (
+					owningSubpackage !== undefined
+					&& target !== rootTypesFile
+					&& target !== rootRepositoryFile
+					&& target !== rootModelPortFile
+					&& target !== rootModelWireFile
+					&& !target.startsWith(`${owningSubpackage}/`)
+				) {
+					findings.push(
+						`${where}:${lineOf(text, offset)} ${specifier} ——子包只准 import 根 types.ts、根 agent-repository.ts、根 model-port.ts、根 model-wire.ts、自己包内、node 内建与外部依赖（R2）`,
+					);
+				}
 				continue;
 			}
 			const target = moduleOfSpecifier(specifier);

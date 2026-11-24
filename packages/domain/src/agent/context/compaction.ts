@@ -175,8 +175,8 @@ export async function compact(
 	};
 	const response = await modelPort
 		.request(summaryModel, summaryContext, {
-			// 行的密钥，在这里说出而不是只由模型携带：这是唯一不经引擎的一次调用，而把密钥
-			// 抄进 options 的正是引擎。
+			// 行的密钥，在这里说出而不是只由模型携带：这是唯一不经引擎的一次调用——压缩摘要
+			// 直接对着端口发——密钥由这里的摘要调用方从模型行抄进 options。
 			apiKey: summaryModel.apiKey,
 			maxTokens: summarizationMaxTokens(maxTokens),
 			// 一次性的补全不会再发第二次，为它付缓存的费用买不到任何东西——由调用方实参说出，

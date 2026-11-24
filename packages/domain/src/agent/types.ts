@@ -36,8 +36,9 @@ import type { SessionManager } from "./session/session-manager.ts";
 import type { BashSettings, ModeSettings, ToolManager } from "./tool/manager.ts";
 import type { Static, TSchema } from "typebox";
 
-// session 子包要引用在飞的模型类型（`Live.model`、快照的已解析模型）而不得 import 其他根文件（R2）
-// ——类型经这里转发，定义随票 01 的词汇半独占在 `model-wire.ts`（`Model` 已是纯记录）。
+// session 子包引用在飞的模型类型（`Live.model`、快照的已解析模型）：`model-wire.ts` 已进 check-layering
+// 的 R2 合法住址清单，session 直接 import 它即可——这里经根 types.ts 的转发保留无害，让既有消费者
+// 少一条 import 路径；定义独占在 `model-wire.ts`（`Model` 已是纯记录）。
 export type { Model };
 
 // ============================================================================

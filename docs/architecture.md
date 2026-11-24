@@ -120,7 +120,9 @@ my-coding-agent/
     │                 #   model-port.ts（模型端口 ModelPort 的归一文件——流式 request 契约，ADR-0052 立、
     │                 #   ADR-0053 统一为唯一正路）、model-wire.ts（模型词汇内核：Context、事件协议与
     │                 #   AssistantMessageEventStream 类型与工厂、Model 纯记录 + createModel + 行 helpers、
-    │                 #   RetrySettings、端口窄选项族，ADR-0053）、
+    │                 #   消息词汇构造器 createSystemMessage / getInitialSystemMessage / toToolDeclaration /
+    │                 #   getSystemMessageText、AnthropicMessagesCompat、RetrySettings、端口窄选项族，
+    │                 #   ADR-0053）、
     │                 #   retry.ts / overflow.ts / validation.ts / model-manager.ts（重试泵的分类退避与
     │                 #   溢出/校验判别、模型簇持有者——消费者是编排层，机械搬家时按 import 方向留在
     │                 #   agent 根，ADR-0053）、
