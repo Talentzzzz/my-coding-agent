@@ -22,6 +22,7 @@
 import type { AgentRepository } from "./agent-repository.ts";
 import type { ContextManager } from "./context/manager.ts";
 import type { HookEvent, HookResult, Hooks } from "./hooks/types.ts";
+import type { ModelPort } from "./model-port.ts";
 import type { AssistantMessageEvent, AnthropicMessagesCompat, ChatTransport, Context } from "./llm/types.ts";
 import type { RetrySettings } from "./llm/types.ts";
 import type { Model } from "./llm/model.ts";
@@ -1211,6 +1212,12 @@ export interface AgentConfig {
 	 * 默认值，因为 smoke 会递入脚本化的。
 	 */
 	chatTransport: ChatTransport;
+	/**
+	 * 子包调模型的正路（spec：模型端口，Implementation Decision 1）：压缩摘要等需要模型调用的子包
+	 * 功能经它收取。由工厂解析（`modelPortOf(chatTransport)`，与传输层同一个缺省推导）而不是在
+	 * 这里给默认值；编排层持有它，票 02 起 `ContextManager` 构造时收它。
+	 */
+	modelPort: ModelPort;
 }
 
 /** 调用方构建一个会话必须提供的东西。其余都在这里查明（自 agent.ts 收编）。 */
@@ -1285,6 +1292,12 @@ export interface CreateSessionAgentOptions {
 	agentRepository: AgentRepository;
 	/** 该编排层发出的每个请求走的传输层。默认 Anthropic Messages。 */
 	chatTransport?: ChatTransport;
+	/**
+	 * 子包调模型的端口（spec：模型端口，Implementation Decision 3）。缺席时缺省
+	 * `modelPortOf(chatTransport ?? anthropicMessages)`——与传输层的既有缺省是同一性质的 wart
+	 * （`?? anthropicMessages` 的清算另立 spec），本票不单独修。smoke 要注入假端口时递它。
+	 */
+	modelPort?: ModelPort;
 	/** 仅测试的接缝：调用方自己的工具表，取代六个内置工具。 */
 	toolManager?: ToolManager;
 }

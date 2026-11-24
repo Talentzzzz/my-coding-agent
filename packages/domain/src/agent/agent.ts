@@ -93,6 +93,8 @@ import {
 	rowOrPlaceholder,
 	unconfiguredStream,
 } from "./llm/model-manager.ts";
+import { modelPortOf } from "./llm/model-port.ts";
+import type { ModelPort } from "./model-port.ts";
 import { ModelManager } from "./llm/model-manager.ts";
 import { createAgentState, createLive } from "./agent-state.ts";
 import {
@@ -187,6 +189,12 @@ export class Agent {
 	/** 请求真正离开的地方：传输层，重试策略包上它之前的那个。 */
 	private readonly chatTransport: ChatTransport;
 	/**
+	 * 子包调模型的正路（根 model-port.ts）：与 {@link AgentConfig.chatTransport} 同一次工厂解析
+	 * 产出。编排层持有它；`ContextManager` 构造时收它是下一张票的差事，本票先把值备好递到
+	 * 编排层可见处。
+	 */
+	private readonly modelPort: ModelPort;
+	/**
 	 * 每个会话的全体订阅者，按 id（ADR-0047：hub 退场后这张表住编排层）。
 	 *
 	 * 永远不是计数，也永远不是让会话保持存活的理由：观看一个会话不让它运行，运行它也不意味着
@@ -220,6 +228,7 @@ export class Agent {
 		this.hooks = config.hooks;
 		this.agentRepository = config.agentRepository;
 		this.chatTransport = config.chatTransport;
+		this.modelPort = config.modelPort;
 		// 这里不构建任何 per-session 的东西：状态由 `open` 在这些服务之上装配，id 在每个方法的开头
 		// 对着下面的表现取。这里也不构建任何运行期对象：一次运行持有的一切都是它自己的局部变量。
 	}
@@ -3809,6 +3818,9 @@ export function createSessionAgent(options: CreateSessionAgentOptions): Agent {
 		// 进程唯一的装配处：传输层在这里解析而不是在编排层内部给默认值，让一次运行能离开进程的每条
 		// 路都由一个文件决定。
 		chatTransport: options.chatTransport ?? anthropicMessages,
+		// 模型端口与传输层同一次解析：缺席时按同一条缺省推导造出（spec：模型端口，Implementation
+		// Decision 3——`?? anthropicMessages` 是同一性质的 wart，随 llm 拆分票清算）。
+		modelPort: options.modelPort ?? modelPortOf(options.chatTransport ?? anthropicMessages),
 		// 压缩与填充的算法半是 context 包的服务（ADR-0037，2026-11-21 曾并入 session、ADR-0031）：
 		// 编排层持有一个无属性实例，每步的记录经同一个端口写 entry。
 		// prompt 装配在 prepareRequest 里就地串起 systemprompt + instructions 两个子包（ADR-0038；
