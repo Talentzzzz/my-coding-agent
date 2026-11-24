@@ -13,6 +13,7 @@ import {
 	createSession,
 	ContextManager,
 	fillSession,
+	type ModelPort,
 	SessionManager,
 	type Message,
 	type Session,
@@ -28,7 +29,14 @@ const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-ledger-store-"));
 // 设置的存储域都在它身后；变量保留原名，测试里对存储的直接读法不变。
 const sessionStore = new AgentFileStore({ home: join(root, "agent-home"), storeDir: storeRoot });
 const sessionManager = new SessionManager({ agentRepository: sessionStore });
-const contextManager = new ContextManager({ agentRepository: sessionStore });
+// 占位假端口（spec：模型端口，Testing Decisions——票 03 会按 canned 断言扩）：本 smoke 不经
+// ContextManager.prepare 驱动摘要，只垫住两端口构造签名；下面的记录动词改直走端口的 record 半。
+const fakeModelPort: ModelPort = {
+	complete: async () => {
+		throw new Error("smoke-ledger-view 不经假端口补全");
+	},
+};
+const contextManager = new ContextManager({ agentRepository: sessionStore, modelPort: fakeModelPort });
 let failures = 0;
 
 function check(label: string, condition: boolean, detail = ""): void {
@@ -99,23 +107,24 @@ try {
 	}
 
 	// 记录动词的返回视图就是重放：截短 → 清空 → 检查点，每步都对齐一次。
-	sessionManager.adoptView(session, contextManager.recordTrimmedArgs(session, session.sessionFileAbsPath, [answered.id], 100));
+	// 动词转私有（spec：模型端口与 context 包收敛）后，setup 直接走同一只端口的 record 半——
+	// ContextManager 私有方法在落盘会话上原样转发的就是这几行。
+	sessionManager.adoptView(session, sessionStore.recordTrimmedArgs(session.sessionFileAbsPath!, { ids: [answered.id], tokensBefore: 100 }));
 	{
 		const view = sessionStore.load(session.sessionFileAbsPath!).view;
 		checkViewAligned("截短之后，重放与袋逐字段一致", session, view);
 		check("截短已施加于视图（正文成了通知）", JSON.stringify(view.messages).includes("... [truncated] ..."));
 	}
-	sessionManager.adoptView(session, contextManager.recordClearedResults(session, session.sessionFileAbsPath, [session.messageIds[3] ?? ""], 90));
+	sessionManager.adoptView(session, sessionStore.recordClearedResults(session.sessionFileAbsPath!, { ids: [session.messageIds[3] ?? ""], tokensBefore: 90 }));
 	{
 		const view = sessionStore.load(session.sessionFileAbsPath!).view;
 		checkViewAligned("清空之后，重放与袋逐字段一致", session, view);
 		check("清空已施加于视图", JSON.stringify(view.messages).includes("cleared after an hour idle"));
 	}
-	sessionManager.adoptView(session, contextManager.recordCompaction(session, session.sessionFileAbsPath, {
+	sessionManager.adoptView(session, sessionStore.recordCompaction(session.sessionFileAbsPath!, {
 		summary: "两轮问答的摘要",
-		firstKeptEntryId: session.messageIds[4] ?? "",
+		firstKeptId: session.messageIds[4] ?? "",
 		tokensBefore: 80,
-		summarized: 2,
 	}));
 	{
 		const view = sessionStore.load(session.sessionFileAbsPath!).view;

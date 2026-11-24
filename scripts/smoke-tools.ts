@@ -24,6 +24,7 @@ import {
 	fileDiff,
 	isCacheProbablyExpired,
 	isClearedToolResult,
+	type ModelPort,
 	ModelManager,
 	prepareCompaction,
 	resolvePath,
@@ -49,7 +50,14 @@ const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-tools--store-"));
 const sessionStore = new AgentFileStore({ home: join(root, "agent-home-defaults"), storeDir: storeRoot });
 /** The ledger's operations are the service's methods, so a script holds one to call them on. */
 const sessionManager = new SessionManager({ agentRepository: sessionStore });
-const contextManager = new ContextManager({ agentRepository: sessionStore });
+// 占位假端口（spec：模型端口，Testing Decisions——票 03 会按 canned 断言扩）：本 smoke 不经
+// ContextManager.prepare 驱动摘要，只垫住两端口构造签名；压缩全链的假 transport 覆盖在 smoke-session。
+const fakeModelPort: ModelPort = {
+	complete: async () => {
+		throw new Error("smoke-tools 不经假端口补全");
+	},
+};
+const contextManager = new ContextManager({ agentRepository: sessionStore, modelPort: fakeModelPort });
 // One table for the whole script: the six built-ins are instances now, and a fresh table per lookup
 // would be a different six every time (ADR-0011).
 const toolManager = createToolManager({ agentRepository: new AgentFileStore({ home: join(root, "agent-home-tools"), storeDir: join(root, "agent-home-tools", "sessions") }) });
@@ -378,12 +386,13 @@ async function exerciseSessionManager(): Promise<void> {
 
 	// A compaction is a checkpoint: the entry it names and everything after it stay in context, the
 	// summary stands for the rest, and the file keeps every line it ever wrote.
+	// 记录动词转私有（spec：模型端口与 context 包收敛）后，setup 直接走同一只端口的 record 半——
+	// ContextManager 私有方法在落盘会话上原样转发的就是这一行。
 	const replyEntryId = session.messageIds[1] ?? "";
-	sessionManager.adoptView(session, contextManager.recordCompaction(session, session.sessionFileAbsPath, {
+	sessionManager.adoptView(session, sessionStore.recordCompaction(sessionFileAbsPath, {
 		summary: "a summary of the first exchange",
-		firstKeptEntryId: replyEntryId,
+		firstKeptId: replyEntryId,
 		tokensBefore: 120,
-		summarized: 1,
 	}));
 	const context = session.messages;
 	check("the model view leads with the compaction summary", context[0]?.role === "user", context[0]?.role);
@@ -873,11 +882,11 @@ function exerciseCompaction(): void {
 	check("and keeping the newest turn", prepared.firstKeptEntryId === session.messageIds[messages.length - 2], String(prepared.firstKeptEntryId));
 	check("naming an entry the session record still has", session.messageIds.includes(prepared.firstKeptEntryId));
 
-	sessionManager.adoptView(session, contextManager.recordCompaction(session, session.sessionFileAbsPath, {
+	// 记录动词转私有（spec：模型端口与 context 包收敛）后，setup 直接走同一只端口的 record 半。
+	sessionManager.adoptView(session, sessionStore.recordCompaction(session.sessionFileAbsPath!, {
 		summary: "summary of the dropped turns",
-		firstKeptEntryId: prepared.firstKeptEntryId,
+		firstKeptId: prepared.firstKeptEntryId,
 		tokensBefore: prepared.tokensBefore,
-		summarized: prepared.messagesToSummarize.length,
 	}));
 	check("is smaller after compaction", estimateTokens(session.messages) < estimateTokens(messages));
 	check("with the summary in front", compactionSummaryText(session.messages[0]) !== undefined);
@@ -1132,7 +1141,7 @@ function exerciseTrimToolCallArgs(): void {
 	check("a call awaiting its result is not", !candidates.includes(openWrite), candidates.join());
 
 	const before = estimateTokens(session.messages);
-	sessionManager.adoptView(session, contextManager.recordTrimmedArgs(session, session.sessionFileAbsPath, candidates, before));
+	sessionManager.adoptView(session, sessionStore.recordTrimmedArgs(session.sessionFileAbsPath!, { ids: candidates, tokensBefore: before }));
 	const view = session.messages;
 	// The open write keeps its body on purpose, so the assertions below target the answered call only.
 	const entryText = (needle: string): string => {
