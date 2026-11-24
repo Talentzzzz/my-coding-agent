@@ -1113,11 +1113,13 @@ async function exercisePruning(): Promise<void> {
  * exit a summary can take.
  *
  * What the checks pin, all through the orchestration layer (`createSessionAgent` 的 modelPort 注入
- * + `maybeCompact` + 订阅)：the recorded request face matches the shipped constants byte for byte
- * ——同一常量来源，本脚本里没有会漂移的硬编码副本；the budget is 80% of the 16384 reserve capped
- * by the model row; and the failure branches — length、error、aborted、toolCall 妄图、空摘要 ——
- * each leave the ledger untouched behind a `compaction_failed`, while an aborted run（signal 已
- * 中止）根本不是失败：不发事件的判定住在编排层，context 只报告结果。
+ * + `maybeCompact` + 订阅)：golden 场景（精修请求）把 canned 端口实际记录到的 prompt 全文逐字节
+ * 钉死——spec Testing Decisions「摘要请求文本逐字节一致」的真钉；其余场景用出货常量自拼，钉的
+ * 只是 `<conversation>` 包装与序列化格式加预算，prompt 本体不在其列（由 golden 兜底）；the
+ * budget is 80% of the 16384 reserve capped by the model row; and the failure branches —
+ * length、error、aborted、toolCall 妄图、空摘要 —— each leave the ledger untouched behind a
+ * `compaction_failed`, while an aborted run（signal 已中止）根本不是失败：不发事件的判定住在
+ * 编排层，context 只报告结果。
  */
 async function exerciseCannedCompaction(): Promise<void> {
 	const now = Date.now();
@@ -1132,9 +1134,13 @@ async function exerciseCannedCompaction(): Promise<void> {
 		sessionManager.appendMessage(session, answerMessage(a1, 2));
 		return { secondQuestionId: sessionManager.appendMessage(session, question(u2, 3)).id };
 	};
-	// 预算与文本都是对同一常量来源断言的：包装格式与序列化格式钉在这里，三段 prompt 文本本体
-	// 用出货的常量（经 domain 根门面以 smoke 缝身份转出），谁改了字节两边都会看见。
+	// 包装与预算钉在出货常量上：包装断言钉住的是 `<conversation>` 序列化格式（与精修场景的
+	// `<previous-summary>` 位置）与预算——用出货常量自拼，改包装两边都会看见，改 prompt 本体
+	// 这里看不见；prompt 本体的逐字节钉死由下面的 golden 全文副本承担（精修场景，记录值抄成字面）。
 	const expectedFirstPrompt = `<conversation>\n[User]: ${u1}\n\n[Assistant]: ${a1}\n</conversation>\n\n${SUMMARIZATION_PROMPT}`;
+	// golden 全文副本（spec Testing Decisions「摘要请求文本逐字节一致」的真钉）：canned 端口
+	// 实际记录到的精修摘要请求 prompt——先跑一次抓记录值，再逐字节抄成字面（不手拼、不引常量）。
+	const goldenRefinementPrompt = "<conversation>\n[User]: 第二问 zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n</conversation>\n\n<previous-summary>\n第一版摘要\n</previous-summary>\n\nThe messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\nUpdate the existing structured summary with new information. RULES:\n- PRESERVE all existing information from the previous summary\n- ADD new progress, decisions, and context from the new messages\n- UPDATE \"Progress\" section: move items from \"In Progress\" to \"Done\" when completed\n- UPDATE \"Next Steps\" based on what was accomplished\n- PRESERVE exact file paths, function names, and error messages\n- If something is no longer relevant, you may remove it\n\nUse this EXACT format:\n\n## Goal\n[Preserve existing goals, add new ones if the task expanded]\n\n## Constraints & Preferences\n- [Preserve existing, add new ones discovered]\n\n## Progress\n### Done\n- [x] [Include previously done items AND newly completed items]\n\n### In Progress\n- [ ] [Current work - update based on progress]\n\n### Blocked\n- [Current blockers - remove if resolved]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale] (preserve all previous, add new)\n\n## Next Steps\n1. [Update based on current state]\n\n## Critical Context\n- [Preserve important context, add new if needed]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
 
 	/** 一只 canned 假端口的编排层：临时 home 种一行模型（窗口 33_500 → 触发线 500），账本落 storeRoot。 */
 	async function cannedAgent(fake: FakeModelPort, maxTokens: number): Promise<{
@@ -1181,6 +1187,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 	sessionManager.appendMessage(fillSession(a.fixture, sessionStore), question(u3, 4));
 	await a.agent.maybeCompact(a.id, now);
 	check("the refinement request updates the previous summary", fakeA.requests[1]?.prompt === `<conversation>\n[User]: ${u2}\n</conversation>\n\n<previous-summary>\n第一版摘要\n</previous-summary>\n\n${UPDATE_SUMMARIZATION_PROMPT}`, fakeA.requests[1]?.prompt.slice(0, 120));
+	check("the refinement prompt is the recorded golden, byte for byte", fakeA.requests[1]?.prompt === goldenRefinementPrompt, String(fakeA.requests[1]?.prompt.length));
 	check("with the same system prompt and budget", fakeA.requests[1]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT && fakeA.requests[1]?.maxTokens === 8_192, String(fakeA.requests[1]?.maxTokens));
 	check("two compactions announced, no failure", a.announced.filter((event) => event.type === "compaction").length === 2 && a.announced.every((event) => event.type !== "compaction_failed"), JSON.stringify(a.announced.map((event) => event.type)));
 	check("two entries on the ledger", ledgerLines(a.fixture).filter((line) => line.type === "compaction").length === 2);
@@ -1235,7 +1242,6 @@ async function exerciseCannedCompaction(): Promise<void> {
 	check("the session view is exactly what it was", JSON.stringify(fillSession(c.fixture, sessionStore).messages) === viewBefore);
 	check("every failed attempt asked byte-for-byte the same request", fakeC.requests.length === 6 && fakeC.requests.every((request) => request.prompt === expectedFirstPrompt && request.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT && request.maxTokens === 8_192), String(fakeC.requests.length));
 }
-
 
 /**
  * The heavy bodies a `write` or an `edit` carried are in the files they changed, so the recorded
