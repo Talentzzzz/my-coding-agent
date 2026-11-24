@@ -6,8 +6,8 @@
 //
 // 编排半剩下两件不住这里的事：触发序列的调用者是 `Agent.prepareRequest`，事件契约（`compaction` /
 // `tool_results_cleared` / `tool_call_args_trimmed` / `compaction_failed`）由它按本类交回的 fact 发出
-// （ADR-0016）。类壳保留、无实例状态（ADR-0006）：构造只收端口，方法收 `(视图, 请求自己的参数)`，
-// 拿到的只是局部变量。
+// （ADR-0016）。类壳保留、无实例状态（ADR-0006）：构造只收两端口——存储端口与模型端口（spec：模型
+// 端口，与 SessionManager 的构造纪律同形），方法收 `(视图, 请求自己的参数)`，拿到的只是局部变量。
 import {
 	ARG_KEEP_CHARS,
 	ARG_TRIM_MARKER,
@@ -24,12 +24,12 @@ import {
 	uuidv7,
 } from "../types.ts";
 import type { AgentRepository } from "../agent-repository.ts";
+import type { ModelPort } from "../model-port.ts";
 import { clearableToolResultIds, isCacheProbablyExpired } from "./clear.ts";
-import { compact, compactionThresholdFor, estimateTokens, shouldCompact } from "./compaction.ts";
+import { compact, compactionThresholdFor, estimateTokens, shouldCompact, type CompactionResult } from "./compaction.ts";
 import { SPILL_KEEP_CHARS, oversizedText, spillPathFor, spillView } from "./spill.ts";
 import { trimmableMessageIds } from "./trim.ts";
 import type {
-	CompactionResult,
 	ContextManagerOptions,
 	ContextOutcome,
 	ContextRequest,
@@ -60,9 +60,12 @@ import type {
 export class ContextManager {
 	/** domain 对存储的唯一端口（ADR-0036）：记录动词的落盘半经它。 */
 	private readonly agentRepository: AgentRepository;
+	/** domain 对模型的兄弟端口（根 model-port.ts，spec：模型端口）：折叠一步的摘要请求经它。 */
+	private readonly modelPort: ModelPort;
 
 	constructor(options: ContextManagerOptions) {
 		this.agentRepository = options.agentRepository;
+		this.modelPort = options.modelPort;
 	}
 
 	/**
@@ -111,10 +114,11 @@ export class ContextManager {
 			}
 		}
 
-		// 3. 折叠：与那一轮相同的模型，带着摘要指令（`summarize` 由调用方闭包好模型、密钥与取消点）。
+		// 3. 折叠：与那一轮相同的模型，带着摘要指令——模型值与取消点随请求递进来（ADR-0050 反转后
+		// 值旅行），补全走构造收进的模型端口。
 		let result: CompactionResult | undefined;
 		try {
-			result = await compact(view.messages, view.messageIds, request.maxTokens, request.summarize);
+			result = await compact(view.messages, view.messageIds, request.maxTokens, request.model, request.thinkingLevel, request.signal, this.modelPort);
 		} catch (error) {
 			// abort 不是压缩失败：运行正在结束。其余的值得大声说出来，因为下一个请求可能就是溢出的
 			// 那一个。
@@ -165,9 +169,9 @@ export class ContextManager {
 	 * 记录 tool call 参数被截短，返回重投影后的视图。
 	 *
 	 * 落盘会话由端口写 entry、infra 的投影截短它指名的内容；`absJsonl` 缺席的会话在这里施加——
-	 * 没有文件可写，这是唯一的内存镜像。
+	 * 没有文件可写，这是唯一的内存镜像。私有（公开面收敛）：没有人能绕过阶梯直接改账本视图。
 	 */
-	recordTrimmedArgs(
+	private recordTrimmedArgs(
 		view: SessionLedgerView,
 		absJsonl: string | undefined,
 		trimmedEntryIds: readonly string[],
@@ -187,9 +191,9 @@ export class ContextManager {
 	 * 记录 tool result 被清空，返回重投影后的视图。
 	 *
 	 * 与截短一样，记录只有 id 和这次清空值多少——result 之所以可清，正是因为 run 能重新产出
-	 * 它们。
+	 * 它们。私有（公开面收敛）：没有人能绕过阶梯直接改账本视图。
 	 */
-	recordClearedResults(
+	private recordClearedResults(
 		view: SessionLedgerView,
 		absJsonl: string | undefined,
 		clearedEntryIds: readonly string[],
@@ -209,9 +213,10 @@ export class ContextManager {
 	 * 记录一个压缩检查点：`firstKeptEntryId` 之前的一切被 `summary` 替换，返回重投影后的视图。
 	 *
 	 * 落盘会话写一条 `compaction` entry（摘要正文、切口、tokens 与摘要调用的 usage）；不落盘的
-	 * 会话在视图里直接把切口之前折叠成一条带标签的 user 消息——与 infra 的投影同形。
+	 * 会话在视图里直接把切口之前折叠成一条带标签的 user 消息——与 infra 的投影同形。私有（公开面
+	 * 收敛）：没有人能绕过阶梯直接改账本视图。
 	 */
-	recordCompaction(
+	private recordCompaction(
 		view: SessionLedgerView,
 		absJsonl: string | undefined,
 		result: CompactionResult,
