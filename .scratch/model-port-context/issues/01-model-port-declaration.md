@@ -1,6 +1,6 @@
 # 票 01：ModelPort 端口声明 + 工厂 + 装配
 
-Status: open
+Status: resolved
 Blocked-by: 无
 Blocks: 02, 03
 Spec: `.scratch/model-port-context/spec.md`（Implementation Decisions 1/2/3、User Story 11/12/13）

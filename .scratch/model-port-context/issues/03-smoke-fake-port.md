@@ -1,6 +1,6 @@
 # 票 03：smoke 改形（假端口）
 
-Status: open
+Status: resolved
 Blocked-by: 02
 Blocks: 05
 Spec: `.scratch/model-port-context/spec.md`（Implementation Decisions 8、Testing Decisions）

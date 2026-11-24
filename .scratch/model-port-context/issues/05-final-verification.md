@@ -1,6 +1,6 @@
 # 票 05：终验与收尾
 
-Status: open
+Status: resolved
 Blocked-by: 02, 03, 04
 Blocks: 无
 

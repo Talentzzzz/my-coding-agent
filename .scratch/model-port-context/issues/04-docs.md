@@ -1,6 +1,6 @@
 # 票 04：文档（ADR-0052 + 注记 + 术语）
 
-Status: open
+Status: resolved
 Blocked-by: 02
 Blocks: 05
 Spec: `.scratch/model-port-context/spec.md`（Implementation Decisions 9、Further Notes）

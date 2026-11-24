@@ -1,6 +1,6 @@
 # 票 02：ContextManager 收端口 + Summarize 接缝退场 + context 公开面收敛
 
-Status: open
+Status: resolved
 Blocked-by: 01
 Blocks: 03, 04
 Spec: `.scratch/model-port-context/spec.md`（Implementation Decisions 4/5/6/7、User Story 1/2/4/6/7/14）
