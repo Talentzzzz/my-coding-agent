@@ -1,6 +1,6 @@
 # 票 01：端口统一 —— ModelPort 吸收 ChatTransport（domain 内手术）
 
-Status: open
+Status: resolved
 Blocked-by: 无
 Blocks: 02, 03
 Spec: `.scratch/model-port-infra/spec.md`（Solution 1、Implementation Decisions 1/2/5/6）

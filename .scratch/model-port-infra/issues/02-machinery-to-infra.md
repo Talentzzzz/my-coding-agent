@@ -1,6 +1,6 @@
 # 票 02：机械半搬 infra + 注入清算
 
-Status: open
+Status: resolved
 Blocked-by: 01
 Blocks: 03, 04
 Spec: `.scratch/model-port-infra/spec.md`（Solution 2/3、Implementation Decisions 3/4/5/7/8）

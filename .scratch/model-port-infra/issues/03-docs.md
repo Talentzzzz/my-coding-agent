@@ -1,6 +1,6 @@
 # 票 03：文档（ADR-0053 + 注记 + 术语）
 
-Status: open
+Status: resolved
 Blocked-by: 02
 Blocks: 04
 Spec: `.scratch/model-port-infra/spec.md`（Implementation Decisions 9、Further Notes ADR 清单）
