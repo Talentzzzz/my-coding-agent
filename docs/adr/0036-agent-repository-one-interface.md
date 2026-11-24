@@ -17,6 +17,12 @@ home-json 声明并成一对 `read(file)` / `write(file, layer)`，home 唯一�
 `ContextManager` 构造两端口同收，与 SessionManager 的构造纪律同形）。正文按落地时的原文
 保留，未改写。
 
+**注记（2026-11-24，[0053](0053-model-port-the-only-road.md)）**：模型端口的实现半今住
+infra——`packages/infra/src/model-port.ts` 的 `createModelPort()` 实现 domain 声明的
+`ModelPort`（anthropic-messages 一条 wire），与本篇的 `AgentFileStore` 实现 `AgentRepository`
+**同构**：端口声明在 domain、infra 实现、组合根构造注入，两侧的形状从此完全对称；llm 的
+传输机械亦随网络归 infra（同 fs 的纪律），domain 只声明端口。
+
 ## 背景
 
 ADR-0034 把六份端口声明归一进 agent 根的一份 `agent-repository.ts`，但接口仍是六个：会话文件

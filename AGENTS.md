@@ -1,9 +1,9 @@
 # my-coding-agent
 
-一个带桌面 UI 的编码 agent。`packages/domain/src/agent/llm/` 里有一份 `@earendil-works/pi-ai` 0.99.2 的裁剪副本，
+一个带桌面 UI 的编码 agent。`packages/infra/src/llm/` 里有一份 `@earendil-works/pi-ai` 0.99.2 的裁剪副本，
 砍到只剩一个传输层：API-key 认证、流式、wire，以及唯一一个 API 实现 Anthropic Messages——上游对照已
 放弃（[ADR-0007](docs/adr/0007-loop-merged-into-agent.md)），由本仓库自己维护，先并进 core、随五模块
-分层住进 domain（[ADR-0010](docs/adr/0010-llm-folded-into-core.md)、[ADR-0030](docs/adr/0030-five-module-layering.md)）。其余都是我们自己的：模型、工具、会话管理器、
+分层住进 domain（[ADR-0010](docs/adr/0010-llm-folded-into-core.md)、[ADR-0030](docs/adr/0030-five-module-layering.md)），再随网络归 infra 的纪律搬进 infra，经 `createModelPort()` 成为模型端口 `ModelPort` 的实现（[ADR-0053](docs/adr/0053-model-port-the-only-road.md)）。其余都是我们自己的：模型、工具、会话管理器、
 运行引擎、HTTP API、窗口 UI、Electron 外壳。插件不在范围内。
 
 `docs/architecture.md` 是设计参考——请求流程、wire、以及每个选择背后的理由；动手改哪个子系统之前，
@@ -15,10 +15,10 @@
 ```
 packages/app       组合根：把 agent home 翻译成 infra 实现注入 domain、装配编排层与 trigger；start(options) 是唯一程序化入口（没有 CLI），scripts/serve.ts 是浏览器 dev 薄脚本
 packages/trigger   传输面：node:http、REST 命令 + 一条常驻 WebSocket mux、静态文件；订阅表、baseline 交付与行折算就在 `Agent` 身上（ADR-0047）；直接对着 domain 说话——域词汇与 wire 信封都从 `@my-agent/domain` 到手（ADR-0046）
-packages/domain    无头 agent：agent.ts（编排：会话表、命令、审批、投影与事件契约，以及一次运行的引擎 + 压缩编排半 + 重试 + 闸门；文件尾依次是设置组合、快照构造、装配三个出口——原 settings.ts / snapshot.ts / session-factory.ts 各自并入，ADR-0040 / notes.md 第九节 / ADR-0039）与同级的 live 半与发布契约（agent-state.ts / queues.ts）、agent-repository.ts（唯一的存储端口 AgentRepository + UnknownSessionError 的归一文件，ADR-0036）、八子包 context/（上下文策略：压缩的决策半 + `ContextManager` 的两个作用——请求前的 `prepare`
+packages/domain    无头 agent：agent.ts（编排：会话表、命令、审批、投影与事件契约，以及一次运行的引擎 + 压缩编排半 + 重试 + 闸门；文件尾依次是设置组合、快照构造、装配三个出口——原 settings.ts / snapshot.ts / session-factory.ts 各自并入，ADR-0040 / notes.md 第九节 / ADR-0039）与同级的 live 半与发布契约（agent-state.ts / queues.ts）、agent-repository.ts（唯一的存储端口 AgentRepository + UnknownSessionError 的归一文件，ADR-0036）、model-port.ts（模型端口 ModelPort 的归一文件——流式 request 契约，ADR-0052 立、ADR-0053 统一为唯一正路）、model-wire.ts（模型词汇内核：Context、事件协议与 AssistantMessageEventStream 类型与工厂、Model 纯记录 + createModel + 行 helpers、RetrySettings、端口窄选项族，ADR-0053；retry.ts / overflow.ts / validation.ts / model-manager.ts 同住 agent 根——消费者是编排层，R1 禁 domain→infra）、七子包 context/（上下文策略：压缩的决策半 + `ContextManager` 的两个作用——请求前的 `prepare`
 与写边界的 `spillIfOversized`，record 动词转私有、摘要走构造收进的 `ModelPort`，ADR-0037、
-ADR-0052）、hooks/（三个接缝的注册表——注册序即运行序、`apply` 逐字段合并；形状半住自己的 types.ts，ADR-0041、ADR-0043）、instructions/（项目指示：一只 `InstructionsManager`——构造只收端口，一个对外方法 `instructionsForRun(abs)`（进循环前一次收完、折成 prompt 第四段，32k 预算；段落随每个请求带上）；约定清单 `PROJECT_INSTRUCTION_FILES` 随它出包、没有静态动词 + types.ts（ProjectInstructionFile），ADR-0038、ADR-0048）、llm/（裁剪自 pi-ai 的传输层：api/、model.ts、utils/；@ts-nocheck）、session/（会话服务：SessionManager + Session 值类型（配置 + 消息视图，ADR-0035）；会话行/分支词汇 SessionState / SessionRow / BranchGraph 一族住自己的 types.ts，ADR-0043）、systemprompt/（system prompt 五段拼装——身份 / 环境 / 工具 / 技能清单 / 项目指示，ADR-0038、ADR-0042）、skill/（技能：一只 `SkillManager`——构造只收端口，两个对外方法：`getSkillNameList(abs)`（前端输入 `/` 弹列表的名字清单）与 `skillsForRun(abs, prompt)`（进循环前一次做完：收集、清单段、prompt 点名展开）；没有静态动词（解析/校验住 infra 的 `skill-file.ts`）+ types.ts（Skill），ADR-0042）、tool/（六个内置工具），三个 prompt 子包的组合点是 `prepareRequest` 里的一次顺序调用（无中间文件，ADR-0039）；types.ts 是八子包的共享内核与政策常量，只收**跨子包消费**的词汇（消息与 tool result、`Tool`、模型事实族、`QueueMode`、压缩标签——ADR-0033 的内核规则）；单主子包的类型住该包自己的 types.ts（session 行族、hooks 契约、diff 报告、RetrySettings，ADR-0043），编排层与上层从属主导入。对存储只认自己声明的端口，没有 HTTP 传输层
-packages/infra     存储实现：实现 domain 声明的全部端口（会话文件对——行、树与投影随 ADR-0035 也住这里、home JSON 文件族、tool-results 归档、项目指示收集、技能的收集与按名加载），组合类 AgentFileStore 把五个存储域装进一只对象满足唯一的 AgentRepository（ADR-0036、ADR-0042），hold 闸住在这里
+ADR-0052）、hooks/（三个接缝的注册表——注册序即运行序、`apply` 逐字段合并；形状半住自己的 types.ts，ADR-0041、ADR-0043）、instructions/（项目指示：一只 `InstructionsManager`——构造只收端口，一个对外方法 `instructionsForRun(abs)`（进循环前一次收完、折成 prompt 第四段，32k 预算；段落随每个请求带上）；约定清单 `PROJECT_INSTRUCTION_FILES` 随它出包、没有静态动词 + types.ts（ProjectInstructionFile），ADR-0038、ADR-0048）、session/（会话服务：SessionManager + Session 值类型（配置 + 消息视图，ADR-0035）；会话行/分支词汇 SessionState / SessionRow / BranchGraph 一族住自己的 types.ts，ADR-0043）、systemprompt/（system prompt 五段拼装——身份 / 环境 / 工具 / 技能清单 / 项目指示，ADR-0038、ADR-0042）、skill/（技能：一只 `SkillManager`——构造只收端口，两个对外方法：`getSkillNameList(abs)`（前端输入 `/` 弹列表的名字清单）与 `skillsForRun(abs, prompt)`（进循环前一次做完：收集、清单段、prompt 点名展开）；没有静态动词（解析/校验住 infra 的 `skill-file.ts`）+ types.ts（Skill），ADR-0042）、tool/（六个内置工具），三个 prompt 子包的组合点是 `prepareRequest` 里的一次顺序调用（无中间文件，ADR-0039）；types.ts 是七子包的共享内核与政策常量，只收**跨子包消费**的词汇（消息与 tool result、`Tool`、模型事实族、`QueueMode`、压缩标签——ADR-0033 的内核规则）；单主子包的类型住该包自己的 types.ts（session 行族、hooks 契约、diff 报告，ADR-0043），编排层与上层从属主导入。对存储与模型只认自己声明的端口，没有 HTTP 传输层
+packages/infra     存储实现与网络机械：实现 domain 声明的全部端口（会话文件对——行、树与投影随 ADR-0035 也住这里、home JSON 文件族、tool-results 归档、项目指示收集、技能的收集与按名加载），组合类 AgentFileStore 把五个存储域装进一只对象满足唯一的 AgentRepository（ADR-0036、ADR-0042），hold 闸住在这里；模型端口实现 createModelPort()（anthropic-messages 一条 wire，与 AgentFileStore 同构）与 llm/ 机械（pi-ai 裁剪副本的网络半：api/、utils/、机械 types.ts——@ts-nocheck 试拆后 5 个 vendor 文件保留，ADR-0053）
 packages/desktop  Electron 外壳：进程内启动服务器，让一个窗口指向它
 packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的逻辑流
 ```
@@ -50,14 +50,23 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   [ADR-0034](docs/adr/0034-ports-consolidated.md) 起归一、[ADR-0036](docs/adr/0036-agent-repository-one-interface.md)
   起六个具名接口并成一个——子包不再自带仓储，仍**没有 ports 包**）。
   模型那一侧另有**兄弟端口** `ModelPort`（domain 根 `model-port.ts`，
-  [ADR-0052](docs/adr/0052-model-port-and-context-convergence.md)）：一个
-  `complete(request): Promise<AssistantMessage>` 的一次性补全——不流式、无工具声明、无重试
-  循环、`cacheRetention: "none"` 固定在实现内；请求只收值（模型配置行 + `thinkingLevel?` +
-  `systemPrompt?` + `prompt` + `maxTokens` + `signal?`），不收 `Model` 对象、不收
-  `ChatTransport`。端口归一按**外界**分两份——盘一个、模型一个，「唯一」的措辞指存储域；
-  两份归一文件都不设 ports 包，check-layering 的 R2 合法住址清单收这两处（子包 import 它与
-  import 根 types.ts 同一性质）。实现与缺省住 llm 包的 `modelPortOf(chatTransport)` 工厂
-  （llm 拆分后随实现半搬 infra，端口面不动）；
+  [ADR-0052](docs/adr/0052-model-port-and-context-convergence.md) 立、
+  [ADR-0053](docs/adr/0053-model-port-the-only-road.md) 统一为唯一正路）：单方法
+  `request(model, context, options?)`，**流式返回** `AssistantMessageEventStream`——0052 的
+  「一次性补全、不流式」契约被 0053 显式取代（决策记录在那边：引擎的重试泵骑在流上、UI 的
+  逐字渲染消费事件流，「一次性」是摘要消费方 `await stream.result()` 的用法、不是端口契约）。
+  无重试循环（重试策略归引擎）、取消经 signal（abort 折成 `stopReason: "aborted"` 的终局
+  消息）两条语义不变；请求只收值——`Model` **纯记录**（词汇半住根 `model-wire.ts`，不持传输
+  引用、没有 stream 方法）+ `Context` + 窄选项族 `ModelPortRequestOptions`
+  （`apiKey?` / `signal?` / `maxTokens?` / `cacheRetention?`）；「缺认证时可同步抛出、流一旦
+  返回失败编码进流」随机械原样搬走。端口归一按**外界**分两份——盘一个、模型一个，「唯一」的
+  措辞指存储域；两份归一文件都不设 ports 包，check-layering 的 R2 合法住址清单收这两处加根
+  model-wire.ts（子包 import 它与 import 根 types.ts 同一性质）。实现住 infra 的
+  `createModelPort()`（anthropic-messages 一条 wire，与 AgentFileStore 同构，ADR-0053）；
+  注入必填——`CreateSessionAgentOptions.modelPort` 没有缺省推导（`?? anthropicMessages`
+  一族 domain 级缺省是 0052 挂账的 wart，随 0053 消亡），app/start.ts 缺省
+  `createModelPort()` 是组合根自己的选择（import 自 `@my-agent/infra`，与 domain 级缺省不同
+  性质）；谁想发就注入——引擎与摘要拿的是同一个端口。
   infra 的组合类 `AgentFileStore` 把五个逐存储域实现
   （`session-store.ts` / `home-json.ts` / `tool-results.ts` / `project-instructions.ts` /
   `skill-store.ts`，ADR-0042 加第五域）装进一只对象，组合根
@@ -71,20 +80,24 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
 - **engine（引擎）** —— `Agent.run`：一次运行的入口与出口，与 `runEngine`、`prepareRequest`、压缩
   阶梯、重试泵、两个闸门一起是 `Agent` 的私有方法（ADR-0016：loop 就是编排，没有回调面、没有
   白名单、没有守卫）。它读的每一处接缝要么是这次运行的局部变量（模型、abort controller、事件 sink，
-  以及**这次运行自己重放出的那只袋**），要么是 `this`——各 Manager 与设置持有者、hooks、transport
+  以及**这次运行自己重放出的那只袋**），要么是 `this`——各 Manager 与设置持有者、hooks、模型端口
   都在编排层自己身上，prompt 装配就地串起 `systemprompt` 与 `instructions` 两个子包（三次调用的
   顺序，没有中间文件，
   [ADR-0038](docs/adr/0038-prompt-split-systemprompt-instructions.md)、
   [ADR-0039](docs/adr/0039-request-prompt-inlined.md)；项目指示与技能清单都在进入循环之前经各自的
-  Manager 现收，段落随每个请求带上，ADR-0048）。压缩摘要的模型调用走 `ContextManager` 构造
-  收进的兄弟端口 `ModelPort`（ADR-0052）：编排层只把 `resolvedSettings` 解析出的模型值递进去，
-  当年的 `Summarize` 回调接缝已退场。
+  Manager 现收，段落随每个请求带上，ADR-0048）。发给模型的请求走构造收进的模型端口：
+  `modelPort.request(model, context, options)` 返回事件流，重试泵 `pumpAttempts` 对每次尝试调它
+  一次——事件逐个转发进引擎读取的那条流（UI 逐字渲染消费的就是它）、终局消息经 `result()` 取出
+  交给重试分类（ADR-0053 的流式契约；per-run 的 transport 包装对象已随端口统一消亡）。
+  压缩摘要的模型调用走 `ContextManager` 构造收进的同一个端口 `ModelPort`（ADR-0052）：
+  编排层只把 `resolvedSettings` 解析出的模型值递进去，当年的 `Summarize` 回调接缝已退场；摘要
+  自己 `await stream.result()` 收干（ADR-0053——「一次性」是摘要的用法）。
   `RunInput` 只有三件值（`agentState` / `session` / `start`）；那只袋是
   ADR-0013 的「一次运行读一次盘」，开跑时 `getSessionBySessionId(id)` 一次装进、运行全程写它。工具调用经
   `executeTool` 执行（转发 `ToolManager.execute`，
   [ADR-0011](docs/adr/0011-tool-manager-instance-table.md)），解析只对着本请求声明过的数组按名查
   ——「模型被告知什么与它可以运行什么」从同一个对象作答；发给模型的是带 `tools` 的 `Context`
-  ——同一个 `Tool` 的两半都经它手，而传输层只读另一半（ADR-0010）。「循环」只是那些轮次的日常说法。
+  ——同一个 `Tool` 的两半都经它手，而模型请求只读另一半（ADR-0010）。「循环」只是那些轮次的日常说法。
 - **context（上下文策略）** —— 回答「这一条/这一次占多少上下文」的两个时机：请求之前把会话视图收进
   模型窗口的阶梯（触发计算、截短、清空、折叠），以及每条工具结果落账之前那一次「要不要归档」的判定。
   住 `agent/context/` 子包（2026-11-22 自 session 拆出，
@@ -92,11 +105,12 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   [ADR-0031](docs/adr/0031-context-folded-into-session.md)）。决策半是**模块级函数**
   （`compaction.ts` / `trim.ts` / `clear.ts`）：收显式参数
   （messages / ids / contextWindow / maxTokens / overheadTokens / 模型配置行与档位 / signal /
-  模型端口）——不要 ChatTransport、不要 `Model` 对象（「只收值」是
+  模型端口）——不要 `Model` 对象之外的选择（「只收值」是
   [ADR-0050](docs/adr/0050-context-request-window-and-budget.md) 的精神，其字面由
   [ADR-0052](docs/adr/0052-model-port-and-context-convergence.md) 反转：`Summarize` 接缝退场后
-  模型值与取消点随请求旅行，折叠一步的补全走构造收进的 `ModelPort`；密钥与端点骑在递入的配置行
-  上）、不要
+  模型值与取消点随请求旅行，折叠一步的摘要请求走构造收进的 `ModelPort`、调用方
+  `await stream.result()` 收干——`cacheRetention: "none"` 自 0053 起是这里的实参；密钥与端点
+  骑在递入的配置行上）、不要
   settings（阈值从窗口现算；「用哪个模型」是编排层解析成值递入的设置事实，ADR-0013）、不要
   SessionManager。触发线量的是整份请求：消息之外那
   两处（system prompt 与工具声明）由编排层量好、作为 `overheadTokens` 递进来，包自己不去拼它们
@@ -153,9 +167,9 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   （闸门、快照、prompt 三者共同的审批表读取点），参数是 `(agentState, session)`——袋仍是**调用方自己
   开的**，方法不持有、不缓存（ADR-0013）；服务从 `this` 上直取。写边界 `finalizeToolResult`
   也住在这族里。
-- **tool（工具）** —— `Tool`（`agent/types.ts`，经 `llm/types.ts` 转发）：声明（`name` / `description` / `parameters` /
+- **tool（工具）** —— `Tool`（根 `agent/types.ts`）：声明（`name` / `description` / `parameters` /
   `constrainedSampling`）与执行（`label` / `prepareArguments` / `outputSchema` / `execute` / `replay` /
-  `executionMode`）在**一个**类型里，传输层只读前一半、引擎只用后一半（ADR-0010）。`Tool` 与目录无关：
+  `executionMode`）在**一个**类型里，模型请求只读前一半、引擎只用后一半（ADR-0010）。`Tool` 与目录无关：
   `execute` 的第三个实参是本轮栈上的 `ToolRunContext`（`workDirAbsPath` + bash 超时），所以六个内置都由
   零参工厂造出、一个实例服务所有会话（技能不走工具：清单带路径，模型用 `read` 取正文，ADR-0042）。`ToolManager`（`tool/manager.ts`，
   [ADR-0011](docs/adr/0011-tool-manager-instance-table.md)）是**进程**的那只服务：一张 `Map<name, Tool>`
@@ -200,12 +214,14 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   任何袋。`Agent` 门面只剩路由与组装：`settings()` 从三个持有者现读、组装出 `GlobalSettings`
   形状的读模型（不是所有权壳），`applySettings(patch)` 按字段名逐簇分发、每簇独立原子落盘。
 - **model（模型）** —— `models.json` 里的一行**就是**一个 `ModelConfig`：一个端点、一个密钥、以及模型
-  自己的事实（`id` 是接口认识的名字，`name` 既是身份也是标签）。`llm/model.ts` 的 `Model` 类把它变成发
-  请求用的对象（`apiKey`、`thinkingLevel` 都骑在这个对象上），`stream(context, options)` 收一个
-  `Context`（messages + system + **必填**的 `tools`）并走它携带的 transport；`Model` 构造时
-  才补上的 `api`、`input`、`cost` 是本构建的**常量**而不是配置项，所以磁盘上的行里没有它们。domain 的
-  `coerceModelConfig` 是"什么才允许被存下来"的唯一守门人；`createModel(config, level, transport?)` 是
-  "一行 → 一个模型"，`modelFor(choice, catalog, transport?)` 是"一个**选择** → 一个模型"——按 `name` 现查
+  自己的事实（`id` 是接口认识的名字，`name` 既是身份也是标签）。`model-wire.ts` 的 `Model` 是一份**纯
+  记录**（ADR-0053：config 决定的字段 + `thinkingLevel` + 衍生默认值，不持传输引用、没有 stream 方法；
+  `apiKey` 都骑在记录上；构造时才补上的 `api`、`input`、`cost` 是本构建的**常量**而不是配置项，所以
+  磁盘上的行里没有它们）；发请求的不是它而是端口——`modelPort.request(model, context, options)`
+  （ADR-0053）。domain 的
+  `coerceModelConfig` 是"什么才允许被存下来"的唯一守门人；`createModel(config, level?)` 是
+  "一行 → 一个模型"（纯函数，词汇内核住根 `model-wire.ts`），`modelFor(choice, catalog)` 是
+  "一个**选择** → 一个模型"——按 `name` 现查
   目录（`rowOrPlaceholder`），查不到就用占位行的事实、保留用户选的名字。所以会话只存**选择**（`ModelChoice` 的 `name` 与
   `thinkingLevel` 两个字段），行的事实从不复制进任何袋子：每次构造都重新读文件，改密钥/挪端点下一次
   请求就生效，没有需要失效的副本。
@@ -237,8 +253,8 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   Set）与一个全局通道（`Set<GlobalSubscription>`，这台机器上的列表——行与整表重发都从这里扇出）；原先按 id
   分的两张表已合成前面那一张。agent 的动词不经任何门面：controller 直接拼 `Agent`（ADR-0046）。**一条常驻连接是一个 `Writable`，所以写侧必须有界**（归 `wire`）：
   `write()` 返回 `false` 之后停写，帧进有界队列（4 MiB / 10 秒），超限用 `1013` 关掉整条连接。
-  模型那一侧另有一个同名的 `ChatTransport`（domain 的 `llm/types.ts`），
-  只管一次请求的流式，与这里说的命令面不是一回事（ADR-0010）。
+  模型那一侧没有同名物了：曾经同名的 `ChatTransport` 随端口统一消亡（ADR-0053），模型请求走
+  `ModelPort`（见**端口**）——模型访问的流式半与它合流，不再有第二个接口。
 - **mux（连接级 controller）** —— 常驻连接这一侧的 controller，与 REST 侧的 `Router → controller
   → agent` 同形（[ADR-0025](docs/adr/0025-mux-is-the-connection-controller.md)、
   [ADR-0026](docs/adr/0026-projection-folded-into-hub.md)、[ADR-0027](docs/adr/0027-rows-computed-not-stored.md)）：`MuxServer` 收
@@ -305,8 +321,10 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   `Hooks` 服务本进程跑的所有
   会话，所以每个事件都带 `sessionId`，处理器拿它现取目录与被闸的工具映射；默认值由
   `createSessionAgent()` 构造时装。
-- **retry（重试）** —— 一次瞬时的供应商失败在引擎**之下**重试：`Agent.run` 给这次运行包一层 transport，
-  策略就装在里面，引擎只是对模型 `stream`；失败的尝试从不被记录。
+- **retry（重试）** —— 一次瞬时的供应商失败在引擎**之下**重试：`pumpAttempts` 对每次尝试调一次
+  `modelPort.request(...)`、把事件逐个转发进引擎读取的那条流，`retryAssistantCall`（domain 根
+  `agent/retry.ts`——消费者是编排层，R1 禁 domain→infra，ADR-0053 机械搬家时留在 domain）拥有
+  分类、退避与 abort 规范化；per-run 的 transport 包装对象已随端口统一消亡，失败的尝试从不被记录。
 - **queue（队列）** —— 一次运行正在流式时被接受的消息：`steer` 在下一个取走点注入，`followUp` 等这一
   轮结束。
 - **assembly（装配）** —— 住在 `agent.ts` 里（独立的 `assembly.ts` 已并入，2026-11-20）：
@@ -323,8 +341,10 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   这扇门本身已收成类私有：公开面上剩 `createAndPrompt`（造，[ADR-0021](docs/adr/0021-lazy-session-identity.md)）、
   `snapshotOf` / `readSessionSnapshot`（读，走同一个 `assemble`，没有编排层可取）与删除动词（出表），何时装配、递哪只袋子进表不再是外界的动词。
   `createSessionAgent()` 是另一半：
-  收**必填的存储端口**（单字段 `agentRepository`——domain 造不出 infra，见**端口**）外加可选的
-  `chatTransport`（test-only 的 `toolManager` / `sink` 两缝不动）并**自己造各
+  收**必填的存储端口**（单字段 `agentRepository`——domain 造不出 infra，见**端口**）与
+  **必填的模型端口**（`modelPort`，ADR-0053——缺省推导已清算，组合根缺省 `createModelPort()`
+  是它自己的选择）外加 test-only 的
+  `toolManager` / `sink` 两缝，并**自己造各
   Manager 与设置持有者**——原料从端口来，它们不再是调用者的决定（[ADR-0012](docs/adr/0012-agent-facade.md)）——组成一个
   **编排层**，进程只需要一份（组合根一行 `createSessionAgent` 建它，ADR-0046/0047；打开的模型默认不进公开面——
   它是设置里的事实，装配每次从磁盘现读），测试与

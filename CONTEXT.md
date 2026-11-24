@@ -22,8 +22,9 @@ ADR-0031 并入 session）：请求前的阶梯（触发计算、截短、清空
 （`compaction.ts` / `trim.ts` / `clear.ts`）与服务 `ContextManager`
 （阶梯顺序；`recordTrimmedArgs` / `recordClearedResults` / `recordCompaction` 已转类私有，
 落盘经 `AgentRepository` 写 entry、不落盘会话就地施加）组成；模型值与取消点随 `ContextRequest`
-以值旅行（ADR-0050 的「只收值」精神、经 ADR-0052 的字面反转），摘要补全走构造收进的
-`ModelPort`；写边界的超大结果归档也归这只服务
+以值旅行（ADR-0050 的「只收值」精神、经 ADR-0052 的字面反转），摘要请求走构造收进的
+`ModelPort` 的 `request`、自己 `await stream.result()` 收干（ADR-0053：端口流式返回，
+`cacheRetention: "none"` 是摘要调用方的实参）；写边界的超大结果归档也归这只服务
 （`spillIfOversized`，ADR-0049；`spill.ts` 只剩门槛、路径与折视图的纯机械）——时机不同
 （结果落账前一次 vs 每次请求前），问题相同。公开面恰好是两个作用对应的符号（ADR-0052 的收敛）。
 _Avoid_: 压缩管理器、session 包的压缩半、prompt builder
@@ -54,12 +55,19 @@ _Avoid_: ports 包、storage layer、子包自带的仓储文件、SessionReposi
 
 **ModelPort（模型端口）**：
 domain 对模型的兄弟端口（住 `packages/domain/src/agent/model-port.ts`，与存储端口归一文件并排
-同级，ADR-0052）：一个 `complete(request): Promise<AssistantMessage>` 的一次性补全——不流式、
-无工具声明、无重试循环、`cacheRetention: "none"` 固定在实现内；请求只收值（模型配置行 +
-`thinkingLevel?` + `systemPrompt?` + `prompt` + `maxTokens` + `signal?`），不收 `Model` 对象、
-不收 `ChatTransport`。现役消费者是 context 阶梯的摘要；实现与缺省住 llm 包的
-`modelPortOf(chatTransport)` 工厂，llm 拆分后随实现半搬 infra、端口面不动。
-_Avoid_: 模型回调、summarize seam、ModelRepository（它不仓储）、ports 包
+同级；ADR-0052 立、ADR-0053 统一为唯一正路）：单方法 `request(model, context, options?)`，
+**流式返回** `AssistantMessageEventStream`——0052 的「一次性补全、不流式」契约被 0053 显式取代
+（决策记录在那边：引擎的重试泵三件事全骑在流上），「一次性」是摘要消费方
+`await stream.result()` 的用法、不是端口契约。请求只收值：`Model` **纯记录**（词汇内核住根
+`model-wire.ts`——Context、事件协议与流类型与工厂、`createModel` 与行 helpers、`RetrySettings`、
+窄选项族，R2 合法住址清单收它）+ `Context` + `ModelPortRequestOptions`
+（`apiKey?` / `signal?` / `maxTokens?` / `cacheRetention?`）；无重试循环（策略归引擎）、取消经
+signal（abort 折成 `stopReason: "aborted"` 的终局消息）。现役消费者是引擎（每次请求）与
+context 阶梯的摘要；实现住 infra 的 `createModelPort()`（anthropic-messages 一条 wire，与
+`AgentFileStore` 同构）；注入必填——domain 级模型缺省（`modelPortOf(chatTransport ?? 
+anthropicMessages)` 一族）已清算，组合根缺省 `createModelPort()` 是它自己的选择。
+_Avoid_: 模型回调、summarize seam、ModelRepository（它不仓储）、ports 包、双端口形态
+（complete / stream 两条路——只有一条 `request`）、domain 级模型缺省
 
 **skill（技能）**：
 一段可复用的流程，落成一个目录一份 `SKILL.md`——frontmatter 的 `name` / `description` 加正文。两种作用域：
@@ -70,6 +78,8 @@ system prompt 只放清单（名字 + 一句话描述 + 相对工作目录的文
 _Avoid_: 提示词模板、规则（rules 是另一层，带作用域）、`.claude/skills`（不认别家的目录）
 
 **组合根（app / start）**：
-`@my-agent/app` 的 `start(options)`——把 home 路径翻译成 infra 实现的唯一地点，随后注入 domain、
-造出编排层（`createSessionAgent`，订阅与行都在它身上）并交给 trigger。
+`@my-agent/app` 的 `start(options)`——把 home 路径翻译成 infra 实现的唯一地点（`AgentFileStore`
+一只、模型端口 `createModelPort()` 一只——后者缺省来自组合根自己的选择，不是 domain 级缺省，
+ADR-0053），随后注入 domain、造出编排层（`createSessionAgent`，订阅与行都在它身上）并交给
+trigger。
 _Avoid_: boot、CLI
