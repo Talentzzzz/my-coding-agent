@@ -16,6 +16,10 @@ _Avoid_: 与大写 `Context` 类型混用同一个"领域"叙事。
 模型事实族的一员：一次请求能装多少 token 的静态上限。策略的触发线由它现算。
 _Avoid_: 与策略、容器混称。
 
+**ModelPort（模型端口）**:
+domain 对模型的兄弟端口（根 `model-port.ts`，与存储端口归一文件并排同级，ADR-0052）：一个 `complete(request)` 的一次性补全——不流式、无工具声明、无重试循环、`cacheRetention: "none"` 固定在实现内；请求只收值（模型配置行 + `thinkingLevel?` + `systemPrompt?` + `prompt` + `maxTokens` + `signal?`），不收 `Model` 对象、不收 `ChatTransport`。「子包调模型」的唯一正路；它不仓储任何东西，所以不叫 ModelRepository。
+_Avoid_: 模型回调、summarize seam、ModelRepository（它不仓储）、ports 包
+
 **Skill**:
 一份 `SKILL.md` 的目录事实：`name` / `description` / `absPath`，被 `/名字` 点名时才带 `content`。值对象（以属性值为标识、不可变、按值互换），不是实体——没有生命周期与可变状态。归 skill 包；跨包边界时唯一形态是折好的清单文本。
 _Avoid_: 实体；在别的包里另造 `{name, description, absPath}` 副本。

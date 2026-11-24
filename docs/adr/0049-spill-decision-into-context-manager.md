@@ -42,7 +42,9 @@ repository)`。于是「上下文策略」的公开面一半在对象上、一�
 5. **公开面收窄**：`@my-agent/domain` 仍然转出 `archiveToolResult` 与 `spillPathFor`（hook 入口与
    smoke 的路径断言），不再转出 `spillOversizedToolResult`、`SPILL_RESULT_CHARS`、
    `SPILL_KEEP_CHARS`——门槛是 manager 的政策，不是包外可以引用的常量。`SpillRequest` 随
-   `ContextRequest` 一族转出。
+   `ContextRequest` 一族转出。（2026-11-24 起，`archiveToolResult` 与 `spillPathFor` 也不再是
+   子包 index 的公开面，经根门面以「smoke 测试缝」的身份继续可达——
+   [0052](0052-model-port-and-context-convergence.md) 的公开面收敛；hook 入口的身份不变。）
 
 ## 后果
 
