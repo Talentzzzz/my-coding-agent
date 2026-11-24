@@ -152,12 +152,17 @@ export type {
 	SpillRequest,
 } from "./agent/context/types.ts";
 // 压缩决策半的算法层（smoke 测试缝）：触发、估算、折叠准备与摘要产出，供演练直接驱动。
+// 三段摘要 prompt 文本随同一身份转出（spec：模型端口与 context 包收敛，Implementation Decision 6
+// 的「逐字节不变」pin）：canned 假端口记录到的请求面对同一常量来源断言，避免 smoke 里硬编码副本。
 export {
 	compact,
 	compactionThresholdFor,
 	estimateTextTokens,
 	estimateTokens,
 	shouldCompact,
+	SUMMARIZATION_PROMPT,
+	SUMMARIZATION_SYSTEM_PROMPT,
+	UPDATE_SUMMARIZATION_PROMPT,
 } from "./agent/context/compaction.ts";
 // 截短与清空的决策半（smoke 测试缝）：不再是子包公开面，经根门面继续可达（spec：模型端口与
 // context 包收敛）。截短的施加半（`ARG_KEEP_CHARS` / `ARG_TRIM_MARKER` 与变换）随 ADR-0035 下沉

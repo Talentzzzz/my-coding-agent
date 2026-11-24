@@ -13,8 +13,8 @@ import {
 	createSession,
 	ContextManager,
 	fillSession,
-	type ModelPort,
 	SessionManager,
+	SUMMARIZATION_SYSTEM_PROMPT,
 	type Message,
 	type Session,
 	type SessionAppendResult,
@@ -22,6 +22,7 @@ import {
 	type SessionState,
 } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
+import { createFakeModelPort } from "./fake-model-port.ts";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-ledger-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-ledger-store-"));
@@ -29,14 +30,11 @@ const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-ledger-store-"));
 // 设置的存储域都在它身后；变量保留原名，测试里对存储的直接读法不变。
 const sessionStore = new AgentFileStore({ home: join(root, "agent-home"), storeDir: storeRoot });
 const sessionManager = new SessionManager({ agentRepository: sessionStore });
-// 占位假端口（spec：模型端口，Testing Decisions——票 03 会按 canned 断言扩）：本 smoke 不经
-// ContextManager.prepare 驱动摘要，只垫住两端口构造签名；下面的记录动词改直走端口的 record 半。
-const fakeModelPort: ModelPort = {
-	complete: async () => {
-		throw new Error("smoke-ledger-view 不经假端口补全");
-	},
-};
-const contextManager = new ContextManager({ agentRepository: sessionStore, modelPort: fakeModelPort });
+// canned 假端口（spec：模型端口，Testing Decisions；假件先例 fake-model-port.ts）：记录请求面、
+// 可编程 stopReason 与正文。下面的 prepare 驱动块经它折叠一次——压缩记录动词在阶梯内的落点与
+// 直接调用是同一行，返回视图照样是重放。
+const fakeModelPort = createFakeModelPort();
+const contextManager = new ContextManager({ agentRepository: sessionStore, modelPort: fakeModelPort.port });
 let failures = 0;
 
 function check(label: string, condition: boolean, detail = ""): void {
@@ -158,6 +156,51 @@ try {
 	// 冷读与活读共用同一条 load：fillSession 的袋 == open 的袋。
 	const cold = fillSession(sessionStore.locate(session.sessionId)!, sessionStore);
 	checkViewAligned("fillSession 与 open 回答同一只袋", cold, sessionStore.load(cold.sessionFileAbsPath!).view);
+
+	process.stdout.write("prepare 驱动的压缩经 canned 假端口\n");
+	{
+		const fake = fakeModelPort;
+		fake.program([{ stopReason: "stop", text: "canned 摘要正文" }]);
+		const session = createSession(root, storeRoot);
+		sessionManager.appendMessage(session, userMessage("第一问 " + "x".repeat(300), 1));
+		sessionManager.appendMessage(session, assistantMessage("第一答 " + "y".repeat(300), 2));
+		sessionManager.appendMessage(session, userMessage("第二问 " + "z".repeat(300), 3));
+		// 窗口 100 → 触发线 50：三条小消息已过线，阶梯直落折叠一步。请求面只对同一常量来源断言
+		// （system prompt 是出货的那段、预算是行的上限）；字节的逐字钉住在 smoke-tools。
+		const outcome = await contextManager.prepare({
+			view: session,
+			absJsonl: session.sessionFileAbsPath!,
+			contextWindow: 100,
+			overheadTokens: 0,
+			maxTokens: 8_192,
+			now: Date.now(),
+			model: { name: "canned", baseUrl: "http://127.0.0.1:1/v1", apiKey: "unused", id: "canned-model", contextWindow: 100, maxTokens: 8_192 },
+		});
+		check(
+			"prepare 经假端口折叠并带回视图",
+			outcome.compaction?.summary === "canned 摘要正文" && outcome.view !== undefined,
+			JSON.stringify(outcome),
+		);
+		check(
+			"假端口收到一次请求，预算是行的上限",
+			fake.requests.length === 1 && fake.requests[0]?.maxTokens === 8_192,
+			String(fake.requests[0]?.maxTokens),
+		);
+		check("收到的 system prompt 是出货的那段", fake.requests[0]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT);
+		sessionManager.adoptView(session, outcome.view!);
+		{
+			const view = sessionStore.load(session.sessionFileAbsPath!).view;
+			checkViewAligned("prepare 写下的压缩之后，重放与袋逐字段一致", session, view);
+		}
+		check(
+			"切口已施加（检查点领跑，第一问折进摘要，进行中的问题保留）",
+			session.messages.length === 2 &&
+				JSON.stringify(session.messages[0]).includes("canned 摘要正文") &&
+				session.messageIds[0] === null &&
+				session.messages[1]?.role === "user",
+			JSON.stringify(session.messages.map((message) => message.role)),
+		);
+	}
 
 	process.stdout.write("load(at) 的问法\n");
 	const atSession = createSession(root, storeRoot);
