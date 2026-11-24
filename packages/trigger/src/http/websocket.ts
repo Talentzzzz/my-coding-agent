@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Duplex } from "node:stream";
+// 回调形状的声明半住 ../types.ts：接口集中一份，包内消费者与公开面从那里取。
+import type { WebSocketHandlers } from "../types.ts";
 
 /**
  * RFC 6455 §1.3 规定追加到客户端 key 之后再做哈希的常量。它存在的原因是：让一个真正实现了握手的服务器，不会与一个只是听说过该协议的服务器混淆。
@@ -28,26 +30,6 @@ const CLOSE_TRY_AGAIN_LATER = 1013;
  * frame 头是十个字节，长度字段是 64 位，所以"peer 声称多大就读多大"等于承诺分配至多四 exabyte。客户端 frame 是带掩码的，声明一个巨大的长度毫无成本、兑现却代价高昂，所以上限在读取 payload 之前强制执行，而不是之后。它远高于本服务器会发送的任何 frame——最大的是一个 session baseline——因此撞上这个上限的 peer 要么坏了要么有恶意，两者的结局相同。
  */
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
-
-/**
- * 连接向其所有者报告的事情。
- *
- * 三个回调，因为连接层恰好有三件事要说：一个客户端 frame 到达、连接结束、以及——单独一回事——连接*不可用*。最后一件就是停滞的 peer 从这里看起来的样子；把它并入"结束"会把存活性问题当成一次普通断连报告出去。
- */
-export interface WebSocketHandlers {
-	/** 一条完整的文本消息，已去掩码、已拼装。 */
-	onMessage(text: string): void;
-	/** 连接因任何原因结束。恰好触发一次。 */
-	onClose(): void;
-	/** peer 违反了协议；连接因此被关闭。 */
-	onProtocolError(reason: string): void;
-	/**
-	 * 收到一个 Pong，说明 peer 还在。
-	 *
-	 * 它有自己的回调，而不是让所有者轮询，因为替代方案——问连接是否已被应答——无法区分"刚刚应答"和"很久以前应答"，而一个分不清这两者的存活检查最终会杀掉健康的 peer。
-	 */
-	onPong(): void;
-}
 
 /**
  * 一个被接受的 WebSocket 连接，按本服务器所见的形态。

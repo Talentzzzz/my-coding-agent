@@ -4,8 +4,9 @@
 // `toolCall` 块的 assistant 消息，随后按 id 配对的 `toolResult` 消息），如 03 的研究
 // （`replay-tools.md`）在磁盘上核实过的那样。不接触任何模型，无需 provider key。
 // 运行：node scripts/smoke-replay.ts
-import { initialState, reduce, type Item, type ViewState } from "../packages/web/src/state.ts";
-import type { ServerMessage, SessionSnapshot, UsageTotals } from "@my-agent/case/protocol";
+import { initialState, reduce } from "../packages/web/src/state.ts";
+import type { Item, ViewState } from "../packages/web/src/types.ts";
+import type { ServerMessage, SessionSnapshot, UsageTotals } from "@my-agent/domain";
 
 let failures = 0;
 
@@ -32,13 +33,13 @@ function snapshotWith(
 	return {
 		id: "smoke-replay",
 		workDirAbsPath: "/tmp/smoke-replay",
-		createdAt: 1,
+		createTime: 1,
 		title: "重放",
 		model: "faux",
 		thinkingLevel: "off",
 		messages: messages as SessionSnapshot["messages"],
 		messageEntryIds: messages.map((_, index) => `entry-${index}`),
-		branchPoints: [],
+		branchGraph: { main: [], branches: [] },
 		leafId: `entry-${messages.length - 1}`,
 		running: false,
 		queued: [],

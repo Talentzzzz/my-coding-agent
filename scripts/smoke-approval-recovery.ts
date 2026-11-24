@@ -36,13 +36,10 @@ import {
 	type ToolRunContext,
 	type ToolUpdateCallback,
 } from "@my-agent/domain";
-import { AgentsMdStore, HomeJsonStore, SessionFileStore, ToolResultsArchive } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-approval-recovery-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval-recovery--store-"));
-// 自造 infra 实现指临时目录（分层重构 §7 步 5）：domain/case 级的构造只认端口，home → 实现的翻译在这里。
-const store = new SessionFileStore({ storeDir: storeRoot });
-const archive = new ToolResultsArchive();
 let failures = 0;
 
 function check(label: string, ok: boolean, detail = ""): void {
@@ -154,24 +151,19 @@ let homeSeq = 0;
 
 async function openSession(overrides: { approval?: Record<string, boolean>; chatTransport?: ChatTransport } = {}): Promise<Agent> {
 	// 设置归属重构（spec §8）后内存后端退场，分层重构步 5 后 home 也不在 domain 的知识里：审批映射
-	// 与模型行先种进临时 home 的真实文件，端口注入给 openAgent——与生产同一条构造路，只是实现指到
-	// 了无人问津的目录。
+	// 与模型行先种进临时 home 的真实文件，一只 AgentRepository（ADR-0036）就地造好、注入给
+	// openAgent——与生产同一条构造路，只是实现指到了无人问津的目录（会话文件对仍指 storeRoot）。
 	const session = createSession(root, storeRoot);
 	const home = join(root, `agent-home-${homeSeq++}`);
-	const settingsStore = new HomeJsonStore({ home });
-	const toolManager = createToolManager({ toolDefaultsRepository: settingsStore });
+	const agentStore = new AgentFileStore({ home, storeDir: storeRoot });
+	const toolManager = createToolManager({ agentRepository: agentStore });
 	if (overrides.approval !== undefined) toolManager.applyToolDefaults({ approval: overrides.approval });
-	const modelManager = new ModelManager({ modelRepository: settingsStore });
+	const modelManager = new ModelManager({ agentRepository: agentStore });
 	modelManager.replaceRows(rows);
 	const agent = await openAgent({
 		session,
 		chatTransport: overrides.chatTransport ?? fake.chatTransport,
-		sessionRepository: store,
-		sessionDefaultsRepository: settingsStore,
-		modelRepository: settingsStore,
-		toolDefaultsRepository: settingsStore,
-		toolResultsRepository: archive,
-		agentsMdRepository: new AgentsMdStore(),
+		agentRepository: agentStore,
 	});
 	// 会话随第一条消息出生（ADR-0021），而编排层按 id 现开文件：这里直接对袋追加一条 user
 	// 消息让文件落地——不跑引擎、不耗剧本。模型选择随每条 prompt 的 selection 抵达，与生产一致。
@@ -204,7 +196,7 @@ process.stdout.write("\na grant resumes the run and re-runs the call; a denial c
 	const grantResults = toolResultTexts(agent);
 	check("the recovery pass re-ran the call through the tool", grantResults.some((text) => text.includes("notes.txt")), JSON.stringify(grantResults));
 	check("the granted call is no longer waiting", !agent.hasPendingApproval(sidOf(agent), callId));
-	check("a grant records the session's own approval choice", agent.getApprovals(sidOf(agent)).read === false);
+	check("a grant is one-shot: the effective map still follows the baseline", agent.getApprovals(sidOf(agent)).read === true);
 	check(
 		"and the model carried on in the same run",
 		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "after the grant"),
@@ -239,10 +231,15 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 
 {
 	const agent = await openSession();
-	// 崩溃形状：会话记录里两条调用，身后都没有结果——按一个死于批次中途的进程留下它们的
-	// 方式追加。
-	agent.sessionManager.appendMessage(bagOf(agent), fakeAssistantMessage(fakeToolCall("read", { path: "a.txt" }, { id: "call_a" })));
-	agent.sessionManager.appendMessage(bagOf(agent), fakeAssistantMessage(fakeToolCall("read", { path: "b.txt" }, { id: "call_b" })));
+	// 崩溃形状：一条回答里两个调用，身后都没有结果——一个死于批次中途的进程就这么留下它们。
+	// 两条连续的无结果 assistant 消息不是可造的夹具：合法请求过不去传输层，视图里长不出那个形状。
+	agent.sessionManager.appendMessage(
+		bagOf(agent),
+		fakeAssistantMessage([
+			fakeToolCall("read", { path: "a.txt" }, { id: "call_a" }),
+			fakeToolCall("read", { path: "b.txt" }, { id: "call_b" }),
+		]),
+	);
 	check("both dangling calls are derived from the ledger", agent.snapshot(sidOf(agent)).pendingApprovals.length === 2, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
 
 	const prompts: { roles: string[] }[] = [];
@@ -265,7 +262,7 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 	check(
 		"and the first request was provider-legal: each result beside its own call, the prompt after them",
 		// 出生消息（ADR-0021）是上下文里的第一条 user 消息，排在 system 之后。
-		JSON.stringify(prompts[0]?.roles) === JSON.stringify(["system", "user", "assistant", "toolResult", "assistant", "toolResult", "user"]),
+		JSON.stringify(prompts[0]?.roles) === JSON.stringify(["system", "user", "assistant", "toolResult", "toolResult", "user"]),
 		JSON.stringify(prompts[0]?.roles),
 	);
 	await agent.close(sidOf(agent));
@@ -293,7 +290,9 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 			return { content: [{ type: "text", text: "ran" }], details: {} };
 		},
 	};
-	const toolManager = createToolManager({ toolDefaultsRepository: new HomeJsonStore({ home: join(root, "agent-home-fixture") }) });
+	// fixture 站点只有 settings 一半要落盘：storeDir 落到 home 之下的 sessions，无人问津。
+	const fixtureHome = join(root, "agent-home-fixture");
+	const toolManager = createToolManager({ agentRepository: new AgentFileStore({ home: fixtureHome, storeDir: join(fixtureHome, "sessions") }) });
 	toolManager.register(readTool);
 	// 一次 run 会声明的工具面：这里只有那个 fixture，它也正是整张表——链条问的两个问题（"这次
 	// run 可以调它吗"、"这个名字存在吗"）如今是同一个问题：解析对着本请求声明过的数组按名查

@@ -9,7 +9,7 @@ import {
 	BRANCH_LABEL_MAX,
 	clearableToolResultIds,
 	clearedToolResultText,
-	clearToolResult,
+	ContextManager,
 	compactionThresholdFor,
 	CURRENT_SESSION_VERSION,
 	createSession,
@@ -18,19 +18,19 @@ import {
 	DIFF_MAX_ROWS,
 	DIFF_TEXT_MAX_ROWS,
 	diffText,
+	estimateTextTokens,
 	estimateTokens,
 	fillSession,
 	fileDiff,
 	isCacheProbablyExpired,
+	isClearedToolResult,
 	ModelManager,
 	prepareCompaction,
 	resolvePath,
-	sessionEntryToContextMessages,
 	SessionManager,
 	shouldCompact,
-	spillOversizedToolResult,
 	spillPathFor,
-	trimmableToolArgEntryIds,
+	trimmableMessageIds,
 	fillTools,
 	openAgent,
 	type Tool,
@@ -38,38 +38,48 @@ import {
 	type Message,
 	type ModelConfig,
 	type Session,
-	type SessionEntry,
 	compactionSummaryOf,
 } from "@my-agent/domain";
-import { AgentsMdStore, HomeJsonStore, SessionFileStore, ToolResultsArchive, sessionMetaPath, sessionPath } from "@my-agent/infra";
+import { AgentFileStore, sessionStatePath, sessionPath } from "@my-agent/infra";
 
-// 端口化后的构造（spec §5.2）：账本操作与发现半经自造的 infra 实现指临时 store；设置端口按需
-// 另造（本实例的会话簇设置无人读）。
+// 单端口装配（ADR-0036 的「一只 AgentRepository」）：账本操作、发现半与设置族同住一只
+// AgentFileStore，指临时 store（spec §5.2）；各站点按自己的 home 就地构造。
 const root = await mkdtemp(join(tmpdir(), "my-agent-tools-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-tools--store-"));
-const sessionStore = new SessionFileStore({ storeDir: storeRoot });
-const archive = new ToolResultsArchive();
+const sessionStore = new AgentFileStore({ home: join(root, "agent-home-defaults"), storeDir: storeRoot });
 /** The ledger's operations are the service's methods, so a script holds one to call them on. */
-const sessionManager = new SessionManager({
-	sessionRepository: sessionStore,
-	sessionDefaultsRepository: new HomeJsonStore({ home: join(root, "agent-home-defaults") }),
-});
+const sessionManager = new SessionManager({ agentRepository: sessionStore });
+const contextManager = new ContextManager({ agentRepository: sessionStore });
 // One table for the whole script: the six built-ins are instances now, and a fresh table per lookup
 // would be a different six every time (ADR-0011).
-const toolManager = createToolManager({ toolDefaultsRepository: new HomeJsonStore({ home: join(root, "agent-home-tools") }) });
-/** 一份临时 home 的设置端口：HomeJsonStore 一份实现满足 SessionDefaults / Model / Tool 三份同形声明（spec §4.2）。 */
+const toolManager = createToolManager({ agentRepository: new AgentFileStore({ home: join(root, "agent-home-tools"), storeDir: join(root, "agent-home-tools", "sessions") }) });
+/** 一份临时 home 的单端口装配（ADR-0036 的「一只 AgentRepository」）：一只 AgentFileStore 同住设置族与归档，会话半落在脚本统一的 storeRoot。 */
 function portsOf(home: string) {
-	const settingsStore = new HomeJsonStore({ home });
 	return {
-		sessionDefaultsRepository: settingsStore,
-		modelRepository: settingsStore,
-		toolDefaultsRepository: settingsStore,
-		toolResultsRepository: archive,
-		agentsMdRepository: new AgentsMdStore(),
+		agentRepository: new AgentFileStore({ home, storeDir: storeRoot }),
 	};
 }
 
 let failures = 0;
+
+/**
+ * 账本一行的只读视图（ADR-0035 之后行词汇是 infra 的私有实现，smoke 以裸形状读它）：行级断言——
+ * parent 链、未知 kind 的穿越、记录的行数——直接对盘上的 JSONL 作答，而不是经过任何投影。
+ */
+interface LedgerLine {
+	id: string;
+	parentId: string | null;
+	type: string;
+	message?: Message;
+}
+
+/** 一个会话文件的原样行，文件序——不整读投影，只看账本本身。 */
+function ledgerLines(sessionFileAbsPath: string): LedgerLine[] {
+	return readFileSync(sessionFileAbsPath, "utf8")
+		.split("\n")
+		.filter((line) => line.trim().length > 0)
+		.map((line) => JSON.parse(line) as LedgerLine);
+}
 
 /**
  * Run a promise with a deadline that records a failure when it is exceeded.
@@ -335,27 +345,28 @@ async function exerciseSessionManager(): Promise<void> {
 		stopReason: "stop",
 		timestamp: 2,
 	};
-	const firstEntryId = sessionManager.appendMessage(session, first);
+	const firstEntryId = sessionManager.appendMessage(session, first).id;
 	sessionManager.appendMessage(session, reply);
 
-	const header = sessionManager.getMeta(session);
+	const header = sessionManager.getState(session);
 	check("writes a versioned snapshot", header?.version === CURRENT_SESSION_VERSION, String(header?.version));
 	check("stamped with an ISO time", typeof header?.timestamp === "string" && !Number.isNaN(Date.parse(header.timestamp)), header?.timestamp);
 	check("naming the directory it belongs to", header?.workDir === resolvePath(root), header?.workDir);
-	check("and no parent for a root session", header?.parentSession === undefined, String(header?.parentSession));
 	// 扁平 store（id 就是地址）：文件名就是 `<id>.jsonl`，没有别的前缀可依。
 	check("the file leads with the creation stamp", (session.sessionFileAbsPath ?? "").endsWith(`${session.sessionId}.jsonl`), String(session.sessionFileAbsPath));
 	check("derives a title from the first user message", sessionManager.getTitle(session) === "first question", sessionManager.getTitle(session));
-	check("the first entry has no parent", sessionManager.getEntries(session)[0]?.parentId === null, String(sessionManager.getEntries(session)[0]?.parentId));
-	check("each entry chains to the previous one", sessionManager.getEntries(session)[1]?.parentId === firstEntryId, String(sessionManager.getEntries(session)[1]?.parentId));
-	check("the leaf is the last entry", session.leafId === sessionManager.getEntries(session).at(-1)?.id, String(session.leafId));
+	// 行级断言对盘上的账本作答（ADR-0035 之后行词汇是 infra 的私有实现）。
+	const lines = ledgerLines(session.sessionFileAbsPath ?? "");
+	check("the first entry has no parent", lines[0]?.parentId === null, String(lines[0]?.parentId));
+	check("each entry chains to the previous one", lines[1]?.parentId === firstEntryId, String(lines[1]?.parentId));
+	check("the leaf is the last entry", session.leafId === lines.at(-1)?.id, String(session.leafId));
 
 	const sessionFileAbsPath = session.sessionFileAbsPath ?? "";
 	const reopened = fillSession(sessionFileAbsPath, sessionStore);
-	check("reloads both messages", sessionManager.buildSessionContext(reopened).messages.length === 2, String(sessionManager.buildSessionContext(reopened).messages.length));
+	check("reloads both messages", reopened.messages.length === 2, String(reopened.messages.length));
 	check(
 		"reads the same entry ids back",
-		sessionManager.getEntries(reopened).map((entry) => entry.id).join() === sessionManager.getEntries(session).map((entry) => entry.id).join(),
+		ledgerLines(sessionFileAbsPath).map((line) => line.id).join() === lines.map((line) => line.id).join(),
 	);
 	check("reads the same leaf back", reopened.leafId === session.leafId, String(reopened.leafId));
 	check("reads the title back", sessionManager.getTitle(reopened) === "first question", sessionManager.getTitle(reopened));
@@ -363,66 +374,72 @@ async function exerciseSessionManager(): Promise<void> {
 
 	const listed = (await sessionManager.list(root)).find((entry) => entry.id === session.sessionId);
 	check("lists the session for the directory", listed !== undefined);
-	check("the list shows the derived title", listed?.firstMessage === "first question", listed?.firstMessage);
-	check("and counts the session", listed?.messageCount === 2, String(listed?.messageCount));
+	check("the list shows the derived title", listed?.title === "first question", listed?.title);
 
 	// A compaction is a checkpoint: the entry it names and everything after it stay in context, the
 	// summary stands for the rest, and the file keeps every line it ever wrote.
-	const replyEntryId = sessionManager.getEntries(session)[1]?.id ?? "";
-	sessionManager.appendCompaction(session, "a summary of the first exchange", replyEntryId, 120);
-	const context = sessionManager.buildSessionContext(session);
-	check("the model view leads with the compaction summary", context.messages[0]?.role === "user", context.messages[0]?.role);
-	check("carrying the summary text", compactionSummaryText(context.messages[0]) === "a summary of the first exchange");
-	check("the kept entry is still there", context.messages[1]?.role === "assistant", context.messages[1]?.role);
-	check("and what it replaced is not", !JSON.stringify(context.messages).includes("first question"), JSON.stringify(context.messages));
-	check("while the file keeps every message", sessionManager.getEntries(session).filter((entry) => entry.type === "message").length === 2);
+	const replyEntryId = session.messageIds[1] ?? "";
+	sessionManager.adoptView(session, contextManager.recordCompaction(session, session.sessionFileAbsPath, {
+		summary: "a summary of the first exchange",
+		firstKeptEntryId: replyEntryId,
+		tokensBefore: 120,
+		summarized: 1,
+	}));
+	const context = session.messages;
+	check("the model view leads with the compaction summary", context[0]?.role === "user", context[0]?.role);
+	check("carrying the summary text", compactionSummaryText(context[0]) === "a summary of the first exchange");
+	check("the kept entry is still there", context[1]?.role === "assistant", context[1]?.role);
+	check("and what it replaced is not", !JSON.stringify(context).includes("first question"), JSON.stringify(context));
+	check("while the file keeps every message", ledgerLines(sessionFileAbsPath).filter((line) => line.type === "message").length === 2);
 
 	const compacted = fillSession(sessionFileAbsPath, sessionStore);
-	check("and a reload reads the same checkpoint", sessionManager.buildSessionContext(compacted).messages[0]?.role === "user" && compactionSummaryText(sessionManager.buildSessionContext(compacted).messages[0]) !== undefined);
-	check("with the same entries", sessionManager.getEntries(compacted).length === sessionManager.getEntries(session).length, String(sessionManager.getEntries(compacted).length));
+	check("and a reload reads the same checkpoint", compacted.messages[0]?.role === "user" && compactionSummaryText(compacted.messages[0]) !== undefined);
+	check(
+		"with the same entries",
+		compacted.messageIds.join() === session.messageIds.join(),
+		`${JSON.stringify(compacted.messageIds)} vs ${JSON.stringify(session.messageIds)}`,
+	);
 
 	check("deriveTitle ignores assistant messages", deriveTitle([reply]) === "新会话");
 }
 
 /**
- * Branch points, and the tip a branch would resume at.
+ * The branch graph, and the tip a branch would resume at.
  *
  * The entries have always been a tree, so these are the two questions a window asks of it: which
- * messages the conversation carried on from more than one way, and where one of those ways ends.
+ * user messages the active chain runs through, and where one of the ways off it ends.
  */
 function exerciseBranchPoints(): void {
 	const session = createSession(root, storeRoot);
 	const question = (text: string, at: number): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: at });
+	const graphOf = (): ReturnType<SessionManager["getBranchGraph"]> => sessionManager.getBranchGraph(session);
 
-	const firstId = sessionManager.appendMessage(session, question("first", 1));
-	const answerId = sessionManager.appendMessage(session, answerMessage("answer one", 2));
-	check("a chain has no branch points", sessionManager.getBranchPoints(session).length === 0, JSON.stringify(sessionManager.getBranchPoints(session)));
+	const firstId = sessionManager.appendMessage(session, question("first", 1)).id;
+	const answerId = sessionManager.appendMessage(session, answerMessage("answer one", 2)).id;
+	check("a chain is one straight line", graphOf().main.length === 1 && graphOf().main[0]?.entryId === firstId && graphOf().branches.length === 0, JSON.stringify(graphOf()));
 	check("and its tip is where it stopped", sessionManager.getBranchTip(session, firstId) === answerId, `${sessionManager.getBranchTip(session, firstId)} vs ${answerId}`);
 
 	// Rewind, ask again. The `.json` snapshot carries the model now, so there is no state entry to
 	// write: only a message lands, and it must not read as an alternative of its own either way.
 	sessionManager.branch(session, firstId);
-	const secondId = sessionManager.appendMessage(session, question("second", 3));
+	const secondId = sessionManager.appendMessage(session, question("second", 3)).id;
 
-	const points = sessionManager.getBranchPoints(session);
-	check("the message both ways carried on from is a branch point", points.length === 1 && points[0]?.entryId === firstId, JSON.stringify(points));
-	check("with two continuations", points[0]?.options.length === 2, JSON.stringify(points[0]?.options));
+	const graph = graphOf();
 	check(
-		"named by the first message each leads to, the state entry descended through",
-		(points[0]?.options ?? []).map((option) => option.label).join("|") === "answer one|second",
-		JSON.stringify(points[0]?.options),
+		"the main line is the chain the leaf is on",
+		graph.main.length === 2 && graph.main[0]?.entryId === firstId && graph.main[1]?.entryId === secondId,
+		JSON.stringify(graph),
 	);
-	check(
-		"and the alternative the leaf is on marked",
-		points[0]?.options[0]?.active === false && points[0]?.options[1]?.active === true,
-		JSON.stringify(points[0]?.options),
-	);
+	// The way off the main line runs through the assistant answer only, so it has no user message to
+	// become a node: a way without a question is deliberately invisible in the graph.
+	check("a way without a question is invisible", graph.branches.length === 0, JSON.stringify(graph.branches));
 	check("a branch resumes at its newest tip", sessionManager.getBranchTip(session, firstId) === secondId, `${sessionManager.getBranchTip(session, firstId)} vs ${secondId}`);
 	// The move this exercise made is a real move, so it wrote its record as a child of the answer, and
 	// the subtree's newest tip is that record. Landing on it is landing on the answer's branch — the
-	// next append continues under it, and the replay takes the file's last word.
-	const otherTip = sessionManager.getBranchTip(session, points[0]?.options[0]?.entryId ?? "");
-	const otherEntry = session.sessionEntryMapById.get(otherTip);
+	// next append continues under it, and the replay takes the file's last word. The record itself is
+	// read from the ledger (ADR-0035: row vocabulary is infra's private implementation).
+	const otherTip = sessionManager.getBranchTip(session, answerId);
+	const otherEntry = ledgerLines(session.sessionFileAbsPath ?? "").find((line) => line.id === otherTip);
 	check(
 		"which for the other alternative ends at the record its move wrote",
 		otherEntry?.type === "leaf" && otherEntry.parentId === answerId,
@@ -440,21 +457,21 @@ function exerciseBranchPoints(): void {
 		})(),
 	);
 
-	// The gesture this window now offers: rewind to an *assistant answer* and ask again. The point is
-	// that answer, and the card that names it has to say which question it answered.
+	// The gesture this window now offers: rewind to an *assistant answer* and ask again. The fork is
+	// on that answer, so the way that left the main line hangs off the question above it.
 	const assistantSession = createSession(root, storeRoot);
-	sessionManager.appendMessage(assistantSession, question("q1", 10));
-	const firstAnswer = sessionManager.appendMessage(assistantSession, answerMessage("a1", 11));
+	const q1Id = sessionManager.appendMessage(assistantSession, question("q1", 10)).id;
+	const firstAnswer = sessionManager.appendMessage(assistantSession, answerMessage("a1", 11)).id;
 	sessionManager.appendMessage(assistantSession, question("q2", 12));
 	sessionManager.branch(assistantSession, firstAnswer);
 	sessionManager.appendMessage(assistantSession, question("q3", 13));
-	const [ap] = sessionManager.getBranchPoints(assistantSession);
-	check("an assistant answer is a branch point", ap?.entryId === firstAnswer, JSON.stringify(ap));
-	check("named by the user message above it", ap?.prompt === "q1", JSON.stringify(ap?.prompt));
+	const forked = sessionManager.getBranchGraph(assistantSession);
+	check("a fork below an answer hangs off the question above it", forked.branches.length === 1 && forked.branches[0]?.attachTo === q1Id, JSON.stringify(forked));
+	check("the main line is the chain the leaf is on", JSON.stringify(forked.main.map((node) => node.preview)) === JSON.stringify(["q1", "q3"]), JSON.stringify(forked.main));
 	check(
-		"and both ways are the prompts that continue it",
-		(ap?.options ?? []).map((option) => option.label).join("|") === "q2|q3",
-		JSON.stringify(ap?.options),
+		"and the way off it is named by the question that continues it",
+		forked.branches[0]?.nodes.length === 1 && forked.branches[0]?.nodes[0]?.preview === "q2",
+		JSON.stringify(forked.branches[0]?.nodes),
 	);
 }
 
@@ -471,24 +488,37 @@ function exerciseBranchLabelPreview(): void {
 	const session = createSession(root, storeRoot);
 	const question = (text: string, at: number): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: at });
 
-	const firstId = sessionManager.appendMessage(session, question("first", 1));
+	const firstId = sessionManager.appendMessage(session, question("first", 1)).id;
 	// Long enough to have been cut by the old 64-character bound, short enough to survive today's — so
 	// this fails on a regression rather than on a future, larger bound.
 	const sentence = "把整个窗口的布局问题一次说清楚：从标题栏到输入框、从侧边栏到状态行，连同分支图卡片为什么会被一段很长的消息撑高、把下面那一行盖住。".slice(0, 150);
 	sessionManager.appendMessage(session, question(sentence, 2));
-	// Back to the first message and ask again: the branch point is now `firstId` with two ways, which is
-	// the shape a card is drawn from. Branching at the current leaf would write nothing at all.
+	// Back to the first message and ask again: the fork is now `firstId`, and the way that just left
+	// the main line is the one a branch node is drawn from. The abandoned first way runs through the
+	// assistant answer only, so it never becomes a node at all.
 	sessionManager.branch(session, firstId);
 	sessionManager.appendMessage(session, question("second", 3));
 
-	const options = sessionManager.getBranchPoints(session)[0]?.options ?? [];
-	check("一条很长的消息，标签仍然是整句（卡片靠它取名）", options.some((option) => option.label === sentence), options.map((option) => `${option.label.length}:${option.label}`).join(" | "));
-	check("而另一条走法的标签照样是它自己那句", options.some((option) => option.label === "second"), JSON.stringify(options.map((option) => option.label)));
+	const graph = sessionManager.getBranchGraph(session);
+	check(
+		"一条很长的消息，分支节点的预览仍然是整句（卡片靠它取名）",
+		graph.branches.length === 1 && graph.branches[0]?.nodes[0]?.preview === sentence,
+		graph.branches.flatMap((list) => list.nodes).map((node) => `${node.preview.length}:${node.preview}`).join(" | "),
+	);
+	check(
+		"主链的节点照样是它自己那句",
+		JSON.stringify(graph.main.map((node) => node.preview)) === JSON.stringify(["first", "second"]),
+		JSON.stringify(graph.main.map((node) => node.preview)),
+	);
+
 	check("一串没有空白的超长文本仍然被裁到上限", (() => {
 		sessionManager.branch(session, firstId);
 		sessionManager.appendMessage(session, question("x".repeat(BRANCH_LABEL_MAX + 50), 4));
-		const capped = (sessionManager.getBranchPoints(session)[0]?.options ?? []).find((option) => option.label.startsWith("xxx"))?.label ?? "";
-		return capped.length === BRANCH_LABEL_MAX && capped.endsWith("...");
+		// 又问一次：长句那条路此刻已离开主链，带着自己的完整预览；新的走法在主链上，x 串被裁到上限。
+		const next = sessionManager.getBranchGraph(session);
+		const offLine = next.branches.flatMap((list) => list.nodes).find((node) => node.preview === sentence);
+		const capped = next.main.find((node) => node.preview.startsWith("xxx"))?.preview ?? "";
+		return offLine !== undefined && capped.length === BRANCH_LABEL_MAX && capped.endsWith("...");
 	})());
 }
 
@@ -514,37 +544,37 @@ async function exerciseFileFormat(): Promise<void> {
 	];
 	await writeFile(path, `${lines.join("\n")}\n`, "utf8");
 	await writeFile(
-		sessionMetaPath(path),
+		sessionStatePath(path),
 		`${JSON.stringify({ version: CURRENT_SESSION_VERSION, id, timestamp: createdAt, workDir: resolvePath(root) }, null, "\t")}\n`,
 		"utf8",
 	);
 
 	const session = fillSession(path, sessionStore);
-	check("reads both messages", sessionManager.buildSessionContext(session).messages.length === 2, String(sessionManager.buildSessionContext(session).messages.length));
-	check("chains the entries it was given", sessionManager.getEntries(session)[1]?.parentId === "aaaa0001", String(sessionManager.getEntries(session)[1]?.parentId));
+	check("reads both messages", session.messages.length === 2, String(session.messages.length));
+	check("chains the entries it was given", ledgerLines(path)[1]?.parentId === "aaaa0001", String(ledgerLines(path)[1]?.parentId));
 	check("the leaf is the last entry", session.leafId === "aaaa0003", String(session.leafId));
-	check("keeps the messages an unknown entry does not touch", sessionManager.buildSessionContext(session).messages.length === 2);
+	check("keeps the messages an unknown entry does not touch", session.messages.length === 2);
 
-	const unknown = sessionManager.getEntries(session).find((entry) => (entry.type as string) === "future_thing");
+	const unknown = ledgerLines(path).find((line) => line.type === "future_thing");
 	check("keeps an unknown entry kind", unknown !== undefined);
 	check("with the fields it arrived with", JSON.stringify(unknown).includes('"kept":true'), JSON.stringify(unknown));
 
-	const appended = sessionManager.appendMessage(session, { role: "user", content: [{ type: "text", text: "after the upgrade" }], timestamp: 20 });
+	const appended = sessionManager.appendMessage(session, { role: "user", content: [{ type: "text", text: "after the upgrade" }], timestamp: 20 }).id;
 	check("gives the new entry an id of its own", appended !== "aaaa0003" && appended.length === 8, appended);
-	check("chained to the entry that was the tip", sessionManager.getEntries(session).at(-1)?.parentId === "aaaa0003", String(sessionManager.getEntries(session).at(-1)?.parentId));
+	check("chained to the entry that was the tip", ledgerLines(path).at(-1)?.parentId === "aaaa0003", String(ledgerLines(path).at(-1)?.parentId));
 
 	const text = await readFile(path, "utf8");
 	check("never rewrites earlier lines", text.startsWith(lines.join("\n")), text.slice(0, 48));
 	check("the unknown entry is still in the file", text.includes("future_thing"));
 
-	// A meta change rewrites the snapshot in place and leaves the stream alone.
+	// A state change rewrites the snapshot in place and leaves the stream alone.
 	sessionManager.setTitle(session, "a name of its own");
-	const metaText = await readFile(sessionMetaPath(path), "utf8");
-	check("a meta change lands on the snapshot", JSON.parse(metaText).title === "a name of its own", metaText.slice(0, 80));
+	const metaText = await readFile(sessionStatePath(path), "utf8");
+	check("a state change lands on the snapshot", JSON.parse(metaText).title === "a name of its own", metaText.slice(0, 80));
 	check("and the stream is untouched by it", (await readFile(path, "utf8")) === text, "");
 
 	const reopened = fillSession(path, sessionStore);
-	check("reopens with the same session record", sessionManager.buildSessionContext(reopened).messages.length === 3, String(sessionManager.buildSessionContext(reopened).messages.length));
+	check("reopens with the same session record", reopened.messages.length === 3, String(reopened.messages.length));
 	check("and the same leaf", reopened.leafId === appended, String(reopened.leafId));
 	check("and the recorded title", sessionManager.getTitle(reopened) === "a name of its own", sessionManager.getTitle(reopened));
 
@@ -576,7 +606,6 @@ async function exerciseSettings(): Promise<void> {
 	sessionManager.appendMessage(state, { role: "user", content: [{ type: "text", text: "settings route birth" }], timestamp: 1 });
 	const agent = await openAgent({
 		session: state,
-		sessionRepository: sessionStore,
 		...portsOf(agentDir),
 	});
 	const id = state.sessionId;
@@ -599,8 +628,9 @@ async function exerciseSettings(): Promise<void> {
 	check("and the read model answers it", agent.settings().steeringMode === "all");
 
 	agent.applySettings({ model: "hand/edited" });
-	const modelsOnDisk = JSON.parse(await readFile(join(agentDir, "models.json"), "utf8")) as Record<string, unknown>;
-	check("the default-model patch lands in models.json under its own key", modelsOnDisk.defaultModel === "hand/edited", JSON.stringify(modelsOnDisk));
+	// ADR-0044：新会话默认的模型自 models.json 出走，归会话簇——落 sessions.json 的 `model` 键。
+	const sessionsOnDiskModel = JSON.parse(await readFile(join(agentDir, "sessions.json"), "utf8")) as Record<string, unknown>;
+	check("the default-model patch lands in sessions.json under its own key", sessionsOnDiskModel.model === "hand/edited", JSON.stringify(sessionsOnDiskModel));
 	check("and the read model answers it", agent.settings().model === "hand/edited");
 
 	// UI 簇已迁往客户端存储（ADR-0029）：appearance 的补丁不再是编排层的事，没有文件接它。
@@ -623,7 +653,7 @@ async function exerciseSettings(): Promise<void> {
 	// bash 默认钳制照旧：高于上限的默认值被压到上限（经 ToolManager 的写路径规范化）。
 	const loweredHome = join(root, "settings-lowered-home");
 	await mkdir(loweredHome, { recursive: true });
-	const lowered = createToolManager({ toolDefaultsRepository: new HomeJsonStore({ home: loweredHome }) });
+	const lowered = createToolManager({ agentRepository: new AgentFileStore({ home: loweredHome, storeDir: join(loweredHome, "sessions") }) });
 	lowered.applyToolDefaults({ bash: { defaultTimeoutMs: 9_000_000, maxTimeoutMs: 600_000 } });
 	check("a default above the ceiling is pulled down to it", lowered.toolDefaults().bash.defaultTimeoutMs === 600_000, JSON.stringify(lowered.toolDefaults().bash));
 
@@ -665,12 +695,11 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	};
 	const lifecycleHome = join(root, "settings-lifecycle-home");
 	await mkdir(lifecycleHome, { recursive: true });
-	const lifecycleTools = createToolManager({ toolDefaultsRepository: new HomeJsonStore({ home: lifecycleHome }) });
+	const lifecycleTools = createToolManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: join(lifecycleHome, "sessions") }) });
 	lifecycleTools.applyToolDefaults({ approval: { read: false, write: false, edit: false, glob: false, grep: false, bash: false } });
-	new ModelManager({ modelRepository: new HomeJsonStore({ home: lifecycleHome }) }).replaceRows([configured]);
+	new ModelManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: join(lifecycleHome, "sessions") }) }).replaceRows([configured]);
 	const agent = await openAgent({
 		session: state,
-		sessionRepository: sessionStore,
 		...portsOf(lifecycleHome),
 	});
 	const id = state.sessionId;
@@ -678,37 +707,18 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	check("opens with the stored session record", agent.snapshot(id).messages.length === 1, String(agent.snapshot(id).messages.length));
 	check("is idle before any prompt", agent.snapshot(id).running === false);
 
-	agent.applyConfig(id, { approval: { bash: true } });
 	// The session reads and writes the homes it was given — through the files behind them, not a copy:
-	// a config patch beyond the approval half is routed to the holders and read back by the next call,
-	// which is what the write-through below proves. The value is put back, because the exercises that
-	// follow read through the same holders.
-	const modeBefore = new SessionManager({ sessionRepository: sessionStore, sessionDefaultsRepository: new HomeJsonStore({ home: lifecycleHome }) }).sessionDefaults().steeringMode;
+	// a config patch is routed to the holders and read back by the next call, which is what the
+	// write-through below proves. The value is put back, because the exercises that follow read
+	// through the same holders.
+	const modeBefore = new SessionManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: storeRoot }) }).sessionDefaults().steeringMode;
 	agent.applyConfig(id, { steeringMode: "all" });
-	check("the session reads and writes the settings it was given", new SessionManager({ sessionRepository: sessionStore, sessionDefaultsRepository: new HomeJsonStore({ home: lifecycleHome }) }).sessionDefaults().steeringMode === "all", new SessionManager({ sessionRepository: sessionStore, sessionDefaultsRepository: new HomeJsonStore({ home: lifecycleHome }) }).sessionDefaults().steeringMode);
+	check("the session reads and writes the settings it was given", new SessionManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: storeRoot }) }).sessionDefaults().steeringMode === "all", new SessionManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: storeRoot }) }).sessionDefaults().steeringMode);
 	agent.applyConfig(id, { steeringMode: modeBefore });
-	// An approval chosen in a session is that session's own: it lives on the session's `.json`
-	// snapshot, and the holders' files — which every other session over this directory reads
-	// — are left exactly as they were.
 	check(
 		"applyConfig leaves the settings files alone",
 		lifecycleTools.toolDefaults().approval.bash === false,
 		JSON.stringify(lifecycleTools.toolDefaults().approval),
-	);
-	check("and the session reflects it", agent.getApprovals(id).bash === true, JSON.stringify(agent.getApprovals(id)));
-	// Read back from the file rather than from the bag this exercise opened: the write lands through a
-	// replay the orchestrator took and dropped (ADR-0013), so the copy handed to `openAgent` is the one
-	// thing that cannot show it.
-	const onDisk = (): Session => fillSession(agent.fileAbsPathOf(id) ?? "", sessionStore);
-	check(
-		"recording the choice on the snapshot",
-		sessionManager.getRecordedToolConfig(onDisk()).approval?.bash === true,
-		JSON.stringify(sessionManager.getRecordedToolConfig(onDisk())),
-	);
-	check(
-		"as a delta beside an absent mode pointer",
-		sessionManager.getRecordedToolConfig(onDisk()).mode === undefined,
-		sessionManager.getRecordedToolConfig(onDisk()).mode,
 	);
 
 	// Both calls must resolve without an active run, and must not disturb the session record.
@@ -719,10 +729,10 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	check("lifecycle calls keep the session record", agent.snapshot(id).messages.length === 1, String(agent.snapshot(id).messages.length));
 
 	const reloaded = fillSession(agent.fileAbsPathOf(id) ?? "", sessionStore);
-		check(
-			"the session record is still on disk",
-		sessionManager.getEntries(reloaded).filter((entry) => entry.type === "message").length === 1,
-		String(sessionManager.getEntries(reloaded).length),
+	check(
+		"the session record is still on disk",
+		reloaded.messages.length === 1,
+		String(reloaded.messages.length),
 	);
 	// Assembly writes nothing, and neither does a config change: a session that opened on a model and
 	// was never spoken to has not used it, so the session stays the session it opened with. The
@@ -733,29 +743,22 @@ async function exerciseSessionLifecycle(): Promise<void> {
 		JSON.stringify(sessionManager.getRecordedSettings(reloaded)),
 	);
 
-	// The choice is durable and session-scoped: reopening the same file restores it, while a second
-	// session over the same directory still opens on the settings defaults.
-		check(
-			"the session kept the tool choices",
-		sessionManager.getRecordedToolConfig(reloaded).approval?.bash === true,
-		JSON.stringify(sessionManager.getRecordedToolConfig(reloaded)),
-	);
+	// The defaults are session-agnostic now: reopening the same file and a second session over the
+	// same directory both open on the settings defaults.
 	const reopened = await openAgent({
 		session: reloaded,
-		sessionRepository: sessionStore,
 		...portsOf(lifecycleHome),
 	});
-	check("reopening restores the approval the session chose", reopened.getApprovals(reloaded.sessionId).bash === true, JSON.stringify(reopened.getApprovals(reloaded.sessionId)));
+	check("reopening opens on the settings defaults", reopened.getApprovals(reloaded.sessionId).bash === false, JSON.stringify(reopened.getApprovals(reloaded.sessionId)));
 	const otherState = createSession(root, storeRoot);
 	// ADR-0021：会话随第一条消息出生，编排层的读取按 id 现开文件——先落一条首消息再打开。
 	sessionManager.appendMessage(otherState, { role: "user", content: [{ type: "text", text: "another session's first words" }], timestamp: 1 });
 	const other = await openAgent({
 		session: otherState,
-		sessionRepository: sessionStore,
 		...portsOf(lifecycleHome),
 	});
 	check(
-		"while another session over the directory keeps the defaults",
+		"and another session over the directory keeps the defaults",
 		other.getApprovals(otherState.sessionId).bash === false,
 		JSON.stringify(other.getApprovals(otherState.sessionId)),
 	);
@@ -839,42 +842,51 @@ function exerciseCompaction(): void {
 	);
 	check("a window nobody declared never triggers", compactionThresholdFor(0) === 0, String(compactionThresholdFor(0)));
 
-	const messages = sessionManager.buildSessionContext(session).messages;
+	const messages = session.messages;
 	const threshold = 10;
 
 	check("estimates tokens from content", estimateTokens(messages) > 0);
 	check("does not compact below the threshold", shouldCompact(messages, 1_000_000) === false);
 	check("compacts above the threshold", shouldCompact(messages, threshold) === true);
 
-	const prepared = prepareCompaction(sessionManager.buildContextEntries(session) as SessionEntry[]);
+	// 触发线量的是整个请求（ADR-0051）：prompt 与工具声明不在消息里，由调用方量好递进来，和消息一起
+	// 过同一条线。语料没变、只多出那两处，就该从「不压」翻成「压」。
+	const conversationOnly = estimateTokens(messages);
+	check("text is measured on the same ruler as messages", estimateTextTokens("x".repeat(400)) === 100, String(estimateTextTokens("x".repeat(400))));
+	check(
+		"a request whose prompt and tools push it over the trigger",
+		shouldCompact(messages, conversationOnly + 50) === false &&
+			shouldCompact(messages, conversationOnly + 50, 100) === true,
+	);
+
+	const prepared = prepareCompaction(session.messages, session.messageIds);
 	check("produces a preparation", prepared !== undefined);
 	if (!prepared) return;
 
 	// Nothing is kept verbatim: every finished turn is folded, and only the turn in flight survives.
-	const entries = sessionManager.getEntries(session);
 	check(
 		"summarizing every finished turn",
 		prepared.messagesToSummarize.length === messages.length - 2,
 		`${prepared.messagesToSummarize.length} of ${messages.length}`,
 	);
 	check("cutting between turns rather than inside one", prepared.messagesToSummarize.length % 2 === 0, String(prepared.messagesToSummarize.length));
-	check("and keeping the newest turn", prepared.firstKeptEntryId === entries[entries.length - 2]?.id, String(prepared.firstKeptEntryId));
-	check("naming an entry the session record still has", session.sessionEntryMapById.get(prepared.firstKeptEntryId) !== undefined);
+	check("and keeping the newest turn", prepared.firstKeptEntryId === session.messageIds[messages.length - 2], String(prepared.firstKeptEntryId));
+	check("naming an entry the session record still has", session.messageIds.includes(prepared.firstKeptEntryId));
 
-	sessionManager.appendCompaction(session, "summary of the dropped turns", prepared.firstKeptEntryId, prepared.tokensBefore);
-	check("is smaller after compaction", estimateTokens(sessionManager.buildSessionContext(session).messages) < estimateTokens(messages));
-	check("with the summary in front", compactionSummaryText(sessionManager.buildSessionContext(session).messages[0]) !== undefined);
+	sessionManager.adoptView(session, contextManager.recordCompaction(session, session.sessionFileAbsPath, {
+		summary: "summary of the dropped turns",
+		firstKeptEntryId: prepared.firstKeptEntryId,
+		tokensBefore: prepared.tokensBefore,
+		summarized: prepared.messagesToSummarize.length,
+	}));
+	check("is smaller after compaction", estimateTokens(session.messages) < estimateTokens(messages));
+	check("with the summary in front", compactionSummaryText(session.messages[0]) !== undefined);
 	check(
 		"and nothing left but the turn it kept",
-		sessionManager.buildSessionContext(session).messages.length === 3,
-		String(sessionManager.buildSessionContext(session).messages.length),
+		session.messages.length === 3,
+		String(session.messages.length),
 	);
-	check("and nothing left to compact again", prepareCompaction(sessionManager.buildContextEntries(session) as SessionEntry[]) === undefined);
-}
-
-/** One entry as the store writes it, with the timestamp the test needs rather than today's. */
-function messageEntry(id: string, parentId: string | null, at: number, message: Message): SessionEntry {
-	return { type: "message", id, parentId, timestamp: new Date(at).toISOString(), message };
+	check("and nothing left to compact again", prepareCompaction(session.messages, session.messageIds) === undefined);
 }
 
 /** An assistant turn whose only content is one tool call, as the loop records it. */
@@ -908,11 +920,6 @@ function answerMessage(text: string, at: number): Message {
 	};
 }
 
-/** The messages a selection of entries stands for — the view `maybeCompact` answers with. */
-function project(entries: readonly SessionEntry[]): Message[] {
-	return entries.flatMap((entry) => sessionEntryToContextMessages(entry));
-}
-
 /**
  * A session file whose entries are stamped two hours ago.
  *
@@ -920,21 +927,21 @@ function project(entries: readonly SessionEntry[]): Message[] {
  * written by hand: whether a clear happens is a decision about the clock, and only a file can hold
  * yesterday's time. Writing it also lets the test read the session back the way a new process would.
  */
-async function writeIdleSession(storeDir: string, workDir: string, entries: readonly SessionEntry[], at: number): Promise<string> {
+async function writeIdleSession(storeDir: string, workDir: string, sourceFile: string, at: number): Promise<string> {
 	// ADR-0021 之后编排层按 id 现开文件，而 id→路径的唯一规则是扁平 store 里的 `<id>.jsonl`
 	// ——手写的 fixture 因此必须写进 store 本身，`open(id)` 才找得到它；工作目录仍由快照的
 	// `workDir` 指名，与存放位置无关。
 	const file = join(storeDir, "idle-session.jsonl");
 	await writeFile(
-		sessionMetaPath(file),
+		sessionStatePath(file),
 		`${JSON.stringify({ version: CURRENT_SESSION_VERSION, id: "idle-session", timestamp: new Date(at).toISOString(), workDir: resolvePath(workDir) }, null, "\t")}\n`,
 		"utf8",
 	);
 	const lines: string[] = [];
 	let clock = at;
-	for (const entry of entries) {
+	for (const line of ledgerLines(sourceFile)) {
 		clock += 1_000;
-		lines.push(JSON.stringify({ ...entry, timestamp: new Date(clock).toISOString() }));
+		lines.push(JSON.stringify({ ...line, timestamp: new Date(clock).toISOString() }));
 	}
 	await writeFile(file, `${lines.join("\n")}\n`, "utf8");
 	return file;
@@ -961,7 +968,7 @@ async function exercisePruning(): Promise<void> {
 	const resultEntryIds: string[] = [];
 	for (let index = 0; index < 8; index += 1) {
 		sessionManager.appendMessage(session, callMessage(`call-${index}`, "read", longAgo));
-		resultEntryIds.push(sessionManager.appendMessage(session, resultMessage(`call-${index}`, "read", bodyOf(index), longAgo)));
+		resultEntryIds.push(sessionManager.appendMessage(session, resultMessage(`call-${index}`, "read", bodyOf(index), longAgo)).id);
 	}
 	sessionManager.appendMessage(session, callMessage("call-task", "task", longAgo));
 	sessionManager.appendMessage(session, resultMessage("call-task", "task", "REPORT: rewrote the parser", longAgo));
@@ -969,44 +976,31 @@ async function exercisePruning(): Promise<void> {
 
 	// The entries are appended with today's stamps, so the store is rewound to the idle conversation the
 	// clock test is about: this is the only way to hand a session a record that sat for two hours.
-	const fixture = await writeIdleSession(storeRoot, root, sessionManager.getEntries(session), longAgo);
+	const fixture = await writeIdleSession(storeRoot, root, session.sessionFileAbsPath ?? "", longAgo);
 	const store2 = fillSession(fixture, sessionStore);
-	const entries = sessionManager.getEntries(store2);
 
-	const text = (view: readonly SessionEntry[]): string => JSON.stringify(project(view));
+	const text = (messages: readonly Message[]): string => JSON.stringify(messages);
 
 	// The clock is the newest provider call, and the message a user just typed is not one.
-	const lastCall = Date.parse(entries[entries.length - 1]!.timestamp);
-	check("a session fresh off a call is not expired", isCacheProbablyExpired(entries, lastCall + 59 * 60 * 1000) === false);
-	check("and one idle for an hour is", isCacheProbablyExpired(entries, lastCall + 60 * 60 * 1000) === true);
+	const lastCall = store2.stamps.at(-1)!;
+	check("a session fresh off a call is not expired", isCacheProbablyExpired(store2.messages, store2.stamps, lastCall + 59 * 60 * 1000) === false);
+	check("and one idle for an hour is", isCacheProbablyExpired(store2.messages, store2.stamps, lastCall + 60 * 60 * 1000) === true);
 	check(
 		"a session with no call in it never expires",
-		isCacheProbablyExpired([messageEntry("only", null, longAgo, { role: "user", content: [{ type: "text", text: "hi" }], timestamp: longAgo })], now) === false,
+		isCacheProbablyExpired([{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: longAgo }], [longAgo], now) === false,
 	);
 
 	// Which results a clear would empty: the three oldest, because the newest five are kept.
-	const view = sessionManager.buildContextEntries(store2);
-	const clearable = clearableToolResultIds(view);
+	const clearable = clearableToolResultIds(store2.messages, store2.messageIds);
 	check(
 		"the three oldest read results are the ones to clear",
 		clearable.join() === resultEntryIds.slice(0, 3).join(),
 		clearable.join(),
 	);
-	check("a result no tool can produce again is never a candidate", !clearable.includes(entries[entries.length - 2]!.id), clearable.join());
 	check(
-		"clearing keeps the entry and replaces only its text",
-		(() => {
-			const cleared = clearToolResult(entries.find((entry) => entry.id === resultEntryIds[0])!);
-			return (
-				cleared.id === resultEntryIds[0] &&
-				cleared.type === "message" &&
-				cleared.message.role === "toolResult" &&
-				cleared.message.content.length === 1 &&
-				cleared.message.content[0]?.type === "text" &&
-				cleared.message.content[0].text === clearedToolResultText("read") &&
-				estimateTokens(project([cleared])) < 20
-			);
-		})(),
+		"a result no tool can produce again is never a candidate",
+		!clearable.includes(store2.messageIds[store2.messages.length - 2]!),
+		clearable.join(),
 	);
 
 	// The whole point of clearing first: when it is enough on its own, no summary is paid for.
@@ -1024,65 +1018,79 @@ async function exercisePruning(): Promise<void> {
 	// 设置归属重构（spec §8）：审批与模型行种进临时 home，homes 透传给 openAgent。
 	const compactionHome = join(root, "settings-compaction-home");
 	await mkdir(compactionHome, { recursive: true });
-	const compactionTools = createToolManager({ toolDefaultsRepository: new HomeJsonStore({ home: compactionHome }) });
+	const compactionTools = createToolManager({ agentRepository: new AgentFileStore({ home: compactionHome, storeDir: join(compactionHome, "sessions") }) });
 	compactionTools.applyToolDefaults({ approval: { read: false, write: false, edit: false, glob: false, grep: false, bash: false } });
-	new ModelManager({ modelRepository: new HomeJsonStore({ home: compactionHome }) }).replaceRows([configured]);
+	new ModelManager({ agentRepository: new AgentFileStore({ home: compactionHome, storeDir: join(compactionHome, "sessions") }) }).replaceRows([configured]);
 	const agent = await openAgent({
 		session: store2,
-		sessionRepository: sessionStore,
 		...portsOf(compactionHome),
-		// Dispatch leaves core through the sink handed in at construction (ADR-0013): the removed
-		// `Agent.onEvent` becomes the subscription this sink answers directly.
-		sink: {
-			onEvent: (_sessionId, event) => {
-				if (event.type === "compaction" || event.type === "compaction_failed" || event.type === "tool_results_cleared") announced.push(event.type);
-			},
-			onState() {},
+	});
+	// 订阅是编排层自己的动词（ADR-0047）：播报的三种事件各记一笔，其余不关心。
+	agent.subscribe(store2.sessionId, {
+		event: (event) => {
+			if (event.type === "compaction" || event.type === "compaction_failed" || event.type === "tool_results_cleared") announced.push(event.type);
 		},
 	});
 
-	check("the trigger fired before the clear", estimateTokens(project(sessionManager.buildContextEntries(store2))) > 500);
+	check("the trigger fired before the clear", estimateTokens(store2.messages) > 500);
 	// A session that never recorded a model is still *on* one: the choice is derived (the file's,
 	// else the settings' default) rather than seeded onto a bag, and this session's bag is a replay
 	// nobody keeps (ADR-0013). The trigger below is measured off that row's window, so a placeholder
 	// here would silently disable compaction.
 	check("a session that never chose a model reads the settings' default", agent.snapshot(store2.sessionId).model === "smoke", agent.snapshot(store2.sessionId).model);
-	const kept = await agent.maybeCompact(store2.sessionId, sessionManager.buildContextEntries(store2), now);
+	const kept = await agent.maybeCompact(store2.sessionId, now);
 	const keptText = text(kept);
-	check("the clear alone left it under the trigger", estimateTokens(project(kept)) <= 500, String(estimateTokens(project(kept))));
+	check("the clear alone left it under the trigger", estimateTokens(kept) <= 500, String(estimateTokens(kept)));
 	check("so the request carries the cleared view", keptText.includes(clearedToolResultText("read")) && !keptText.includes("body 0 "));
 	check("and the newest results as they were", keptText.includes("body 7") && keptText.includes("REPORT: rewrote the parser"));
 	check("the clear was announced and nothing was summarized", announced.join() === "tool_results_cleared", JSON.stringify(announced));
+	check(
+		"clearing keeps the entry and replaces only its text",
+		(() => {
+			const cleared = kept.find(
+				(message): message is Extract<Message, { role: "toolResult" }> =>
+					message.role === "toolResult" && message.toolCallId === "call-0",
+			);
+			return (
+				cleared !== undefined &&
+				cleared.content.length === 1 &&
+				cleared.content[0]?.type === "text" &&
+				cleared.content[0].text === clearedToolResultText("read") &&
+				isClearedToolResult(cleared) &&
+				estimateTokens([cleared]) < 20
+			);
+		})(),
+	);
 	check(
 		"and one record now says what it cleared",
 		// Read back from the file, not from the bag this exercise opened: the clear is recorded by a
 		// replay the orchestrator took and dropped (ADR-0013), so the copy opened here is the one thing
 		// that cannot see it.
-		sessionManager.getEntries(fillSession(fixture, sessionStore)).filter((entry) => entry.type === "clear_tool_result").length === 1,
-		JSON.stringify(sessionManager.getEntries(fillSession(fixture, sessionStore)).map((entry) => entry.type)),
+		ledgerLines(fixture).filter((line) => line.type === "clear_tool_result").length === 1,
+		JSON.stringify(ledgerLines(fixture).map((line) => line.type)),
 	);
 
 	// A second pass has nothing left to clear and the trigger no longer fires, so nothing is written.
 	// It is handed the file's own view, the one the next request is built from: a record the first pass
 	// wrote is only visible to a replay, so the copy this exercise opened would look un-cleared and buy
 	// a second record for work already done.
-	await agent.maybeCompact(store2.sessionId, sessionManager.buildContextEntries(fillSession(fixture, sessionStore)), now);
+	await agent.maybeCompact(store2.sessionId, now);
 	check(
 		"a second pass writes no second record",
-		sessionManager.getEntries(fillSession(fixture, sessionStore)).filter((entry) => entry.type === "clear_tool_result").length === 1,
+		ledgerLines(fixture).filter((line) => line.type === "clear_tool_result").length === 1,
 	);
 	await agent.close(store2.sessionId);
 
 	// The point of recording it: a process that reads the file again sees the cleared view without
 	// re-deciding anything, and the file still holds every result the view dropped.
 	const reread = fillSession(fixture, sessionStore);
-	const rereadText = text(sessionManager.buildContextEntries(reread));
+	const rereadText = text(reread.messages);
 	check("a reload reads the cleared view", rereadText.includes(clearedToolResultText("read")) && !rereadText.includes("body 0 "));
 	check("with the newest results still there", rereadText.includes("body 7") && rereadText.includes("REPORT: rewrote the parser"));
-	check("and nothing left for a clear to do", clearableToolResultIds(sessionManager.buildContextEntries(reread)).length === 0);
+	check("and nothing left for a clear to do", clearableToolResultIds(reread.messages, reread.messageIds).length === 0);
 	check(
 		"while the file itself keeps what the view dropped",
-		sessionManager.getEntries(reread).some((entry) => JSON.stringify(entry).includes("body 0 ")),
+		ledgerLines(fixture).some((line) => JSON.stringify(line).includes("body 0 ")),
 	);
 }
 
@@ -1106,7 +1114,7 @@ function exerciseTrimToolCallArgs(): void {
 		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		stopReason: "toolUse",
 		timestamp: 2,
-	});
+	}).id;
 	sessionManager.appendMessage(session, resultMessage("big-write", "write", "Created src/big.ts.", 3));
 	// Same shape, but its result has not been recorded: the call may still be the turn in flight.
 	const openWrite = sessionManager.appendMessage(session, {
@@ -1117,18 +1125,18 @@ function exerciseTrimToolCallArgs(): void {
 		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		stopReason: "toolUse",
 		timestamp: 4,
-	});
+	}).id;
 
-	const candidates = trimmableToolArgEntryIds(sessionManager.buildContextEntries(session));
+	const candidates = trimmableMessageIds(session.messages, session.messageIds);
 	check("an answered write call is the candidate", candidates.join() === answeredWrite, candidates.join());
 	check("a call awaiting its result is not", !candidates.includes(openWrite), candidates.join());
 
-	const before = estimateTokens(project(sessionManager.buildContextEntries(session)));
-	sessionManager.appendTrimToolCallArgs(session, candidates, before);
-	const view = sessionManager.buildContextEntries(session);
+	const before = estimateTokens(session.messages);
+	sessionManager.adoptView(session, contextManager.recordTrimmedArgs(session, session.sessionFileAbsPath, candidates, before));
+	const view = session.messages;
 	// The open write keeps its body on purpose, so the assertions below target the answered call only.
 	const entryText = (needle: string): string => {
-		const entry = view.find((candidate) => candidate.type === "message" && JSON.stringify(candidate.message).includes(needle));
+		const entry = view.find((candidate) => JSON.stringify(candidate).includes(needle));
 		return entry ? JSON.stringify(entry) : "";
 	};
 	const answeredText = entryText("big-write");
@@ -1137,13 +1145,13 @@ function exerciseTrimToolCallArgs(): void {
 	check("with the marker in its place", answeredText.includes(ARG_TRIM_MARKER) && answeredText.includes("line-0"), answeredText.slice(0, 300));
 	check("keeping the arguments that say what happened", answeredText.includes("src/big.ts"));
 	check("while the call in flight keeps its body whole", openText.includes("line-250"));
-	check("the estimate fell with the body", estimateTokens(project(view)) < before);
-	check("the file keeps the full argument", sessionManager.getEntries(session).some((entry) => JSON.stringify(entry).includes("line-250")));
+	check("the estimate fell with the body", estimateTokens(view) < before);
+	check("the file keeps the full argument", ledgerLines(session.sessionFileAbsPath ?? "").some((line) => JSON.stringify(line).includes("line-250")));
 	check(
 		"a reload reads the same trimmed view",
-		!JSON.stringify(project(sessionManager.buildContextEntries(fillSession(session.sessionFileAbsPath ?? "", sessionStore))).find((message) => JSON.stringify(message).includes("big-write"))).includes("line-250"),
+		!JSON.stringify(fillSession(session.sessionFileAbsPath ?? "", sessionStore).messages.find((message) => JSON.stringify(message).includes("big-write"))).includes("line-250"),
 	);
-	check("and nothing is left for a second trim", trimmableToolArgEntryIds(view).length === 0);
+	check("and nothing is left for a second trim", trimmableMessageIds(view, session.messageIds).length === 0);
 }
 
 /**
@@ -1230,10 +1238,10 @@ function exerciseSpilling(): void {
 	const middle = Array.from({ length: 10_000 }, (_, index) => `line-${index} ${"y".repeat(8)}`).join("\n");
 	const content = [{ type: "text" as const, text: `BEGIN-OF-OUTPUT\n${middle}\nEND-OF-OUTPUT` }];
 
-	const small = spillOversizedToolResult(workDirAbsPath, "spill-session", "bash", "small-call", [{ type: "text", text: "small" }], archive);
+	const small = contextManager.spillIfOversized({ workDirAbsPath, sessionId: "spill-session", toolName: "bash", toolCallId: "small-call", content: [{ type: "text", text: "small" }] });
 	check("a small result is not touched", small === undefined);
 
-	const view = spillOversizedToolResult(workDirAbsPath, "spill-session", "bash", "spill/call:1", content, archive);
+	const view = contextManager.spillIfOversized({ workDirAbsPath, sessionId: "spill-session", toolName: "bash", toolCallId: "spill/call:1", content });
 	check("an oversized result comes back as a view", view !== undefined);
 	if (!view) return;
 	const shown = view.find((block) => block.type === "text");
@@ -1246,7 +1254,7 @@ function exerciseSpilling(): void {
 	check("and drops the middle", shown?.type === "text" && !shown.text.includes("line-5000"));
 	check("and says how to read the rest", shown?.type === "text" && shown.text.includes("use the read tool"));
 
-	const again = spillOversizedToolResult(workDirAbsPath, "spill-session", "bash", "spill/call:1", content, archive);
+	const again = contextManager.spillIfOversized({ workDirAbsPath, sessionId: "spill-session", toolName: "bash", toolCallId: "spill/call:1", content });
 	check("a second pass reuses the archive without rewriting it", again !== undefined && existsSync(absPath));
 }
 

@@ -10,7 +10,7 @@
 		".": "./src/index.ts"
 	},
 	"dependencies": {
-		"@my-agent/case": "workspace:*"
+		"@my-agent/domain": "workspace:*"
 	},
 	"devDependencies": {
 		"@types/node": "^22.19.0",

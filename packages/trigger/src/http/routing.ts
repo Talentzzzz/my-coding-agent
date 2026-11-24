@@ -1,31 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError, internalError } from "./errors.ts";
-
-/**
- * 本服务器路由的 HTTP 动词。这个集合刻意是封闭的：transport 是 REST，方法永远是一个查找键，而不是一条隧道。
- */
-export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-
-/**
- * `:name` 片段如何被读取。parser 返回值，或返回 `undefined` 表示"这不是那个资源"——router 会把它变成 404 而不是 400：`/api/sessions/foo` 不是格式错误的请求，而是对不存在事物的请求。
- */
-export type ParamParser<T = string> = (raw: string) => T | undefined;
-
-/**
- * 服务一条路由的东西。
- *
- * 刻意声明为带调用签名的 interface：这个位置的参数按 bivariant 检查，这让一个 params 为 `{ id: string }` 的路由能放进 params 为 `Record<string, unknown>` 的路由表。函数类型别名是严格检查的，会拒绝它。没有其他地方依赖这个放宽，而真正重要的类型——handler 内 `params.id` 是 `string`——在路由声明处检查。
- */
-export interface RouteHandler<P> {
-	(params: P, request: IncomingMessage, response: ServerResponse): Promise<void> | void;
-}
-
-export interface RouteEntry<P extends Record<string, unknown>> {
-	method: Method;
-	path: string;
-	params: { [K in keyof P]: ParamParser<P[K]> };
-	handle: RouteHandler<P>;
-}
+// 路由词汇的声明半住 ../types.ts：类型集中一份，包内消费者与公开面从那里取；本文件留
+// route/stringParam 与 Router。
+import type { ApiRoute, Method, ParamParser, RouteEntry, RouteHandler } from "../types.ts";
 
 /**
  * 一条路由：一个方法、一个路径模板，以及服务它的 controller 方法。
@@ -35,15 +12,6 @@ export interface RouteEntry<P extends Record<string, unknown>> {
 export function route<P extends Record<string, unknown>>(entry: RouteEntry<P>): RouteEntry<P> {
 	return entry;
 }
-
-/**
- * 路由表持有的一条路由。
- *
- * 这是本仓库唯一的 `any`，是明知故犯地打破惯例。路由表是异构的——一条路由的 params 是 `{ id: string }`，另一条是 `{ id: string, toolCallId: string }`——所以没有任何单一的具体实例化能同时接受它们：`Record<string, unknown>` 不行，因为要求 `id` 的 handler 不能接受可能没有 `id` 的 record；`Record<string, never>` 也不行，那样任何调用者都无法传任何 params；TypeScript 也没有"某个 `P`，在路由声明处检查"的存在类型。试过把 cast 藏在 helper 里，同样的原因编译不过。
- *
- * 代价是有界且刻意的：`Router` 只读 entry 的 `method`、`path`、`params` 和 `handle`，这些在运行时由 parser 验证。它保住的仍是重要的类型——`route({ params: { id: stringParam } })` 让 `params.id` 在该 entry 自己的 handler 内是 `string`，检查发生在真正会犯错的地方。
- */
-export type ApiRoute = RouteEntry<any>;
 
 export const stringParam: ParamParser<string> = (raw) => (raw.length === 0 ? undefined : raw);
 

@@ -1,6 +1,6 @@
-// home JSON 文件族的原语实现（分层重构 spec §4.4）：一个实现满足三个同形声明
-// （SessionDefaultsRepository / ModelRepository / ToolDefaultsRepository）——三簇设置文件的读写是
-// 同一份字节级机械：join home、缺文件语义、坏 JSON 拒绝、同目录 temp+rename 落盘。
+// home JSON 文件族的原语实现（分层重构 spec §4.4；ADR-0036 起是 AgentRepository 的 read/write 半）：
+// 三簇设置文件（sessions.json / models.json / tools.json）的读写是同一份字节级机械——join home、
+// 缺文件语义、坏 JSON 拒绝、同目录 temp+rename 落盘。
 //
 // 这不是「共享存储抽象」的复活（ADR-0028）：规范化与合并函数（viewOf / approvalOr / bashOr /
 // modesOr / queueModeOr / retryOr / mergeLayers）与迁移编排仍各簇内联、一行不共享——这里只有字节
@@ -8,29 +8,18 @@
 // 的知识归各持有者，实现不懂。
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type {
-	ModelRepository,
-	SessionDefaultsRepository,
-	ToolDefaultsRepository,
-} from "@my-agent/domain";
-
-/** {@link HomeJsonStore} 的构造 options：文件族所在的 agent home，绝对路径。 */
-export interface HomeJsonStoreOptions {
-	home: string;
-}
+// 构造 options 的声明半住 ./types.ts：接口集中一份，公开面从那里转发。
+import type { HomeJsonStoreOptions } from "./types.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
- * 三个设置簇同形的 home JSON 读写：一次构造、三份声明。
- *
- * `modelsHome` ≠ `settingsHome` 时组合根各造一份（spec §5.1）；`settingsHome` 的一份同时充当
- * SessionDefaultsRepository（`sessions.json` 及 legacy `settings.json`）与 ToolDefaultsRepository
- * （`tools.json`）——文件名是读取方的簇知识，实现只管机械。
+ * home JSON 文件族的读写原语：一次构造、一对 read/write，供 {@link AgentFileStore} 组合进
+ * AgentRepository（ADR-0036）——文件名是读取方的簇知识，实现只管机械。
  */
-export class HomeJsonStore implements SessionDefaultsRepository, ModelRepository, ToolDefaultsRepository {
+export class HomeJsonStore {
 	private readonly home: string;
 
 	constructor(options: HomeJsonStoreOptions) {

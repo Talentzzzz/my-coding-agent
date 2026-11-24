@@ -8,15 +8,28 @@
 ### 编排与运行
 
 **Agent（编排层）**：
-持有会话表、命令面、审批账本与投影的服务；运行的宿主。压缩的算法半是 session 包内的模块级函数、
-由编排层直调（ADR-0031），system prompt 拼装委托 `@my-agent/prompt`，存储经自己声明的端口触达。
+持有会话表、命令面、审批账本与投影的服务；运行的宿主。压缩的算法半是 context 包内的模块级函数、
+阶梯与记录动词由同一包的 `ContextManager` 执行（ADR-0037），编排层只提供摘要回调与事件出口；
+system prompt 拼装就地串起 `systemprompt` + `instructions` 两个子包（ADR-0038、ADR-0039）；
+项目指示那一段由 `InstructionsManager.instructionsForRun(abs)` 在进入循环之前折好、随每个请求带上
+（ADR-0048）。存储经自己声明的端口触达。
 _Avoid_: orchestrator、编排器
 
+**context（上下文策略）**：
+回答「这一次请求（或这一条结果）装多少上下文」。住 domain 的 `context/` 子包（ADR-0037，曾于
+ADR-0031 并入 session）：请求前的阶梯（触发计算、截短、清空、折叠）由决策半
+（`compaction.ts` / `trim.ts` / `clear.ts`）与服务 `ContextManager`
+（阶梯顺序 + `recordTrimmedArgs` / `recordClearedResults` / `recordCompaction`，落盘经
+`AgentRepository` 写 entry、不落盘会话就地施加）组成；阶梯只收窗口与预算两个数字，模型与取消点
+闭在调用方的摘要回调里（ADR-0050）；写边界的超大结果归档也归这只服务
+（`spillIfOversized`，ADR-0049；`spill.ts` 只剩门槛、路径与折视图的纯机械）——时机不同
+（结果落账前一次 vs 每次请求前），问题相同。
+_Avoid_: 压缩管理器、session 包的压缩半、prompt builder
+
 **压缩的算法半（compaction）**：
-触发计算、候选选择、token 估算与摘要产出，住 domain 的 session 包（`compaction.ts`，原
-`ContextManager`，2026-11-21 随 ADR-0031 类解散）。函数收显式参数、零持有；编排半（触发序列、
-记账、发事件）仍是 `Agent` 的私有方法。
-_Avoid_: ContextManager、prompt builder、压缩管理器
+触发计算、候选选择、token 估算与摘要产出，住 domain 的 context 包（`compaction.ts`）。函数收显式
+参数、零持有；折叠的编排（摘要回调、事件）仍是 `Agent` 的私有方法（ADR-0016）。
+_Avoid_: 压缩管理器、ContextManager（那是阶梯与记录的**服务**名，不是算法半）
 
 **RunInput**：
 一次运行的三件值（`agentState` / `session` / `start`），没有依赖面；运行要用的服务是 `Agent` 自己。
@@ -30,12 +43,21 @@ _Avoid_: 会话缓存、session 副本
 ### 分层与存储
 
 **端口（repository）**：
-domain（与 prompt 包）对存储只认**消费方自己声明**的存储接口（`xxx-repository.ts` 住消费方包内，
-infra 逐存储域实现、组合根注入）；端口面 = 触盘动词，hold 契约写在 `SessionRepository` 的接口文档里
-（ADR-0030、ADR-0031）。
-_Avoid_: ports 包、storage layer
+domain 对存储只认**自己声明**的唯一接口 `AgentRepository`（住 `packages/domain/src/agent/agent-repository.ts`
+一份——曾按消费方各住子包一份 `xxx-repository.ts`，ADR-0034 起归一、ADR-0036 起六个具名接口并成一个；
+infra 的组合类 `AgentFileStore` 装五个存储域实现、组合根单字段注入）；
+端口面 = 触盘动词，hold 契约写在 `AgentRepository` 的接口文档里（ADR-0030、ADR-0031）。
+_Avoid_: ports 包、storage layer、子包自带的仓储文件、SessionRepository 等旧端口名
+
+**skill（技能）**：
+一段可复用的流程，落成一个目录一份 `SKILL.md`——frontmatter 的 `name` / `description` 加正文。两种作用域：
+**全局**住 `<agent home>/skills`、对每个会话生效，**项目级**住工作目录及其祖先的 `.my-agent/skills`
+（同名时近者赢）。认哪些位置、解析 frontmatter 与折进 prompt 的清单住 domain 的 `skill/` 子包
+（ADR-0042）；逐目录遍历与读取住 infra 的 `SkillStore`（端口的 `collectSkills` 唯一动词）。
+system prompt 只放清单（名字 + 一句话描述 + 相对工作目录的文件路径），正文由模型用现成的 `read` 按路径取，不加专用工具。
+_Avoid_: 提示词模板、规则（rules 是另一层，带作用域）、`.claude/skills`（不认别家的目录）
 
 **组合根（app / start）**：
 `@my-agent/app` 的 `start(options)`——把 home 路径翻译成 infra 实现的唯一地点，随后注入 domain、
-组装 case 与 trigger。
+造出编排层（`createSessionAgent`，订阅与行都在它身上）并交给 trigger。
 _Avoid_: boot、CLI

@@ -1,28 +1,10 @@
 import { sendJson } from "../http/static.ts";
 import { readObjectBody } from "../http/errors.ts";
-import { route, stringParam, type ApiRoute } from "../http/routing.ts";
+import { route, stringParam } from "../http/routing.ts";
+// 路由表形状与 controller 对 transport 的报告词汇住 ../types.ts：接口集中一份，包内消费者与
+// 公开面从那里取；本文件留 createRoutes。
+import type { ApiRoute, Controllers } from "../types.ts";
 import type { SessionController, SystemController } from "./sessions.ts";
-
-/**
- * 以表的形式呈现的 API。
- *
- * 这相当于 Spring controller 上的注解，集中在一个文件里，读一次就能回答"这个服务器暴露了什么"。每个 entry 指名一个 controller 上的方法；这里没有任何东西自己做工作。
- *
- * **mux 的上行 frame 不在这里，而且这不是遗漏。** 它们不走 URL：`open` 和 `cancel` 作为 WebSocket 消息到达那条常驻连接上，router 永远见不到它们。所以这张表就是完整的 REST surface——每个 entry 都是一个用 `curl` 就能发出的请求——而它之上的 frame 是窗口表达想看什么的方式。两者的分界不是任意的：一个拥有自己的资源、有持久后果、且 URL 能复现它的动作是命令，属于这里；只改变"这条连接收到什么"的动作属于 mux。
- *
- * 动词承载语义而不只是约定：
- *
- * - `GET` 读取，从不改变会话。
- * - `POST /api/sessions` 出生一个会话（body 必填第一条消息）；子资源上的 `POST` 是一个生效即返回的命令。命令用 `POST` 而不是 `PATCH`，因为它们不是编辑：同一 prompt 发两次就是两个 prompt，而 `abort` 发两次仍然是一次停止。`POST /api/sessions/:id/title` 同形——一次被接受的改名，一份快照被重写。
- * - `PATCH` 改配置的一部分：模式指针、会话的审批增量、队列模式。
- * - `PUT` 整体替换一张表：模型清单（`/api/models`）。会话不再有 PUT——工具配置只经模式指针变更
- *   （ADR-0018）。
- * - `DELETE` 永久移除资源。它只存在一次，在会话本身上，因为会话是这里唯一一个"移除本身是目的"而不是"对别的东西产生影响"的对象。
- */
-export interface Controllers {
-	systemController: SystemController;
-	sessionController: SessionController;
-}
 
 export function createRoutes(controllers: Controllers): ApiRoute[] {
 	const routes: ApiRoute[] = [

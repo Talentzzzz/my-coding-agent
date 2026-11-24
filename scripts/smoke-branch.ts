@@ -20,7 +20,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { BranchView } from "../packages/web/src/render/branch-view.ts";
-import type { BranchTree, BranchWay } from "../packages/web/src/state.ts";
+import type { BranchGraph, BranchNode } from "../packages/web/src/types.ts";
 import { FakeElement, FakeNode, installDom } from "./dom-shim.ts";
 
 let failures = 0;
@@ -99,9 +99,9 @@ function probeAt(node: number, lane: number): void {
 }
 
 /** Build the page the way `main.ts` does, then show it, so the paint has run. */
-function painted(tree: BranchTree): FakeNode[] {
+function painted(graph: BranchGraph): FakeNode[] {
 	const branchView = new BranchView({ onSwitch: () => {}, onBack: () => {} });
-	branchView.render(tree, false);
+	branchView.render(graph, false);
 	branchView.enter();
 	return cardsOf(branchView);
 }
@@ -225,68 +225,62 @@ function tokenPixels(name: string, fontBase = 15): number {
 	return arithmetic(substituted.replace(/calc\(([\s\S]*)\)/, "$1").replace(/(\d)px/g, "$1"));
 }
 
-// ------------------------------------------------------------------ the trees
+// ------------------------------------------------------------------ the graphs
 
 const LONG = "把整个窗口的布局问题一次说清楚：从标题栏到输入框、从侧边栏到状态行，连同分支图卡片为什么会被撑高。";
 
-/** One way on the page: a user message on the line, or a way that left it. */
-function way(entryId: string, label: string, turn: number, landing: BranchWay["landing"] = "here"): BranchWay {
-	return { entryId, label, turn, branches: [], landing };
+/** A node on the graph: a user message, its one-line preview, and the landing its way ends at. */
+function node(entryId: string, preview: string, tail?: string): BranchNode {
+	return tail === undefined ? { entryId, preview } : { entryId, preview, tail };
 }
 
 /**
  * The shape a conversation without any fork draws: three questions in a row.
  *
  * This is the shape the page has to be worth opening for — `.scratch/branch-line-and-smoothness/
- * issues/04-branch-line.md`: with no branch points the page used to be blank, which is the one
+ * issues/04-branch-line.md`: with no branches the page used to be blank, which is the one
  * conversation state where "where can I go back to" is the only question there is.
  */
-function lineTree(): BranchTree {
-	const first = way("aaaaaaa1", LONG, 1);
-	const second = way("bbbbbbb2", "换个说法再来一次", 2);
-	const third = way("ccccccc3", "最后一句", 3);
-	first.next = second;
-	second.next = third;
+function lineGraph(): BranchGraph {
 	return {
-		trunk: first,
-		currentId: "ccccccc3",
-		points: 0,
-		options: 1,
-		line: new Set(["aaaaaaa1", "bbbbbbb2", "ccccccc3"]),
+		main: [
+			node("aaaaaaa1", LONG, "eeeeeeE1"),
+			node("bbbbbbb2", "换个说法再来一次", "eeeeeeE2"),
+			node("ccccccc3", "最后一句", "eeeeeeE3"),
+		],
+		branches: [],
 	};
 }
 
-/** The line plus one way that left it: a fork hangs below the card it left, on its own row. */
-function forkedTree(): BranchTree {
-	const first = way("aaaaaaa1", "先随便问一句", 1);
-	const second = way("bbbbbbb2", LONG, 2);
-	first.next = second;
-	second.branches = [way("ddddddd4", "另一条走法", 3, "tip")];
+/** The line plus one way that left it: the way hangs below the node it left, on its own row. */
+function forkedGraph(): BranchGraph {
 	return {
-		trunk: first,
-		currentId: "bbbbbbb2",
-		points: 1,
-		options: 2,
-		line: new Set(["aaaaaaa1", "bbbbbbb2"]),
+		main: [node("aaaaaaa1", "先随便问一句", "eeeeeeE1"), node("bbbbbbb2", LONG, "eeeeeeE2")],
+		branches: [{ attachTo: "bbbbbbb2", nodes: [node("ddddddd4", "另一条走法", "eeeeeeE4")] }],
 	};
 }
 
 /**
- * The shape a conversation draws when its first question already has its answer: the first card's
- * `replyId` is the entry a rewind lands after. This is also the shape a rewind leaves — the leaf
- * parked on a question's answer — so it is the one a returning reader meets first.
+ * The shape a conversation draws when a way nobody is reading forks again: the deep way hangs off the
+ * node of the shallower one, exactly like a main-line node's do — one column right, a row further
+ * down. This is the shape a rewind to the first question leaves standing, and the one the page used
+ * to lose: a view that only reported forks on the chain dropped everything below the leaf.
  */
-function singleTree(): BranchTree {
-	const first = way("aaaaaaa1", LONG, 1);
-	first.replyId = "eeeeeee5";
-	const second = way("bbbbbbb2", "第二句", 2);
-	first.next = second;
+function nestedGraph(): BranchGraph {
 	return {
-		trunk: first,
-		currentId: "bbbbbbb2",
-		points: 0,
-		options: 1,
-		line: new Set(["aaaaaaa1", "bbbbbbb2"]),
+		main: [node("aaaaaaa1", "先随便问一句", "eeeeeeE1"), node("bbbbbbb2", "第二条", "eeeeeeE2")],
+		branches: [
+			{ attachTo: "bbbbbbb2", nodes: [node("ddddddd4", "另一条走法", "eeeeeeE4")] },
+			{ attachTo: "ddddddd4", nodes: [node("fffffff6", "那一支下面的另一个问法", "eeeeeeE6")] },
+		],
+	};
+}
+
+/** Only the first two questions exist — the newest conversation, or the leaf parked on an answer. */
+function singleGraph(): BranchGraph {
+	return {
+		main: [node("aaaaaaa1", LONG, "eeeeeeE1"), node("bbbbbbb2", "第二句", "eeeeeeE2")],
+		branches: [],
 	};
 }
 
@@ -330,7 +324,7 @@ process.stdout.write("\nbranch：一条线一张卡，走法各占一行\n");
 	// stream. Part 2 checks the tokens; this part checks that whatever the probe answers is what lands.
 	probeAt(46, 58);
 
-	const cards = painted(lineTree());
+	const cards = painted(lineGraph());
 	check("没有分支也画：三条消息三张卡", cards.length === 3, `${cards.length} 张`);
 	check("所有卡片高度相同，且就是量到的高度", new Set(cards.map((fakeNode) => String(fakeNode.style.height))).size === 1 && String(cards[0]?.style.height) === "46px", cards.map((fakeNode) => String(fakeNode.style.height)).join(" / "));
 
@@ -346,7 +340,7 @@ process.stdout.write("\nbranch：一条线一张卡，走法各占一行\n");
 }
 
 {
-	const cards = painted(forkedTree());
+	const cards = painted(forkedGraph());
 	check("有分支时：线两张卡加一条走法", cards.length === 3, `${cards.length} 张`);
 
 	const byId = new Map(cards.map((fakeNode) => [fakeNode.dataset.id, fakeNode]));
@@ -359,23 +353,11 @@ process.stdout.write("\nbranch：一条线一张卡，走法各占一行\n");
 }
 
 {
-	// A fork **below** a way nobody is reading. The card that left the line carries alternatives of its
-	// own, and they hang off it exactly like a line card's do — one column right, a row further down.
-	// This is the shape a rewind to the first question leaves standing, and the one the page used to
-	// lose: a tree that only reported forks on the chain dropped everything below the leaf.
-	const first = way("aaaaaaa1", "先随便问一句", 1);
-	const second = way("bbbbbbb2", "第二条", 2);
-	first.next = second;
-	const left = way("ddddddd4", "另一条走法", 2, "tip");
-	left.branches = [way("fffffff6", "那一支下面的另一个问法", 3, "tip")];
-	second.branches = [left];
-	const cards = painted({
-		trunk: first,
-		currentId: "bbbbbbb2",
-		points: 2,
-		options: 3,
-		line: new Set(["aaaaaaa1", "bbbbbbb2"]),
-	});
+	// A fork **below** a way nobody is reading. The node that left the line carries alternatives of its
+	// own, and they hang off it exactly like a main-line node's do — one column right, a row further
+	// down. This is the shape a rewind to the first question leaves standing, and the one the page used
+	// to lose: a graph that only reported forks on the chain dropped everything below the leaf.
+	const cards = painted(nestedGraph());
 	const byId = new Map(cards.map((fakeNode) => [fakeNode.dataset.id, fakeNode]));
 	check("线上线外一共四张卡", cards.length === 4, `${cards.length} 张`);
 	const leftCard = byId.get("ddddddd4");
@@ -388,11 +370,11 @@ process.stdout.write("\nbranch：一条线一张卡，走法各占一行\n");
 }
 
 {
-	// Only the first question exists — the newest conversation, or the leaf parked on an answer. The
+	// Only the first questions exist — the newest conversation, or the leaf parked on an answer. The
 	// line is still drawn: one card per question, and nothing else on the page.
 	probeAt(46, 58);
-	const cards = painted(singleTree());
-	check("只有第一句也画：一张卡在线上", cards.length === 2 && cards[0]?.dataset.id === "aaaaaaa1" && textOf(nodesOfClass(cards[0]!, "lbl")[0]!) === LONG, `${cards.length} 张`);
+	const cards = painted(singleGraph());
+	check("只有头两句也画：两张卡在线上", cards.length === 2 && cards[0]?.dataset.id === "aaaaaaa1" && textOf(nodesOfClass(cards[0]!, "lbl")[0]!) === LONG, `${cards.length} 张`);
 }
 
 {
@@ -400,7 +382,7 @@ process.stdout.write("\nbranch：一条线一张卡，走法各占一行\n");
 	// browser says is nothing — not a card height guessed in TypeScript, which would be right only at the
 	// default font size and would hide the fact that the tokens stopped resolving.
 	probeAt(0, 0);
-	const cards = painted(forkedTree());
+	const cards = painted(forkedGraph());
 	check("令牌量不到就照量到的画，不猜一个兜底高度", cards.length === 3 && cards.every((fakeNode) => String(fakeNode.style.height) === "0px"), cards.map((fakeNode) => String(fakeNode.style.height)).join(" / "));
 	probeAt(46, 58);
 }
@@ -439,13 +421,13 @@ process.stdout.write("\nbranch：卡片几何来自令牌，画布不再靠滚�
 process.stdout.write("\nbranch：进入时整图居中，画布能拖能缩\n");
 
 /** A page whose viewport measures `width × height` — the one thing a shim cannot work out for itself. */
-function pageOf(tree: BranchTree, width: number, height: number): { branchView: BranchView; fakeNode: FakeNode } {
+function pageOf(graph: BranchGraph, width: number, height: number): { branchView: BranchView; fakeNode: FakeNode } {
 	const branchView = new BranchView({ onSwitch: () => {}, onBack: () => {} });
 	const fakeNode = (branchView.element as unknown as FakeNode).querySelector(".graph-viewport");
 	if (fakeNode === null) throw new Error("量具找不到 viewport");
 	fakeNode.clientWidth = width;
 	fakeNode.clientHeight = height;
-	branchView.render(tree, false);
+	branchView.render(graph, false);
 	branchView.enter();
 	return { branchView, fakeNode };
 }
@@ -461,7 +443,7 @@ function marginsOf(branchView: BranchView, width: number, height: number): { lef
 
 {
 	probeAt(46, 58);
-	const { branchView } = pageOf(forkedTree(), 2000, 1200);
+	const { branchView } = pageOf(forkedGraph(), 2000, 1200);
 	const margins = marginsOf(branchView, 2000, 1200);
 	check("装得下：左右留白相等", Math.abs(margins.left - margins.right) < 0.5, `${margins.left} / ${margins.right}`);
 	check("装得下：上下留白相等", Math.abs(margins.top - margins.bottom) < 0.5, `${margins.top} / ${margins.bottom}`);
@@ -473,7 +455,7 @@ function marginsOf(branchView: BranchView, width: number, height: number): { lef
 	// Too narrow for the graph: it still centres, and the overflow is simply outside the clip — no scroll
 	// range, no clamping, and therefore nothing for a pan to run out of.
 	probeAt(44, 56);
-	const { branchView } = pageOf(forkedTree(), 300, 300);
+	const { branchView } = pageOf(forkedGraph(), 300, 300);
 	const margins = marginsOf(branchView, 300, 300);
 	check("装不下也居中（两侧留白相等，可以是负的）", Math.abs(margins.left - margins.right) < 0.5, `${margins.left} / ${margins.right}`);
 }
@@ -482,7 +464,7 @@ function marginsOf(branchView: BranchView, width: number, height: number): { lef
 	// Dragging is a translate that follows the pointer, and it works whether or not the graph is bigger
 	// than the window — the case that used to be impossible.
 	probeAt(46, 58);
-	const { branchView, fakeNode } = pageOf(forkedTree(), 2000, 1200);
+	const { branchView, fakeNode } = pageOf(forkedGraph(), 2000, 1200);
 	const before = transformOf(branchView);
 	fakeNode.dispatch("pointerdown", { button: 0, clientX: 100, clientY: 100 });
 	fakeNode.dispatch("pointermove", { clientX: 160, clientY: 130 });
@@ -501,7 +483,7 @@ function marginsOf(branchView: BranchView, width: number, height: number): { lef
 	// The wheel is the other hand: bare wheel pans, Ctrl+wheel zooms, and the point under the pointer is
 	// the one that stays put.
 	probeAt(46, 58);
-	const { branchView, fakeNode } = pageOf(forkedTree(), 2000, 1200);
+	const { branchView, fakeNode } = pageOf(forkedGraph(), 2000, 1200);
 	const before = transformOf(branchView);
 	fakeNode.dispatch("wheel", { deltaX: 0, deltaY: 40, ctrlKey: false, metaKey: false, clientX: 500, clientY: 400, preventDefault() {} });
 	const panned = transformOf(branchView);
@@ -521,7 +503,7 @@ function marginsOf(branchView: BranchView, width: number, height: number): { lef
 {
 	// "适应" is the same landing as entering: fit, centre, and no bigger than 100%.
 	probeAt(46, 58);
-	const { branchView, fakeNode } = pageOf(forkedTree(), 2000, 1200);
+	const { branchView, fakeNode } = pageOf(forkedGraph(), 2000, 1200);
 	fakeNode.dispatch("pointerdown", { button: 0, clientX: 100, clientY: 100 });
 	fakeNode.dispatch("pointermove", { clientX: 700, clientY: 500 });
 	dom.window.dispatch("pointerup", { target: null, clientX: 700, clientY: 500 });
@@ -572,22 +554,22 @@ function backButtonOf(branchView: BranchView): FakeNode | undefined {
 
 interface ExitRun {
 	branchView: BranchView;
-	switched: { entryId: string; landing: string }[];
+	switched: { entryId: string }[];
 	backs: number;
 }
 
 /** Show a page, optionally press a card on it, then press the exit button once and report what it did. */
-function pressExit(tree: BranchTree, options: { select?: string; streaming?: boolean } = {}): ExitRun {
+function pressExit(graph: BranchGraph, options: { select?: string; streaming?: boolean } = {}): ExitRun {
 	probeAt(46, 58);
-	const switched: { entryId: string; landing: string }[] = [];
+	const switched: { entryId: string }[] = [];
 	let backs = 0;
 	const branchView = new BranchView({
-		onSwitch: (entryId, landing) => switched.push({ entryId, landing }),
+		onSwitch: (entryId) => switched.push({ entryId }),
 		onBack: () => {
 			backs += 1;
 		},
 	});
-	branchView.render(tree, options.streaming ?? false);
+	branchView.render(graph, options.streaming ?? false);
 	branchView.enter();
 	if (options.select !== undefined) clickCard(branchView.element as unknown as FakeNode, options.select);
 	backButtonOf(branchView)?.dispatch("click");
@@ -596,46 +578,40 @@ function pressExit(tree: BranchTree, options: { select?: string; streaming?: boo
 
 {
 	// The gesture the page exists for: pick an earlier question on the line, go back, and the next prompt
-	// starts a second way from it. So the landing is `here` — rewind, not "follow this way".
-	const run = pressExit(lineTree(), { select: "aaaaaaa1" });
+	// continues after what that question produced — the landing is the node's `tail`, the entry just
+	// before the line's next question. The conversation comes back showing the question and what it
+	// said; picking the question itself would fork the next prompt away from its own answer.
+	const run = pressExit(lineGraph(), { select: "aaaaaaa1" });
 	check("选中线上一张卡：按钮说「从这里继续」", backButtonOf(run.branchView)?.textContent === "从这里继续", String(backButtonOf(run.branchView)?.textContent));
-	check("按下之后落地是「回到这一句」", run.switched.length === 1 && run.switched[0]!.landing === "here" && run.switched[0]!.entryId === "aaaaaaa1", JSON.stringify(run.switched));
+	check("落地落在这一问的落点上", run.switched.length === 1 && run.switched[0]!.entryId === "eeeeeeE1", JSON.stringify(run.switched));
 	check("移动的那一次不会再回一趟对话", run.backs === 0, `${run.backs}`);
 }
 
 {
-	// A question that already has its answer lands **after the answer**: the conversation comes back
-	// showing the question and what it said, and the next prompt forks there — where a new question
-	// belongs. Landing on the question itself would hide the very reply the card stands for.
-	const run = pressExit(singleTree(), { select: "aaaaaaa1" });
-	check("有回答的一句：落地落在回答之后", run.switched.length === 1 && run.switched[0]!.entryId === "eeeeeee5" && run.switched[0]!.landing === "here", JSON.stringify(run.switched));
-}
-
-{
-	// A card that left the line means "take me there": the way below it already has work in it.
-	const run = pressExit(forkedTree(), { select: "ddddddd4" });
+	// A node on a way nobody is reading: the landing is that way's own tail — where its work stopped.
+	const run = pressExit(forkedGraph(), { select: "ddddddd4" });
 	check("选中一条走法：按钮说「切到这一条」", backButtonOf(run.branchView)?.textContent === "切到这一条并回到对话", String(backButtonOf(run.branchView)?.textContent));
-	check("按下之后落地是「跟到它的尽头」", run.switched.length === 1 && run.switched[0]!.landing === "tip", JSON.stringify(run.switched));
+	check("落地是那条路自己的落点", run.switched.length === 1 && run.switched[0]!.entryId === "eeeeeeE4", JSON.stringify(run.switched));
 }
 
 {
 	// Nothing but the way being read is selected: the button is the plain way out.
-	const run = pressExit(lineTree(), { select: "ccccccc3" });
+	const run = pressExit(lineGraph(), { select: "ccccccc3" });
 	check("选中当前那一句：按钮只是「回到对话」", backButtonOf(run.branchView)?.textContent === "回到对话", String(backButtonOf(run.branchView)?.textContent));
 	check("这一按没有移动会话", run.switched.length === 0, JSON.stringify(run.switched));
 	check("这一按回到了对话", run.backs === 1, `${run.backs}`);
 }
 
 {
-	// A run is writing to the tree the button would move, so the move waits — but only the move. The way
+	// A run is writing to the graph the button would move, so the move waits — but only the move. The way
 	// out is the window swapping pages and is never refused.
-	const move = pressExit(lineTree(), { select: "aaaaaaa1", streaming: true });
+	const move = pressExit(lineGraph(), { select: "aaaaaaa1", streaming: true });
 	check("运行中：移动被拒", move.switched.length === 0, JSON.stringify(move.switched));
 	check("运行中：按钮说自己被拒了", String(backButtonOf(move.branchView)?.title).length > 0, String(backButtonOf(move.branchView)?.title));
 
 	// But the door out is never refused: with nothing selected the button is "回到对话", which is this
 	// window changing which page it shows — no run can be in the middle of that.
-	const out = pressExit(lineTree(), { streaming: true });
+	const out = pressExit(lineGraph(), { streaming: true });
 	check("运行中：没有选中时，「回到对话」照样可以", out.backs === 1, `${out.backs}`);
 }
 

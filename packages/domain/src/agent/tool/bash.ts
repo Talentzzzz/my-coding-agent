@@ -4,6 +4,7 @@ import { Type, type Static } from "typebox";
 import { DEFAULT_BASH_SETTINGS, type BashSettings } from "../types.ts";
 import { defaultLauncher } from "./shell.ts";
 import { truncate } from "./truncate.ts";
+import type { BashHooks } from "./types.ts";
 import { textResult, throwIfAborted } from "./types.ts";
 
 const MAX_CAPTURE_BYTES = 256 * 1024;
@@ -48,18 +49,6 @@ export function createBashTool(): Tool<typeof parameters> {
 			return runBash(run.workDirAbsPath, params, { signal, onUpdate, timeouts: run.bash });
 		},
 	};
-}
-
-/**
- * 工具传入一个接受 partial `ToolResult` 的回调。`Tool`——定义在传输层旁边的 `llm/types.ts`——把
- * `onUpdate` 类型化为 `ToolUpdateCallback<TDetails>`，所以 `tools/index.ts` 里的包装把它收窄成
- * 这个形状。
- */
-export interface BashHooks {
-	signal?: AbortSignal;
-	onUpdate?: (partial: ToolResult<unknown>) => void;
-	/** 在其下运行的超时；调用方未指名时用默认值。 */
-	timeouts?: BashSettings;
 }
 
 export async function runBash(

@@ -1,6 +1,10 @@
 // ModelManager smoke：对一个临时 agent home 里的真实 models.json 与旧 settings.json 驱动
-// 模型目录操作，并检查这张票立住的几条性质——两个新键（defaultModel / defaultModelSeeded）
-// 的逐键读时迁移（false 原样搬运）、写前重读（手编不被回滚）、未知键原样保留。
+// 模型目录操作，并检查这张票立住的几条性质——defaultModelSeeded 的逐键读时迁移（false 原样
+// 搬运）、写前重读（手编不被回滚）、未知键原样保留。
+//
+// ADR-0044 之后 defaultModel 不再是模型簇的键：默认模型归会话簇（sessions.json 的 model 键，
+// 迁移编排见 smoke-session-settings）。对模型簇而言盘上残留的 defaultModel 是一个未知键——
+// 不读、不写、原样保留，这里把这条性质钉住。
 // 写入经由同一个 ModelManager 完成，再用对相同路径的*全新*读读回，因此必须能穿过
 // JSON.stringify → parse → coerceModelConfig 回来。
 // 这里不触网，无需服务器和 provider key。
@@ -9,7 +13,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isUnconfigured, ModelManager, type ModelConfig } from "@my-agent/domain";
-import { HomeJsonStore } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 
 /** models.json 的落盘位置——文件名知识随端口化归持有者（spec §4.2），smoke 自己拼布局契约的名字。 */
 function modelsJsonPath(home: string): string {
@@ -21,9 +25,9 @@ function legacySettingsPath(home: string): string {
 	return join(home, "settings.json");
 }
 
-/** 端口化后的 manager 构造：HomeJsonStore 实现满足 ModelRepository 声明。 */
+/** 单端口 manager 构造（ADR-0036 的「一只 AgentRepository」）：AgentFileStore 指到临时家。 */
 function modelsOf(home: string): ModelManager {
-	return new ModelManager({ modelRepository: new HomeJsonStore({ home }) });
+	return new ModelManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) });
 }
 
 let failures = 0;
@@ -61,7 +65,7 @@ function modelsDisk(home: string): Record<string, unknown> {
 
 // ------------------------------------------------- 1. 首读迁移：缺键 + 旧文件带字段
 
-process.stdout.write("\nmodels：首读把旧 settings.json 的两个键逐个捡进 models.json\n");
+process.stdout.write("\nmodels：首读把旧 settings.json 的 seeded 键捡进 models.json，model 不跟来\n");
 
 {
 	const home = mkdtempSync(join(tmpdir(), "my-agent-model-manager-"));
@@ -71,12 +75,13 @@ process.stdout.write("\nmodels：首读把旧 settings.json 的两个键逐个�
 
 		// 缺文件 = 空目录，与今天的 list() 现行为一致——但迁移照做。
 		check("缺文件时目录为空", manager.catalog().length === 0, JSON.stringify(manager.catalog()));
-		check("默认 ref 从旧文件捡来", manager.defaultRef() === "deepseek-flash", String(manager.defaultRef()));
+		check("seeded 标记从旧文件捡来", manager.modelSettings().defaultModelSeeded === false, JSON.stringify(manager.modelSettings()));
 
-		// 迁移是磁盘事实：models.json 现在带着两个键，false 原样保留（它是「要求重新种回」的写法，
-		// 变成缺失会让这个请求无法表达）。只属于设置簇的 tools 不跟过来。
+		// 迁移是磁盘事实：models.json 现在带着 seeded 键，false 原样保留（它是「要求重新种回」
+		// 的写法，变成缺失会让这个请求无法表达）。只属于设置簇的 tools 不跟过来；model 也不跟
+		// ——ADR-0044 之后它是会话簇的键，捡它的动作发生在 SessionManager 的迁移里。
 		const disk = modelsDisk(home);
-		check("磁盘上写着捡来的默认 ref", disk.defaultModel === "deepseek-flash", JSON.stringify(disk));
+		check("磁盘上不写 defaultModel", !("defaultModel" in disk), JSON.stringify(disk));
 		check("磁盘上的 false 原样保留", disk.defaultModelSeeded === false, JSON.stringify(disk.defaultModelSeeded));
 		check("设置簇的字段不跟过来", !("tools" in disk), JSON.stringify(disk));
 		check("models 包裹键就位", Array.isArray(disk.models), JSON.stringify(disk));
@@ -87,38 +92,42 @@ process.stdout.write("\nmodels：首读把旧 settings.json 的两个键逐个�
 
 		// 迁移过就是迁移过：删掉旧文件再建一只 manager，答案不回到 undefined。
 		rmSync(legacySettingsPath(home), { force: true });
-		check("旧文件删了迁移结果还在", modelsOf(home).defaultRef() === "deepseek-flash", String(modelsOf(home).defaultRef()));
+		check("旧文件删了迁移结果还在", modelsOf(home).modelSettings().defaultModelSeeded === false, JSON.stringify(modelsOf(home).modelSettings()));
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}
 }
 
-// ------------------------------------------------- 2. 已带键：旧文件被忽略（逐键）
+// ------------------------------------------------- 2. 已带键：旧文件被忽略；defaultModel 是未知键
 
-process.stdout.write("\nmodels：models.json 已带的键压住旧文件，缺的键仍逐个捡\n");
+process.stdout.write("\nmodels：models.json 已带的键压住旧文件；盘上残留的 defaultModel 被当作未知键保留\n");
 
 {
 	const home = mkdtempSync(join(tmpdir(), "my-agent-model-manager-"));
 	try {
-		// defaultModel 已有主，defaultModelSeeded 缺席——迁移按键逐个裁决，不是按文件。
-		seedModelsFile(home, { models: [row()], defaultModel: "mine" });
+		// defaultModel（如今是未知键）与 defaultModelSeeded 都在——迁移按键逐个裁决，不是按文件。
+		seedModelsFile(home, { models: [row()], defaultModel: "mine", defaultModelSeeded: undefined });
 		seedLegacySettings(home, { model: "旧主人", defaultModelSeeded: true });
 		const manager = modelsOf(home);
+		// 迁移是读时迁移：先让持有者读一次，再对盘上的文件作断言。
+		manager.modelSettings();
 
-		check("已带的 defaultModel 压住旧文件", manager.defaultRef() === "mine", String(manager.defaultRef()));
 		const disk = modelsDisk(home);
-		check("已带键时磁盘不被改写", disk.defaultModel === "mine" && disk.defaultModelSeeded === true, JSON.stringify(disk));
-		check("缺的 defaultModelSeeded 仍被捡走", disk.defaultModelSeeded === true, JSON.stringify(disk.defaultModelSeeded));
+		check("缺的 defaultModelSeeded 被捡走", disk.defaultModelSeeded === true, JSON.stringify(disk.defaultModelSeeded));
+		// 未知键不读不写：迁移只补自己认识的键，defaultModel 原样躺着。
+		check("残留的 defaultModel 原样保留", disk.defaultModel === "mine", JSON.stringify(disk));
 		check("行原样还在", manager.catalog().length === 1, JSON.stringify(manager.catalog()));
+		check("视图里没有默认 ref", manager.modelSettings().defaultModelSeeded === true && !("defaultModel" in manager.modelSettings()), JSON.stringify(manager.modelSettings()));
 
-		// 另一半：seeded 已在、model 缺——只捡 model。
+		// 另一半：seeded 已在——旧文件被完全忽略，一个字节都不写。
 		const home2 = mkdtempSync(join(tmpdir(), "my-agent-model-manager-"));
 		try {
-			seedModelsFile(home2, { models: [], defaultModelSeeded: false });
+			seedModelsFile(home2, { models: [], defaultModelSeeded: false, defaultModel: "已有主" });
 			seedLegacySettings(home2, { model: "捡我", defaultModelSeeded: true });
 			const other = modelsOf(home2);
 			check("false 压住旧文件的 true", modelsDisk(home2).defaultModelSeeded === false, JSON.stringify(modelsDisk(home2)));
-			check("缺的 defaultModel 仍被捡走", other.defaultRef() === "捡我", String(other.defaultRef()));
+			check("seeded 已在时 defaultModel 不被动", modelsDisk(home2).defaultModel === "已有主", JSON.stringify(modelsDisk(home2)));
+			check("目录照常可读", other.catalog().length === 0, JSON.stringify(other.catalog()));
 		} finally {
 			rmSync(home2, { recursive: true, force: true });
 		}
@@ -129,7 +138,7 @@ process.stdout.write("\nmodels：models.json 已带的键压住旧文件，缺�
 
 // ------------------------------------------------- 3. applyModelSettings：只动点名的键
 
-process.stdout.write("\nmodels：applyModelSettings 只动点名键，未知键原样保留\n");
+process.stdout.write("\nmodels：applyModelSettings 只动点名键，未知键（含 defaultModel）原样保留\n");
 
 {
 	const home = mkdtempSync(join(tmpdir(), "my-agent-model-manager-"));
@@ -142,23 +151,19 @@ process.stdout.write("\nmodels：applyModelSettings 只动点名键，未知键�
 		});
 		const manager = modelsOf(home);
 
-		// 补丁只点名 model：seeded 与未知键、行都不许挪。
-		manager.applyModelSettings({ model: "switched" });
+		// 补丁只点名 seeded：未知键、defaultModel、行都不许挪。
+		manager.applyModelSettings({ defaultModelSeeded: false });
 		const disk = modelsDisk(home);
-		check("点名的 model 落盘", disk.defaultModel === "switched", JSON.stringify(disk));
-		check("没点名的 seeded 不动", disk.defaultModelSeeded === true, JSON.stringify(disk.defaultModelSeeded));
+		check("点名的 seeded 落盘", disk.defaultModelSeeded === false, JSON.stringify(disk.defaultModelSeeded));
+		check("没点名的 defaultModel 不动", disk.defaultModel === "mine", JSON.stringify(disk));
 		check("未知键原样保留", JSON.stringify(disk["手编的未知键"]) === JSON.stringify({ nested: "别动我" }), JSON.stringify(disk["手编的未知键"]));
 		check("行不动", manager.catalog().length === 1, JSON.stringify(manager.catalog()));
-
-		// false 是一个值，不是缺席：手编要求重新种回的写法要能写下去。
-		manager.applyModelSettings({ defaultModelSeeded: false });
-		check("手写的 false 留得住", modelsDisk(home).defaultModelSeeded === false, JSON.stringify(modelsDisk(home)));
 
 		// 空补丁什么都不写：没有 models.json 的 home 上不得凭空造出文件。
 		const fresh = mkdtempSync(join(tmpdir(), "my-agent-model-manager-"));
 		try {
 			modelsOf(fresh).applyModelSettings({});
-			modelsOf(fresh).applyModelSettings({ model: undefined, defaultModelSeeded: undefined });
+			modelsOf(fresh).applyModelSettings({ defaultModelSeeded: undefined });
 			let exists = true;
 			try {
 				readFileSync(modelsJsonPath(fresh), "utf8");
@@ -168,16 +173,6 @@ process.stdout.write("\nmodels：applyModelSettings 只动点名键，未知键�
 			check("空补丁不造文件", !exists, String(exists));
 		} finally {
 			rmSync(fresh, { recursive: true, force: true });
-		}
-
-		// 读侧规范化：写下去的非空字符串裁边，空串读作未设置——与旧 settings.json 上 model 字段
-		// 的 stringOrUndefined 规则同一条。
-		const sloppy = mkdtempSync(join(tmpdir(), "my-agent-model-manager-"));
-		try {
-			seedModelsFile(sloppy, { models: [], defaultModel: "   " });
-			check("空白 ref 读作未设置", modelsOf(sloppy).defaultRef() === undefined, String(modelsOf(sloppy).defaultRef()));
-		} finally {
-			rmSync(sloppy, { recursive: true, force: true });
 		}
 	} finally {
 		rmSync(home, { recursive: true, force: true });
@@ -229,14 +224,14 @@ process.stdout.write("\nmodels：写前重读——进程运行期间的手编�
 		seedModelsFile(home, { models: [row()], defaultModel: "mine" });
 		const manager = modelsOf(home);
 
-		// manager 构造之后、写入之前，用户在编辑器里加了一行、改了默认 ref。
+		// manager 构造之后、写入之前，用户在编辑器里加了一行、改了 defaultModel。
 		seedModelsFile(home, { models: [row(), row({ name: "手编的", id: "wire-hand" })], defaultModel: "手编的" });
 
 		// 一次与手编无关的写入不得把它滚回去：写入基于此刻的文件，不是构造时的快照。
 		manager.applyModelSettings({ defaultModelSeeded: true });
 		const disk = modelsDisk(home);
 		check("手编的行活过补丁", manager.catalog().length === 2 && manager.catalog()[1]!.name === "手编的", JSON.stringify(manager.catalog()));
-		check("手编的默认 ref 活过补丁", disk.defaultModel === "手编的", JSON.stringify(disk));
+		check("手编的 defaultModel 活过补丁", disk.defaultModel === "手编的", JSON.stringify(disk));
 		check("点名的 seeded 照常落盘", disk.defaultModelSeeded === true, JSON.stringify(disk));
 
 		// 同一条性质对整表替换也成立：键取自写前重读的文件。

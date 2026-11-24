@@ -9,14 +9,7 @@
  * 强调、删除线和链接。子集之外的保持字面文本，而不是去猜。
  */
 
-export type Block =
-	| { kind: "heading"; level: number; text: string }
-	| { kind: "paragraph"; lines: string[] }
-	| { kind: "code"; language: string; code: string }
-	| { kind: "quote"; lines: string[] }
-	| { kind: "list"; ordered: boolean; start: number; items: string[] }
-	| { kind: "table"; header: string[]; rows: string[][]; align: Align[] }
-	| { kind: "rule" };
+import type { Block, MarkdownState } from "../types.ts";
 
 type Align = "left" | "center" | "right" | undefined;
 
@@ -226,28 +219,6 @@ function parseFrom(lines: string[], start: number): { blocks: Block[]; lastStart
 /** 把 Markdown 拆成块。 */
 export function parseBlocks(text: string): Block[] {
 	return parseFrom(text.split("\n"), 0).blocks;
-}
-
-/**
- * {@link renderMarkdown} 在两次调用之间携带的东西。
- *
- * 流式消息每秒重渲染多次，每次重新解析整个答案的成本是 O(答案²)。这里保存解析结果：最后一个块
- * 之前的每个块都已落定 —— 追加文本不可能改变它 —— 所以下次调用保留它们、只重新解析尾部。尾部
- * 按字符偏移切，而不是重新切分整个文本，所以一帧的成本正比于仍在写的块，而不是到目前为止的
- * 答案。调用者为每条消息持有一个并传回来；它单独存在毫无意义。
- */
-export interface MarkdownState {
-	/** 这份状态解析自的文本。 */
-	text: string;
-	/** 从那份文本解析出的所有块，按序。 */
-	blocks: Block[];
-	/**
-	 * 最后一个块开始的字符偏移 —— 唯一仍可能变化的块。
-	 *
-	 * 是偏移而不是行下标，因为下次调用绝不能为了找尾部而触碰整个文本：在这里切再切分切片的
-	 * 成本是 O(尾部)，而行下标光是为了可用就得强制一次完整的 `split`。
-	 */
-	tailOffset: number;
 }
 
 /**

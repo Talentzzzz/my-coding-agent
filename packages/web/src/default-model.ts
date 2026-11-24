@@ -1,4 +1,5 @@
-import type { ModelInput, ModelOption } from "@my-agent/case/protocol";
+import type { ModelInput, ModelOption } from "@my-agent/domain";
+import type { DefaultModelHost } from "./types.ts";
 
 /**
  * 本机尚未导入任何模型时，窗口种下的那一行。
@@ -45,18 +46,6 @@ export const DEFAULT_THINKING_LEVEL = "high";
  */
 export function defaultModelDue(models: readonly ModelOption[], seeded: boolean): boolean {
 	return models.length === 0 && !seeded;
-}
-
-/** 窗口对内置行能做什么，作为参数传入以保持决策可测试。 */
-export interface DefaultModelHost {
-	/** 已导入的行，按窗口最后一次读取时的样子。 */
-	models: readonly ModelOption[];
-	/** 之前的窗口是否已经种过那一行 —— 设置文件自己的标记。 */
-	seeded: boolean;
-	/** 整体保存列表；以服务端保留下来的行结算。 */
-	save(rows: ModelInput[]): Promise<ModelOption[]>;
-	/** 记录那一行已种下，让之后的删除成为一个决定而不是一个缺口。 */
-	markSeeded(): Promise<void>;
 }
 
 /**

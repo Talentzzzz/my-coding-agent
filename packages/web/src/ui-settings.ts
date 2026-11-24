@@ -14,49 +14,7 @@
  * 与服务端时代「每簇独立原子落盘」的 discipline 由桥那一侧的原子写承接。
  */
 
-/** 一个目录的翻页状态，即侧边栏最后一次留下的样子。 */
-export interface DirectoryPaging {
-	/** 目录是否只显示标题。 */
-	collapsed: boolean;
-	/** 当前展开了多少页会话；上限是 `page * 5`。 */
-	page: number;
-	/** 目录标题最后一次被收起时展开到的页。 */
-	savedPage: number;
-}
-
-export interface AppearanceSettings {
-	/** `system` 跟随操作系统。 */
-	theme: "system" | "light" | "dark";
-	/** 正文字号的 px 值——字号阶梯里唯一允许移动的一档；外壳其余四档固定，不跟随它。 */
-	fontSize: number;
-	/** 侧边栏宽度的 px 值。用户拖过一次之前不存在——从未表达过的偏好不该在这里被凭空造出来。 */
-	sidebarWidth?: number;
-	/**
-	 * 阅读列宽度的 px 值。存下的数字是*偏好*，不是实际显示宽度：绘制时把它钳制到当前布局允许的
-	 * 范围内，更小的窗口压低显示而不毁掉选择，窗口变大时选择自己回来。
-	 */
-	contentWidth?: number;
-	/** 侧边栏按目录的翻页状态，以目录绝对路径为键。某个目录真的被碰过之前不存在。 */
-	directories?: Record<string, DirectoryPaging>;
-}
-
-/** UI 设置补默认后的视图：外观总是补齐，两个视图列表从未表达过时缺失。 */
-export interface UiSettings {
-	appearance: AppearanceSettings;
-	/** 侧边栏不列出的目录，按绝对路径；缺失表示没有隐藏任何目录。 */
-	hiddenDirectories?: string[];
-	/** 侧边栏为目录显示的名字，按绝对路径；缺失表示没有改过任何一个名字。 */
-	directoryNames?: Record<string, string>;
-}
-
-/** UI 设置的部分变更，只移动被点名的字段。 */
-export interface UiSettingsPatch {
-	appearance?: Partial<AppearanceSettings>;
-	/** 整份列表：这个设置就是隐藏目录的集合，多藏一个目录就是之前的列表多一条。 */
-	hiddenDirectories?: string[];
-	/** 整份记录，携带变更的条目；空字符串收回一个名字。 */
-	directoryNames?: Record<string, string>;
-}
+import type { AppearanceSettings, DirectoryPaging, UiSettings, UiSettingsPatch } from "./types.ts";
 
 export const DEFAULT_APPEARANCE: AppearanceSettings = { theme: "dark", fontSize: 15 };
 

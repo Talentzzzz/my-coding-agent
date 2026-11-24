@@ -9,7 +9,10 @@ import type { Tool, ToolResult, ToolRunContext, ToolUpdateCallback } from "../ty
 // 类型方向：types.ts 从这里 import BashSettings/ModeSettings 的类型名（设置归属重构 §5 随簇搬迁），
 // 但那一条是 type import，编译期即抹掉——运行期 types.ts 是不依赖业务模块的叶子，无加载环。
 import { DEFAULT_BASH_SETTINGS, DEFAULT_GLOBAL_SETTINGS, DEFAULT_MODE_NAME } from "../types.ts";
-import type { ToolDefaultsRepository } from "./tool-defaults-repository.ts";
+// 工具侧的自用形状（ToolState / ToolFillContext / ToolManagerOptions）自 2026-11-22 类型归拢起住
+// ./types.ts；本文件从那里取用（type-only，无运行期边）。
+import type { ToolFillContext, ToolManagerOptions, ToolState } from "./types.ts";
+import type { AgentRepository } from "../agent-repository.ts";
 import { createBashTool } from "./bash.ts";
 import { createEditTool } from "./edit.ts";
 import { createGlobTool } from "./glob.ts";
@@ -169,34 +172,12 @@ export function modesOr(value: unknown): ModeSettings[] | undefined {
 }
 
 // ---------------------------------------------------------------------------- 状态
-
-/**
- * 一个 session 所处的工具选择，纯数据：session 的 `.json` 快照记录的内容。
- *
- * `activeToolNames` 是模型可以调用的；`approvalOverride` 是 session 自己的审批表叠在全局默认之上，
- * session 从未选择、跟随全局时为 undefined。名字可以包含本构建已不认识的工具——记录的集合在 fill
- * 和装配时收窄，从不把收窄后的存回去，所以降级再升级仍能保住选择。
- */
-export interface ToolState {
-	activeToolNames: string[];
-	approvalOverride?: Record<string, boolean>;
-}
+//
+// 工具选择的形状半（`ToolState` / `ToolFillContext`）自 2026-11-22 类型归拢起住 ./types.ts；
+// 本文件只留 fill 的运行期值。
 
 /** 内置默认模式的名字，由设置配置持有（ADR-0004）。 */
 export { DEFAULT_MODE_NAME };
-
-/**
- * 一次 fill 所依据的 context：种子要对照的设置。
- *
- * `globalTools` 是全局默认的工具集，按设置文件的拼写，未指名时是全集；`known` 是本构建实际能构建
- * 的，不在其内的名字被丢弃而不是被抛错——手改的设置文件不欠 catalog 任何顺序和任何成员资格。
- * 默认视图的审批一半不需要输入：它是「跟随全局审批」，读者通过合并活设置来实现。
- */
-export interface ToolFillContext {
-	modes: readonly ModeSettings[];
-	globalTools: readonly string[];
-	known: readonly string[];
-}
 
 /** 丢掉本构建不认识的名字，保留种子指名的顺序。 */
 export function narrowToKnown(names: readonly string[], known: readonly string[]): string[] {
@@ -232,7 +213,7 @@ export function fillTools(modeName: string | undefined, context: ToolFillContext
 
 /**
  * 六个内置工具，按提供给模型的顺序。零参工厂：一个工具不闭包任何东西，所以表可以把产物持有到
- * 进程结束。
+ * 进程结束。（技能不走工具——清单带文件路径，模型用 `read` 读，ADR-0042。）
  */
 const builtIns: readonly (() => Tool<any>)[] = [
 	() => createReadTool(),
@@ -262,11 +243,11 @@ export class ToolManager {
 	/** 本进程认识的每个工具，按提供给模型的顺序。从不替换。 */
 	private readonly all = new Map<string, Tool<any>>();
 
-	/** 工具簇设置文件（`tools.json` 及 legacy `settings.json`）的读写端口。 */
-	private readonly toolDefaultsRepository: ToolDefaultsRepository;
+	/** domain 对存储的唯一端口（ADR-0036）：工具簇设置文件（`tools.json` 及 legacy `settings.json`）的读写经它。 */
+	private readonly agentRepository: AgentRepository;
 
 	constructor(options: ToolManagerOptions) {
-		this.toolDefaultsRepository = options.toolDefaultsRepository;
+		this.agentRepository = options.agentRepository;
 	}
 
 	/**
@@ -375,7 +356,7 @@ export class ToolManager {
 			changes[field] = layer[field];
 		}
 		// 写前重读：一次审批的变更不得弄丢用户在进程运行期间敲进文件的键。
-		this.toolDefaultsRepository.write("tools.json", mergeLayers(this.toolDefaultsRepository.read("tools.json") ?? {}, changes));
+		this.agentRepository.write("tools.json", mergeLayers(this.agentRepository.read("tools.json") ?? {}, changes));
 	}
 
 	/**
@@ -385,7 +366,7 @@ export class ToolManager {
 	 * 迁移。文件名是簇知识（spec §4.2），经端口的文件名参数递给实现。
 	 */
 	private toolState(): { layer: ToolsLayer; view: ToolDefaults } {
-		const layer = this.toolDefaultsRepository.read("tools.json");
+		const layer = this.agentRepository.read("tools.json");
 		if (layer !== undefined) return { layer, view: viewOf(layer) };
 		return this.migrateToolCluster();
 	}
@@ -397,7 +378,7 @@ export class ToolManager {
 	 * 迁移编排是簇知识，留在持有者里；实现不懂「settings.json 是 legacy」。
 	 */
 	private migrateToolCluster(): { layer: ToolsLayer; view: ToolDefaults } {
-		const legacy = this.toolDefaultsRepository.read("settings.json");
+		const legacy = this.agentRepository.read("settings.json");
 		if (legacy === undefined) return { layer: {}, view: viewOf({}) };
 
 		const layer: ToolsLayer = {
@@ -410,15 +391,9 @@ export class ToolManager {
 		if (modes !== undefined) layer.modes = modes;
 
 		const view = viewOf(layer);
-		this.toolDefaultsRepository.write("tools.json", layer);
+		this.agentRepository.write("tools.json", layer);
 		return { layer, view };
 	}
-}
-
-/** {@link ToolManager} 的构造端口（分层重构 spec §5.2）：`tools.json` 及其迁移源的读写。 */
-export interface ToolManagerOptions {
-	/** 工具簇设置文件（`tools.json`，迁移源 `settings.json`）的读写端口。 */
-	toolDefaultsRepository: ToolDefaultsRepository;
 }
 
 /** 一个进程认识的表。内置工具就是本构建的常量；`options` 只递工具簇设置的端口。 */

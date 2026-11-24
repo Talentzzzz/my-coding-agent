@@ -1,14 +1,15 @@
-// 信封与域词汇同出自 case 的网关：trigger 对 domain 盲（R1）。
+// 信封与域词汇直接来自 domain（ADR-0046：会话应用层退场，触发面不再经网关）。
 import type {
 	AgentSessionEvent,
 	ClientFrame,
 	PendingApproval,
 	ServerFrame,
 	SessionRow,
-	SessionRowPatch,
 	SessionSnapshot,
-} from "@my-agent/case/protocol";
-import { UnknownSessionError } from "@my-agent/case/protocol";
+} from "@my-agent/domain";
+import { UnknownSessionError } from "@my-agent/domain";
+// 差量的类型声明住 ./types.ts：本文件只留函数，兑现头注「只有函数、没有类型」的承诺（ADR-0025）。
+import type { ApprovalDiff } from "./types.ts";
 
 /**
  * 会话语义 → 帧：**只有函数**，没有类型、没有状态、没有生命周期。
@@ -69,14 +70,6 @@ export function pendingOf(snapshot: SessionSnapshot): Map<string, PendingApprova
 	return new Map(snapshot.pendingApprovals.map((approval) => [approval.toolCallId, approval]));
 }
 
-/** 两个待审批集合之间，对一个观看而言真正动了的那些。 */
-export interface ApprovalDiff {
-	/** 新出现的：要上报为 `approval_request`。 */
-	appearing: PendingApproval[];
-	/** 消失的：要上报为 `approval_settled`。 */
-	disappearing: string[];
-}
-
 /**
  * 差量。
  *
@@ -104,7 +97,7 @@ export function sessions(rows: readonly SessionRow[]): ServerFrame {
 }
 
 /** 一行变了。通常是增量（缺席字段读作"没动"），完整行出现在出生与存储型改名上；两种都幂等。 */
-export function row(session: SessionRowPatch): ServerFrame {
+export function row(session: SessionRow): ServerFrame {
 	return { streamId: null, item: { type: "session_row", session } };
 }
 
@@ -189,7 +182,7 @@ export function end(streamId: string): ServerFrame {
 /**
  * 一份 baseline 读不出来时对用户说的话。
  *
- * 归因住在帧层而不是 hub：hub 交的是原始 error 对象，它不知道帧上的话怎么说。这里最常见的情形是
+ * 归因住在帧层而不是编排层：编排层交的是原始 error 对象，它不知道帧上的话怎么说。这里最常见的情形是
  * id 什么都不指，它自己那句话比一个读取失败更清楚。
  */
 export function baselineFailureText(sessionId: string, error: unknown): string {

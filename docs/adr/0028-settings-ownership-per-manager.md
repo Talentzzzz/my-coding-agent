@@ -8,6 +8,9 @@
 三个设置持有者的构造改收注入的端口（HomeJsonStore 一个 infra 实现满足三份同形声明）；决定 3 的
 「不共享抽象」得到字节级精确化——共享的是 I/O 原语，规范化与迁移编排仍各簇内联。归属决定
 （每簇一个持有者、一份自己的文件、`SettingManager` 不回来）原样成立。
+再取代者：[0044](0044-sessions-json-new-session-defaults.md)（部分，2026-11-23）：`defaultModel`
+的归属被推翻——新会话默认是会话的配置，它自 `models.json` 出走、住进 `sessions.json` 的 `model`
+键；「每簇一个持有者、一份自己的文件」与全部其余归属原样成立。
 
 它满足 `docs/adr/README.md` 的三条：改回去要把五份文件合成一份 `settings.json`、把五个持有者
 的读写重新收进一只类和一层存储抽象；下一个人读 `packages/core/src/` 会问「为什么没有

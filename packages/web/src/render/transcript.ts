@@ -1,24 +1,9 @@
-import { element, icon, type IconName } from "../dom.ts";
+import { element, icon } from "../dom.ts";
 import { Drain } from "../drain.ts";
-import { usageTotal, type Item, type ToolCard } from "../state.ts";
+import { usageTotal } from "../state.ts";
 import { diffStat, renderFileDiff } from "./diff.ts";
-import { renderMarkdown, type MarkdownState } from "./markdown.ts";
-
-export interface TranscriptOptions {
-	/**
-	 * 一条用户消息被右键：它所代表的存储条目 —— 如果已经为它指名 —— 以及指针位置，菜单应在此
-	 * 打开。菜单本身属于调用者；会话记录只知道指针下是哪条消息。
-	 */
-	onUserContext(entryId: string | undefined, x: number, y: number): void;
-	/**
-	 * 一条已结束的 assistant 回答下的派生按钮被按下。
-	 *
-	 * 条目在按下时读取，而不是构建时：消息的条目 id 可以比回合晚一帧到达，而底部是构建一次的。
-	 * 一次按压*做什么* —— 回退会话让下一个提示从这条回答开启另一条路 —— 是调用者的事；
-	 * 会话记录只知道指针下是哪条回答。
-	 */
-	onBranch(entryId: string): void;
-}
+import { renderMarkdown } from "./markdown.ts";
+import type { IconName, Item, MarkdownState, ToolCard, TranscriptOptions } from "../types.ts";
 
 /**
  * 延迟绘制的一片携带多少个 item。

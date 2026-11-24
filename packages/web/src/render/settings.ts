@@ -1,14 +1,6 @@
 import { element, icon, iconButton, option } from "../dom.ts";
-import {
-	APPROVAL_TOOLS,
-	type BashSettings,
-	type ModeSettings,
-	type ModelInput,
-	type ModelOption,
-	type GlobalSettingsSnapshot,
-	type SessionSnapshot,
-} from "@my-agent/case/protocol";
-import type { AppearanceSettings } from "../ui-settings.ts";
+import { APPROVAL_TOOLS, type ModeSettings, type ModelInput } from "@my-agent/domain";
+import type { ModelDraft, SettingsHandlers, SettingsState } from "../types.ts";
 
 /**
  * 内置默认模式的名字，在这里复述而不是导入。
@@ -17,11 +9,6 @@ import type { AppearanceSettings } from "../ui-settings.ts";
  * 范围出于同样理由遵循的同一条复述规则。
  */
 const DEFAULT_MODE_NAME = "默认";
-
-/** 一条被编辑的行。`apiKey` 只有用户本次输入了新密钥时才存在。 */
-export interface ModelDraft extends ModelOption {
-	apiKey?: string;
-}
 
 /** 一个被编辑的模式：存储形状本身 —— 模式没有要留一手的秘密。 */
 type ModeDraft = ModeSettings;
@@ -37,39 +24,6 @@ function blankMode(): ModeDraft {
 export function modeSummaryOf(tools: readonly string[], approval: Record<string, boolean>): string {
 	const ask = tools.filter((tool) => approval[tool] === true).length;
 	return `${tools.length} 个工具 · ${ask} 项询问`;
-}
-
-export interface SettingsHandlers {
-	onClose(): void;
-	onTheme(theme: "system" | "light" | "dark"): void;
-	onFontSize(size: number): void;
-	onSaveModels(rows: ModelInput[]): Promise<void>;
-	onSaveModes(modes: ModeSettings[]): Promise<void>;
-	onDefaultModel(ref: string): void;
-	/** 全局默认活跃工具集，整体 —— 内置默认模式的保存写它。 */
-	onGlobalTools(names: string[]): Promise<void>;
-	/** 全局默认审批表的一个工具，内置默认模式读它。 */
-	onGlobalApproval(tool: string, value: boolean): Promise<void>;
-	onBashTimeouts(patch: Partial<BashSettings>): void;
-}
-
-export interface SettingsState {
-	settings?: GlobalSettingsSnapshot;
-	/**
-	 * 本窗口的 UI 设置的外观半（ADR-0029）：它住在客户端自己的存储，不骑服务端的设置快照。
-	 * 外观页从它读；主题与字号的变更经 handlers 立即写回。
-	 */
-	appearance?: AppearanceSettings;
-	models: readonly ModelOption[];
-	/**
-	 * 屏幕上的会话，若有。会话级的选择（模式座位、审批增量）从这里读。
-	 */
-	snapshot?: SessionSnapshot;
-	/**
-	 * 本构建注册的工具名清单（ADR-0020），启动时从 `GET /api/tools` 取一次。名字清单是进程级
-	 * 事实、不随会话走，所以不再经过快照；清单还没取到的一瞬是空表，六个内置顶上。
-	 */
-	toolNames: readonly string[];
 }
 
 type Tab = "appearance" | "models" | "modes" | "defaults";
@@ -1024,16 +978,70 @@ export class SettingsPanel {
 	 * 从未选择过的会话开启时的默认。
 	 *
 	 * 工具集和审批表不在这里了：它们现在是内置默认模式（ADR-0005），模式标签页是它们的唯一之门。
-	 * 留下的是*不是*模式的那一半 —— 新会话起始的行，和 bash 超时。
+	 * 留下的是*不是*模式的那一半 —— 新会话起始的行与档位、默认指向的模式（ADR-0044），和 bash
+	 * 超时。
 	 */
 	private defaultsSection(): HTMLElement {
 		const section = element("section", "settings-section");
 
 		section.append(this.defaultModelSection());
+		section.append(this.defaultThinkingSection());
+		section.append(this.defaultModeSection());
 
 		// bash 超时属于设置文件，不属于屏幕上的会话。
 		section.append(this.bashSection());
 		return section;
+	}
+
+	/**
+	 * 新会话默认的思考档位（ADR-0044）。
+	 *
+	 * 档位清单在这里复述而不是导入（与 DEFAULT_MODE_NAME 同一条复述规则）；它随 wire 稳定，客户端
+	 * 绝不拉 domain 的模块进 bundle。空值即「未设置」——会话从未选择时请求不带档位。
+	 */
+	private defaultThinkingSection(): HTMLElement {
+		const current = this.settingsState.settings?.thinkingLevel ?? "";
+		const select = element("select", "input");
+		select.append(option("", "未设置（不带档位）"));
+		for (const [value, label] of [
+			["off", "关闭"],
+			["low", "低"],
+			["high", "高"],
+			["max", "最大"],
+		] as [string, string][]) {
+			select.append(option(value, label));
+		}
+		if (current.length > 0 && ![...select.options].some((entry) => entry.value === current)) {
+			select.append(option(current, `${current}（未知档位）`));
+		}
+		select.value = current;
+		select.addEventListener("change", () => {
+			this.handlers.onDefaultThinkingLevel(select.value);
+		});
+		return this.field("默认思考强度", select, "新建会话时用的思考档位；本会话用哪档在输入框下面选");
+	}
+
+	/**
+	 * 新会话默认指向的模式（ADR-0044）。
+	 *
+	 * 指针缺席即内置「默认」——它的工具与审批是全局默认（模式标签页的内置卡片）。指向已不在表里
+	 * 的名字是真实状态（文件可以手改），所以它有自己的行。
+	 */
+	private defaultModeSection(): HTMLElement {
+		const current = this.settingsState.settings?.mode ?? "";
+		const select = element("select", "input");
+		select.append(option("", DEFAULT_MODE_NAME));
+		for (const mode of this.settingsState.settings?.modes ?? []) {
+			select.append(option(mode.name, mode.name));
+		}
+		if (current.length > 0 && ![...select.options].some((entry) => entry.value === current)) {
+			select.append(option(current, `${current}（已丢失）`));
+		}
+		select.value = current;
+		select.addEventListener("change", () => {
+			this.handlers.onDefaultMode(select.value);
+		});
+		return this.field("默认模式", select, "新建会话时所在的模式；本会话用哪个在输入框左下角选");
 	}
 
 	/**

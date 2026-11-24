@@ -11,10 +11,10 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ModelConfig } from "@my-agent/domain";
-import { AgentsMdStore, HomeJsonStore, SessionFileStore, ToolResultsArchive } from "@my-agent/infra";
-import type { ServerFrame } from "@my-agent/case/protocol";
-import { SessionHub } from "@my-agent/case";
+import { type Agent, type ModelConfig } from "@my-agent/domain";
+import { createSessionAgent } from "@my-agent/domain";
+import { AgentFileStore } from "@my-agent/infra";
+import type { ServerFrame } from "@my-agent/domain";
 import { createMuxServer, type MuxConnection } from "@my-agent/trigger";
 import { SessionController } from "@my-agent/trigger";
 import { sessionListeners } from "@my-agent/trigger";
@@ -73,16 +73,16 @@ interface View {
 /** 装置给出的驱动面——断言区只碰这些，不碰任何构造。 */
 interface Rig {
 	/** 造会话、跑一轮、读快照用；不用来断言。 */
-	sessionHub: SessionHub;
+	agent: Agent;
 	/** 剧本化 transport：给下一轮排回答。 */
 	transport: FakeTransport;
-	/** 生一个会话，并做生产里 controller 那一拍：让 hub 重读它的行。 */
+	/** 生一个会话，并做生产里 controller 那一拍：让行被重读一遍。 */
 	birth(input: { text: string; workDirAbsPath?: string }): Promise<string>;
 	/** 建一条新连接并等它收到开场帧。 */
 	connect(): Promise<View>;
 	/**
-	 * 删除一个会话，走生产链：`hub.remove` 让订阅者告别（流 end），controller 的 `onRemoved`
-	 * 随后让 hub 丢掉这一行（`session_gone`）。
+	 * 删除一个会话，走生产链：controller 的 `remove` 先让订阅者告别（流 end），listener 的
+	 * `onRemoved` 随后丢掉这一行（`session_gone`）。
 	 */
 	deleteSession(sessionId: string): Promise<void>;
 	/** 作答一个审批：记下答案（供 settled 帧）并恢复运行。 */
@@ -99,34 +99,26 @@ interface Rig {
 async function openRig(): Promise<Rig> {
 	const root = await mkdtemp(join(tmpdir(), "my-agent-subscribe-"));
 	const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-subscribe--store-"));
-	// 自造 infra 实现指临时目录（分层重构 §7 步 5）：hub 只认端口，home → 实现的翻译在这里。
-	const agentHome = join(root, "agent-home");
-	const homeJson = new HomeJsonStore({ home: agentHome });
-	const store = new SessionFileStore({ storeDir: storeRoot });
-
+	// 单端口装配（ADR-0036 的「一只 AgentRepository」）：表面只收一只组合实现，home 与 store
+	// 两个存储域的翻译在这里。
 	const transport = createFakeTransport();
-	const sessionHub = new SessionHub({
-		workDirAbsPath: root,
+	const agent = createSessionAgent({
 		chatTransport: transport.chatTransport,
-		sessionRepository: store,
-		sessionDefaultsRepository: homeJson,
-		modelRepository: homeJson,
-		toolDefaultsRepository: homeJson,
-		toolResultsRepository: new ToolResultsArchive(),
-		agentsMdRepository: new AgentsMdStore(),
+		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: storeRoot }),
 	});
-	sessionHub.setModelConfigs([ROW]);
-	const muxServer = createMuxServer({ sessionHub }, {});
-	// 与 start 的同一套接线：controller 的删除经 sessionListeners 落到 hub 的行存储上。
-	const sessionController = new SessionController(sessionHub, sessionListeners({ sessionHub }));
+	agent.replaceModels([ROW]);
+	const muxServer = createMuxServer({ agent }, {});
+	// 与 start 的同一套接线：controller 的删除经 sessionListeners 落到事件总线的行发布口上。
+	const deps = { agent, workDirAbsPath: root };
+	const sessionController = new SessionController(deps, sessionListeners({ agent }));
 
 	return {
-		sessionHub,
+		agent,
 		transport,
 		async birth(input): Promise<string> {
-			const id = await sessionHub.birth(input);
+			const id = await agent.createAndPrompt(input.workDirAbsPath ?? root, input.text);
 			// 生产中这由 controller 的 onCreated 触发；没有它，出生之后的会话永远进不了行表。
-			await sessionHub.refreshRow(id);
+			await agent.refreshRow(id);
 			return id;
 		},
 		async connect(): Promise<View> {
@@ -164,11 +156,11 @@ async function openRig(): Promise<Rig> {
 		},
 		approve(sessionId, toolCallId, approved) {
 			// 与审批端点同一顺序：恢复运行（它会让待审批集合变空，settled 帧与结果事件随之而来）。
-			void sessionHub.agent.respondApproval(sessionId, toolCallId, approved);
+			void agent.respondApproval(sessionId, toolCallId, approved);
 		},
 		async close(): Promise<void> {
 			muxServer.close();
-			await sessionHub.close();
+			await agent.closeAll();
 			await rm(storeRoot, { recursive: true, force: true });
 			await rm(root, { recursive: true, force: true });
 		},
@@ -183,7 +175,7 @@ const releases: (() => void | Promise<void>)[] = [];
 async function born(text: string, workDirAbsPath?: string): Promise<string> {
 	rig.transport.setResponses([fakeAssistantMessage(`answered: ${text}`)]);
 	const id = await rig.birth({ text, ...(workDirAbsPath === undefined ? {} : { workDirAbsPath }) });
-	await until(() => !rig.sessionHub.isLive(id));
+	await until(() => !rig.agent.hasLiveHalf(id));
 	return id;
 }
 
@@ -207,10 +199,10 @@ try {
 			return fakeAssistantMessage("放行之后的回答");
 		},
 	]);
-	const run = rig.sessionHub.agent.prompt(inFlightId, "门口的下一轮");
+	const run = rig.agent.prompt(inFlightId, "门口的下一轮");
 	void run;
 	releases.push(release);
-	await until(() => rig.sessionHub.isLive(inFlightId) && rig.sessionHub.agent.snapshot(inFlightId).running);
+	await until(() => rig.agent.hasLiveHalf(inFlightId) && rig.agent.snapshot(inFlightId).running);
 	view.open(inFlightId);
 	// 活半的订阅与快照在同一个同步块里，open 返回时帧已经在 sink 上。
 	const liveFirst = view.frames(inFlightId)[0];
@@ -226,7 +218,7 @@ try {
 	view.open(coldId);
 	check("冷会话的 open 返回时还没有 baseline（读盘是异步的）", view.frames(coldId).length === 0, `${view.frames(coldId).length} frames`);
 	rig.transport.setResponses([fakeAssistantMessage("读盘期间落地的回答")]);
-	await rig.sessionHub.agent.prompt(coldId, "读盘期间发出的消息");
+	await rig.agent.prompt(coldId, "读盘期间发出的消息");
 	check("冷半的 baseline 恰好一份", await until(() => view.frames(coldId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === 1), JSON.stringify(view.frames(coldId)));
 	const coldFrames = view.frames(coldId);
 	const coldFirst = coldFrames[0];
@@ -255,7 +247,7 @@ try {
 		JSON.stringify(duplicateFrames),
 	);
 	rig.transport.setResponses([fakeAssistantMessage("重复 open 之后仍然照常到达")]);
-	await rig.sessionHub.agent.prompt(coldId, "重复 open 之后再发一条");
+	await rig.agent.prompt(coldId, "重复 open 之后再发一条");
 	check(
 		"原有的流继续可用：其后的事件照常到达",
 		await until(() => view.frames(coldId).filter((frame) => "item" in frame && frame.item.type === "event").length > eventsBeforeDuplicate),
@@ -320,11 +312,11 @@ try {
 	const branchId = await born("一条会被挪分支的会话");
 	view.open(branchId);
 	await until(() => view.frames(branchId).some((frame) => "item" in frame && frame.item.type === "baseline"));
-	const branchSnapshot = await rig.sessionHub.snapshotOf(branchId);
+	const branchSnapshot = await rig.agent.snapshotOf(branchId);
 	const branchEntryId = branchSnapshot.messageEntryIds.find((id): id is string => typeof id === "string");
 	check("前置：会话里有一个 entry 可以挪到", branchEntryId !== undefined, JSON.stringify(branchSnapshot.messageEntryIds));
 	const branchBaselinesBefore = view.frames(branchId).filter((frame) => "item" in frame && frame.item.type === "baseline").length;
-	const newLeaf = rig.sessionHub.agent.branchTo(branchId, branchEntryId as string, false);
+	const newLeaf = rig.agent.branchTo(branchId, branchEntryId as string, false);
 	check(
 		"branch 之后该流再收到一份 baseline，内容是新叶子所指向的状态",
 		await until(() => {
@@ -349,12 +341,12 @@ try {
 	viewC.open(otherId);
 	await until(() => viewC.frames(otherId).some((frame) => "item" in frame && frame.item.type === "baseline"));
 
-	rig.sessionHub.agent.applyConfig(approvalId, { approval: { read: true } });
+	rig.agent.applySettings({ approval: { read: true } });
 	rig.transport.setResponses([
 		fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })),
 		fakeAssistantMessage("审批之后完成"),
 	]);
-	await rig.sessionHub.agent.prompt(approvalId, "读一下 notes.txt");
+	await rig.agent.prompt(approvalId, "读一下 notes.txt");
 
 	const approvalFrames = (target: View): ServerFrame[] =>
 		target.frames(approvalId).filter((frame) => "item" in frame && (frame.item.type === "approval_request" || frame.item.type === "approval_settled"));
@@ -389,7 +381,7 @@ try {
 		JSON.stringify(viewC.frames(otherId)),
 	);
 	// 恢复的那一轮跑完后会话离开活半，收尾时不会留下一个还在写文件的袋。
-	await until(() => !rig.sessionHub.isLive(approvalId));
+	await until(() => !rig.agent.hasLiveHalf(approvalId));
 
 	process.stdout.write("断线：此后跑一轮、再删除，假 sink 上不再出现新帧\n");
 	const goneId = await born("一条断线之后还在跑的会话");
@@ -399,7 +391,7 @@ try {
 	const framesAtDisconnect = viewD.frameCount();
 	viewD.closeConnection();
 	rig.transport.setResponses([fakeAssistantMessage("断线之后仍然跑完的一轮")]);
-	await rig.sessionHub.agent.prompt(goneId, "断线之后再发一条");
+	await rig.agent.prompt(goneId, "断线之后再发一条");
 	await rig.deleteSession(goneId);
 	await settle();
 	check("断线之后不再造帧", viewD.frameCount() === framesAtDisconnect, `${framesAtDisconnect} -> ${viewD.frameCount()}`);

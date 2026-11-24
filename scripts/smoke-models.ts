@@ -9,7 +9,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { anthropicMessages, type SimpleStreamOptions } from "@my-agent/domain";
-import { HomeJsonStore } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 import {
 	coerceModelConfig,
 	isUnconfigured,
@@ -311,11 +311,11 @@ try {
 
 	heading("the manager round-trips the file");
 	{
-		const manager = new ModelManager({ modelRepository: new HomeJsonStore({ home }) });
+		const manager = new ModelManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) });
 		check("a missing file is no models", manager.catalog().length === 0);
 
 		manager.replaceRows([row({ name: "one" }), row({ name: "two", id: "claude-opus-5" })]);
-		const reloaded = new ModelManager({ modelRepository: new HomeJsonStore({ home }) }).catalog();
+		const reloaded = new ModelManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) }).catalog();
 		check("both rows come back", reloaded.length === 2, String(reloaded.length));
 		check("with their names", reloaded[0]?.name === "one" && reloaded[1]?.name === "two");
 		check("their keys", reloaded[0]?.apiKey === "secret", String(reloaded[0]?.apiKey));

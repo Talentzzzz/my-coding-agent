@@ -8,7 +8,10 @@ export { Type } from "typebox";
 // 回答、把一次失败归类为可重试。
 export type { AnthropicEffort, AnthropicOptions, AnthropicThinkingDisplay } from "./api/anthropic-messages.ts";
 export { anthropicMessages } from "./api/anthropic-messages.ts";
-export { Model, type ModelConfig } from "./model.ts";
+// `ModelConfig` 自 2026-11-22 类型归拢起住根 types.ts（模型行的公开事实，被 case/infra 消费）；
+// 这里转发类型名，让本包对外的名字不变。
+export { Model } from "./model.ts";
+export type { ModelConfig } from "../types.ts";
 export * from "./types.ts";
 export * from "./utils/assistant-message-frame.ts";
 export * from "./utils/event-stream.ts";

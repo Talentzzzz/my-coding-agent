@@ -5,6 +5,8 @@
  * 模块自己的常量走 `innerHTML` —— 模型输出永远到不了那条路径。
  */
 
+import type { IconName } from "./types.ts";
+
 type Attributes = Record<string, string | number | boolean | undefined>;
 
 /**
@@ -59,33 +61,6 @@ export function icon(name: IconName): SVGElement {
 	wrapper.innerHTML = ICONS[name];
 	return wrapper.firstElementChild as SVGElement;
 }
-
-export type IconName =
-	| "plus"
-	| "panel"
-	| "sliders"
-	| "search"
-	| "folder-add"
-	| "send"
-	| "stop"
-	| "chevron"
-	| "shield"
-	| "sparkle"
-	| "sidebar"
-	| "folder"
-	| "gear"
-	| "close"
-	| "trash"
-	| "fork"
-	| "tree"
-	| "monitor"
-	| "sun"
-	| "moon"
-	| "copy"
-	| "check"
-	| "database"
-	| "clock"
-	| "timer";
 
 /**
  * 24×24 网格上的线性图标，以 `currentColor` 描边。

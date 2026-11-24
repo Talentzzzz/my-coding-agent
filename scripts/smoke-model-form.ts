@@ -4,9 +4,10 @@
 // 从表单里消失，正是截图评审反复晚发现的那类问题。所以这里对着生产面板断言它们，用与其他视图
 // smoke 相同的最小 DOM。不触网，无需服务器和 provider key。
 // 运行：node scripts/smoke-model-form.ts
-import { SettingsPanel, type SettingsHandlers } from "../packages/web/src/render/settings.ts";
+import { SettingsPanel } from "../packages/web/src/render/settings.ts";
+import type { SettingsHandlers } from "../packages/web/src/types.ts";
 import { installDom, type FakeNode } from "./dom-shim.ts";
-import type { GlobalSettingsSnapshot } from "@my-agent/case/protocol";
+import type { GlobalSettingsSnapshot } from "@my-agent/domain";
 
 let failures = 0;
 
@@ -40,6 +41,8 @@ function handlers(): SettingsHandlers {
 		onSaveModels: async () => {},
 		onSaveModes: async () => {},
 		onDefaultModel: () => {},
+		onDefaultThinkingLevel: () => {},
+		onDefaultMode: () => {},
 		onGlobalTools: async () => {},
 		onGlobalApproval: async () => {},
 		onBashTimeouts: () => {},

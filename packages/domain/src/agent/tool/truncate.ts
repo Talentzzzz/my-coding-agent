@@ -1,11 +1,8 @@
+// 截断答案的形状（`Truncated`）自 2026-11-22 类型归拢起住 ./types.ts；这里只留预算与截断。
+import type { Truncated } from "./types.ts";
+
 /** 默认的单工具输出预算。约 60 KB，或几千行。 */
 export const DEFAULT_MAX_CHARS = 60_000;
-
-export interface Truncated {
-	text: string;
-	truncated: boolean;
-	omittedChars: number;
-}
 
 /**
  * 截断 tool result 并把这一点明确说出来。

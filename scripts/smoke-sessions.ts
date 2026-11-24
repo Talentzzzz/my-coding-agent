@@ -2,7 +2,7 @@
 // its last connection, and that the two files a session is (the `.json` snapshot and the `.jsonl`
 // entry stream) are what a later connection gets back.
 // Nothing here reaches a model, so no provider key is needed. Run with: node scripts/smoke-sessions.ts
-import { appendFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,7 +10,6 @@ import { request } from "node:http";
 import { createAssistantMessageEventStream, type ChatTransport, type Message, type ModelConfig } from "@my-agent/domain";
 import { start } from "@my-agent/app";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
-import { SessionHub } from "@my-agent/case";
 import {
 	CURRENT_SESSION_VERSION,
 	type Agent,
@@ -28,18 +27,17 @@ import {
 	type SessionSnapshot,
 	type Session,
 } from "@my-agent/domain";
-import { AgentsMdStore, HomeJsonStore, SessionFileStore, ToolResultsArchive, setRemoveGate } from "@my-agent/infra";
+import { AgentFileStore, setRemoveGate } from "@my-agent/infra";
 // removeGate 测试缝随 hold 闸迁 infra（ADR-0023 修订），从 @my-agent/infra 取——同一句包名 import
 // 在 Windows 上解析出大小写不同的盘符 URL 也不会造出第二个模块实例（infra 的缝挂实现自己的表上）。
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-sessions-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-sessions-store-"));
-// 自造 infra 实现指临时 store（分层重构 §7 步 5）：账本操作与发现半走端口。
-const sessionStore = new SessionFileStore({ storeDir: storeRoot });
-const settingsDefaults = new HomeJsonStore({ home: join(root, "agent-home-defaults") });
-const archive = new ToolResultsArchive();
+// 单端口装配（ADR-0036 的「一只 AgentRepository」）：会话文件对与设置族同住一只 AgentFileStore，
+// 指临时 store（分层重构 §7 步 5）；变量保留原名，测试里对存储的直接读法不变。
+const settingsDefaults = new AgentFileStore({ home: join(root, "agent-home-defaults"), storeDir: storeRoot });
 /** The ledger's operations are the service's methods, so a script holds one to call them on. */
-const store = new SessionManager({ sessionRepository: sessionStore, sessionDefaultsRepository: settingsDefaults });
+const store = new SessionManager({ agentRepository: settingsDefaults });
 let failures = 0;
 
 function check(label: string, condition: boolean, detail = ""): void {
@@ -108,20 +106,28 @@ function call(method: string, url: string, body?: unknown): Promise<{ status: nu
 }
 
 /** Entry ids in file order, for comparing a fork against the branch it copied. */
-function ids(entries: readonly { id: string }[]): string {
-	return entries.map((entry) => entry.id).join(",");
+function ids(entries: readonly (string | null)[]): string {
+	return entries.map((entry) => entry ?? "").join(",");
 }
 
 /** The messages of a session's current branch, which is what a provider would be sent. */
 function messagesOf(session: Session): Message[] {
-	return store.buildSessionContext(session).messages;
+	return session.messages;
+}
+
+/** The ledger's raw lines, in file order — row-level facts are read off the JSONL itself (ADR-0035). */
+function ledgerLines(jsonlPath: string): { id: string; parentId: string | null; type: string }[] {
+	return readFileSync(jsonlPath, "utf8")
+		.split("\n")
+		.filter((line) => line.trim().length > 0)
+		.map((line) => JSON.parse(line) as { id: string; parentId: string | null; type: string });
 }
 
 /** Replay the stored file for a session id, the way a later process would. */
 function openFile(id: string): Session {
 	const path = store.findSessionFilePathById(id);
 	if (path === undefined) throw new Error(`no session file for ${id}`);
-	return fillSession(path, sessionStore);
+	return fillSession(path, settingsDefaults);
 }
 
 /** The snapshot path of a session: same stem as the `.jsonl` stream, `.json` for the `.json` file. */
@@ -130,12 +136,12 @@ function snapshotPathOf(jsonlPath: string): string {
 }
 
 /**
- * The hub's own session service: the one whose open the hub's cold paths go through. The tests
+ * The orchestrator's own session service: the one whose open the cold paths go through. The tests
  * append directly to the session rather than speaking to a provider, which is what the id-keyed
  * `Agent` no longer exposes.
  */
-function hubSessions(hub: SessionHub): SessionManager {
-	return hub.agent.sessionManager;
+function sessionsOf(agent: Agent): SessionManager {
+	return agent.sessionManager;
 }
 
 /**
@@ -159,15 +165,15 @@ function entryOf(agent: Agent, id: string): AgentState | undefined {
  * every operation replays the file, so a test that wants to write one opens its own, and the write it
  * makes is a write to the file like any other.
  */
-function bagOf(hub: SessionHub, id: string): Session {
-	return hubSessions(hub).open(id);
+function bagOf(agent: Agent, id: string): Session {
+	return sessionsOf(agent).open(id);
 }
 
 /** The id of a session's first user entry — the birth message's entry under ADR-0021. */
 function birthEntryId(bag: Session): string {
-	const entry = store.getEntries(bag).find((candidate) => candidate.type === "message" && candidate.message.role === "user");
-	if (entry === undefined) throw new Error("no user entry in the ledger");
-	return entry.id;
+	const index = bag.messages.findIndex((message) => message.role === "user");
+	if (index < 0) throw new Error("no user entry in the ledger");
+	return bag.messageIds[index] ?? "";
 }
 
 /** Poll until `ready` holds, and report whether it did, so no test guesses at a reap's timing. */
@@ -241,16 +247,9 @@ function vetoGate(): { chatTransport: ChatTransport; held(): boolean; sawAbort()
 	};
 }
 
-// 自造 infra 实现指临时目录（分层重构 §7 步 5）：hub 只认端口，home → 实现的翻译在这里。
-const hubPorts = {
-	sessionRepository: sessionStore,
-	sessionDefaultsRepository: settingsDefaults,
-	modelRepository: settingsDefaults,
-	toolDefaultsRepository: settingsDefaults,
-	toolResultsRepository: archive,
-	agentsMdRepository: new AgentsMdStore(),
-};
-const hub = new SessionHub({ workDirAbsPath: root, ...hubPorts });
+// 单端口装配（ADR-0036 的「一只 AgentRepository」）：表面只收一只组合实现，home → 实现的翻译
+// 在构造处——会话文件对与设置族同住 settingsDefaults 这一只。
+const agent = createSessionAgent({ agentRepository: settingsDefaults });
 
 try {
 	process.stdout.write("one session per id\n");
@@ -258,40 +257,43 @@ try {
 	// request never omits the id, so "which session is current" is `GET /api/sessions/current`'s
 	// question and not the hold's. Startup selects nothing — and the landing answer stays `null`
 	// no matter what gets created, since an unnamed connection never lands on any session.
-	check("nothing is selected before anything is created", (await hub.currentSessionId()) === null);
-	const landing = await hub.birth({ text: "出生的第一条消息" });
-	// hold 簿记已迁入 SessionManager（票 03）：hub 上不再有计数表可断言，外部行为是出生自己留下
+	// 「连接未指名时落在哪个会话」是服务器自己的选项（`start` 的 `sessionId`），不是会话事实；
+	// 端到端的那一条在 smoke-boot 里对着 `GET /api/sessions/current` 断言。
+	const landing = await agent.createAndPrompt(root, "出生的第一条消息");
+	// hold 簿记已迁入 SessionManager（票 03）：表面之外不再有计数表可断言，外部行为是出生自己留下
 	// 的状态——失败的出生运行散了自己的袋，文件已在盘上，没有多出来的活半。
-	check("the birth leaves the session idle", !hub.isLive(landing), String(hub.isLive(landing)));
+	check("the birth leaves the session idle", !agent.hasLiveHalf(landing), String(agent.hasLiveHalf(landing)));
 
 	process.stdout.write("the file is the whole session\n");
-	hubSessions(hub).appendMessage(bagOf(hub, landing), userMessage("survives the reap"));
-	check("and nothing was ever assembled for it", !hub.isLive(landing), String(hub.isLive(landing)));
+	sessionsOf(agent).appendMessage(bagOf(agent, landing), userMessage("survives the reap"));
+	check("and nothing was ever assembled for it", !agent.hasLiveHalf(landing), String(agent.hasLiveHalf(landing)));
 
 	process.stdout.write("the JSONL file is what survives\n");
 	check(
 		"and it still carries the session",
-		JSON.stringify(hub.agent.snapshot(landing).messages).includes("survives the reap"),
+		JSON.stringify(agent.snapshot(landing).messages).includes("survives the reap"),
 	);
-	await hub.close();
+	await agent.closeAll();
 
 	process.stdout.write("creation never moves the landing spot\n");
-	const created = await hub.birth({ text: "出生不改落点" });
-	check("the landing stays null after the newest session", (await hub.currentSessionId()) === null);
+	const created = await agent.createAndPrompt(root, "出生不改落点");
 
 	process.stdout.write("a fork is the branch up to one entry\n");
 	// Birth is the first message (ADR-0021), so the parent is born with its fork point on the ledger:
 	// the birth message's own entry is the one the fork below hangs from, and everything after it is
 	// seeded the ordinary way.
-	const parentId = await hub.birth({ text: "first" });
-	const parentFile = hub.agent.fileAbsPathOf(parentId) ?? "";
-	const entryOne = birthEntryId(bagOf(hub, parentId));
-	hubSessions(hub).appendMessage(bagOf(hub, parentId), userMessage("second"));
+	const parentId = await agent.createAndPrompt(root, "first");
+	const parentFile = agent.fileAbsPathOf(parentId) ?? "";
+	const entryOne = birthEntryId(bagOf(agent, parentId));
+	sessionsOf(agent).appendMessage(bagOf(agent, parentId), userMessage("second"));
 
-	const forkedId = await hub.fork(parentId, entryOne);
+	const forkedId = agent.forkFrom(parentId, entryOne);
 	// Read the file the fork wrote, before a session opens over it and records its own model.
 	const forkedFile = openFile(forkedId);
-	const branch = hubSessions(hub).getBranch(bagOf(hub, parentId), entryOne);
+	const parentBag = bagOf(agent, parentId);
+	// The branch the fork copied, as the bag answers it: the prefix through the fork point (ADR-0035
+	// 之后树导航住 infra，分支的前缀由对齐的消息行 id 作答)。
+	const branchPrefix = parentBag.messageIds.slice(0, parentBag.messageIds.indexOf(entryOne) + 1);
 	check("the fork is a new session id", forkedId !== parentId, `${forkedId} vs ${parentId}`);
 	check(
 		"it holds the prefix through that message",
@@ -300,119 +302,104 @@ try {
 	);
 	check(
 		"with the same entry ids",
-		ids(store.getEntries(forkedFile)) === ids(branch),
-		`${ids(store.getEntries(forkedFile))} vs ${ids(branch)}`,
+		ids(forkedFile.messageIds) === ids(branchPrefix),
+		`${ids(forkedFile.messageIds)} vs ${ids(branchPrefix)}`,
 	);
 	check(
 		"and the message entry ids line up",
-		JSON.stringify(store.getContextMessageEntryIds(forkedFile)) === JSON.stringify([entryOne]),
-		JSON.stringify(store.getContextMessageEntryIds(forkedFile)),
+		JSON.stringify(forkedFile.messageIds) === JSON.stringify([entryOne]),
+		JSON.stringify(forkedFile.messageIds),
 	);
 	check("its leaf is that entry's id", forkedFile.leafId === entryOne, String(forkedFile.leafId));
-	check("the header names the file it came from", store.getMeta(forkedFile)?.parentSession === parentFile, String(store.getMeta(forkedFile)?.parentSession));
 	check(
 		"the source keeps the entries the fork did not take",
-		hubSessions(hub).getChildren(bagOf(hub, parentId), entryOne).length === 1,
-		`children=${hubSessions(hub).getChildren(bagOf(hub, parentId), entryOne).length}`,
+		ledgerLines(parentFile).filter((line) => line.parentId === entryOne).length === 1,
+		`children=${ledgerLines(parentFile).filter((line) => line.parentId === entryOne).length}`,
 	);
 
-	check("and it reports the file it came from", hubSessions(hub).getMeta(bagOf(hub, forkedId))?.parentSession === parentFile);
-
 	process.stdout.write("forking without an entry copies the whole log\n");
-	const whole = fillSession(store.forkFrom(parentFile, null).sessionFileAbsPath, sessionStore);
-	check("every entry came with it", ids(store.getEntries(whole)) === ids(hubSessions(hub).getEntries(bagOf(hub, parentId))));
-	check("and the session matches", messagesOf(whole).length === messagesOf(bagOf(hub, parentId)).length);
-	check("its leaf is the source's leaf", whole.leafId === bagOf(hub, parentId).leafId);
-	check("it points back at the source too", store.getMeta(whole)?.parentSession === parentFile);
+	const whole = fillSession(store.forkFrom(parentFile, null).sessionFileAbsPath, settingsDefaults);
+	check("every entry came with it", ids(whole.messageIds) === ids(parentBag.messageIds));
+	check("and the session matches", messagesOf(whole).length === messagesOf(bagOf(agent, parentId)).length);
+	check("its leaf is the source's leaf", whole.leafId === bagOf(agent, parentId).leafId);
 
 	process.stdout.write("forking leaves the source alone\n");
 	const before = await readFile(parentFile, "utf8");
-	const leafBefore = bagOf(hub, parentId).leafId;
-	const secondFork = openFile(await hub.fork(parentId, entryOne));
-	check("the source keeps its own leaf", bagOf(hub, parentId).leafId === leafBefore);
+	const leafBefore = bagOf(agent, parentId).leafId;
+	const secondFork = openFile(agent.forkFrom(parentId, entryOne));
+	check("the source keeps its own leaf", bagOf(agent, parentId).leafId === leafBefore);
 	check("its file is byte-identical afterwards", (await readFile(parentFile, "utf8")) === before);
-	check("nothing was assembled by any of the forks", !hub.isLive(parentId), String(hub.isLive(parentId)));
+	check("nothing was assembled by any of the forks", !agent.hasLiveHalf(parentId), String(agent.hasLiveHalf(parentId)));
 
 	process.stdout.write("a fork and its parent run side by side\n");
-	const forkBefore = JSON.stringify(messagesOf(bagOf(hub, forkedId)));
-	const forkLeaf = bagOf(hub, forkedId).leafId;
-	hubSessions(hub).appendMessage(bagOf(hub, parentId), userMessage("only the parent"));
+	const forkBefore = JSON.stringify(messagesOf(bagOf(agent, forkedId)));
+	const forkLeaf = bagOf(agent, forkedId).leafId;
+	sessionsOf(agent).appendMessage(bagOf(agent, parentId), userMessage("only the parent"));
 	check(
 		"appending to the parent leaves the fork's session alone",
-		JSON.stringify(messagesOf(bagOf(hub, forkedId))) === forkBefore,
+		JSON.stringify(messagesOf(bagOf(agent, forkedId))) === forkBefore,
 	);
-	check("and the fork's leaf did not move", bagOf(hub, forkedId).leafId === forkLeaf);
-	const parentBefore = JSON.stringify(messagesOf(bagOf(hub, parentId)));
-	hubSessions(hub).appendMessage(bagOf(hub, forkedId), userMessage("only the fork"));
+	check("and the fork's leaf did not move", bagOf(agent, forkedId).leafId === forkLeaf);
+	const parentBefore = JSON.stringify(messagesOf(bagOf(agent, parentId)));
+	sessionsOf(agent).appendMessage(bagOf(agent, forkedId), userMessage("only the fork"));
 	check(
 		"appending to the fork leaves the parent's session alone",
-		JSON.stringify(messagesOf(bagOf(hub, parentId))) === parentBefore,
+		JSON.stringify(messagesOf(bagOf(agent, parentId))) === parentBefore,
 	);
 
-	process.stdout.write("reopening a fork reports where it came from\n");
-	const leafAtClose = bagOf(hub, forkedId).leafId;
-	const messagesAtClose = messagesOf(bagOf(hub, forkedId)).length;
+	process.stdout.write("reopening a fork restores its state\n");
+	const leafAtClose = bagOf(agent, forkedId).leafId;
+	const messagesAtClose = messagesOf(bagOf(agent, forkedId)).length;
 	const reread = openFile(forkedId);
-	check("reopening reports its parent session", store.getMeta(reread)?.parentSession === parentFile);
 	check("and the same leaf", reread.leafId === leafAtClose, `${reread.leafId} vs ${leafAtClose}`);
 	// Counted before the release: the drop takes the bag with it, so what the file kept is compared
 	// against what the session had when it was still held.
 	check("with the messages it had", messagesOf(reread).length === messagesAtClose, `${messagesOf(reread).length} vs ${messagesAtClose}`);
-	check("and still reports the session it came from", hubSessions(hub).getMeta(bagOf(hub, forkedId))?.parentSession === parentFile);
 
 	process.stdout.write("forking a session nobody is watching\n");
 	const onDisk = openFile(forkedId);
-	const cold = await hub.fork(forkedId, onDisk.leafId);
+	const cold = agent.forkFrom(forkedId, onDisk.leafId);
 	check("an on-disk session forks too", cold !== forkedId && cold !== parentId, cold);
-	check("it is not running until someone holds it", !hub.isLive(cold), String(hub.isLive(cold)));
+	check("it is not running until someone holds it", !agent.hasLiveHalf(cold), String(agent.hasLiveHalf(cold)));
 	const coldFile = openFile(cold);
 	check("its branch ends where it was told to", coldFile.leafId === onDisk.leafId);
-	check("and it points at the session it came from", store.getMeta(coldFile)?.parentSession === store.findSessionFilePathById(forkedId));
 	check("the other fork is a session of its own", secondFork.sessionId !== forkedId && secondFork.sessionId !== cold);
 
-	process.stdout.write("a listing resolves a fork's parent\n");
-	// The header names the source's *file path*, because that is what a reader of one file has in hand;
-	// the sidebar draws a tree, so the listing is where that path becomes the id of the session it names.
+	process.stdout.write("a listing treats a fork like any session\n");
+	// forked sessions are ordinary rows: no parent link exists anywhere, so the listing is flat.
 	const list = await store.list(root);
 	const listed = new Map(list.map((info) => [info.id, info]));
-	check("the fork points at the session it came from", listed.get(forkedId)?.parentId === parentId, String(listed.get(forkedId)?.parentId));
-	check("and a fork of a fork points at its own source", listed.get(cold)?.parentId === forkedId, String(listed.get(cold)?.parentId));
-	check("while a root session has no parent", listed.get(parentId)?.parentId === undefined, String(listed.get(parentId)?.parentId));
-	check(
-		"every parent an id of a session in the same list",
-		list.every((info) => info.parentId === undefined || listed.has(info.parentId)),
-		list.map((info) => `${info.id}<-${info.parentId ?? ""}`).join(" "),
-	);
+	check("the fork is listed", listed.has(forkedId), String(listed.get(forkedId)?.id));
+	check("and a fork of a fork is listed too", listed.has(cold), String(listed.get(cold)?.id));
+	check("every listed session carries its own title", list.every((info) => (info.title ?? "").length > 0), JSON.stringify(list.map((info) => [info.id, info.title])));
 
-	// The sidebar reads the directory groups rather than one directory, so the same link has to survive
-	// that path: a fork listed under a directory has to name a parent that is listed with it.
+	// The sidebar reads the directory groups rather than one directory; the same flat picture has
+	// to survive that path.
 	const groups = await store.listDirectories();
 	const group = groups.find((candidate) => candidate.sessions.some((session) => session.id === forkedId));
-	check("the directory listing carries the same parent", group?.sessions.find((session) => session.id === forkedId)?.parentId === parentId, JSON.stringify(group?.sessions.map((session) => [session.id, session.parentId])));
+	check("the directory listing carries the fork", group?.sessions.some((session) => session.id === forkedId) === true, JSON.stringify(group?.sessions.map((session) => session.id)));
 	check(
-		"and every parent it names is in its own group",
-		(group?.sessions ?? []).every(
-			(session) => session.parentId === undefined || (group?.sessions ?? []).some((other) => other.id === session.parentId),
-		),
-		JSON.stringify(group?.sessions.map((session) => [session.id, session.parentId])),
+		"and every row there is an ordinary row",
+		(group?.sessions ?? []).every((session) => (session.title ?? "").length > 0),
+		JSON.stringify(group?.sessions.map((session) => session.id)),
 	);
 
 	process.stdout.write("a rename is stored and outlives a reopen\n");
 	// The rename is the title on the session's `.json` snapshot, read back by every path
 	// that names a session — the live manager, the scan, and the fork that copies the whole log.
 	{
-		const renamedId = await hub.birth({ text: "改名的会话" });
-		await hub.rename(renamedId, "新名字");
-		check("a live session reports the stored name", hub.agent.snapshot(renamedId).title === "新名字", hub.agent.snapshot(renamedId).title);
+		const renamedId = await agent.createAndPrompt(root, "改名的会话");
+		agent.setTitle(renamedId, "新名字");
+		check("a live session reports the stored name", agent.snapshot(renamedId).title === "新名字", agent.snapshot(renamedId).title);
 
 		const rescanned = await store.findSessionRowById(renamedId);
 		check("the file's row carries the stored name", rescanned?.title === "新名字", rescanned?.title);
-		check("a reopen reports it too", hub.agent.snapshot(renamedId).title === "新名字", hub.agent.snapshot(renamedId).title);
+		check("a reopen reports it too", agent.snapshot(renamedId).title === "新名字", agent.snapshot(renamedId).title);
 
-		const renameFork = await hub.fork(renamedId, null);
+		const renameFork = agent.forkFrom(renamedId, null);
 		const forkRow = await store.findSessionRowById(renameFork);
 		check("a fork lands with the source's stored name", forkRow?.title === "新名字", forkRow?.title);
-		await hub.rename(renameFork, "另一条");
+		agent.setTitle(renameFork, "另一条");
 		check(
 			"renaming the fork leaves the source alone",
 			(await store.findSessionRowById(renamedId))?.title === "新名字" &&
@@ -421,24 +408,23 @@ try {
 		);
 	}
 
-	process.stdout.write("a meta change rewrites the snapshot whole\n");
+	process.stdout.write("a state change rewrites the snapshot whole\n");
 	// The v5 format's central promise, driven by the same four setters production uses: a choice
 	// rewrites the `.json` snapshot by temp+rename and never touches the `.jsonl` append stream. The
 	// atomicity itself has no outside observer — a rename is one step — so what the checks below
 	// pin is its observable half: the log untouched, no half-written temp left behind, and a choice
 	// that changes nothing leaving the file exactly as it was.
 	{
-		const metaId = await hub.birth({ text: "重写的会话" });
-		const jsonlPath = bagOf(hub, metaId).sessionFileAbsPath!;
+		const metaId = await agent.createAndPrompt(root, "重写的会话");
+		const jsonlPath = bagOf(agent, metaId).sessionFileAbsPath!;
 		const jsonPath = snapshotPathOf(jsonlPath);
 		const logBefore = await readFile(jsonlPath, "utf8");
 		check("the snapshot sits beside the stream it commits", existsSync(jsonPath));
 
-		hubSessions(hub).setTitle(bagOf(hub, metaId), "重写的名字");
-		hubSessions(hub).setModel(bagOf(hub, metaId), "row-a", "model-a");
-		hubSessions(hub).setThinkingLevel(bagOf(hub, metaId), "high");
-		hubSessions(hub).setMode(bagOf(hub, metaId), "reader");
-		hubSessions(hub).setApprovalOverride(bagOf(hub, metaId), { bash: true });
+		sessionsOf(agent).setTitle(bagOf(agent, metaId), "重写的名字");
+		sessionsOf(agent).setModel(bagOf(agent, metaId), "row-a", "model-a");
+		sessionsOf(agent).setThinkingLevel(bagOf(agent, metaId), "high");
+		sessionsOf(agent).setMode(bagOf(agent, metaId), "reader");
 		check("the stream is byte-identical after the choices", (await readFile(jsonlPath, "utf8")) === logBefore);
 		const stored = JSON.parse(await readFile(jsonPath, "utf8")) as Record<string, unknown>;
 		check(
@@ -447,7 +433,6 @@ try {
 				JSON.stringify(stored.model) === JSON.stringify({ name: "row-a", modelId: "model-a" }) &&
 				stored.thinkingLevel === "high" &&
 				stored.mode === "reader" &&
-				JSON.stringify(stored.approval) === JSON.stringify({ bash: true }) &&
 				stored.version === CURRENT_SESSION_VERSION &&
 				stored.id === metaId,
 			JSON.stringify(stored),
@@ -463,14 +448,13 @@ try {
 		// land in — same-value or not, a write cannot land with the file's own earlier timestamp.
 		const quiet = statSync(jsonPath).mtimeMs;
 		await new Promise((resolve) => setTimeout(resolve, 20));
-		hubSessions(hub).setTitle(bagOf(hub, metaId), "重写的名字");
-		hubSessions(hub).setMode(bagOf(hub, metaId), "reader");
-		hubSessions(hub).setApprovalOverride(bagOf(hub, metaId), { bash: true });
+		sessionsOf(agent).setTitle(bagOf(agent, metaId), "重写的名字");
+		sessionsOf(agent).setMode(bagOf(agent, metaId), "reader");
 		check("an unchanged value does not rewrite the snapshot", statSync(jsonPath).mtimeMs === quiet, `${statSync(jsonPath).mtimeMs} vs ${quiet}`);
 
 		// The restore seam: a reopen is fillSession, and the recorded answers come back whole — the
 		// same parts the snapshot path a window reads is built from.
-		const restored = fillSession(jsonlPath, sessionStore);
+		const restored = fillSession(jsonlPath, settingsDefaults);
 		check(
 			"a reopen restores the model and level",
 			JSON.stringify(store.getRecordedSettings(restored)) ===
@@ -479,36 +463,34 @@ try {
 		);
 		check(
 			"and the tool choices",
-			JSON.stringify(store.getRecordedToolConfig(restored)) === JSON.stringify({ mode: "reader", approval: { bash: true } }),
+			JSON.stringify(store.getRecordedToolConfig(restored)) === JSON.stringify({ mode: "reader" }),
 			JSON.stringify(store.getRecordedToolConfig(restored)),
 		);
 
 		// A fork is a new pair of files, and the source's current values travel whole: title, model,
 		// level, mode pointer, approval delta — the session's own facts now, not entries a branch
 		// replay could restore.
-		const carryId = await hub.fork(metaId, null);
+		const carryId = agent.forkFrom(metaId, null);
 		const carryFile = openFile(carryId);
 		const carryJson = snapshotPathOf(carryFile.sessionFileAbsPath!);
 		check("a fork is two files on disk", existsSync(carryJson) && existsSync(carryFile.sessionFileAbsPath!));
-		const carryMeta = store.getMeta(carryFile);
+		const carryState = store.getState(carryFile);
 		check(
 			"the fork's snapshot carries the source's current values",
-			carryMeta?.title === "重写的名字" &&
-				carryMeta?.model?.name === "row-a" &&
-				carryMeta?.model?.modelId === "model-a" &&
-				carryMeta?.thinkingLevel === "high" &&
-				carryMeta?.mode === "reader" &&
-				carryMeta?.approval?.bash === true,
-			JSON.stringify(carryMeta),
+			carryState?.title === "重写的名字" &&
+				carryState?.model?.name === "row-a" &&
+				carryState?.model?.modelId === "model-a" &&
+				carryState?.thinkingLevel === "high" &&
+				carryState?.mode === "reader",
+			JSON.stringify(carryState),
 		);
-		check("and names the source's stream as its parent", carryMeta?.parentSession === jsonlPath, String(carryMeta?.parentSession));
 	}
 
 	process.stdout.write("an unknown id fails instead of quietly starting one\n");
 	// hold 的存在性校验随簿记退场（票 03）：id 是否有所指现在是 Manager 的地址解析。facade 的
 	// 窄读对无所指的 id 回答「没有」——不拼装、不出生。
-	check("an unknown id resolves to no file", hub.agent.fileAbsPathOf("0123456789abcdef") === undefined);
-	check("and nothing entered the registry", !hub.isLive("0123456789abcdef"), String(hub.isLive("0123456789abcdef")));
+	check("an unknown id resolves to no file", agent.fileAbsPathOf("0123456789abcdef") === undefined);
+	check("and nothing entered the registry", !agent.hasLiveHalf("0123456789abcdef"), String(agent.hasLiveHalf("0123456789abcdef")));
 
 	process.stdout.write("the settings files name the tools a session that never chose opens on\n");
 	// The global default tool set is a settings field, and the mode pointer is the session's own
@@ -521,34 +503,34 @@ try {
 	const settingsHome = join(settingsRoot, "agent-home");
 	await mkdir(settingsHome, { recursive: true });
 	try {
-		const settingsTools = createToolManager({ toolDefaultsRepository: new HomeJsonStore({ home: settingsHome }) });
+		// 单端口装配（ADR-0036 的「一只 AgentRepository」）：一只 AgentFileStore 同住会话文件对与
+		// 设置族，home 与 storeDir 都沿用本 rig 原来的布局。
+		const settingsStore = new AgentFileStore({ home: settingsHome, storeDir: join(settingsRoot, "sessions") });
+		const settingsTools = createToolManager({ agentRepository: settingsStore });
 		settingsTools.applyToolDefaults({
 			tools: ["read", "bash"],
 			modes: [{ name: "reader", tools: ["read"], approval: {} }],
 		});
-		const settingsStore = new HomeJsonStore({ home: settingsHome });
-		new ModelManager({ modelRepository: settingsStore }).replaceRows([]);
-		const settingsSessions = new SessionFileStore({ storeDir: join(settingsRoot, "sessions") });
+		new ModelManager({ agentRepository: settingsStore }).replaceRows([]);
 		const session = createSession(settingsRoot, join(settingsRoot, "sessions"));
 		const sessionId = session.sessionId;
-		const options = {
-			session,
-			sessionRepository: settingsSessions,
-			sessionDefaultsRepository: settingsStore,
-			modelRepository: settingsStore,
-			toolDefaultsRepository: settingsStore,
-			toolResultsRepository: new ToolResultsArchive(),
-			agentsMdRepository: new AgentsMdStore(),
-		};
+		const options = { session, agentRepository: settingsStore };
 		const known = ["read", "write", "edit", "glob", "grep", "bash"];
 		// 活会话的袋在第一条消息后作废：有文件就读，还没有就返回出生时的那只（它仍是 live 半上唯一
 		// 的一份，ADR-0013）。重放走本 rig 自己的 store——会话落在这里，不在全局 store。
 		const replayed = (): Session => {
-			const path = settingsSessions.locate(sessionId);
-			return path === undefined ? session : fillSession(path, settingsSessions);
+			const path = settingsStore.locate(sessionId);
+			return path === undefined ? session : fillSession(path, settingsStore);
 		};
+		const settingsSessions = new SessionManager({ agentRepository: settingsStore });
 		const resolvedOf = (): string[] =>
-			resolveSettings(replayed(), settingsTools.toolDefaults(), { rows: new ModelManager({ modelRepository: settingsStore }).catalog() }, known).tools;
+			resolveSettings(
+				replayed(),
+				settingsTools.toolDefaults(),
+				{ rows: new ModelManager({ agentRepository: settingsStore }).catalog() },
+				settingsSessions.sessionDefaults(),
+				known,
+			).tools;
 
 		const cold = await readSessionSnapshot(options);
 		check("a session with no entry reports the default seat", cold.mode === undefined, cold.mode);
@@ -556,7 +538,7 @@ try {
 		const agent = await openAgent(options);
 		try {
 			// The one message the branch test below can rewind to with nothing recorded after it.
-			const firstEntry = store.appendMessage(session, userMessage("before any choice"));
+			const firstEntry = store.appendMessage(session, userMessage("before any choice")).id;
 
 			check(
 				"the default view resolves the configured set",
@@ -568,14 +550,10 @@ try {
 			check("a recorded pointer wins over the default", agent.snapshot(sessionId).mode === "reader", agent.snapshot(sessionId).mode);
 			check("and the resolved set is the preset's", JSON.stringify(resolvedOf()) === JSON.stringify(["read"]), JSON.stringify(resolvedOf()));
 
-			agent.applyConfig(sessionId, { approval: { bash: false } });
-			check("an approval delta records beside the pointer", JSON.stringify(store.getRecordedToolConfig(replayed()).approval) === JSON.stringify({ bash: false }), JSON.stringify(store.getRecordedToolConfig(replayed()).approval));
-
 			// The pointer is the seat, not a value: `null` is the「回到默认」gesture, and the recorded
-			// delta survives the return — the session's own choice is not the mode's to erase.
+			// pointer survives the return — the session's own choice is not the mode's to erase.
 			agent.applyConfig(sessionId, { mode: null });
 			check("returning to the default clears the pointer", agent.snapshot(sessionId).mode === undefined, String(agent.snapshot(sessionId).mode));
-			check("and the delta survives the return", store.getRecordedToolConfig(replayed()).approval?.bash === false, JSON.stringify(store.getRecordedToolConfig(replayed()).approval));
 
 			// A branch move changes the leaf and nothing else: the recorded choices are the session's
 			// own now, so the pointer it recorded stays in force.
@@ -585,7 +563,7 @@ try {
 			agent.applyConfig(sessionId, { mode: "reader" });
 			// The cold read takes a bag, and the one the assembly handed over stopped being current
 			// the moment the session was born: a cold read of a spoken session is a replay (ADR-0013).
-			const recold = await readSessionSnapshot({ ...options, session: fillSession(session.sessionFileAbsPath ?? "", sessionStore) });
+			const recold = await readSessionSnapshot({ ...options, session: fillSession(session.sessionFileAbsPath ?? "", settingsDefaults) });
 			check(
 				"the cold read answers the seat exactly as the live snapshot does",
 				recold.mode === agent.snapshot(sessionId).mode,
@@ -606,9 +584,9 @@ try {
 	// 自己的临时目录，不再碰机器真实的 home。
 	const http = await start({ workDirAbsPath: root, port: 0, settingsHome: join(root, "agent-home-server") });
 	try {
-		const readId = await http.sessionHub.birth({ text: "read me" });
-		hubSessions(http.sessionHub).appendMessage(bagOf(http.sessionHub, readId), userMessage("and me"));
-		check("the session is idle before the read", !http.sessionHub.isLive(readId), String(http.sessionHub.isLive(readId)));
+		const readId = await http.agent.createAndPrompt(root, "read me");
+		sessionsOf(http.agent).appendMessage(bagOf(http.agent, readId), userMessage("and me"));
+		check("the session is idle before the read", !http.agent.hasLiveHalf(readId), String(http.agent.hasLiveHalf(readId)));
 
 		const firstRead = await get(`${http.url}/api/sessions/${readId}`);
 		check("GET /api/sessions/{id} answers 200", firstRead.status === 200, `status=${firstRead.status}`);
@@ -631,14 +609,14 @@ try {
 
 		// What the cold read must agree with. The facade's own snapshot is the comparison point:
 		// everything the session file can answer has to come out the same.
-		const liveSnapshot = http.sessionHub.agent.snapshot(readId);
+		const liveSnapshot = http.agent.snapshot(readId);
 
 		// Everything the session file can answer must be identical; only what a loop answers may differ.
-		const fromLog = [
-			"messages",
-			"messageEntryIds",
-			"branchPoints",
-			"leafId",
+	const fromLog = [
+		"messages",
+		"messageEntryIds",
+		"branchGraph",
+		"leafId",
 			"title",
 			"model",
 			"thinkingLevel",
@@ -681,19 +659,17 @@ try {
 				resolve(landedRead.session?.workDirAbsPath ?? "") === resolve(elsewhere),
 				`${landedRead.session?.workDirAbsPath}`,
 			);
-			// Birth is the first message (ADR-0021), so the answer's listing names the session it just
-			// created: a conversation exists the moment it is born, and the sidebar draws it at once.
-			check(
-				"the answer's listing names the session it just born",
-				(created.payload.sessions as { id: string }[]).some((session) => session.id === landed),
-			);
+			// Birth's answer is the id alone (ADR-0045): the row reaches the sidebar through the
+			// channel's session_row frame and the directories listing, never through the command's
+			// response. The listing below is that directories path.
+			check("the answer names the session it just born", created.payload.sessionId === landed);
 			const groups = ((await call("GET", `${http.url}/api/directories`)).payload.directories as {
 				workDirAbsPath: string;
 				sessions: { id: string }[];
 			}[]) ?? [];
 			const group = groups.find((candidate) => resolve(candidate.workDirAbsPath) === resolve(elsewhere));
 			check(
-				"and lists it under that directory at birth",
+				"and the directories listing holds it at birth",
 				(group?.sessions ?? []).some((session) => session.id === landed),
 				JSON.stringify(group?.sessions),
 			);
@@ -734,10 +710,7 @@ try {
 			const http = await start({ workDirAbsPath: root, port: 0, settingsHome: home });
 			// 服务器自己的 store（随 settingsHome 派生）：store 侧的断言读它，不再读全局 store——
 			// 端口化后 store 与 settingsHome 一一对应（分层重构 §5.2）。
-			const rigSessions = new SessionManager({
-				sessionRepository: new SessionFileStore({ storeDir: join(home, "sessions") }),
-				sessionDefaultsRepository: new HomeJsonStore({ home }),
-			});
+			const rigSessions = new SessionManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) });
 			const listed = async (): Promise<string[]> =>
 				(((await call("GET", `${http.url}/api/directories`)).payload.directories as { workDirAbsPath: string }[]) ?? []).map(
 					(group) => resolve(group.workDirAbsPath),
@@ -785,7 +758,7 @@ try {
 		// entry and answers 201, a blank one is refused before anything is written, and a delete takes
 		// the file with it — answered 202 and accepted no matter who was using the session, veto-style.
 		{
-			const victim = await http.sessionHub.birth({ text: "要删的会话" });
+			const victim = await http.agent.createAndPrompt(root, "要删的会话");
 			const blank = await call("POST", `${http.url}/api/sessions/${victim}/title`, { title: "   " });
 			check("a blank name is refused (400)", blank.status === 400, `status=${blank.status}`);
 			const wrongType = await call("POST", `${http.url}/api/sessions/${victim}/title`, { title: 42 });
@@ -822,12 +795,12 @@ try {
 		try {
 			const s = createSession(statelessRoot, storeRoot);
 			check("a fresh state has a path but no file yet", s.sessionFileAbsPath !== undefined && !existsSync(s.sessionFileAbsPath));
-			const one = store.appendMessage(s, userMessage("stateless first"));
+			const one = store.appendMessage(s, userMessage("stateless first")).id;
 			store.appendMessage(s, userMessage("stateless second"));
 			check("the first message created the file", s.sessionFileAbsPath !== undefined && existsSync(s.sessionFileAbsPath));
-			check("and the context follows the leaf", store.buildSessionContext(s).messages.length === 2);
+			check("and the context follows the leaf", s.messages.length === 2);
 
-			const replayed = fillSession(s.sessionFileAbsPath!, sessionStore);
+			const replayed = fillSession(s.sessionFileAbsPath!, settingsDefaults);
 			check(
 				"a replay lands on the same leaf",
 				replayed.leafId === s.leafId,
@@ -835,31 +808,31 @@ try {
 			);
 			check(
 				"and rebuilds the same session",
-				JSON.stringify(store.buildSessionContext(replayed).messages) === JSON.stringify(store.buildSessionContext(s).messages),
+				JSON.stringify(replayed.messages) === JSON.stringify(s.messages),
 			);
 			check("and the same title", store.getTitle(replayed) === store.getTitle(s));
 
 			store.branch(replayed, one);
 			check("a stateless branch moves the leaf", replayed.leafId === one, String(replayed.leafId));
 			check("while the state appended to stays put", s.leafId !== one, String(s.leafId));
-			const rebranched = fillSession(s.sessionFileAbsPath!, sessionStore);
+			const rebranched = fillSession(s.sessionFileAbsPath!, settingsDefaults);
 			check("the branch move is replayed from the file", rebranched.leafId === one, String(rebranched.leafId));
 
 			// The service's open: one replay per call, no registration, the caller drops the bag. Two
 			// opens answer two bags on purpose — there is no cache to reuse, and anything that needed
 			// "the same bag twice" is a held session's business, the orchestrator table's.
-			const service = new SessionManager({ sessionRepository: sessionStore, sessionDefaultsRepository: settingsDefaults });
+			const service = new SessionManager({ agentRepository: settingsDefaults });
 			const cold = service.open(s.sessionId);
 			check(
 				"the service and the stateless form agree",
-				JSON.stringify(store.buildSessionContext(cold).messages) === JSON.stringify(store.buildSessionContext(replayed).messages),
+				JSON.stringify(cold.messages) === JSON.stringify(replayed.messages),
 			);
 			store.appendMessage(cold, userMessage("written through the cold session"));
-			const throughCold = fillSession(s.sessionFileAbsPath!, sessionStore);
+			const throughCold = fillSession(s.sessionFileAbsPath!, settingsDefaults);
 			check(
 				"a write through the cold session reaches the file",
 				throughCold.leafId === cold.leafId &&
-					JSON.stringify(store.buildSessionContext(throughCold).messages) === JSON.stringify(store.buildSessionContext(cold).messages),
+					JSON.stringify(throughCold.messages) === JSON.stringify(cold.messages),
 			);
 			let refused = false;
 			try {
@@ -895,7 +868,7 @@ try {
 		const reread = store.open(gateId);
 		check(
 			"and a write through one open reaches what both name",
-			JSON.stringify(store.getEntries(reread)).includes("written through the second open"),
+			readFileSync(gateSession.sessionFileAbsPath ?? "", "utf8").includes("written through the second open"),
 		);
 
 		// 无所指 id 在进闸之前就被拒绝：id → 文件的解析发生在闸前，解析不出就没有可保护的东西。
@@ -909,7 +882,7 @@ try {
 		const removeRefusal = await store.remove("0123456789abcdef").then(() => "removed" as const, (error: unknown) => error);
 		check("and so does remove, before the gate", removeRefusal instanceof UnknownSessionError, String(removeRefusal));
 
-		// 删除闸内的写被拒：remove 在两步 rm 之间的可控 gate 里挂起，此刻对该会话的 meta setter、
+		// 删除闸内的写被拒：remove 在两步 rm 之间的可控 gate 里挂起，此刻对该会话的 state setter、
 		// append 与冷 open 全部读作「没有这个会话」；放行后删除完成，盘上无任何残留文件。
 		{
 			const victim = store.open(gateId);
@@ -926,7 +899,7 @@ try {
 			try {
 				check("the removal reaches the gate between the two rm steps", await until(() => entered));
 				// 中间态的形状（票 04）：rm 刻意先删 `.json`（诞生的提交标记）后删 `.jsonl`（流），所以
-				// 闸中此刻看到的正是半途夭折的诞生——提交标记已走、流还在，对一切查 meta 的读者读作
+				// 闸中此刻看到的正是半途夭折的诞生——提交标记已走、流还在，对一切查 state 的读者读作
 				// 「没有这个会话」。
 				const midJsonl = victim.sessionFileAbsPath!;
 				check(
@@ -940,7 +913,7 @@ try {
 				} catch (error) {
 					titleRefusal = error;
 				}
-				check("a meta setter inside the gate reads as missing", titleRefusal instanceof UnknownSessionError, String(titleRefusal));
+				check("a state setter inside the gate reads as missing", titleRefusal instanceof UnknownSessionError, String(titleRefusal));
 				let appendRefusal: unknown;
 				try {
 					store.appendMessage(victim, userMessage("too late"));
@@ -1003,7 +976,7 @@ try {
 				} catch (error) {
 					titleRefusal = error;
 				}
-				check("and so is a meta setter from the same stale bag", titleRefusal instanceof UnknownSessionError, String(titleRefusal));
+				check("and so is a state setter from the same stale bag", titleRefusal instanceof UnknownSessionError, String(titleRefusal));
 			} finally {
 				release();
 				await removing;
@@ -1011,7 +984,7 @@ try {
 			}
 			check("the deletion finished once the gate let go", store.findSessionFilePathById(collideId) === undefined);
 			// 复活守卫（主发现）：闸条目退场后撞不到 closing，写入被标记复核挡住——两个写法各验一次，
-			// 因为它们复活的是不同的半边（appendFileSync 造流，meta 重写造快照）。
+			// 因为它们复活的是不同的半边（appendFileSync 造流，state 重写造快照）。
 			let lateAppendRefusal: unknown;
 			try {
 				store.appendMessage(stale, userMessage("删除完成后的写入"));
@@ -1025,7 +998,7 @@ try {
 			} catch (error) {
 				lateTitleRefusal = error;
 			}
-			check("and so is a meta setter on the same stale bag afterwards", lateTitleRefusal instanceof UnknownSessionError, String(lateTitleRefusal));
+			check("and so is a state setter on the same stale bag afterwards", lateTitleRefusal instanceof UnknownSessionError, String(lateTitleRefusal));
 			check(
 				"no orphan file survived the collision",
 				readdirSync(storeRoot).every((name) => !name.startsWith(collideId)),
@@ -1068,10 +1041,10 @@ try {
 			const settled = store.open(lenientId);
 			check(
 				"choices made outside the gate survive the birth",
-				store.getTitle(settled) === "闸外的名字" && store.getMeta(settled).model?.name === "row-a",
-				JSON.stringify(store.getMeta(settled)),
+				store.getTitle(settled) === "闸外的名字" && store.getState(settled).model?.name === "row-a",
+				JSON.stringify(store.getState(settled)),
 			);
-			check("and every gate cycle landed in the one file", store.getEntries(settled).length === 4, String(store.getEntries(settled).length));
+			check("and every gate cycle landed in the one file", ledgerLines(settled.sessionFileAbsPath ?? "").length === 4, String(ledgerLines(settled.sessionFileAbsPath ?? "").length));
 		}
 	}
 
@@ -1083,10 +1056,9 @@ try {
 	// (idle states die with the run that carried them) and `deleteSessionBySessionId`, which does
 	// not ask. There is no clear — the table lives and dies with the orchestrator itself.
 	{
-		// 设置归属重构（spec §8）：门面接缝退场，模型目录指向一个空临时 home（缺 models.json 即空目录）。
-		const emptyHome = join(root, "agent-home-empty");
-		await mkdir(emptyHome, { recursive: true });
-		const agent = createSessionAgent({ sessionRepository: sessionStore, sessionDefaultsRepository: settingsDefaults, modelRepository: new HomeJsonStore({ home: emptyHome }), toolDefaultsRepository: settingsDefaults, toolResultsRepository: archive, agentsMdRepository: new AgentsMdStore() });
+		// 设置归属重构（spec §8）：门面接缝退场；单端口之下模型目录与设置同住一只 AgentFileStore，
+		// home 里从未写过 models.json，模型目录就是空的。
+		const agent = createSessionAgent({ agentRepository: settingsDefaults });
 		const session = createSession(tmpdir(), storeRoot);
 		// The door is class-private (`hold` / `createAndPrompt` are the verbs a caller spells);
 		// this block exercises the table itself — first-come-wins, membership, the delete exit — so it
@@ -1115,17 +1087,12 @@ try {
 		// 设置归属重构（spec §8）：内存后端退场——行种进临时 home 的 models.json，homes 透传。
 		const vetoHome = join(root, "agent-home-veto");
 		await mkdir(vetoHome, { recursive: true });
-		const vetoStore = new HomeJsonStore({ home: vetoHome });
-		new ModelManager({ modelRepository: vetoStore }).replaceRows(vetoRows);
+		const vetoStore = new AgentFileStore({ home: vetoHome, storeDir: storeRoot });
+		new ModelManager({ agentRepository: vetoStore }).replaceRows(vetoRows);
 		const agent = await openAgent({
 			session,
 			chatTransport: gate.chatTransport,
-			sessionRepository: sessionStore,
-			sessionDefaultsRepository: vetoStore,
-			modelRepository: vetoStore,
-			toolDefaultsRepository: vetoStore,
-			toolResultsRepository: archive,
-			agentsMdRepository: new AgentsMdStore(),
+			agentRepository: vetoStore,
 		});
 
 		const running = agent.prompt(id, "删除动手时我还在流式", { selection: { model: "anthropic" } });
@@ -1193,7 +1160,7 @@ try {
 			await writeFile(`${aloneStem}.jsonl`, `${entries.join("\n")}\n`, "utf8");
 			let refused = false;
 			try {
-				fillSession(`${aloneStem}.jsonl`, sessionStore);
+				fillSession(`${aloneStem}.jsonl`, settingsDefaults);
 			} catch {
 				refused = true;
 			}
@@ -1205,8 +1172,8 @@ try {
 	}
 
 	process.stdout.write("shutdown settles everything\n");
-	await hub.close();
-	check("nothing is left running", !hub.isLive(landing) && !hub.isLive(created), "a live half survived shutdown");
+	await agent.closeAll();
+	check("nothing is left running", !agent.hasLiveHalf(landing) && !agent.hasLiveHalf(created), "a live half survived shutdown");
 } finally {
 	// The store was pointed at a scratch directory, so removing it takes every session this run
 	// wrote with it.

@@ -65,6 +65,22 @@ export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
 export type Transport = "sse" | "websocket" | "websocket-cached" | "auto";
 
+/**
+ * 供应商调用失败时的重试策略。
+ *
+ * 定义住本文件（ADR-0043 自根 types.ts 迁入）：所有权随模型簇归 `ModelManager`（ADR-0028 修正，
+ * 2026-11-20）——`models.json` 的 `retry` 键，持有者自己的规范化器（`retryOr`）住在
+ * model-manager.ts。根 types.ts 的设置形状（GlobalSettings / SettingsPatch）按需 type-only 导入。
+ */
+export interface RetrySettings {
+	enabled: boolean;
+	maxRetries: number;
+	/** 每次尝试的延迟为 `baseDelayMs * 2^(attempt-1)`。 */
+	baseDelayMs: number;
+	/** 单次计算出的延迟的上限。 */
+	maxAgentDelayMs: number;
+}
+
 /** provider 范围的环境变量覆盖。这些值优先于 process.env。 */
 export type ProviderEnv = Record<string, string>;
 export type ProviderHeaders = Record<string, string | null>;

@@ -12,11 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, Router, SessionController, SystemController } from "@my-agent/trigger";
 import { createRoutes } from "@my-agent/trigger";
-import { SessionHub } from "@my-agent/case";
+import { createSessionAgent } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import { mountSession } from "./mount-session.ts";
 import { type ModelConfig, ModelManager, createToolManager } from "@my-agent/domain";
-import { AgentsMdStore, HomeJsonStore, SessionFileStore, ToolResultsArchive } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 
 const PORT = 8094;
 const root = await mkdtemp(join(tmpdir(), "my-agent-approval-endpoint-"));
@@ -45,45 +45,36 @@ const rows: ModelConfig[] = [
 ];
 
 // 剧本化 transport 顶替模型：一个停在门口的工具调用，然后是应答到达后结束 run 的文本。
-// hub 的唯一 orchestrator 建立在它之上，这台服务器跑的每个 session 都经由它发送。
+// 编排层建立在它之上，这台服务器跑的每个 session 都经由它发送。
 const fake = createFakeTransport();
 fake.setResponses([
 	fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })),
 	fakeAssistantMessage("done"),
 ]);
-// 审批门是 orchestrator 每个请求都会读一次的设置：这台 hub 服务的每个 session 里 `read` 都在
+// 审批门是编排层每个请求都会读一次的设置：这台服务器服务的每个 session 里 `read` 都在
 // 门后。映射与模型行先种到临时 home 文件里（设置归属重构 spec §8：各持有者各持自己的文件），任何
 // 东西都不会落到机器自己的设置或模型文件上。
 const settingsHome = await mkdtemp(join(tmpdir(), "my-agent-approval-endpoint-home-"));
-// 自造 infra 实现指临时目录（分层重构 §7 步 5）：hub 只认端口，home → 实现的翻译在这里——同一份
-// HomeJsonStore 满足 SessionDefaults 与 ToolDefaults 两份同形声明。
-const settingsStore = new HomeJsonStore({ home: settingsHome });
-createToolManager({ toolDefaultsRepository: settingsStore }).applyToolDefaults({ approval: { read: true } });
-new ModelManager({ modelRepository: settingsStore }).replaceRows(rows);
-const sessionHub = new SessionHub({
-	workDirAbsPath: root,
-	chatTransport: fake.chatTransport,
-	sessionRepository: new SessionFileStore({ storeDir: storeRoot }),
-	sessionDefaultsRepository: settingsStore,
-	modelRepository: settingsStore,
-	toolDefaultsRepository: settingsStore,
-	toolResultsRepository: new ToolResultsArchive(),
-	agentsMdRepository: new AgentsMdStore(),
-});
+// 单端口注入（ADR-0036）：编排层只认一只 AgentRepository，home/storeDir → AgentFileStore 的翻译
+// 在这里——一只实例同时满足 settings 半区（tools.json / models.json）与会话文件对。
+const agentRepository = new AgentFileStore({ home: settingsHome, storeDir: storeRoot });
+createToolManager({ agentRepository }).applyToolDefaults({ approval: { read: true } });
+new ModelManager({ agentRepository }).replaceRows(rows);
+const agent = createSessionAgent({ chatTransport: fake.chatTransport, agentRepository });
 
-// 按 `SessionHub.open()` 挂载 session 的方式来挂——停在门口的入口就是下面这些检查要驱动的
-// 对象——所以 controller 经由真正的 hub 持有。
-const { id: sessionId } = await mountSession(sessionHub, {
+// 按编排层的入口挂载 session 的方式来挂——停在门口的入口就是下面这些检查要驱动的对象——
+// 所以 controller 面对的是真正的编排层。
+const { id: sessionId } = await mountSession(agent, {
 	root,
 });
-const agent = sessionHub.agent;
+const deps = { agent, workDirAbsPath: root };
 
 // 手工组装 controller：这段 smoke 断言的是端点契约本身——冲突、收下、run 继续——
 // 经由与本服务器相同的构造路径接线。
 const router = new Router(
 	createRoutes({
-		systemController: new SystemController(sessionHub),
-		sessionController: new SessionController(sessionHub, {}),
+		systemController: new SystemController(deps),
+		sessionController: new SessionController(deps, {}),
 	}),
 );
 const httpServerHandle = await createServer({ router, clientDir: "packages/web/dist" });
@@ -152,7 +143,7 @@ try {
 	check("an already-settled id is a conflict too", twice.status === 409, `status ${twice.status} ${JSON.stringify(twice.payload)}`);
 } finally {
 	clearTimeout(watchdog);
-	await sessionHub.close();
+	await agent.closeAll();
 	await httpServerHandle.close();
 	await rm(settingsHome, { recursive: true, force: true });
 	await rm(root, { recursive: true, force: true });

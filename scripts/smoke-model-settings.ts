@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_GLOBAL_SETTINGS, ModelManager, type RetrySettings } from "@my-agent/domain";
-import { HomeJsonStore } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 
 /** models.json 的落盘位置——文件名知识随端口化归持有者（spec §4.2）。 */
 function modelsPathOf(home: string): string {
@@ -31,9 +31,9 @@ function writeJson(path: string, value: unknown): void {
 	writeFileSync(path, `${JSON.stringify(value, null, "\t")}\n`, "utf8");
 }
 
-/** 端口化后的 manager 构造：HomeJsonStore 实现满足 ModelRepository 声明。 */
+/** 单端口 manager 构造（ADR-0036 的「一只 AgentRepository」）：AgentFileStore 指到临时家。 */
 function modelsOf(home: string): ModelManager {
-	return new ModelManager({ modelRepository: new HomeJsonStore({ home }) });
+	return new ModelManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) });
 }
 
 let failures = 0;

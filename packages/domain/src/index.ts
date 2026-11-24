@@ -1,6 +1,59 @@
-export { Agent, type AgentConfig, type AgentSessionEvent, type MessageDelta, type SessionEventListener, type SessionListener, type SessionSink } from "./agent/agent.ts";
+// wire 信封（ADR-0046：随会话应用层退场回到本包，owner 只剩一个）——传输面与窗口客户端都从这里取，
+// 文件本身只有类型、零 node 依赖。
+export type {
+	ClientFrame,
+	ConnectionFrame,
+	ConnectionItem,
+	ServerFrame,
+	ServerMessage,
+	StreamFailure,
+	StreamFrame,
+	StreamId,
+} from "./wire.ts";
+export { Agent } from "./agent/agent.ts";
 // 恢复机器随 ADR-0016 住进 `agent.ts`；re-export 源直指它，包对外的名字不变。
 export { danglingToolCallsOf, recoverPendingToolCalls } from "./agent/agent.ts";
+// 编排的类型之家（2026-11-22 类型归拢）：AgentConfig、运行契约、live 半、事件面、hooks、快照族、
+// 设置组合与工厂 options 一起住根 `agent/types.ts` 的编排节；Agent 类仍住 `agent.ts`，包对外的
+// 名字不变。
+export type {
+	ActiveRun,
+	AgentConfig,
+	AgentSessionEvent,
+	AgentState,
+	CreateSessionAgentOptions,
+	Live,
+	MessageDelta,
+	OpenAgentOptions,
+	PendingApproval,
+	PromptBehavior,
+	QueuedPrompt,
+	SessionEventListener,
+	SessionListener,
+	SessionSnapshot,
+	SessionSubscription,
+	GlobalSubscription,
+	SubscriptionSink,
+	Settings,
+	UsageTotals,
+} from "./agent/types.ts";
+// hooks 契约的形状半住 hooks 子包自己的 types.ts（ADR-0043，机制住 registry.ts、ADR-0041）。
+export type {
+	HookEvent,
+	HookMap,
+	HookName,
+	HookResult,
+	Hooks,
+} from "./agent/hooks/types.ts";
+// 模型行的公开词汇（ModelConfig / ModelOption / ModelInput / ModelSelection）与档位随类型归拢住
+// 共享内核；`ModelChoice` 留守 model-manager.ts——包对外的名字不变。
+export {
+	type ModelConfig,
+	type ModelInput,
+	type ModelOption,
+	type ModelSelection,
+	type ThinkingLevel,
+} from "./agent/types.ts";
 export type { AgentEvent } from "./agent/types.ts";
 export type { Message } from "./agent/types.ts";
 // core 之外的调用方仍会直接点名的传输层出口：server 持有 `ChatTransport`，
@@ -30,8 +83,9 @@ export {
 } from "./agent/types.ts";
 // 设置的形状与默认值已随原 `config.ts` 并入 `types.ts`（原独立文件，曾短暂住过 agent.ts），
 // 包对外的名字不变。原 `protocol.ts` 已随分层重构步 2 解散：它的域词汇各归属主（行与快照归
-// session、模型选择归 llm、diff 归 tool、设置快照与审批政策归根 `types.ts`），wire 信封住
-// `@my-agent/case/protocol` 的网关——包对外的名字不变，只有信封七个名字改从 case 拿。
+// session、模型选择归 llm、diff 归 tool、设置快照与审批政策归根 `types.ts`）；wire 信封曾住
+// `@my-agent/case/protocol`，随该层退场回到本包 `wire.ts`（ADR-0046）。
+// `RetrySettings` 的定义住 llm 子包自己的 types.ts（ADR-0043，所有权归 ModelManager、ADR-0028）。
 // `AGENT_HOME` / `APP_NAME` / `settingsPath` / `modelsPath` 已随步 5 端口化迁出 domain
 // （§2.3）：home 的解析住组合根（@my-agent/app），文件名的 join 住 infra 的实现——domain
 // 从此不知道「真实的 home」。
@@ -47,70 +101,91 @@ export {
 	type GlobalSettings,
 	type GlobalSettingsSnapshot,
 	type QueueMode,
-	type RetrySettings,
 	type SettingsPatch,
 } from "./agent/types.ts";
-// 端口声明（分层重构 spec §4）：domain 对存储只认自己声明的端口，infra 实现、组合根注入。
-export { UnknownSessionError, type SessionLedgerFile, type SessionRepository } from "./agent/session/session-repository.ts";
-export type { SessionDefaultsRepository } from "./agent/session/session-defaults-repository.ts";
-export type { ModelRepository } from "./agent/llm/model-repository.ts";
-export type { ToolDefaultsRepository } from "./agent/tool/tool-defaults-repository.ts";
-export type { ToolResultsRepository } from "./agent/session/tool-results-repository.ts";
+export type { RetrySettings } from "./agent/llm/types.ts";
+// 端口声明（分层重构 spec §4；ADR-0034 起归一成 agent 根的一份 agent-repository.ts，ADR-0036 起
+// 只剩一个接口）：domain 对存储只认自己声明的端口，infra 实现、组合根注入。
+export {
+	UnknownSessionError,
+	type AgentRepository,
+} from "./agent/agent-repository.ts";
+// ProjectInstructionFile 是 `collect` 的返回形状，与端口一并转出（类型本身住 instructions 子包的
+// types.ts，ADR-0038）；`PROJECT_INSTRUCTION_FILES` 是认哪些文件名的政策，infra 的收集实现按它走
+// ——加一家约定只改这一行。`InstructionsManager` 是这一段文本的唯一生产者：收取（转发端口的
+// `collect`）与折段（32k 预算）都在它身上，与 `SkillManager` 同形（ADR-0048）。
+export type { ProjectInstructionFile } from "./agent/instructions/types.ts";
+export { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./agent/instructions/index.ts";
+// skill 子包（ADR-0042）：磁盘约定（全局 `<agent home>/skills`、项目级 `.my-agent/skills`）、
+// skill 子包的公开面是一只无状态的 `SkillManager`：清单折叠与 `/名字` 点名的提取与展开都在它身上
+// （全是实例方法）；磁盘约定（目录位置与文件名）随它一并出包，infra 的 `SkillStore` 按约定拼路径。
+// `SKILL.md` 的解析与名字校验住 infra 的 `skill-file.ts`——它们的消费者只有存储实现，这里不开
+// 静态例外。
+export { GLOBAL_SKILLS_DIR, PROJECT_SKILLS_DIR, SKILL_FILE_NAME, SkillManager } from "./agent/skill/index.ts";
+// 技能的唯一形状住 skill/types.ts：`Skill` 是一份 `SKILL.md` 的全部事实（端口的收集面，prompt
+// 折清单取名字、描述与相对路径，点名技能带 `content`；作用域只是收集方的遍历顺序，不是字段）
+// ——与 `ProjectInstructionFile` 的住址纪律同形。
+export type { Skill } from "./agent/skill/index.ts";
 // RetrySettings 已随 retry 簇迁入 types.ts、所有权归 ModelManager（ADR-0028 修正），
 // `EngineSettings` 随 engine.json 退场，包对外的类型名不变。
 // UI 簇已迁往客户端存储（ADR-0029）：UiSettingsManager、UI 类型与规范化器随簇退场。
 export { ModelManager, type ModelManagerOptions } from "./agent/llm/model-manager.ts";
-// 压缩的算法半自 2026-11-21 起并入 session 包（ADR-0031）：编排层直调模块级函数，没有 ContextManager
-// 实例。`prepareCompaction` 与 `spillOversizedToolResult` / `spillPathFor` 等是包内原语，供编排层外
-// 的演练直接驱动；`buildRequestPrompt` 与 system prompt 拼装住 `@my-agent/prompt`（叶子库，ADR-0031）
-// ——项目指示收集的端口在那里声明，经这里向 case 转出口。
-export { type AgentsMdRepository } from "@my-agent/prompt";
+// 上下文阶梯自 2026-11-22 起住 context 子包（ADR-0037，2026-11-21 曾并入 session、ADR-0031）：
+// 服务 `ContextManager` 跑阶梯并记录每一步（落盘经 AgentRepository 写 entry），编排层只提供摘要
+// 回调与事件出口。`prepareCompaction` 等包内原语供演练直接驱动；system prompt 拼装与项目指示
+// 各自住 systemprompt / instructions 两个平级子包（ADR-0038，曾同住 prompt 包、ADR-0032），
+// 两者的组合点在 `Agent.prepareRequest` 里、不是公开面（ADR-0039 取消了中间文件）；公开面只有端口（见上）。
+export { ContextManager } from "./agent/context/manager.ts";
 export {
 	compact,
 	compactionThresholdFor,
+	estimateTextTokens,
 	estimateTokens,
 	shouldCompact,
-} from "./agent/session/compaction.ts";
-export { type CompactionPreparation, type CompactionResult, type Summarize, type SummarizeRequest } from "./agent/session/types.ts";
+} from "./agent/context/compaction.ts";
+export {
+	type CompactionPreparation,
+	type CompactionResult,
+	type ContextOutcome,
+	type ContextRequest,
+	type SpillRequest,
+	type Summarize,
+	type SummarizeRequest,
+} from "./agent/context/types.ts";
+// 截短的施加半（`ARG_KEEP_CHARS` / `ARG_TRIM_MARKER` 与变换）随 ADR-0035 下沉 infra——domain 只留
+// 政策常量与决策半；常量留守根 types.ts，infra 经端口词汇共享它们。
 export {
 	ARG_KEEP_CHARS,
 	ARG_TRIM_MARKER,
-	clearToolResult,
-	trimToolCallArgs,
-} from "./agent/session/view.ts";
+} from "./agent/types.ts";
 export {
 	ARG_TRIM_THRESHOLD_CHARS,
 	ARG_TRIM_TOOLS,
 	clearedToolResultText,
 	describeToolCall,
 } from "./agent/types.ts";
-export { trimmableToolArgEntryIds } from "./agent/session/trim-tool-call-args.ts";
+export { trimmableMessageIds } from "./agent/context/trim.ts";
 export {
 	clearableToolResultIds,
 	isCacheProbablyExpired,
 	isClearedToolResult,
 	REFETCHABLE_TOOLS,
-} from "./agent/session/clear-tool-results.ts";
-export {
-	archiveToolResult,
-	spillOversizedToolResult,
-	spillPathFor,
-	SPILL_KEEP_CHARS,
-	SPILL_RESULT_CHARS,
-} from "./agent/session/spill.ts";
-export {
-	boundToolContent,
-	createHooks,
-	MAX_TOOL_RESULT_BYTES,
-	type HookEvent,
-	type HookMap,
-	type HookName,
-	type HookResult,
-	type Hooks,
-} from "./agent/hooks.ts";
+} from "./agent/context/clear.ts";
+// 超大结果归档自 2026-11-22 随上下文策略一起搬进 context 包（ADR-0037）；2026-11-23 起写侧的判定
+// 收进 `ContextManager.spillIfOversized`（ADR-0049），这里只剩两样：hook 的显式归档入口与归档路径
+// 推导（smoke 与 infra 的注释用它核对布局）。落盘仍走 AgentRepository 的 `writeIfAbsent`。
+export { archiveToolResult, spillPathFor } from "./agent/context/spill.ts";
+// hooks 的形状半（HookMap 族）随类型归拢住根 types.ts；注册表自 2026-11-22 起住 `agent/hooks/`
+// 子包（ADR-0041），写边界的两个上限随 `truncate` 的复用折进 `agent.ts` 的「写边界」一节。
+export { createHooks } from "./agent/hooks/index.ts";
+export { boundToolContent, MAX_TOOL_RESULT_BYTES } from "./agent/agent.ts";
 export type { ToolResultContent } from "./agent/types.ts";
+// 模型行的公开词汇（ModelConfig / ModelOption / ModelInput / ModelSelection）与档位随类型归拢住
+// 根 types.ts；持有者与一行成为的一切（构造、查找、占位）仍在 model-manager.ts——包对外的名字
+// 不变。
 export {
 	coerceModelConfig,
+	getSupportedThinkingLevels,
 	isUnconfigured,
 	listModelOptions,
 	createModel,
@@ -123,42 +198,31 @@ export {
 	placeholderModel,
 	unconfiguredStream,
 	type ModelChoice,
-	type ModelConfig,
-	type ModelInput,
-	type ModelOption,
-	type ModelSelection,
-	type ThinkingLevel,
 } from "./agent/llm/model-manager.ts";
-export {
-	createSessionAgent,
-	openAgent,
-	type CreateSessionAgentOptions,
-} from "./agent/session-factory.ts";
-export {
-	readSessionSnapshot,
-	type OpenAgentOptions,
-} from "./agent/agent.ts";
+// 设置组合的四个纯函数自 2026-11-22 起住编排层（原 settings.ts，ADR-0040）：调用方只有
+// `Agent.resolvedSettings` 与装配的 `assemble`，但 smoke-settings / smoke-sessions 也直接驱动这条
+// 解析链，所以公开面照旧从本文件出。
+// 快照的构造半（`sessionSnapshot` 一生只此一处）与用法加法也在这里（原 snapshot.ts，2026-11-22
+// 并入，docs/notes.md 第九节）；`addUsage` / `EMPTY_USAGE` 出门面只为一件事——窗口客户端按同一个
+// 加法增量折 usage。
 export {
 	addUsage,
+	approvalToolsOf,
+	createSessionAgent,
+	defaultToolNames,
 	EMPTY_USAGE,
-	type PendingApproval,
-	type SessionSnapshot,
-	type UsageTotals,
-} from "./agent/snapshot.ts";
-export {
-	type PromptBehavior,
-	type QueuedPrompt,
-} from "./agent/queues.ts";
-export {
-	COMPACTION_SUMMARY_PREFIX,
-	COMPACTION_SUMMARY_SUFFIX,
-	compactionSummaryOf,
-} from "./agent/session/session.ts";
-// 路径语义自 paths.ts 迁入根 types.ts（§2.3）；`sessionPath` / `sessionMetaPath` /
+	openAgent,
+	readSessionSnapshot,
+	resolveSettings,
+	selectModelRow,
+} from "./agent/agent.ts";
+// 路径语义自 paths.ts 迁入根 types.ts（§2.3）；`sessionPath` / `sessionStatePath` /
 // `sessionJsonlPath` 迁 infra 的 session-store（文件对命名规则是存储布局知识），`sessionsDir` /
 // `setSessionsDir` 随端口注入消亡。
+// 会话的值类型与服务的出口（ADR-0035）：行词汇与施加半已下沉 infra，包对外的面只剩会话视图的
+// 消费者要的东西——袋、服务、发现的行族与派生标题。`fillSession` 保留为 load 的薄壳（smoke 与
+// 冷读的入口）。
 export {
-	BRANCH_LABEL_MAX,
 	CURRENT_SESSION_VERSION,
 	SessionManager,
 	createSession,
@@ -167,42 +231,38 @@ export {
 	groupSessionsByDirectory,
 	inMemorySession,
 	newSession,
-	persistEntry,
-	sessionEntryToContextMessages,
 	shortenTitle,
-	toSessionRef,
-	type CompactionEntry,
-	type TrimToolCallArgEntry,
-	type BranchOption,
-	type BranchPoint,
-	type ClearToolResultEntry,
-	type DirectoryGroup,
-	type SessionContext,
-	type SessionEntry,
-	type SessionEntryBase,
-	type SessionEntryMapById,
-	type SessionMeta,
-	type SessionInfo,
-	type SessionDefaults,
-	type SessionManagerOptions,
-	type Session,
-	type SessionRef,
-	type SessionRow,
-	type SessionRowPatch,
-	type MessageEntry,
-	type LeafEntry,
-	type UsageEntry,
 	type DirectorySessions,
 } from "./agent/session/session-manager.ts";
-export { createAgentState, createLive, type ActiveRun, type AgentState, type Live } from "./agent/agent-state.ts";
-export { recordedSelectionOf } from "./agent/session/session-manager.ts";
+// 会话行的公开词汇（快照行、分支族）与袋的值类型 `Session` 住 session 子包自己的 types.ts
+// （ADR-0043：定义属主是 session 包，被 case/protocol 与 infra 消费）——包对外的名字不变。
+// `SessionLedgerView` 是唯一的例外：context 子包也消费它（ContextManager 的进件），住根 types.ts
+// 的共享内核（R2）。
+export { BRANCH_LABEL_MAX } from "./agent/session/types.ts";
 export {
-	approvalToolsOf,
-	defaultToolNames,
-	resolveSettings,
-	selectModelRow,
-	type Settings,
-} from "./agent/settings.ts";
+	type BranchGraph,
+	type BranchList,
+	type BranchNode,
+	type DirectoryGroup,
+	type Session,
+	type SessionAppendResult,
+	type SessionState,
+	type SessionRow,
+} from "./agent/session/types.ts";
+export { type SessionLedgerView } from "./agent/types.ts";
+export {
+	type SessionDefaultSetting,
+	type SessionManagerOptions,
+} from "./agent/session/types.ts";
+export { createAgentState, createLive } from "./agent/agent-state.ts";
+// 压缩检查点作为包在这些标签里的 user 消息穿过快照 `messages` 走上 wire，所以标签是 wire 事实：
+// 客户端靠它们认出摘要。
+export {
+	COMPACTION_SUMMARY_PREFIX,
+	COMPACTION_SUMMARY_SUFFIX,
+	compactionSummaryOf,
+} from "./agent/types.ts";
+export { recordedSelectionOf } from "./agent/session/session-manager.ts";
 export {
 	type BashSettings,
 	createToolManager,
@@ -212,23 +272,22 @@ export {
 	ToolManager,
 	type ToolDefaults,
 	type ToolDefaultsPatch,
-	type ToolManagerOptions,
 	type ToolRunContext,
-	type ToolState,
 } from "./agent/tool/index.ts";
+// 工具自用的形状随类型归拢住 tool 子包自己的 types.ts——包对外的名字不变。
+export { type ToolManagerOptions, type ToolState } from "./agent/tool/types.ts";
 export {
 	DIFF_CONTEXT,
 	DIFF_MAX_ROWS,
 	DIFF_TEXT_MAX_ROWS,
 	diffText,
 	fileDiff,
-	type DiffLine,
-	type DiffOptions,
-	type FileDiff,
 } from "./agent/tool/diff.ts";
-export { defaultLauncher, type Launcher } from "./agent/tool/shell.ts";
+export { type DiffLine, type FileDiff } from "./agent/tool/types.ts";
+export { type DiffOptions } from "./agent/tool/types.ts";
+export { defaultLauncher } from "./agent/tool/shell.ts";
+export { type Launcher } from "./agent/tool/types.ts";
 
-// `prepareCompaction` 的投影缝（分层重构 §3——context 对 session 零 import）随合并消失（ADR-0031）：
-// 算法半在 session 包内直取 `sessionEntryToContextMessages`，出口按单参形状直出，演练缝
-// （smoke-tools）的调用形状不变。
-export { prepareCompaction } from "./agent/session/compaction.ts";
+// `prepareCompaction` 是决策半的演练缝（ADR-0037 自 session 包拆回 context；ADR-0035 起对袋的
+// `messages + messageIds` 作答），smoke 直接驱动它。
+export { prepareCompaction } from "./agent/context/compaction.ts";

@@ -18,7 +18,12 @@ SessionManager 迁 infra 的 session-store 实现，hold 契约三条进 Session
 `domain → { prompt }`、`infra → { domain, prompt }` 两条新边，prompt 是对本仓零依赖的叶子库；
 §4.5 不端口化清单里的「AGENTS.md/CLAUDE.md 收集」随端口化推翻——`AgentsMdRepository` 端口住
 prompt 包、infra 实现、组合根注入，R3 的 agents-md 路径豁免删除。端口纪律与五模块分层其余全部
-决定不变）
+决定不变）、[0032](0032-prompt-folded-into-domain.md)（部分，2026-11-22——决定 5 的子包数与
+R1 边随 prompt 叶子包并入恢复原状：四子包 llm / prompt / session / tool、domain → 零本仓依赖；
+端口的住址从叶子包变成 domain 的 prompt 子包。端口纪律与五模块分层其余全部决定不变）、
+[0034](0034-ports-consolidated.md)（部分，2026-11-22——决定 3 的「端口归消费方声明：消费方包内
+专用 `xxx-repository.ts`」住址半：六份声明并成 agent 根的一份 agent-repository.ts，子包不再自带
+仓储；「不设独立 ports 包」与端口化本体不变）
 
 设计过程见 `.scratch/layered-modules/`（map + 01–09 号票 + spec；spec.md 把全部决策汇成执行者
 不再需要做任何决定的记录，本文只收编其中跨模块的骨架）。

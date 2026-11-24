@@ -1,35 +1,20 @@
-import type { PendingApproval, ServerFrame, SessionRow, SessionRowPatch, SessionSnapshot } from "@my-agent/case/protocol";
+import type { PendingApproval, ServerFrame, SessionRow, SessionSnapshot } from "@my-agent/domain";
 import * as frame from "./frames.ts";
-import type { SessionHub, SubscriptionSink } from "@my-agent/case";
 import {
 	CLOSE_GOING_AWAY,
 	REASON_SHUTTING_DOWN,
 	Wire,
 	resolveWireOptions,
-	type FrameSink,
-	type ResolvedWireOptions,
-	type WireOptions,
 } from "./wire.ts";
+// mux 的注入形状住 ./types.ts：接口集中一份，包内消费者与公开面从那里取。
+import type { FrameSink, MuxDeps, MuxOptions, ResolvedWireOptions } from "./types.ts";
+import type { SubscriptionSink } from "@my-agent/domain";
 import { WebSocketConnection } from "./http/websocket.ts";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 
 /** mux 所在的路径。只有这一个，且不在 `/api` 之下：它不是 REST 资源。随 {@link muxUpgrade} 自 boot 迁入。 */
 const MUX_PATH = "/mux";
-
-/**
- * mux 作为连接级 controller 注入的服务。
- *
- * 与 REST 侧同形：`Router` 把请求交给 controller，controller 调 hub；这里 `MuxServer` 把一条
- * socket 交给 `MuxConnection`，它调的是同一件东西（ADR-0025）。依赖方向因此是 `mux → hub`，
- * 没有回边。
- */
-export interface MuxDeps {
-	readonly sessionHub: SessionHub;
-}
-
-/** mux 的选项就是 wire 的选项，逐字透传：定时器与预算的含义归 wire。 */
-export type MuxOptions = WireOptions;
 
 /**
  * 本连接对一个会话的观看。
@@ -60,7 +45,7 @@ interface Watcher {
 	/**
 	 * 所有要撤销的东西，按设置的顺序。
 	 *
-	 * 用列表而不是单个可重赋值的函数，原因在于这些事发生的顺序：`hub.subscribe` 在返回的同一拍
+	 * 用列表而不是单个可重赋值的函数，原因在于这些事发生的顺序：`agent.subscribe` 在返回的同一拍
 	 * 就*同步*回调，所以订阅元素在这个观看还没创建完之前就已挂上。一个每步包裹前一步的函数会被
 	 * 下一次赋值覆盖掉工作——而丢掉的恰好是订阅元素那半，正是让一个已结束的连接保持存活、还在为
 	 * 客户端已取消的订阅写帧的那半。
@@ -79,11 +64,11 @@ interface Watcher {
  * 它懂会话，不认识 socket：所有帧经 {@link Wire.send} 写出，队列、背压、`1013`、字节数与存活
  * 探测都在 wire 那一层。
  *
- * 帧序不变量的另一半住在这里：本层保证 baseline 帧先于它自己 backlog 里的任何帧写出。与 hub
- * 的「注册与快照原子」之间的缝是 `open` 的返回拍：hub 保证订阅元素在同一个同步块里挂上并同步
+ * 帧序不变量的另一半住在这里：本层保证 baseline 帧先于它自己 backlog 里的任何帧写出。与编排层
+ * 的「注册与快照原子」之间的缝是 `open` 的返回拍：编排层保证订阅元素在同一个同步块里挂上并同步
  * 交付活半 baseline；本层保证 baseline 已同步回调、同步 `send`，而不是先攒着等一拍，所以任何
- * emit 只能落在下一个事件循环拍，那时 baseline 早已排在前面。冷半的读盘在 hub 内异步，跨过的
- * 那段由本观看的 backlog 扣住。两半之间的缝是：hub 只交结果（快照或原始 error），帧序与失败
+ * emit 只能落在下一个事件循环拍，那时 baseline 早已排在前面。冷半的读盘在编排层内异步，跨过的
+ * 那段由本观看的 backlog 扣住。两半之间的缝是：编排层只交结果（快照或原始 error），帧序与失败
  * 措辞由这里决定。
  */
 export class MuxConnection {
@@ -95,11 +80,11 @@ export class MuxConnection {
 	/**
 	 * overview 还在路上时到达的行增量，overview 写出后为 `null`。
 	 *
-	 * 与观看流的 backlog 同一个模式：hub 的行是现算的（ADR-0027），首读要扫盘，扫描期间发布的
+	 * 与观看流的 backlog 同一个模式：行是现算的（ADR-0027），首读要扫盘，扫描期间发布的
 	 * 增量扣在这里，overview 之后按序冲刷——先看到整表，再看到其后的每个变更。这是暂存的握手
 	 * 队列，不是存储：它的生命周期就是这一条连接的开场。
 	 */
-	private overviewBacklog: SessionRowPatch[] | null = [];
+	private overviewBacklog: SessionRow[] | null = [];
 	private stopped: (() => void) | undefined;
 	private disposed = false;
 
@@ -128,9 +113,9 @@ export class MuxConnection {
 		// 先发一个心跳，刻意为之：它是客户端看门狗在等的那一帧，所以发出过它的连接已经是客户端
 		// 可以当作活着的连接。overview 随后跟上，socket 的写出顺序就是到达顺序。
 		this.wire.heartbeat();
-		// 订阅先于读取：注册与首读之间的增量扣进 backlog，overview 写出后按序冲刷。hub 只交结果，
+		// 订阅先于读取：注册与首读之间的增量扣进 backlog，overview 写出后按序冲刷。编排层只交结果，
 		// 帧序归这里——与观看流上的 baseline 半相同。
-		this.stopped = this.deps.sessionHub.subscribeGlobal({
+		this.stopped = this.deps.agent.subscribeGlobal({
 			rows: (sessionRow) => {
 				if (this.overviewBacklog !== null) {
 					this.overviewBacklog.push(sessionRow);
@@ -167,7 +152,7 @@ export class MuxConnection {
 	/**
 	 * 放弃所有观看并停止。
 	 *
-	 * 观看先行，让它们在任何东西试图关闭它们正在观看的会话之前从 hub 退订。被丢弃的连接是一个
+	 * 观看先行，让它们在任何东西试图关闭它们正在观看的会话之前从订阅表退订。被丢弃的连接是一个
 	 * 永远不会被应答的客户端，它持有的每个观看都在这里放弃：与 `cancel`、刷新、断线同一种等价
 	 * 处理。幂等：mux 的外部 `close()` 与 wire 自关走同一条收尾路径。
 	 */
@@ -183,7 +168,7 @@ export class MuxConnection {
 
 	/** 本连接的开场 overview：本进程认识的每一行，各一次。 */
 	private async overview(): Promise<SessionRow[]> {
-		return this.deps.sessionHub.rows();
+		return this.deps.agent.rows();
 	}
 
 	/** 本连接的开场 overview。 */
@@ -209,7 +194,7 @@ export class MuxConnection {
 	/**
 	 * 先发出 baseline，然后是堆积在它后面的一切。
 	 *
-	 * 每个 baseline 调一次：首次交付与重发都经 {@link baselineSink} 把 hub 交回的结果送进这里。
+	 * 每个 baseline 调一次：首次交付与重发都经 {@link baselineSink} 把编排层交回的结果送进这里。
 	 * 永远按产生顺序冲刷，客户端不可能看到会话记录往回跳。
 	 */
 	private writeBaseline(sessionId: string, watcher: Watcher, snapshot: SessionSnapshot): void {
@@ -228,7 +213,7 @@ export class MuxConnection {
 	/**
 	 * 重发整个状态：这是对分支移动、以及对本连接已持有的观看上第二个 `open` 的应答。
 	 *
-	 * 重发不能重新订阅——那会多注册一个订阅元素——所以走 hub 的 `snapshotFor`：活冷分岔在那里
+	 * 重发不能重新订阅——那会多注册一个订阅元素——所以走 `agent.snapshotFor`：活冷分岔在那里
 	 * 完成，活半同步交回袋里的在飞状态（运行中途的第二个 `open` 因此带走正在写出的 `partial`，
 	 * 而不是盘上上一次落定的状态），冷半读盘后异步交回。
 	 *
@@ -239,7 +224,7 @@ export class MuxConnection {
 	private pushBaseline(sessionId: string, watcher: Watcher): void {
 		if (watcher.backlog !== null) return;
 		watcher.backlog = [];
-		this.deps.sessionHub.snapshotFor(sessionId, this.baselineSink(sessionId, watcher));
+		this.deps.agent.snapshotFor(sessionId, this.baselineSink(sessionId, watcher));
 	}
 
 	/**
@@ -353,11 +338,11 @@ export class MuxConnection {
 		// 两者都不是。注册的同一拍订阅元素就已在表里——分发按 id 进行，对冷会话同样成立——所以该
 		// 会话开始运行的那一刻，事件自然流入，无需任何重绑。
 
-		// no-gap 的两半在这里合缝。hub 保证「注册与快照原子」（机制与论证见 hub.ts 的 `subscribe`）；
+		// no-gap 的两半在这里合缝。编排层保证「注册与快照原子」（机制与论证见 `Agent.subscribe`，ADR-0047）；
 		// 本层保证「baseline 帧先于本观看 backlog 里的任何帧写出」——`subscribe` 返回前 `baseline`
-		// 已同步回调，回调里同步 `send`，而不是先攒着等一拍。冷半的读盘在 hub 内异步，跨过的那段
+		// 已同步回调，回调里同步 `send`，而不是先攒着等一拍。冷半的读盘在编排层内异步，跨过的那段
 		// 由 backlog 扣住。
-		const stopWatching = this.deps.sessionHub.subscribe(sessionId, {
+		const stopWatching = this.deps.agent.subscribe(sessionId, {
 			baseline: (snapshot) => this.writeBaseline(sessionId, watcher, snapshot),
 			baselineFailed: (error) => this.failBaseline(sessionId, error),
 			event: (change) => {
@@ -375,10 +360,10 @@ export class MuxConnection {
 			},
 			// 只在会话被删除（或进程收摊）时到达；观看中的流以 end 作别。
 			gone: () => this.endStream(sessionId),
-			// 一次运行在会话自己的流上说的那句失败（`hub.publishFailure`）：只发给观看中的流，没有
+			// 一次运行在会话自己的流上说的那句失败（`agent.publishFailure`）：只发给观看中的流，没有
 			// 读者就没有帧。
 			failure: (text) => {
-				// 不需要再查 `watching`：hub 只把 `failure` 交给这个会话的订阅者，而本回调正是订阅
+				// 不需要再查 `watching`：编排层只把 `failure` 交给这个会话的订阅者，而本回调正是订阅
 				// 元素自己被调用的那一拍——元素在表里才会被调到，退订与 `watching.delete` 同时发生。
 				this.wire.send(frame.failure(sessionId, text));
 			},
@@ -534,7 +519,7 @@ function pathOf(url: string | undefined): string {
 /**
  * mux 的 `upgrade` handler，作为它所服务服务器的一个函数。
  *
- * 这段 wiring 不是 boot 期的秘密：自建对象图的 smoke（用脚本化模型替代 provider、用自己的 hub）恰恰需要在自己的 mux 前面接上这段 wiring，复制它会让微妙的部分——在 `accept()` 返回之前到达的 frame、作为本侧唯一存活证据的 Pong——散落成三份各自漂移的拷贝。handler 对每个服务器都相同；不同的只是站在它背后的 mux。
+ * 这段 wiring 不是 boot 期的秘密：自建对象图的 smoke（用脚本化模型替代 provider、用自己的 agent）恰恰需要在自己的 mux 前面接上这段 wiring，复制它会让微妙的部分——在 `accept()` 返回之前到达的 frame、作为本侧唯一存活证据的 Pong——散落成三份各自漂移的拷贝。handler 对每个服务器都相同；不同的只是站在它背后的 mux。
  */
 export function muxUpgrade(
 	muxServer: MuxServer,
@@ -562,7 +547,7 @@ export function muxUpgrade(
 		/**
 		 * 在连接对象存在之前到达的上行 frame。
 		 *
-		 * `accept()` 要 await hub 的首次行读取（overview 的播种），所以无法同步交回连接——而第一个动作就是 `open` 的客户端会把那个 frame 放在与握手同一个 TCP segment 里，它甚至在 `accept()` 被调用*之前*就被 replay。丢掉这些 frame 会让那个客户端永远等一个不会到来的 baseline，而心跳还在喂它的看门狗，令它毫无察觉。所以它们在这里按顺序等待，一旦有了可交付的对象立刻 replay。
+		 * `accept()` 要 await 行的首次读取（overview 的播种），所以无法同步交回连接——而第一个动作就是 `open` 的客户端会把那个 frame 放在与握手同一个 TCP segment 里，它甚至在 `accept()` 被调用*之前*就被 replay。丢掉这些 frame 会让那个客户端永远等一个不会到来的 baseline，而心跳还在喂它的看门狗，令它毫无察觉。所以它们在这里按顺序等待，一旦有了可交付的对象立刻 replay。
 		 */
 		const waiting: string[] = [];
 

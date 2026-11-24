@@ -1,35 +1,10 @@
 import { element, icon } from "./dom.ts";
 import { openMenu } from "./render/menu.ts";
-import type { ModelOption, PromptBehavior, QueuedPrompt } from "@my-agent/case/protocol";
+import type { PromptBehavior, QueuedPrompt } from "@my-agent/domain";
+import type { ComposerHandlers, ComposerSelection } from "./types.ts";
 
 // 与 main.ts / render/settings.ts 各自重复的同一个内置名——core 跑在 Node 上，客户端不打包它。
 const DEFAULT_MODE_NAME = "默认";
-
-export interface ComposerHandlers {
-	onSubmit(text: string, behavior: PromptBehavior): void;
-	onAbort(): void;
-	onSelectModel(ref: string): void;
-	onSelectLevel(level: string): void;
-	/**
-	 * 在模式按钮上方打开模式菜单。菜单的行由窗口来构建 —— 存在哪些模式、哪个开着，都是 composer
-	 * 不持有的状态 —— 所以这里只交出锚点，别无其他。
-	 */
-	onModes(anchor: HTMLElement): void;
-	/** 对本窗口所在的会话应用一个模式：其工具集与审批表，整体生效。 */
-	onSelectMode(name: string): void;
-}
-
-/** 模型席位：哪一行应答，以及要求它多用力思考。 */
-export interface ComposerSelection {
-	models: readonly ModelOption[];
-	/**
-	 * 屏幕上的 ref，它可能指向 `models` 中已不存在的一行 —— 或者在尚未选择任何东西时为空字符串，
-	 * 即没有打开会话的窗口所处的状态。
-	 */
-	model: string;
-	levels: readonly string[];
-	level: string;
-}
 
 /**
  * 模型席位的标签：行的名字，或它不指名任何一行的原因。

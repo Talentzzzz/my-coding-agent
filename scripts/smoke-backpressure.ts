@@ -17,7 +17,7 @@
 // 运行：node scripts/smoke-backpressure.ts
 import { Wire, resolveWireOptions, type FrameSink, type ResolvedWireOptions } from "@my-agent/trigger";
 import { until } from "./wire/client.ts";
-import type { ServerFrame } from "@my-agent/case/protocol";
+import type { ServerFrame } from "@my-agent/domain";
 
 let failures = 0;
 

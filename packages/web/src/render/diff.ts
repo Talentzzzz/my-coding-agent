@@ -1,4 +1,4 @@
-import type { DiffLine, FileDiff } from "@my-agent/case/protocol";
+import type { DiffLine, FileDiff } from "@my-agent/domain";
 import { element } from "../dom.ts";
 
 /**

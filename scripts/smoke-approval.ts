@@ -20,7 +20,7 @@
 //      session keeps the call answerable.
 //
 // Two things pinned by `docs/notes.md` §一 and §二 are load-bearing here. The first section's
-// `new SessionHub({ workDirAbsPath: root })` names the hub's one directory option: that section
+// `createSessionAgent(...)` names the composition root's storage port: that section
 // drives a session it mounted itself, so the hub never has to open one of its own. And no section
 // may hold a session open through a *subscription*:
 // a subscription takes no hold, so wherever a check needs the host to outlive a request it takes a
@@ -33,7 +33,7 @@ import { spawn } from "node:child_process";
 import { start } from "@my-agent/app";
 import { muxUpgrade, sessionListeners } from "@my-agent/trigger";
 import { createMuxServer, type MuxServer } from "@my-agent/trigger";
-import { SessionHub } from "@my-agent/case";
+import { createSessionAgent } from "@my-agent/domain";
 import { SessionController, SystemController } from "@my-agent/trigger";
 import { createRoutes } from "@my-agent/trigger";
 import { Router } from "@my-agent/trigger";
@@ -41,9 +41,9 @@ import { createServer } from "@my-agent/trigger";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import { mountSession } from "./mount-session.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
-import type { PendingApproval, SessionRow } from "@my-agent/case/protocol";
-import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session, type SessionMeta } from "@my-agent/domain";
-import { AgentsMdStore, HomeJsonStore, SessionFileStore, sessionMetaPath, ToolResultsArchive } from "@my-agent/infra";
+import type { PendingApproval, ServerFrame, SessionRow } from "@my-agent/domain";
+import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session, type SessionState } from "@my-agent/domain";
+import { AgentFileStore, sessionStatePath } from "@my-agent/infra";
 
 let failures = 0;
 
@@ -108,10 +108,10 @@ async function waitParked(base: string, sessionId: string, ms = 15_000): Promise
 }
 
 /** The `.json` snapshot a session id names, read straight off the store — the marker's disk half. */
-async function readMeta(id: string): Promise<SessionMeta> {
+async function readState(id: string): Promise<SessionState> {
 	const jsonl = sharedStore.locate(id);
 	if (jsonl === undefined) throw new Error(`no session file for ${id}`);
-	return JSON.parse(await readFile(sessionMetaPath(jsonl), "utf8")) as SessionMeta;
+	return JSON.parse(await readFile(sessionStatePath(jsonl), "utf8")) as SessionState;
 }
 
 // The row every rig's session runs on. Each hub below is given a scratch agent home of its own and
@@ -140,10 +140,12 @@ process.stdout.write(`model ${modelName} via the scripted transport\n`);
 async function seedApprovalGate(root: string, modelRows: readonly ModelConfig[]): Promise<string> {
 	const home = await mkdtemp(join(tmpdir(), "my-agent-approval-home-"));
 	// 设置归属重构（spec §8）后门面退场：审批映射种进 tools.json，行种进 models.json，各持自己的
-	// 文件——同一套持有者，hub 之后按同一套规则读回。
-	const settingsStore = new HomeJsonStore({ home });
-	createToolManager({ toolDefaultsRepository: settingsStore }).applyToolDefaults({ approval: { read: true } });
-	new ModelManager({ modelRepository: settingsStore }).replaceRows(modelRows);
+	// 文件——同一套持有者，hub 之后按同一套规则读回。单端口注入（ADR-0036）：两只构造各收一只
+	// AgentFileStore，settings 半区落在这只临时 home 上（本站点没有会话文件对，storeDir 落到
+	// home 之下的 sessions）。
+	const settingsStore = new AgentFileStore({ home, storeDir: join(home, "sessions") });
+	createToolManager({ agentRepository: settingsStore }).applyToolDefaults({ approval: { read: true } });
+	new ModelManager({ agentRepository: settingsStore }).replaceRows(modelRows);
 	return home;
 }
 
@@ -157,19 +159,12 @@ const roundTripWatchdog = deadline("the approval round trip", 60_000);
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-approval-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval--store-"));
-// 自造 infra 实现指临时目录（分层重构 §7 步 5）：hub 只认端口，home → 实现的翻译在这里。
-const sharedStore = new SessionFileStore({ storeDir: storeRoot });
-const rigPorts = (settingsHome: string) => {
-	const settingsStore = new HomeJsonStore({ home: settingsHome });
-	return {
-		sessionRepository: sharedStore,
-		sessionDefaultsRepository: settingsStore,
-		modelRepository: settingsStore,
-		toolDefaultsRepository: settingsStore,
-		toolResultsRepository: new ToolResultsArchive(),
-		agentsMdRepository: new AgentsMdStore(),
-	};
-};
+// 单端口注入（ADR-0036）：hub 只认一只 AgentRepository，home/storeDir → AgentFileStore 的翻译
+// 在每个注入点就地做——各 rig 的 settings home 互不相同，不能共用一只。rigPorts 每次递一只新
+// 店：会话文件对仍指向共享的 storeRoot，settings 半区随该 rig 的临时 home 落点。sharedStore 只
+// 剩 readState 的 locate 一个用途（会话半区仍在 storeRoot），它的 settings 半区不参与任何注入。
+const sharedStore = new AgentFileStore({ home: root, storeDir: storeRoot });
+const rigPorts = (settingsHome: string) => new AgentFileStore({ home: settingsHome, storeDir: storeRoot });
 const fake = createFakeTransport();
 // One response per call: a tool call, then the text that ends the run. Both are assistant messages —
 // `fakeToolCall` is a content block, not a response on its own.
@@ -180,18 +175,16 @@ fake.setResponses([
 // The hub's one orchestrator sends through the scripted transport, so every session it serves does;
 // its gate is the map `seedApprovalGate` put on the temp home's files.
 const settingsHome = await seedApprovalGate(root, rows);
-const sessionHub = new SessionHub({
-	workDirAbsPath: root,
+const agent = createSessionAgent({
 	chatTransport: fake.chatTransport,
-	...rigPorts(settingsHome),
+	agentRepository: rigPorts(settingsHome),
 });
-// Mounted the way the smoke rigs mount one, so every request below goes through the real hub.
-const { id: sessionId } = await mountSession(sessionHub, {
+// Mounted the way the smoke rigs mount one, so every request below goes through the real orchestrator.
+const { id: sessionId } = await mountSession(agent, {
 	root,
 });
-const agent = sessionHub.agent;
 
-const roundTrip = await serve(sessionHub);
+const roundTrip = await serve(agent, root);
 try {
 	const wire = await connect(muxUrl(roundTrip.url));
 
@@ -480,7 +473,7 @@ try {
 // The phase this covers: a parked bag stays in the orchestrator's table, and with it the queues a
 // recovery run must drain — so the question survives as the ledger's, to be answered later or
 // carried to the next process. The sidebar row is part of that survival: the hub keeps the
-// row lit from the bag while it stands. The snapshot's `suspended` marker is the disk half of the
+// row lit from the bag while it stands. The snapshot's `pendingApproval` marker is the disk half of the
 // same survival: the park writes it, an answer's recovery run and an abort's abandonment sweep
 // clear it, and a fork carries it to a session nobody has opened.
 // ---------------------------------------------------------------------------------------------------
@@ -496,13 +489,13 @@ try {
 		const { wire } = await driveToApproval(patient);
 		const parked = patient.sessionId;
 		check("the run parked at the approval", patient.agent.snapshot(parked).pendingApprovals.length > 0);
-		const parkedMeta = await readMeta(parked);
-		check("and the snapshot carries the suspended marker", parkedMeta.suspended === true, JSON.stringify(parkedMeta));
+		const parkedMeta = await readState(parked);
+		check("and the snapshot carries the pendingApproval marker", parkedMeta.pendingApproval === true, JSON.stringify(parkedMeta));
 
 		// The viewer switches away. Nothing marks the session as "in use" any more — the parked state
 		// stays on its own, and the question stays.
 		wire.cancel(patient.sessionId);
-		check("and the state stayed: the parked bag refuses removal", patient.sessionHub.isLive(parked), String(patient.sessionHub.isLive(parked)));
+		check("and the state stayed: the parked bag refuses removal", patient.agent.hasLiveHalf(parked), String(patient.agent.hasLiveHalf(parked)));
 		// The sidebar's own road: a fresh connection's overview is the hub's current truth.
 		// The question outlives the host, so the row must still carry it — a hard zero at the reap
 		// is the dot going out while the question stands. The connection stays open to hear the row
@@ -512,7 +505,7 @@ try {
 		const parkedRow = ((overview?.item?.sessions ?? []) as SessionRow[]).find((row) => row.id === parked);
 		check(
 			"the sidebar row still reports the question with nobody watching",
-			parkedRow?.pending === 1 && parkedRow?.running === false,
+			parkedRow?.pending === true && parkedRow?.running === false,
 			JSON.stringify(parkedRow),
 		);
 		check("the approval is still pending, undenied", patient.agent.snapshot(parked).pendingApprovals.length > 0, "it was denied");
@@ -527,9 +520,9 @@ try {
 		// business, so the assertion probes the table the way the other smokes do; the facade answers
 		// in pure data and never hands a bag out.
 		const entryOf = (): { live: unknown; session?: unknown } | undefined =>
-			(patient.sessionHub.agent as unknown as { agentStateMap: Map<string, { live: unknown; session?: unknown }> }).agentStateMap.get(parked);
+			(patient.agent as unknown as { agentStateMap: Map<string, { live: unknown; session?: unknown }> }).agentStateMap.get(parked);
 		const liveHalf = entryOf()?.live;
-		check("the state is still in the table for the returning window", entryOf() !== undefined && patient.sessionHub.isLive(parked), String(patient.sessionHub.isLive(parked)));
+		check("the state is still in the table for the returning window", entryOf() !== undefined && patient.agent.hasLiveHalf(parked), String(patient.agent.hasLiveHalf(parked)));
 		check("whose live half is the same object the parked run left", liveHalf !== undefined && entryOf()?.live === liveHalf);
 
 		const returned = await wire.open(patient.sessionId);
@@ -571,10 +564,10 @@ try {
 			"and the recovery run it started finished",
 			await until(async () => ((await readSession(patient.url, parked))?.running ?? true) === false, 8_000),
 		);
-		const recoveredMeta = await readMeta(parked);
+		const recoveredMeta = await readState(parked);
 		check(
 			"the marker is gone once the recovery run closed the call",
-			recoveredMeta.suspended === undefined,
+			recoveredMeta.pendingApproval === undefined,
 			JSON.stringify(recoveredMeta),
 		);
 		check(
@@ -582,7 +575,7 @@ try {
 			(await sidebar.waitForConnection((envelope) => {
 				if (envelope.item?.type !== "session_row") return false;
 				const row = envelope.item.session as SessionRow;
-				return row.id === parked && row.pending === 0;
+				return row.id === parked && row.pending === false;
 			}, 8_000)) !== undefined,
 			JSON.stringify(sidebar.connection().map((envelope) => envelope.item?.type)),
 		);
@@ -591,8 +584,8 @@ try {
 		await wire.close().catch(() => {});
 		check(
 			"the state dispersed once the recovery run finished",
-			await until(() => !patient.sessionHub.isLive(parked), 8_000),
-			String(patient.sessionHub.isLive(parked)),
+			await until(() => !patient.agent.hasLiveHalf(parked), 8_000),
+			String(patient.agent.hasLiveHalf(parked)),
 		);
 	} finally {
 		await patient.close();
@@ -608,7 +601,7 @@ try {
 		check("the run parked at the approval", abandoned.agent.snapshot(parked).pendingApprovals.length > 0);
 
 		wire.cancel(abandoned.sessionId);
-		check("and the state stayed parked", abandoned.sessionHub.isLive(parked), String(abandoned.sessionHub.isLive(parked)));
+		check("and the state stayed parked", abandoned.agent.hasLiveHalf(parked), String(abandoned.agent.hasLiveHalf(parked)));
 		// Read the way a returning window would — over REST, through the same snapshot the lane's
 		// baseline is built from: the question is derived from the ledger, so this is also what the
 		// next process would be shown.
@@ -622,7 +615,7 @@ try {
 		const parkedRow = ((overview?.item?.sessions ?? []) as SessionRow[]).find((row) => row.id === parked);
 		check(
 			"and the row keeps reporting a question nobody came back to",
-			parkedRow?.pending === 1,
+			parkedRow?.pending === true,
 			JSON.stringify(parkedRow),
 		);
 		await sidebar.close().catch(() => {});
@@ -638,17 +631,17 @@ try {
 		const { wire } = await driveToApproval(aborted);
 		const parked = aborted.sessionId;
 		check("the run parked at the approval", aborted.agent.snapshot(parked).pendingApprovals.length > 0);
-		check("the snapshot carries the suspended marker", (await readMeta(parked)).suspended === true);
+		check("the snapshot carries the pendingApproval marker", (await readState(parked)).pendingApproval === true);
 
 		const stopped = await request(aborted.url, "POST", `/api/sessions/${parked}/abort`);
 		check("the abort was accepted", stopped.status === 200, String(stopped.status));
-		const sweptMeta = await readMeta(parked);
+		const sweptMeta = await readState(parked);
 		check(
 			"the abandonment sweep cleared the marker without a run",
-			sweptMeta.suspended === undefined,
+			sweptMeta.pendingApproval === undefined,
 			JSON.stringify(sweptMeta),
 		);
-		check("and it swept the state with it", await until(() => !aborted.sessionHub.isLive(parked), 8_000), String(aborted.sessionHub.isLive(parked)));
+		check("and it swept the state with it", await until(() => !aborted.agent.hasLiveHalf(parked), 8_000), String(aborted.agent.hasLiveHalf(parked)));
 		await wire.close().catch(() => {});
 	} finally {
 		await aborted.close();
@@ -671,8 +664,8 @@ try {
 		const forkId = ((created.payload ?? {}) as { sessionId?: string }).sessionId ?? "";
 		check("the fork was created", created.status === 201 && forkId.length > 0, String(created.status));
 		if (forkId.length === 0) throw new Error("the fork was not created, so the rest of this rig cannot run");
-		const forkMeta = await readMeta(forkId);
-		check("the fork's snapshot carries the marker", forkMeta.suspended === true, JSON.stringify(forkMeta));
+		const forkState = await readState(forkId);
+		check("the fork's snapshot carries the marker", forkState.pendingApproval === true, JSON.stringify(forkState));
 		const forkRowFrame = await sidebar.waitForConnection(
 			(envelope) => envelope.item?.type === "session_row" && (envelope.item.session as SessionRow).id === forkId,
 			8_000,
@@ -680,7 +673,7 @@ try {
 		const forkRow = forkRowFrame?.item?.session as SessionRow | undefined;
 		check(
 			"the fork's row lights up untouched",
-			forkRow?.pending === 1 && forkRow?.running === false,
+			forkRow?.pending === true && forkRow?.running === false,
 			JSON.stringify(forkRow),
 		);
 		await sidebar.close().catch(() => {});
@@ -698,7 +691,7 @@ try {
 // The property this pins under the end-restart architecture (ADR-0005 §5): the session file is the
 // only state, so the waiting call survives the restart *as a question* — the new process derives it
 // from the ledger the way the old one did, and the banner it shows is still answerable. The sidebar
-// does not pay that derivation on startup: the snapshot's `suspended` marker lights the row in the
+// does not pay that derivation on startup: the snapshot's `pendingApproval` marker lights the row in the
 // cold overview, before anything opens the session. What must NOT survive is a memory-resident
 // promise: nothing here is "an entry remembers it", and the child is a real `serve.ts` over the same
 // agent home and the same working directory, so it can only see what the first one left on disk.
@@ -718,7 +711,9 @@ const restartWatchdog = deadline("the restart checks", 90_000);
 const restartRoot = await mkdtemp(join(tmpdir(), "my-agent-approval-restart-"));
 const restartHome = await mkdtemp(join(tmpdir(), "my-agent-approval-restart-home-"));
 // One home for both processes: the rows the parent's prompt resolves are the rows the child reads.
-new ModelManager({ modelRepository: new HomeJsonStore({ home: restartHome }) }).replaceRows(rows);
+// 单端口注入（ADR-0036）：本站点没有会话文件对，storeDir 落到 restartHome/sessions——正是子进程
+// 经 MY_AGENT_HOME 读到的同一布局。
+new ModelManager({ agentRepository: new AgentFileStore({ home: restartHome, storeDir: join(restartHome, "sessions") }) }).replaceRows(rows);
 const restartFake = createFakeTransport();
 const first = await start({ workDirAbsPath: restartRoot, port: 0, chatTransport: restartFake.chatTransport, settingsHome: restartHome });
 let restartSessionId = "";
@@ -731,8 +726,8 @@ try {
 	restartSessionId = ((created.payload ?? {}) as { sessionId?: string }).sessionId ?? "";
 	check("the restart session was created", created.status === 201 && restartSessionId.length > 0, String(created.status));
 
-	const turned = await request(first.url, "PATCH", `/api/sessions/${encodeURIComponent(restartSessionId)}`, {
-		approval: { read: true },
+	const turned = await request(first.url, "PATCH", "/api/settings", {
+		patch: { approval: { read: true } },
 	});
 	check("the read tool was put behind the gate", turned.status === 200, String(turned.status));
 	restartFake.setResponses([
@@ -789,7 +784,7 @@ try {
 		const coldRow = ((overview?.item?.sessions ?? []) as SessionRow[]).find((row) => row.id === restartSessionId);
 		check(
 			"the cold overview lights the parked session's row",
-			(coldRow?.pending ?? 0) >= 1,
+			coldRow?.pending === true,
 			JSON.stringify(coldRow),
 		);
 		check(
@@ -831,21 +826,22 @@ process.exitCode = failures === 0 ? 0 : 1;
 // The apparatus: one graph per section, and the rigs built on it.
 // ---------------------------------------------------------------------------------------------------
 
-/** One server over a hub: the real routes and the mux in front of them, the way `start` wires it. */
+/** One server over an orchestrator: the real routes and the mux in front of them, the way `start` wires it. */
 interface Graph {
 	url: string;
 	muxServer: MuxServer;
-	sessionHub: SessionHub;
+	agent: Agent;
 	close(): Promise<void>;
 }
 
-async function serve(sessionHub: SessionHub): Promise<Graph> {
-	const muxServer = createMuxServer({ sessionHub }, { heartbeatIntervalMs: 150 });
-	const listeners = sessionListeners({ sessionHub });
+async function serve(agent: Agent, workDirAbsPath: string): Promise<Graph> {
+	const muxServer = createMuxServer({ agent }, { heartbeatIntervalMs: 150 });
+	const listeners = sessionListeners({ agent });
+	const deps = { agent, workDirAbsPath };
 	const router = new Router(
 		createRoutes({
-			systemController: new SystemController(sessionHub, listeners),
-			sessionController: new SessionController(sessionHub, listeners),
+			systemController: new SystemController(deps, listeners),
+			sessionController: new SessionController(deps, listeners),
 		}),
 	);
 	const httpServerHandle = await createServer({ router, clientDir: "packages/web/dist", onUpgrade: muxUpgrade(muxServer) });
@@ -854,10 +850,10 @@ async function serve(sessionHub: SessionHub): Promise<Graph> {
 	return {
 		url,
 		muxServer,
-		sessionHub,
+		agent,
 		close: async () => {
 			muxServer.close();
-			await sessionHub.close();
+			await agent.closeAll();
 			await httpServerHandle.close();
 		},
 	};
@@ -865,7 +861,6 @@ async function serve(sessionHub: SessionHub): Promise<Graph> {
 
 interface Rig {
 	root: string;
-	sessionHub: SessionHub;
 	agent: Agent;
 	/** The id the mount created — what every id-keyed call below names. */
 	sessionId: string;
@@ -879,7 +874,7 @@ interface Rig {
  * One isolated server: a hub over a session it runs on a scripted transport, and the real routes and
  * mux in front of it.
  *
- * Only the transport is a stand-in. The session is mounted the way `SessionHub.open()` mounts one, so
+ * Only the transport is a stand-in. The session is mounted the way the real process mounts one, so
  * that every hold below — the viewer's and the ones the parked-approval sections drive — is a real hold through the hub.
  */
 async function openRig(): Promise<Rig> {
@@ -894,25 +889,22 @@ async function openRig(): Promise<Rig> {
 	// approval map and the rows are seeded onto temp-home files first — the machine's own settings
 	// stay out of it.
 	const settingsHome = await seedApprovalGate(root, rows);
-	const sessionHub = new SessionHub({
-		workDirAbsPath: root,
+	const agent = createSessionAgent({
 		chatTransport: transport.chatTransport,
-		...rigPorts(settingsHome),
+		agentRepository: rigPorts(settingsHome),
 	});
-	// The graph first, the mount second: the hub learns the mounted session the way the real
+	// The graph first, the mount second: the row learns the mounted session the way the real
 	// process learns a birth — through the refresh the controller's listener would drive. A mount
-	// the hub never hears about is a row it never follows, and the row would never wear the
-	// live fields.
-	const graph = await serve(sessionHub);
-	const { id: sessionId, session } = await mountSession(sessionHub, {
+	// nobody hears about is a row never followed, and the row would never wear the live fields.
+	const graph = await serve(agent, root);
+	const { id: sessionId, session } = await mountSession(agent, {
 		root,
 	});
-	await graph.sessionHub.refreshRow(sessionId);
+	await agent.refreshRow(sessionId);
 
 	return {
 		root,
-		sessionHub,
-		agent: sessionHub.agent,
+		agent,
 		sessionId,
 		session,
 		url: graph.url,
@@ -932,7 +924,7 @@ interface Mounted {
 }
 
 interface CrossRig {
-	sessionHub: SessionHub;
+	agent: Agent;
 	/** Two sessions, each parked on the same scripted toolCallId once prompted. */
 	sessions: Mounted[];
 	url: string;
@@ -944,7 +936,7 @@ interface CrossRig {
  *
  * Both sessions park on the same toolCallId — the collision a random-id provider only makes
  * improbable — and they share the one transport a process has, as the second half of the same point:
- * an answer is keyed by its session, not by the call. Both are mounted the way `SessionHub.open()`
+ * an answer is keyed by its session, not by the call. Both are mounted the way the real process
  * mounts one, so the answers table they share is the real one.
  */
 async function openCrossRig(): Promise<CrossRig> {
@@ -962,22 +954,21 @@ async function openCrossRig(): Promise<CrossRig> {
 	// The gate both sessions park on is a settings read the orchestrator makes per request, so the
 	// approval map and the rows are seeded onto temp-home files first, the same way openRig's are.
 	const settingsHome = await seedApprovalGate(root, rows);
-	const sessionHub = new SessionHub({
-		workDirAbsPath: root,
+	const agent = createSessionAgent({
 		chatTransport: transport.chatTransport,
-		...rigPorts(settingsHome),
+		agentRepository: rigPorts(settingsHome),
 	});
 	const sessions: Mounted[] = [];
 	for (let index = 0; index < 2; index += 1) {
-		const { id } = await mountSession(sessionHub, {
+		const { id } = await mountSession(agent, {
 			root,
 			});
-		sessions.push({ id, agent: sessionHub.agent });
+		sessions.push({ id, agent });
 	}
 
-	const graph = await serve(sessionHub);
+	const graph = await serve(agent, root);
 	return {
-		sessionHub,
+		agent,
 		sessions,
 		url: graph.url,
 		close: async () => {

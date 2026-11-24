@@ -4,12 +4,12 @@
 // render replaces every button, which loses a click landing between pointer-down and pointer-up.
 // Nothing reaches the network, so no server and no provider key are needed.
 // Run with: node scripts/smoke-sidebar.ts
-import { Sidebar, pagingOf, type SidebarHandlers, type SidebarState } from "../packages/web/src/render/sidebar.ts";
+import { Sidebar, pagingOf } from "../packages/web/src/render/sidebar.ts";
 import { askForText } from "../packages/web/src/render/text-dialog.ts";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { installDom, type FakeNode } from "./dom-shim.ts";
-import type { SessionRow } from "@my-agent/case/protocol";
-import type { DirectoryPaging } from "../packages/web/src/ui-settings.ts";
+import type { SessionRow } from "@my-agent/domain";
+import type { DirectoryPaging, SidebarHandlers, SidebarState } from "../packages/web/src/types.ts";
 
 let failures = 0;
 
@@ -116,7 +116,7 @@ function root(sidebar: Sidebar): FakeNode {
 
 /** One row as the channel would send it. */
 function row(id: string, modified: number, extra: Partial<SessionRow> = {}): SessionRow {
-	return { id, workDirAbsPath: "/w", createdAt: 1, title: `会话 ${id}`, modified, running: false, pending: 0, ...extra };
+	return { id, workDirAbsPath: "/w", createTime: 1, title: `会话 ${id}`, modifyTime: modified, running: false, pending: false, ...extra };
 }
 
 function state(rows: SessionRow[], over: Partial<SidebarState> = {}): SidebarState {
@@ -141,7 +141,7 @@ function settle(): Promise<void> {
  *
  * The one walk every assertion reads through, so the row's shape — the button, the slot, the title,
  * the time — is described exactly once. Rows are looked up by their title because they are ordered
- * by `modified`, so a positional assertion would be testing the sort instead of the row.
+ * by `modifyTime`, so a positional assertion would be testing the sort instead of the row.
  */
 function collectRows(sidebar: Sidebar): { title: string; created: number; state: string | null; tooltip: string }[] {
 	const found: { title: string; created: number; state: string | null; tooltip: string }[] = [];
@@ -218,7 +218,7 @@ process.stdout.write("\nsidebar：行是原地改的\n");
 
 	const before = titlesOf(sidebar);
 	check("三行都在", before.length === 3, JSON.stringify(before.map((t) => t.title)));
-	check("按 modified 降序", before.map((t) => t.title).join(",") === "会话 a,会话 b,会话 c", JSON.stringify(before.map((t) => t.title)));
+	check("按 modifyTime 降序", before.map((t) => t.title).join(",") === "会话 a,会话 b,会话 c", JSON.stringify(before.map((t) => t.title)));
 
 	// The property that matters: a re-render with a changed field must not rebuild the row. A rebuilt
 	// row is a new node, and a click that started on the old one never reaches the new one.
@@ -241,13 +241,13 @@ process.stdout.write("\nsidebar：重排是移动节点\n");
 	const a = row("a", 100);
 	const b = row("b", 300);
 	sidebar.render(state([a, b]));
-	check("初始按 modified 排", titlesOf(sidebar)[0]?.title === "会话 b", JSON.stringify(titlesOf(sidebar).map((t) => t.title)));
+	check("初始按 modifyTime 排", titlesOf(sidebar)[0]?.title === "会话 b", JSON.stringify(titlesOf(sidebar).map((t) => t.title)));
 
 	// A background session finishing a turn pushes its row to the top. Nothing may be destroyed and
 	// nothing may leave the tree: the same two nodes have to be sitting in a different order.
 	sidebar.render(state([row("a", 900), b]));
 	const after = titlesOf(sidebar);
-	check("重排后顺序按新的 modified", after.map((t) => t.title).join(",") === "会话 a,会话 b", JSON.stringify(after.map((t) => t.title)));
+	check("重排后顺序按新的 modifyTime", after.map((t) => t.title).join(",") === "会话 a,会话 b", JSON.stringify(after.map((t) => t.title)));
 
 	// The two properties that together mean "moved, not rebuilt". A row that was recreated would show
 	// `created === 2`, and one that was removed and put back would show `detached === true` — which is
@@ -266,10 +266,10 @@ process.stdout.write("\nsidebar：状态收进左边的槽\n");
 	const sidebar = new Sidebar(handlers());
 
 	// Each row's own state, looked up by session rather than by position: rows are ordered by
-	// `modified`, so a positional assertion here would be testing the sort instead of the state.
+	// `modifyTime`, so a positional assertion here would be testing the sort instead of the state.
 	const rows = [
 		row("busy", 400, { running: true }),
-		row("waiting", 300, { running: true, pending: 2 }),
+		row("waiting", 300, { running: true, pending: true }),
 		row("quiet", 200),
 		row("open", 100),
 	];
@@ -282,7 +282,7 @@ process.stdout.write("\nsidebar：状态收进左边的槽\n");
 	// is lit can be read rather than guessed.
 	check("待审批的行亮着点", byName.get("会话 waiting")?.state === "warn", JSON.stringify([...byName]));
 	check("运行中的行亮着点", byName.get("会话 busy")?.state === "warn", JSON.stringify([...byName]));
-	check("待审批的名字进了提示", byName.get("会话 waiting")?.tooltip.includes("待审批 2") === true, byName.get("会话 waiting")?.tooltip ?? "");
+	check("待审批的名字进了提示", byName.get("会话 waiting")?.tooltip.includes("待审批") === true, byName.get("会话 waiting")?.tooltip ?? "");
 	check("运行中的名字进了提示", byName.get("会话 busy")?.tooltip.includes("运行中") === true, byName.get("会话 busy")?.tooltip ?? "");
 
 	// The two facts that stopped being lines: an open row is already the `aria-current` background,
@@ -334,7 +334,7 @@ process.stdout.write("\nsidebar：分组标题在会话行之上\n");
 		channel: "live",
 	});
 
-	// The rows are ordered by `modified`, so a positional assertion on the flattened list would be
+	// The rows are ordered by `modifyTime`, so a positional assertion on the flattened list would be
 	// testing the sort. What this looks at instead is the group's own child sequence: the heading is
 	// its first child, and no row is allowed above it. Before the fix the first row was inserted
 	// before the heading, so the list read "会话 a, 会话 b, 📁one".
@@ -425,40 +425,36 @@ process.stdout.write("\nsidebar：fork 的行跟普通行一模一样\n");
 {
 	const sidebar = new Sidebar(handlers());
 
-	// One root, one fork of it. The fork keeps its tree place — right beneath the session it came
-	// from — but draws no indent, no mark, and no depth of any kind: the name, suffix included, is
-	// the whole difference.
-	const sourceRow = row("s", 300, { createdAt: 100 });
-	const forked = row("f", 200, { createdAt: 200, parentId: "s", title: "会话 s" });
+	// One session, one fork of it. The fork is an ordinary row: sorted like any other, drawn with
+	// its stored title, no suffix, no indent, no mark of any kind.
+	const sourceRow = row("s", 300, { createTime: 100 });
+	const forked = row("f", 200, { createTime: 200, title: "会话 s" });
 	sidebar.render(state([sourceRow, forked]));
 
 	const order = titlesOf(sidebar).map((t) => t.title);
-	check("fork 的行紧跟源行，名字带着（1）", order.join(",") === "会话 s,会话 s（1）", JSON.stringify(order));
+	check("fork 的行就是普通行，标题照画", order.join(",") === "会话 s,会话 s", JSON.stringify(order));
 	check("没有任何行带着缩进深度", all(sidebar, "session-item").every((entry) => entry.fakeNode.getAttribute("data-depth") === null));
 	check("没有任何 fork 标记", all(sidebar, "session-fork-mark").length === 0, JSON.stringify(all(sidebar, "session-fork-mark").length));
 }
 
-// ------------------------------------------------- 9. the suffix is drawn, not stored
+// ------------------------------------------------- 9. the row wears its stored title
 
-process.stdout.write("\nsidebar：（1）由渲染拼出来\n");
+process.stdout.write("\nsidebar：行的名字就是它存的标题\n");
 
 {
 	const sidebar = new Sidebar(handlers());
 
-	// Three forks of one source, born out of order; the number is the sibling's own place under the
-	// same parent by creation time, and nothing anywhere stores it. A fork of a fork hangs its suffix
-	// on the parent's *display* title, so the numbers stack: 标题（2）（1）, not 标题（1）again.
-	const sourceRow = row("s", 500, { createdAt: 100 });
-	const one = row("f1", 400, { createdAt: 300, parentId: "s", title: "会话 s" });
-	const two = row("f2", 300, { createdAt: 200, parentId: "s", title: "会话 s" });
-	const three = row("f3", 200, { createdAt: 400, parentId: "s", title: "会话 s" });
-	const grand = row("g", 100, { createdAt: 500, parentId: "f1", title: "会话 s" });
-	sidebar.render(state([sourceRow, one, two, three, grand]));
+	// Forked sessions share the source's stored title, and the list draws both as-is: two rows
+	// wearing the same name is the honest flat picture, not something to disambiguate here.
+	const sourceRow = row("s", 500, { createTime: 100 });
+	const one = row("f1", 400, { createTime: 300, title: "会话 s" });
+	const two = row("f2", 300, { createTime: 200, title: "改过的名字" });
+	const three = row("f3", 200, { createTime: 400, title: "会话 s" });
+	sidebar.render(state([sourceRow, one, two, three]));
 
 	const titles = titlesOf(sidebar).map((t) => t.title);
-	check("三个兄弟按创建时间拿到 1、2、3", titles.includes("会话 s（1）") && titles.includes("会话 s（2）") && titles.includes("会话 s（3）"), JSON.stringify(titles));
-	check("派生的再派生叠在父行的显示标题上", titles.includes("会话 s（2）（1）"), JSON.stringify(titles));
-	check("源行自己不带后缀", titles.includes("会话 s"), JSON.stringify(titles));
+	check("按最近活跃排序", titles.join(",") === "会话 s,会话 s,改过的名字,会话 s", JSON.stringify(titles));
+	check("没有行戴后缀", titles.every((title) => !title.includes("（")), JSON.stringify(titles));
 }
 
 // --------------------------------- 10. a forked session arrives through its row frame
@@ -470,16 +466,16 @@ process.stdout.write("\nsidebar：新会话出现在列表里\n");
 
 	// The listing the window had before the fork, then the same listing with the fork's row in it —
 	// which is exactly what the connection's `session_row` frame delivers. The row has to appear
-	// beneath its source with its suffix on, and nothing already on screen may be rebuilt to make
-	// room: the client never inserts a row of its own.
-	const sourceRow = row("s", 300, { createdAt: 100 });
+	// like any other row, and nothing already on screen may be rebuilt to make room: the client
+	// never inserts a row of its own.
+	const sourceRow = row("s", 300, { createTime: 100 });
 	sidebar.render(state([sourceRow]));
 	const fakeNode = all(sidebar, "session-item")[0]?.fakeNode;
 
-	sidebar.render(state([sourceRow, row("f", 200, { createdAt: 200, parentId: "s", title: "会话 s" })]));
+	sidebar.render(state([sourceRow, row("f", 200, { createTime: 200, title: "会话 s" })]));
 	const after = titlesOf(sidebar);
 	check("fork 出现了", after.length === 2, JSON.stringify(after.map((t) => t.title)));
-	check("带着（1），紧跟源行", after.map((t) => t.title).join(",") === "会话 s,会话 s（1）", JSON.stringify(after.map((t) => t.title)));
+	check("作为普通行出现", after.map((t) => t.title).join(",") === "会话 s,会话 s", JSON.stringify(after.map((t) => t.title)));
 	check(
 		"原来的行没有为它重建",
 		all(sidebar, "session-item").some((entry) => entry.fakeNode === fakeNode && entry.created === 1 && !entry.detached),
@@ -536,8 +532,8 @@ process.stdout.write("\nsidebar：就地改名\n");
 	// clean name — the fork's own suffix is a fact about its birth, not something to retype — and
 	// committing changes nothing on this row, because the name is real storage on the server and the
 	// row wears the new one only when its row frame arrives.
-	const sourceRow = row("s", 300, { createdAt: 100 });
-	const forked = row("f", 200, { createdAt: 200, parentId: "s", title: "会话 s" });
+	const sourceRow = row("s", 300, { createTime: 100 });
+	const forked = row("f", 200, { createTime: 200, title: "会话 s" });
 	sidebar.render(state([sourceRow, forked]));
 
 	const forkRow = all(sidebar, "session-item")[1]?.fakeNode;
@@ -548,21 +544,21 @@ process.stdout.write("\nsidebar：就地改名\n");
 
 	const input = all(sidebar, "rename-input")[0]?.fakeNode;
 	check("编辑框出现在行里", input !== undefined);
-	check("编辑的是去掉后缀的名字", input?.value === "会话 s", String(input?.value));
+	check("编辑的是行戴的名字", input?.value === "会话 s", String(input?.value));
 
 	check("提交前没有提交过任何名字", renamed.length === 0);
 	if (input !== undefined) {
 		input.value = "新名字";
 		input.dispatch("keydown", { key: "Enter", preventDefault() {} });
 		check("提交的是净名和这一行的会话 id", renamed.length === 1 && renamed[0]!.sessionId === "f" && renamed[0]!.title === "新名字", JSON.stringify(renamed));
-		check("本行没有自己改名字", titlesOf(sidebar).map((t) => t.title).join(",") === "会话 s,会话 s（1）", JSON.stringify(titlesOf(sidebar).map((t) => t.title)));
+		check("本行没有自己改名字", titlesOf(sidebar).map((t) => t.title).join(",") === "会话 s,会话 s", JSON.stringify(titlesOf(sidebar).map((t) => t.title)));
 		check("编辑框换回了标题", all(sidebar, "rename-input").length === 0);
 	}
 
-	// The server stored it; the row frame is how the list finds out. The suffix comes back on its
-	// own — it was never part of what the user typed, and the tree still knows the row's place.
-	sidebar.render(state([sourceRow, row("f", 200, { createdAt: 200, parentId: "s", title: "新名字" })]));
-	check("行帧到了，名字换上、后缀自己拼回", titlesOf(sidebar).map((t) => t.title).join(",") === "会话 s,新名字（1）", JSON.stringify(titlesOf(sidebar).map((t) => t.title)));
+	// The server stored it; the row frame is how the list finds out. The row wears the stored title
+	// and nothing else — there is no display suffix to re-derive.
+	sidebar.render(state([sourceRow, row("f", 200, { createTime: 200, title: "新名字" })]));
+	check("行帧到了，名字换上", titlesOf(sidebar).map((t) => t.title).join(",") === "会话 s,新名字", JSON.stringify(titlesOf(sidebar).map((t) => t.title)));
 
 	// Escape sends nothing at all — the typed text included.
 	const rootRow = all(sidebar, "session-item")[0]?.fakeNode;
@@ -575,7 +571,7 @@ process.stdout.write("\nsidebar：就地改名\n");
 		editor.value = "没有这一笔";
 		editor.dispatch("keydown", { key: "Escape", preventDefault() {} });
 	}
-	check("Escape 取消，什么都没提交", renamed.length === 1 && titlesOf(sidebar).map((t) => t.title).join(",") === "会话 s,新名字（1）", `${JSON.stringify(renamed)} / ${JSON.stringify(titlesOf(sidebar).map((t) => t.title))}`);
+	check("Escape 取消，什么都没提交", renamed.length === 1 && titlesOf(sidebar).map((t) => t.title).join(",") === "会话 s,新名字", `${JSON.stringify(renamed)} / ${JSON.stringify(titlesOf(sidebar).map((t) => t.title))}`);
 }
 
 // ------------------------------------------------- 7. directory group ordering
@@ -592,7 +588,7 @@ process.stdout.write("\nsidebar：目录按最近活跃在前\n");
 	sessionRows.put(row("c", 300, { workDirAbsPath: "/new" }));
 	check("初始：最近活跃的在前", sessionRows.groups().map((group) => group.workDirAbsPath).join(",") === "/new,/old", JSON.stringify(sessionRows.groups().map((group) => group.workDirAbsPath)));
 
-	// A message lands in the older directory: its row's `modified` moves forward and the group order
+	// A message lands in the older directory: its row's `modifyTime` moves forward and the group order
 	// follows — the one frame the hub sends for every appended message.
 	sessionRows.put(row("a", 400, { workDirAbsPath: "/old" }));
 	check("活跃后：老的反超到第一", sessionRows.groups().map((group) => group.workDirAbsPath).join(",") === "/old,/new", JSON.stringify(sessionRows.groups().map((group) => group.workDirAbsPath)));
@@ -683,28 +679,28 @@ process.stdout.write("\nsidebar：表头收起只剩表头，重开回到上次�
 	check("重开时 aria-expanded=true", head().getAttribute("aria-expanded") === "true", String(head().getAttribute("aria-expanded")));
 }
 
-// --------------------------------- 15. paging counts conversations, not rows
+// ------------------------------- 15. paging counts rows, forks included
 
-process.stdout.write("\nsidebar：分页按会话数走 —— 根加它的派生算一个\n");
+process.stdout.write("\nsidebar：分页按行走 —— fork 出来的会话各自占一行\n");
 
 {
 	const sidebar = new Sidebar(handlers());
-	// One family of four rows (a root and three forks) plus five more roots: six conversations in
-	// nine rows. The first page holds the first *five conversations* — the family takes three extra
-	// rows with it and still costs one slot — so the sixth conversation is what the button counts.
-	const family = row("root", 900, { createdAt: 100 });
+	// Nine rows — five roots and four forks, forks indistinguishable from roots. Each row is a
+	// conversation of its own now, so the first page holds the first five rows and the button
+	// counts the remaining four.
+	const family = row("root", 900, { createTime: 100 });
 	const forks = [1, 2, 3].map((index) =>
-		row(`fork${index}`, 800 - index * 10, { createdAt: 100 + index, parentId: "root", title: "会话 root" }),
+		row(`fork${index}`, 800 - index * 10, { createTime: 100 + index, title: "会话 root" }),
 	);
 	const rest = Array.from({ length: 5 }, (_unused, index) => row(`r${index}`, 700 - index * 100));
 	sidebar.render(state([family, ...forks, ...rest], { activeSessionId: "root" }));
 
 	const titles = titlesOf(sidebar).map((t) => t.title);
-	check("第一页是五个会话：九行里进来八行", titles.length === 8, JSON.stringify(titles));
-	check("第五个会话在", titles.includes("会话 r3"), JSON.stringify(titles));
-	check("第六个会话不在", !titles.includes("会话 r4"), JSON.stringify(titles));
+	check("第一页是五行", titles.length === 5, JSON.stringify(titles));
+	check("第五行在", titles.includes("会话 r0"), JSON.stringify(titles));
+	check("第六行不在", !titles.includes("会话 r1"), JSON.stringify(titles));
 	const fakeNode = all(sidebar, "session-more")[0]?.fakeNode;
-	check("按钮数的是被挡住的行", fakeNode?.textContent === "展开其余 1 个会话", fakeNode?.textContent ?? "");
+	check("按钮数的是被挡住的行", fakeNode?.textContent === "展开其余 4 个会话", fakeNode?.textContent ?? "");
 }
 
 // ------------------------------- 16. a filter shows every match, paging or not

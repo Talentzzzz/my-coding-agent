@@ -2,315 +2,52 @@ import {
 	addUsage,
 	EMPTY_USAGE,
 	type AgentSessionEvent,
-	type BranchOption,
-	type BranchPoint,
+	type BranchGraph,
+	type BranchNode,
 	compactionSummaryOf,
 	type FileDiff,
 	type Message,
 	type MessageDelta,
-	type ModelOption,
-	type PendingApproval,
-	type QueuedPrompt,
 	type ServerMessage,
 	type SessionSnapshot,
-	type GlobalSettingsSnapshot,
-	type UsageTotals,
-} from "@my-agent/case/protocol";
-import type { AppearanceSettings } from "./ui-settings.ts";
-
-export interface ToolCard {
-	toolCallId: string;
-	toolName: string;
-	args: unknown;
-	output: string;
-	isError: boolean;
-	running: boolean;
-	/**
-	 * 该调用挂在台账里等待审批答复（ADR-0005 §5）。
-	 *
-	 * 在 end-restart 语义下，被门控的调用等待期间既不运行也不产出结果：运行在门处结束，答案经
-	 * REST 到达，恢复的运行来关闭它 —— 允许则重跑它（其 `tool_execution_start` 会清掉这个状态），
-	 * 拒绝则合成其理由所指的结果。既不运行也未结束，卡片自己说明这一点，而不是在一个没有执行的
-	 * 工具上转圈，或在一个尚未落地的结果上定论。
-	 */
-	waiting?: boolean;
-	/**
-	 * 该调用在磁盘上改了什么，工具上报时才有。
-	 *
-	 * 上报是工具结果的一部分，所以它随循环的 `tool_execution_end` 事件到达，并连同结果一起记入
-	 * transcript。卡片画它而不是工具的文本 —— 文本是为模型写的同一份变更 —— 没带报告的结果则
-	 * 回退到文本：失败的调用、无操作的写入，或什么都没改的工具。
-	 */
-	diff?: FileDiff;
-}
+} from "@my-agent/domain";
+import type {
+	AppearanceSettings,
+	Item,
+	MessageThinking,
+	MessageUsage,
+	PendingEntry,
+	ToolCard,
+	ViewState,
+} from "./types.ts";
 
 /**
- * 模型对某条消息的推理，与它引出的答案分开保存。
+ * 分支图随 transcript 生长。
  *
- * 推理块和其后的文本在同一条消息上到达，但读取方式不同 —— 答案是要点，推理在它后面 —— 所以
- * transcript 把它们画成两行，且只有推理那行可折叠。`text` 是 provider 原样的 Markdown
- * （`packages/domain/src/agent/llm/api/anthropic-messages.ts` 逐字拼接 delta），同一条消息里的多个推理块
- * 以空行连接，那正是段落断行的位置。
+ * 基线是唯一携带完整图的帧，但不是唯一长出节点的帧：追加到主链末端的 user 消息把 `main` 延长一节，
+ * 而那次追加不携带基线。每条消息结束时把 transcript 里还没有落图的 user 消息接在 `main` 后面，让
+ * 页面与头部条目保持最新 —— 分叉的追加不会走到这里：它先发 `branch_changed`，hub 以一份新基线作答，
+ * 图整体随基线更换。item 里还没有条目 id 的被跳过，方式与快照的缺席相同。
+ *
+ * 图不在场（还没有任何快照）时返回 undefined，调用方原样等待。
  */
-export interface MessageThinking {
-	/** 推理内容，Markdown，保留 provider 自己的换行。 */
-	text: string;
-	/** 这条消息的推理包含一个 redacted 块；其文本已经用文字说明了这一点。 */
-	redacted?: boolean;
-	/**
-	 * 推理是否仍在到达。
-	 *
-	 * 文本本身不是 `running` 该管的事：它说的是这一行是否该保留动画，这与内容无关。thinking delta
-	 * 置位它，text delta 清除它 —— 到那时推理已停，只有答案还在写 —— 消息结束也会清除它。基线的
-	 * `partial` 可能带着推理而没有答案，那是窗口唯一必须猜测的情形：有思考没文本就仍在运行。
-	 */
-	running: boolean;
-}
-
-/**
- * 一次 assistant 请求上报的 token 用量，只保留底部信息条展示的字段。
- *
- * 它随 provider 返回它的那条消息到达，所以 chip 读的是那一轮自己的开销，而不是状态行携带的会话
- * 总计。
- */
-export interface MessageUsage {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-}
-
-export type Item =
-	| {
-			kind: "message";
-			id: string;
-			role: string;
-			text: string;
-			/** 消息被打上的时间戳，epoch 毫秒 —— 回合时钟的来源。 */
-			timestamp?: number;
-			/** 该请求上报的用量，当它是 assistant 消息且携带了用量时。 */
-			usage?: MessageUsage;
-			/** 这条消息文本之前的推理，provider 返回了才有。 */
-			thinking?: MessageThinking;
-			notice: boolean;
-			streaming: boolean;
-			/** 这条消息背后的存储条目，消息可从它派生分支时才有。 */
-			forkEntryId?: string | null;
-			/**
-			 * 消息流式传输期间，最后一个 delta 落在的内容块。
-			 *
-			 * 完整消息以空行连接推理块、以空串连接文本块，所以打开*第二个* thinking 块的 delta 必须
-			 * 自己携带那个空行 —— 这正是它与已打开块的又一个 delta 的区别。消息结束时丢弃它，因为
-			 * 从那以后完整消息就是权威。
-			 */
-			streamBlock?: { kind: "text" | "thinking"; index: number };
-	  }
-	| { kind: "tools"; id: string; cards: ToolCard[] };
-
-/**
- * 分支页的一种画法：正在读的线上的一条用户消息，或离开这条线的一条路。
- *
- * 这个页面围绕**线**而不是分支点构建。从未派生过的对话也有一条线 —— 它的用户消息，从旧到新 ——
- * 而这正是读者问"我能回到哪里"时想看的：他们问过的每个问题，按顺序，最新的一个在叶子所在处。
- * 一次派生是挂在其中一条下面的卡片。
- *
- * `entryId` 是存储条目，所以卡片的短 id 就是会话被移动到的那个 id，而不是装饰。`next` 是同一条
- * 线上的下一条用户消息，`branches` 是离开它的那些路。它们是两个字段而不是一个子列表，因为按下
- * 时两者含义不同：见 {@link BranchWay.landing}。
- */
-export interface BranchWay {
-	/** 这条路从哪个条目开始：切换时如何指名它，短 id 也是从它裁出来的。 */
-	entryId: string;
-	/** 指名这条路的一行 —— 用户消息自己的文本，或备选项的首行。 */
-	label: string;
-	/** 这条路的消息所在的回合；用户消息开启一个回合。 */
-	turn: number;
-	/**
-	 * 线上紧随这条用户消息的 assistant 回答，直到下一条用户消息 —— 从分支页选中这张卡片时叶子
-	 * 落到的条目。
-	 *
-	 * 落在回答而不是问题上，正是让回退可读的原因：对话回来时同时显示问题*和*它产出的内容，下一个
-	 * 提示在回答之后派生新分支，那正是新问题该在的地方。这条路还没有回答时缺席 —— 最新的问题，或
-	 * 一次没跑完的运行 —— 叶子于是落在消息本身上。
-	 */
-	replyId?: string;
-	/** 同一条线上的下一条用户消息；线尾缺席。 */
-	next?: BranchWay;
-	/** 在这里离开这条线的那些路 —— 一个分支点的备选项。 */
-	branches: BranchWay[];
-	/**
-	 * 按下这张卡片会发生什么。
-	 *
-	 * `here` 把叶子回退到这条路的问题产出的回答 —— 路还没有回答时是消息本身 —— 所以下一个提示
-	 * 从那里开启第二条路：整个页面为之存在的手势。`tip` 沿这条路走到它自己的工作停下的地方，
-	 * 这正是一张离开线的卡片的含义："带我去那里"。
-	 */
-	landing: "tip" | "here";
-}
-
-/**
- * 一个会话的完整分支形状，从快照折叠而来，随 transcript 生长。
- *
- * transcript 是热路径，`branchPoints` 过去搭在单条消息 item 上，那只回答"*这条*消息上挂着什么"。
- * 画页面需要一次拿到所有点，所以折叠在这里运行，视图读这个字段而不走 `items`。折叠在基线时运行
- * —— 唯一能改变这些点的帧 —— 并在每条消息结束时再跑一次，因为普通追加会延长线却不携带基线；见
- * {@link branchTreeFromItems}。
- */
-export interface BranchTree {
-	/** 正在读的线的第一条用户消息；线的其余部分挂在它的 `next` 上。 */
-	trunk: BranchWay;
-	/**
-	 * 叶子所在的那条路：线上最新的用户消息。
-	 *
-	 * 仅对一条连用户消息都没有的对话为 undefined，那也是页面无物可画的唯一形状。
-	 */
-	currentId: string | undefined;
-	/** 树里有多少个分支点；每个至少携带两条路。 */
-	points: number;
-	/** 树总共持有多少条路：线本身加上每个备选项。 */
-	options: number;
-	/** 线上的条目 id，绘制时把它们标为实线。 */
-	line: ReadonlySet<string>;
-}
-
-/**
- * 把快照折叠成分支页要画的线。
- *
- * 线是活跃链上的**用户消息**，按链序：`snapshot.messages` 已经就是链（存储以叶子的祖先作答），
- * 而用户消息是人认得出"我做过的决定"的东西。assistant 回合不是节点 —— 它们是某条路*产出*的
- * 东西，卡片保存它们落地的那次按压，从不保存它们的文本。
- *
- * 离开线的路来自 `branchPoints`，它描述的是整份日志而不只是链：回退到第一个问题时，它下面的树
- * 仍然立着。
- *
- * 返回 `undefined` 表示无物可画：还没有用户消息的会话。
- */
-export function buildBranchTree(snapshot: SessionSnapshot): BranchTree | undefined {
-	return foldBranchLine(snapshot.messages, snapshot.messageEntryIds, snapshot.branchPoints);
-}
-
-/**
- * 同一次折叠，在基线之间由 live transcript 喂入。
- *
- * 基线是唯一能改变*点*的帧，但不是唯一改变*线*的东西：追加到末端的消息会延长它，而那次追加不携带
- * 基线。每条消息结束时从 transcript items 重建整棵树让页面保持最新 —— 点来自客户端最后收到的
- * 快照，普通追加不会让它失效，而线正是 items 已经是的东西：原地延长的链。
- *
- * 还没有条目 id 的 item 被跳过，方式与快照的 null 相同，所以跑赢了它的 `entry` 配对的帧的代价是
- * 一张卡片等到下一次基线，而不是一张错误的卡片。
- */
-export function branchTreeFromItems(items: Item[], points: BranchPoint[]): BranchTree | undefined {
-	const messages: { role: string; content: unknown }[] = [];
-	const ids: (string | null)[] = [];
-	const seen = new Set<string>();
+export function growBranchGraph(graph: BranchGraph | undefined, items: Item[]): BranchGraph | undefined {
+	if (graph === undefined) return undefined;
+	const known = new Set<string>();
+	for (const node of graph.main) known.add(node.entryId);
+	for (const list of graph.branches) {
+		for (const node of list.nodes) known.add(node.entryId);
+	}
+	const additions: BranchNode[] = [];
 	for (const item of items) {
-		if (item.kind !== "message") continue;
-		if (item.role !== "user" && item.role !== "assistant") continue;
-		// 同一个存储条目出现两次是一条路，不是两条 —— 修复中的 transcript 可以短暂同时持有两份
-		// 副本，而折叠用条目 id 说话，第二份就是噪声。
-		if (item.forkEntryId !== undefined && item.forkEntryId !== null) {
-			if (seen.has(item.forkEntryId)) continue;
-			seen.add(item.forkEntryId);
-		}
-		messages.push({ role: item.role, content: [{ type: "text", text: item.text }] });
-		ids.push(item.forkEntryId ?? null);
+		if (item.kind !== "message" || item.role !== "user") continue;
+		const entryId = item.forkEntryId;
+		if (entryId === undefined || entryId === null || known.has(entryId)) continue;
+		known.add(entryId);
+		additions.push({ entryId, preview: firstLine(item.text) });
 	}
-	return foldBranchLine(messages, ids, points);
-}
-
-/** 折叠本身：线上的用户消息、它们的回答、以及挂着备选项的分支点。 */
-function foldBranchLine(
-	messages: readonly { role?: string; content?: unknown }[],
-	ids: readonly (string | null)[],
-	points: readonly BranchPoint[],
-): BranchTree | undefined {
-	const line: { index: number; entryId: string; label: string; turn: number }[] = [];
-	let round = 0;
-	for (let index = 0; index < messages.length; index += 1) {
-		const message = messages[index]!;
-		if (message.role === "user") round += 1;
-		if (message.role !== "user") continue;
-		const entryId = ids[index];
-		if (typeof entryId !== "string") continue;
-		const text = contentToText(message.content);
-		line.push({ index, entryId, label: firstLine(text), turn: round });
-	}
-	if (line.length === 0) return undefined;
-
-	// 这条线，倒着建，让每张卡片的 `next` 是它后面的那一条。
-	const ways: BranchWay[] = [];
-	for (let at = line.length - 1; at >= 0; at -= 1) {
-		const entry = line[at]!;
-		const next = ways[0];
-		ways.unshift({
-			entryId: entry.entryId,
-			label: entry.label.length > 0 ? entry.label : `轮 ${entry.turn}`,
-			turn: entry.turn,
-			...(next === undefined ? {} : { next }),
-			branches: [],
-			landing: "here",
-		});
-	}
-
-	// 回退落在哪里：线上一个问题和下一个问题之间的最后一条 assistant 消息。是最后一条，不是
-	// 第一条 —— 一个回合较早的 assistant 消息携带的是工具流量，人想在屏幕上找回的是回合结束时
-	// 的那条回答。
-	const byIndex = new Map(line.map((entry, at) => [entry.index, at]));
-	let tail: { entryId: string } | undefined;
-	for (let index = messages.length - 1; index >= 0; index -= 1) {
-		const message = messages[index]!;
-		if (message.role === "user") {
-			const at = byIndex.get(index);
-			const host = at === undefined ? undefined : ways[at];
-			if (host !== undefined && tail !== undefined) host.replyId = tail.entryId;
-			tail = undefined;
-			continue;
-		}
-		if (message.role !== "assistant") continue;
-		const entryId = ids[index];
-		if (typeof entryId !== "string") continue;
-		// 倒着扫描时，第一个命中的就是回合的最后一条，而一条只由工具调用组成的条目即使没有文本，
-		// 也仍然指名一个可落地的位置。
-		if (tail === undefined) tail = { entryId };
-	}
-
-	// 每个分支点把它的备选项挂在 `anchor` 指名的卡片下面：对线上的点，是它或其上方最后的问题；
-	// 对没人读的某条路下面的点，是那条路自己的卡片。卡片随绘制被收集，所以一个点可以挂在更早的
-	// 点造出的卡片上 —— 服务端先交祖先的点。
-	const cards = new Map<string, BranchWay>(ways.map((way) => [way.entryId, way]));
-	let options = 1;
-	for (const point of points) {
-		const host = cards.get(point.anchor);
-		// transcript 无法安放（条目上方没有用户消息，或窗口从未画过）的卡片丢弃它的点，而不是把它
-		// 挂在不属于它的地方。
-		if (host === undefined) continue;
-		// 一条路以一个问题开启，所以挂在宿主上的每张卡都比宿主卡片指名的问题晚一轮被问出。
-		const turn = host.turn + 1;
-		for (const option of point.options) {
-			// 活跃选项就是这条线本身：它的消息已经在上面，更靠右。
-			if (option.active) continue;
-			const branch: BranchWay = {
-				entryId: option.entryId,
-				// 开场消息没有自己文本的路，以上面的问题指名：卡片只有一行，没有名字的卡片是树上
-				// 的一个洞。
-				label: option.label.length > 0 ? option.label : point.prompt,
-				turn,
-				branches: [],
-				landing: "tip",
-			};
-			host.branches.push(branch);
-			cards.set(branch.entryId, branch);
-			options += 1;
-		}
-	}
-
-	return {
-		trunk: ways[0]!,
-		currentId: ways.at(-1)?.entryId,
-		points: points.length,
-		options,
-		line: new Set(ways.map((way) => way.entryId)),
-	};
+	if (additions.length === 0) return graph;
+	return { main: [...graph.main, ...additions], branches: graph.branches };
 }
 
 /** 消息的第一行，一张卡片只有这么多空间。 */
@@ -320,68 +57,6 @@ function firstLine(text: string): string {
 		if (trimmed.length > 0) return trimmed.replace(/^#{1,6}\s+/, "");
 	}
 	return "";
-}
-
-/** 一个 id 所指名的路，无论它挂在树的哪里。 */
-export function findWay(tree: BranchTree, id: string): BranchWay | undefined {
-	const walk = (way: BranchWay | undefined): BranchWay | undefined => {
-		if (way === undefined) return undefined;
-		if (way.entryId === id) return way;
-		for (const branch of way.branches) {
-			const hit = walk(branch);
-			if (hit !== undefined) return hit;
-		}
-		return walk(way.next);
-	};
-	return walk(tree.trunk);
-}
-
-/** 会话正在等待的一次退避，从 `retry_scheduled` 到 `retry_end`。 */
-export interface RetryState {
-	attempt: number;
-	maxAttempts: number;
-	delayMs: number;
-}
-
-/** transcript 还没有可以挂上去的 item 之前，服务端先指名的条目。 */
-export interface PendingEntry {
-	entryId: string;
-	messageTimestamp?: number;
-}
-
-export interface ViewState {
-	/**
-	 * 服务端是否应答请求。
-	 *
-	 * 这是过去的 `connected`，换了个说出它度量什么的名字：一次成功的 `fetch` 置位它，一次根本没
-	 * 到达服务器的 `fetch` 清除它。刻意*不*是 mux 通道可用的同一事实 —— 两者异步地给出不同答案，
-	 * 从一个推导另一个是用已知事实换猜测。通道断开而它为真是正常状态：窗口仍然能发送，请求自己
-	 * 会作答。
-	 *
-	 * 不被 {@link reduce} 触碰，因为它是关于连接的事实而不是关于某个会话的，而基线是关于一个
-	 * 会话的。
-	 */
-	reachable: boolean;
-	snapshot?: SessionSnapshot;
-	items: Item[];
-	/** 其消息还没有出现在 `items` 里的条目 id。 */
-	pendingEntries: PendingEntry[];
-	/** 会话的分支形状，每个快照折叠一次，供头部的条目和分支页使用。 */
-	branchTree?: BranchTree;
-	streaming: boolean;
-	usage: UsageTotals;
-	approvals: PendingApproval[];
-	/** 循环尚未排干的已接受消息，按服务端最后一次发布的版本。 */
-	queued: QueuedPrompt[];
-	/** 进行中的一次重试，供头部的重试行使用。 */
-	retry?: RetryState;
-	/** 用户导入的模型，供设置面板和会话的模型选择器使用。 */
-	models: ModelOption[];
-	/** 主题、字号和审批集。服务端应答过一次之前缺席。 */
-	settings?: GlobalSettingsSnapshot;
-	/** 本构建注册的工具名清单（ADR-0020），启动时从 `GET /api/tools` 取一次。拉取应答之前缺席。 */
-	toolNames?: string[];
-	error?: string;
 }
 
 export function initialState(): ViewState {
@@ -432,9 +107,8 @@ export function reduce(viewState: ViewState, message: ServerMessage): ViewState 
 				...viewState,
 				snapshot: message.session,
 				items: itemsFromSnapshot(message.session),
-				// 分支形状随同一个帧走：快照是唯一能改变点的东西，所以折叠在这里跑，也在每条消息结束
-				// 线生长时跑。
-				branchTree: buildBranchTree(message.session),
+				// 分支图随同一帧走：快照是唯一携带完整图的帧。
+				branchGraph: message.session.branchGraph,
 				// 快照携带它所显示的一切的 id，所以没有东西留在外面。
 				pendingEntries: [],
 				streaming: message.session.running,
@@ -555,12 +229,10 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 			// 用户条目在循环回显它之前先被指名，所以它的 id 在这里等待 item。
 			const drained = drainEntries(items, viewState.pendingEntries);
 			const next: ViewState = { ...viewState, items: drained.items, pendingEntries: drained.pending };
-			// 分支线随 transcript 生长：一条结束的消息要么开启新的路（用户消息），要么回答最后一条
-			// （assistant 消息），而普通追加不携带基线。点不可能移动过 —— 只有基线或叶子移动会改变
-			// 它们 —— 所以快照自己的点在这里仍是真相。没有这次重建，页面和头部的条目会冻结在上一次
-			// 基线携带的形状上。
+			// 分支图随 transcript 生长：一条结束的 user 消息延长主链，而普通追加不携带基线。分叉的
+			// 追加在它的 `branch_changed` 基线里整体更换，不会走到这里。
 			if (event.type === "message_end" && viewState.snapshot !== undefined) {
-				next.branchTree = branchTreeFromItems(drained.items, viewState.snapshot.branchPoints);
+				next.branchGraph = growBranchGraph(viewState.branchGraph, drained.items);
 			}
 			return next;
 		}
@@ -580,16 +252,23 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 				running: true,
 				waiting: false,
 			}) };
-		case "tool_execution_update":
+		case "tool_execution_update": {
+			// 输出也走增量：服务端在文本单纯往后长的时候只发新到达的字符（见 `textDelta`），卡片
+			// 把它接在已有的输出后面；没有 `textDelta` 的帧是完整快照，照旧整段替换。
+			const output =
+				event.textDelta === undefined
+					? contentToText(event.partialResult)
+					: toolOutputOf(viewState.items, event.toolCallId) + event.textDelta;
 			return { ...viewState, items: upsertTool(viewState.items, event.toolCallId, {
 				toolCallId: event.toolCallId,
 				toolName: event.toolName,
 				args: event.args,
-				output: contentToText(event.partialResult),
+				output,
 				isError: false,
 				running: true,
 				waiting: false,
 			}) };
+		}
 		case "tool_execution_end":
 			// 循环的结束事件指名调用及其结果，但没有发起调用时的参数，所以参数留在开始事件放置它们
 			// 的地方：卡片继续指名它运行了什么。
@@ -1091,6 +770,23 @@ function upsertTool(items: Item[], toolCallId: string, patch: Partial<ToolCard> 
 		return updated;
 	}
 	return [...items, { kind: "tools", id: `tools:${toolCallId}`, cards: [card] }];
+}
+
+/**
+ * 一个工具卡片此刻展示的输出；卡片还没出现时为空串。
+ *
+ * 只给带 `textDelta` 的帧用：那一帧只携带要追加的字符，而接在谁后面必须问状态本身。从尾部开始
+ * 找——执行中的卡片就在最后那一组里，和 {@link indexOfMessage} 一个道理。卡片不在（窗口在调用
+ * 开始之后才接入）就是空串，于是只画出后缀，而 `tool_execution_end` 的全量结果随后覆盖它。
+ */
+function toolOutputOf(items: Item[], toolCallId: string): string {
+	for (let index = items.length - 1; index >= 0; index -= 1) {
+		const item = items[index]!;
+		if (item.kind !== "tools") continue;
+		const card = item.cards.find((candidate) => candidate.toolCallId === toolCallId);
+		if (card !== undefined) return card.output;
+	}
+	return "";
 }
 
 /** 一份报告可能携带的行种类；其他任何东西都不是这个客户端理解的报告。 */

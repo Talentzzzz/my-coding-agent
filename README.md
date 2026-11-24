@@ -3,7 +3,7 @@
 一个在你本机、自己的桌面窗口里运行的编码 agent。pi 的一段代码作为裁剪副本收进本仓库：`packages/domain/src/agent/llm/`（来自
 [`@earendil-works/pi-ai`](https://www.npmjs.com/package/@earendil-works/pi-ai)）负责模型层——只取本项目真正调用的部分，而且它已经不是一个独立的包，先并进 core、随五模块分层迁入 domain（[ADR-0010](docs/adr/0010-llm-folded-into-core.md)、[ADR-0030](docs/adr/0030-five-module-layering.md)）。运行引擎是我们的代码：它原先是 pi 循环的副本，如今是 `packages/domain/src/agent/agent.ts` 里 `Agent` 的私有方法（先并入 core，[ADR-0007](docs/adr/0007-loop-merged-into-agent.md)；几经往返后由 [ADR-0016](docs/adr/0016-loop-is-orchestration.md) 定为编排层的私有方法），不再跟踪上游。工具、会话存储、HTTP API、窗口 UI 和 Electron 外壳也都是我们自己的。
 
-服务器按模块分层：`app`（组合根）把 agent home 翻译成 `infra`（存储实现）注入给 `domain`（无头 agent 本体）与 `prompt`（system prompt 拼装与项目指示收集，对本仓零依赖的叶子库），`case`（会话应用层：`SessionHub` 与协议信封）与 `trigger`（REST + WebSocket mux 传输面）把它架到线上——见 [ADR-0030](docs/adr/0030-five-module-layering.md)、[ADR-0031](docs/adr/0031-context-folded-into-session.md) 与 [docs/architecture.md](docs/architecture.md)。
+服务器按模块分层：`app`（组合根）把 agent home 翻译成 `infra`（存储实现）注入给 `domain`（无头 agent 本体——system prompt 拼装与项目指示收集是它自己的 prompt 子包），`trigger`（REST + WebSocket mux 传输面）把它架到线上——订阅表、baseline 交付与行折算住在 `domain` 的 `Agent` 上，wire 信封住 `domain` 的 `wire.ts`，触发面与窗口客户端都直接对着 domain 说话；见 [ADR-0046](docs/adr/0046-case-layer-retired.md)、[ADR-0047](docs/adr/0047-subscriptions-into-agent.md)、[ADR-0032](docs/adr/0032-prompt-folded-into-domain.md) 与 [docs/architecture.md](docs/architecture.md)。
 
 agent 跑在一个 Node 进程里，而不是渲染进程里：它持有你的 API 密钥，而它的本职就是读写文件。窗口是一个客户端——它用 REST 发送 prompt，并从一条常驻 WebSocket 通道上读取 agent 的输出，这也是为什么每一条命令同样能用 `curl` 或脚本发。[docs/architecture.md](docs/architecture.md) 是设计文档：请求流程、API 表、会话格式，以及每一块为什么在那个位置。
 
@@ -41,7 +41,7 @@ node -e 'const ws=new WebSocket("ws://localhost:8080/mux");ws.onmessage=e=>conso
 
 ```powershell
 New-Item -ItemType Directory -Force -Path node_modules\@my-agent
-foreach ($p in "app","case","desktop","domain","infra","trigger","web") {
+foreach ($p in "app","desktop","domain","infra","trigger","web") {
   cmd /c mklink /J "node_modules\@my-agent\$p" "packages\$p"
 }
 ```
@@ -92,7 +92,7 @@ ELECTRON_MIRROR=https://registry.npmmirror.com/-/binary/electron/ node packages/
 
 `bash` 是一条 shell 命令可以跑多久：`defaultTimeoutMs` 在该调用自己没有指定 `timeout_ms` 时生效，`maxTimeoutMs` 是任何调用的**上限**——要求更久的命令会被压到它，而这个压顶会在工具结果里说明。构建跑得久的项目，就把上限调高。
 
-UI 里做出的变更回到各自簇的文件。每个持有者是**无属性服务**、每次读取都现读自己的文件（构造收注入的存储端口——domain 只认自己声明的端口，`infra` 的 `HomeJsonStore` 一个实现满足三份同形声明，[ADR-0030](docs/adr/0030-five-module-layering.md)）——所以一次变更对每个会话的下一次读取即生效，而会话自己什么都不持有。会话此刻的有效配置（活跃工具集、有效审批、完整模型行）是 `resolveSettings` 把这些文件与该会话快照上的选择**每次现算**出来的组合，从不驻留（[ADR-0019](docs/adr/0019-settings-two-layers.md)）。
+UI 里做出的变更回到各自簇的文件。每个持有者是**无属性服务**、每次读取都现读自己的文件（构造收注入的存储端口——domain 只认自己声明的唯一接口 `AgentRepository`，`infra` 的 `AgentFileStore` 一只组合实现满足全部存储域，[ADR-0036](docs/adr/0036-agent-repository-one-interface.md)）——所以一次变更对每个会话的下一次读取即生效，而会话自己什么都不持有。会话此刻的有效配置（活跃工具集、有效审批、完整模型行）是 `resolveSettings` 把这些文件与该会话快照上的选择**每次现算**出来的组合，从不驻留（[ADR-0019](docs/adr/0019-settings-two-layers.md)）。
 
 ## 模型
 
@@ -136,8 +136,9 @@ UI 里做出的变更回到各自簇的文件。每个持有者是**无属性服
 仓库声明 Node >= 22.19（类型擦除随版本稳定）；在更早的 22.x 上，任何 `node *.ts`（下面全部 smoke、`serve.ts`）都要先带上 `NODE_OPTIONS=--experimental-strip-types`。
 
 ```bash
-npm run check                  # 对六模块与 web 客户端跑 tsc，加设计 token 审计与分层守卫
+npm run check                  # 对五模块与 web 客户端跑 tsc，加设计 token 审计与分层守卫
 node scripts/smoke-tools.ts    # 工具、会话存储、压缩，不需要供应商密钥
+node scripts/smoke-ledger-view.ts # 会话视图的不变量：袋就是重放（ADR-0035），记录动词的返回视图与 load 逐字段一致；不需要密钥
 node scripts/smoke-sessions.ts # 会话注册表，不需要供应商密钥
 node scripts/smoke-models.ts   # 导入的模型与无模型占位，不需要密钥
 node scripts/smoke-model-manager.ts # 模型目录对真实 models.json 的往返：读时迁移、写前重读、未知键保留；不需要密钥
@@ -145,6 +146,7 @@ node scripts/smoke-model-settings.ts # 模型簇（行、默认模型、retry）
 node scripts/smoke-default-model.ts # 内置默认模型：常量、服务端收下的形状、先存行后落标记；不需要密钥
 node scripts/smoke-settings.ts # resolveSettings 组合视图：模式指针 → 工具集与审批、记录的选择 → 默认行；不需要密钥
 node scripts/smoke-tool-settings.ts # 工具簇（tools.json）：读时迁移、写前重读、只动点名字段；不需要密钥
+node scripts/smoke-skills.ts   # 技能：SKILL.md 解析、全局 / 项目级收集与同名优先级、清单格式化（带路径）；不需要密钥
 node scripts/smoke-session-settings.ts # 会话簇（sessions.json）：两条队列的全局默认模式与读时迁移；不需要密钥
 node scripts/smoke-session.ts  # 流式、排队、重试、压缩、委派；不需要密钥
 node scripts/smoke-replay.ts   # 从快照重开的会话仍显示完整的工具过程：调用与结果，不只是消息；不需要密钥
@@ -184,7 +186,7 @@ kill %1
 ```ts
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./scripts/fake-transport.ts";
 import { createSession, openAgent, createToolManager, SessionManager, type ChatTransport, type ModelConfig } from "@my-agent/domain";
-import { HomeJsonStore, SessionFileStore, ToolResultsArchive } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 
 const fake = createFakeTransport();
 fake.setResponses([fakeAssistantMessage("hello"), fakeToolCall("read", { path: "a.txt" }), fakeAssistantMessage("done")]);
@@ -193,7 +195,7 @@ const api: ChatTransport = fake.chatTransport;
 const rows: ModelConfig[] = [{ name: "test", baseUrl: "http://127.0.0.1:1/v1", apiKey: "unused", id: "test-model", contextWindow: 200_000, maxTokens: 8_192 }];
 ```
 
-每次供应商调用一个响应、按顺序，所以一次运行可以按需流式、调工具、失败或卡住。在一个临时目录上构建会话——`session` 由 `createSession(workDir, storeDir)` 交出，存储走自造的 infra 实现注入给 `openAgent`：`sessionRepository` 是一只指向临时 store 的 `SessionFileStore`，三份设置端口由同一只 `HomeJsonStore({ home: 临时 home })` 满足（模型行先经 `ModelManager.replaceRows(rows)` 种上）——就像 `scripts/smoke-session.ts` 的 `openSession()` 那样，并抄走它的**坑**：`finally` 里把临时目录和 store 一起删掉，端口永远指向临时 home，否则每次运行都会把会话文件写进本机真正的 agent home。
+每次供应商调用一个响应、按顺序，所以一次运行可以按需流式、调工具、失败或卡住。在一个临时目录上构建会话——`session` 由 `createSession(workDir, storeDir)` 交出，存储走自造的 infra 实现注入给 `openAgent`：一只指向临时 home 的 `AgentFileStore`（home JSON 文件族指 home 本身、会话文件对指 `<home>/sessions`；模型行先经 `ModelManager.replaceRows(rows)` 种上）——就像 `scripts/smoke-session.ts` 的 `openSession()` 那样，并抄走它的**坑**：`finally` 里把临时目录和 store 一起删掉，端口永远指向临时 home，否则每次运行都会把会话文件写进本机真正的 agent home。
 
 看一眼真窗口里客户端到底构建了什么（而不是只看一张图），跑 `packages/desktop/scripts/inspect-app`：它进程内启动服务器、加载真客户端，dump 出侧栏、标题、状态行与设置面板的文本，并演练一次会话切换。`--screenshot` 那条路截不到它——见上面的说明。
 
@@ -208,4 +210,4 @@ env -u ELECTRON_RUN_AS_NODE packages/desktop/node_modules/electron/dist/electron
 
 **未验证**：第一次真实的模型往返，以及因此只有真实供应商才会走到的部分——token 流式、一次重试退避、压缩的摘要调用。这台机器上没有配置供应商密钥；它们周围的一切由脚本化模型覆盖，而指向一个死端点的一行已经被驱动到一次真实的连接错误。
 
-**未构建**：插件、MCP、skills、图像输入、多用户访问、以及桌面打包（安装包、签名、更新）。细节见 [docs/architecture.md](docs/architecture.md#未构建的东西)。
+**未构建**：插件、MCP、图像输入、多用户访问、以及桌面打包（安装包、签名、更新）。细节见 [docs/architecture.md](docs/architecture.md#未构建的东西)。

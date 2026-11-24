@@ -1,4 +1,4 @@
-import type { SessionRow, SessionRowPatch, DirectoryGroup } from "@my-agent/case/protocol";
+import type { SessionRow, DirectoryGroup } from "@my-agent/domain";
 
 /**
  * 侧栏的行，保存在连接层。
@@ -46,26 +46,26 @@ export class SessionRows {
 	 * 这一行就无从合并——丢弃它，行的第一次到达永远走 overview 或一份完整的探测行。这也正是
 	 * 隐藏目录的过滤在客户端的延续：被摘走的行的增量，在这里安静落地为零。
 	 */
-	put(sessionRow: SessionRowPatch): void {
+	put(sessionRow: SessionRow): void {
 		const current = this.sessionRowMap.get(sessionRow.id);
 		if (current === undefined) {
 			if (!isCompleteRow(sessionRow)) return;
-			this.sessionRowMap.set(sessionRow.id, sessionRow as SessionRow);
+			this.sessionRowMap.set(sessionRow.id, sessionRow);
 			this.version += 1;
 			return;
 		}
 		let changed = false;
 		const next: SessionRow = { ...current };
 		const target = next as unknown as Record<string, unknown>;
-		// modified 是唯一不直接覆盖的字段：它是"最近活动"，只前进。一次迟到的时间戳（剧本化的
-		// 应答、乱序的到达）不得把行拉回过去——这正是旧的存储端守卫（`at <= modified` 不发布）
+		// modifyTime 是唯一不直接覆盖的字段：它是"最近活动"，只前进。一次迟到的时间戳（剧本化的
+		// 应答、乱序的到达）不得把行拉回过去——这正是旧的存储端守卫（`at <= modifyTime` 不发布）
 		// 在客户端的化身。
-		if (sessionRow.modified !== undefined && sessionRow.modified > next.modified) {
-			next.modified = sessionRow.modified;
+		if (sessionRow.modifyTime !== undefined && (next.modifyTime === undefined || sessionRow.modifyTime > next.modifyTime)) {
+			next.modifyTime = sessionRow.modifyTime;
 			changed = true;
 		}
-		for (const key of Object.keys(sessionRow) as (keyof SessionRowPatch)[]) {
-			if (key === "modified" || key === "id") continue;
+		for (const key of Object.keys(sessionRow) as (keyof SessionRow)[]) {
+			if (key === "modifyTime" || key === "id") continue;
 			const value = sessionRow[key];
 			if (value === undefined || target[key] === value) continue;
 			target[key] = value;
@@ -111,7 +111,7 @@ export class SessionRows {
 
 	/** 所有行，最新活动在前 —— 侧栏绘制的顺序。 */
 	list(): SessionRow[] {
-		return [...this.sessionRowMap.values()].sort((a, b) => b.modified - a.modified);
+		return [...this.sessionRowMap.values()].sort((a, b) => (b.modifyTime ?? 0) - (a.modifyTime ?? 0));
 	}
 
 	/**
@@ -124,8 +124,9 @@ export class SessionRows {
 	groups(): DirectoryGroup[] {
 		const sessionRowMapByWorkDir = new Map<string, SessionRow[]>();
 		for (const sessionRow of this.list()) {
-			const group = sessionRowMapByWorkDir.get(sessionRow.workDirAbsPath);
-			if (group === undefined) sessionRowMapByWorkDir.set(sessionRow.workDirAbsPath, [sessionRow]);
+			const workDir = sessionRow.workDirAbsPath ?? "";
+			const group = sessionRowMapByWorkDir.get(workDir);
+			if (group === undefined) sessionRowMapByWorkDir.set(workDir, [sessionRow]);
 			else group.push(sessionRow);
 		}
 		return [...sessionRowMapByWorkDir.entries()]
@@ -136,22 +137,22 @@ export class SessionRows {
 
 /** 一组最近的活动，正是组与组之间排序的依据。 */
 function newest(rows: readonly SessionRow[]): number {
-	return rows.reduce((latest, sessionRow) => Math.max(latest, sessionRow.modified), 0);
+	return rows.reduce((latest, sessionRow) => Math.max(latest, sessionRow.modifyTime ?? 0), 0);
 }
 
 /**
  * 一份增量是否携带了完整行：未知 id 的行只有以此自表身份才被收进表里。
  *
  * 完整的行来自服务端的探测（出生、fork、改名）与 overview——它们永远带着全部字段。判定按
- * 必填字段逐个点名，`parentId` 缺席合法（根会话没有它）。
+ * 必填字段逐个点名。
  */
-function isCompleteRow(patch: SessionRowPatch): boolean {
+function isCompleteRow(row: SessionRow): boolean {
 	return (
-		patch.workDirAbsPath !== undefined &&
-		patch.createdAt !== undefined &&
-		patch.title !== undefined &&
-		patch.modified !== undefined &&
-		patch.running !== undefined &&
-		patch.pending !== undefined
+		row.workDirAbsPath !== undefined &&
+		row.createTime !== undefined &&
+		row.title !== undefined &&
+		row.modifyTime !== undefined &&
+		row.running !== undefined &&
+		row.pending !== undefined
 	);
 }

@@ -9,10 +9,11 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { start } from "@my-agent/app";
-import { MuxClient, browserSocket, type MuxHandlers } from "../packages/web/src/client.ts";
+import { MuxClient, browserSocket } from "../packages/web/src/client.ts";
+import type { MuxHandlers } from "../packages/web/src/types.ts";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
-import type { ConnectionItem, ServerMessage } from "@my-agent/case/protocol";
+import type { ConnectionItem, ServerMessage } from "@my-agent/domain";
 import type { ModelConfig } from "@my-agent/domain";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-mux-live-"));
@@ -84,7 +85,7 @@ const transport = createFakeTransport({ tokensPerSecond: 400 });
 const heartbeatEveryMs = 1_000;
 const server = await start({ workDirAbsPath: root, port: 0, mux: { heartbeatIntervalMs: heartbeatEveryMs }, chatTransport: transport.chatTransport, settingsHome: home });
 // 启动后、任何 prompt 之前交给 hub：下面那一节 run 需要一个可供运行的模型。
-server.sessionHub.setModelConfigs(modelRows);
+server.agent.replaceModels(modelRows);
 
 try {
 	// 启动时现在不选任何东西，所以本 smoke 驱动的 session 是显式创建返回的那个。出生请求自带第一条
@@ -137,7 +138,7 @@ try {
 	await until(() => items.some((i) => i.type === "sessions"));
 	const table = items.find((i) => i.type === "sessions");
 	check("未订阅任何会话也收到整表", table?.type === "sessions" && table.sessions.some((r) => r.id === sessionId), JSON.stringify(table));
-	check("行带 modified/running/pending", table?.type === "sessions" && table.sessions.every((r) => typeof r.modified === "number" && typeof r.running === "boolean" && typeof r.pending === "number"));
+	check("行带 modifyTime/running/pending", table?.type === "sessions" && table.sessions.every((r) => typeof r.modifyTime === "number" && typeof r.running === "boolean" && typeof r.pending === "boolean"));
 
 	// 订阅是一次 `open`，应答是那条流上的一份 baseline——设计要求的原子对，中间不存在
 	// "已订阅但还没 baseline"的状态。

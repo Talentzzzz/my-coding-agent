@@ -2,33 +2,8 @@ import { createServer as createHttpServer, type IncomingMessage, type Server, ty
 import type { Duplex } from "node:stream";
 import type { Router } from "./http/routing.ts";
 import { isApiPath, serveStatic } from "./http/static.ts";
-
-export interface HttpOptions {
-	/** API 的路由表。没有路由认领的请求落到 client 上。 */
-	router: Router;
-	clientDir: string;
-	/** 以 middleware 模式使用 Vite，让 client 在服务器不重启的情况下热更新。 */
-	useVite?: boolean;
-	/**
-	 * 接管请求切换协议的连接。
-	 *
-	 * 一旦这个监听器存在，Node 已经把 socket 交出来且不会再碰它，所以 handler 完全拥有 socket：必须要么收下、要么销毁。"拒绝"不是它能做的事——一个无人认领的 upgrade 会永远开着，`close()` 也随之永远不会回调。
-	 *
-	 * 保留布尔值是为了让调用者可以对自己认识但拒绝的路径报告"已处理"，这与收下的结果相同。
-	 */
-	onUpgrade?: (request: IncomingMessage, socket: Duplex, head: Buffer) => boolean;
-}
-
-export interface HttpServerHandle {
-	server: Server;
-	/**
-	 * 所有从 HTTP 升级走的 socket，shutdown 时用它结束它们。
-	 *
-	 * 由这里持有而不是 mux，因为这里是唯一知道 socket 不再是一个响应的地方：连接一旦升级就完全不在 `server` 的账上，否则 `close()` 会在它还开着的时候返回。
-	 */
-	readonly upgradeSockets: ReadonlySet<Duplex>;
-	close(): Promise<void>;
-}
+// 选项与句柄的声明半住 ./types.ts：接口集中一份，包内消费者与公开面从那里取。
+import type { HttpOptions, HttpServerHandle } from "./types.ts";
 
 /**
  * 一个 HTTP 服务器同时服务应用的两半：JSON API 和 client。

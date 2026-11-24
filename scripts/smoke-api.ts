@@ -251,7 +251,7 @@ interface TreeSession {
 	leafId: string | null;
 	running: boolean;
 	messageEntryIds: (string | null)[];
-	branchPoints: { entryId: string; anchor: string; options: { entryId: string; label: string; role: string; active: boolean }[] }[];
+	branchGraph: { main: { entryId: string; preview: string }[]; branches: { attachTo: string; nodes: { entryId: string; preview: string }[] }[] };
 }
 
 /** 处理被监视 session 流上的一份载荷。watch 应当结束时返回 true。 */
@@ -459,7 +459,7 @@ async function gatedDeletes(): Promise<void> {
 			}
 		}
 
-		// —— 停在审批闸门（suspended）的会话删除 → 成功 ——————————————————————————————
+		// —— 停在审批闸门（pendingApproval）的会话删除 → 成功 ——————————————————————————————
 		// 悬空审批不再是守卫（spec User Story 2）：放弃的会话不会因为没人答审批而挂在侧边栏，
 		// 悬空的调用随文件一起死——「最后一个动作赢」。停泊在 HTTP 上的可观察形态：run 已结束、
 		// 快照的 pendingApprovals 列着没人答的调用。
@@ -511,7 +511,7 @@ async function gatedDeletes(): Promise<void> {
 		// —— 删除进行中到达的 mutating 命令 → 404（闸内拒绝）——————————————————————————
 		// spec Testing Decisions 的 HTTP 表面用例：Manager 级冒烟只罩闸内窗口，这里把同一拒绝抬到
 		// REST 面上。服务器在进程内运行，core 的 setRemoveGate 接缝可达：钉住 rm 的两步之间，此时
-		// 提交标记（`.json`）已走，一切查 meta 的新写入方——包括这条 PATCH 路径上的 open——都读到
+		// 提交标记（`.json`）已走，一切查 state 的新写入方——包括这条 PATCH 路径上的 open——都读到
 		// 「没有这个会话」。不靠 sleep：gate 挂起、轮询到进闸、放行、删除完成，各拍都是事实。
 		{
 			const http = await start({ workDirAbsPath: workDir, port: 0, settingsHome: home });
@@ -655,9 +655,10 @@ async function main(): Promise<void> {
 		else if (after?.leafId !== entry) fail(`the branch landed on ${String(after?.leafId)}, expected ${entry}`);
 		else pass("branch move accepted (200), and the leaf is the entry it named");
 
-		if (!Array.isArray(after?.branchPoints)) fail("the snapshot carried no branch points");
-		else if (after.branchPoints.length > 0) fail(`one chain reported ${after.branchPoints.length} branch point(s)`);
-		else pass("a snapshot reports the branch points it has, none for one chain");
+		const graph = after?.branchGraph;
+		if (graph === undefined || !Array.isArray(graph.main)) fail("the snapshot carried no branch graph");
+		else if (graph.branches.length > 0) fail(`one chain reported ${graph.branches.length} branch way(s)`);
+		else pass("a snapshot reports the branch graph it has, one straight line for one chain");
 
 		// 没有任何东西挂着，所以没有任何东西持有这个 session：移动自己的请求是最后一个 hold，
 		// host 一落定就关闭——毫秒级，那里不再有宽限期（SSE 流服务过的那个随它们一起走了）。
@@ -680,25 +681,22 @@ async function main(): Promise<void> {
 		if (!(await settleRun(treeId))) fail("the second run never settled");
 
 		const reread = await request("GET", `/api/sessions/${encodeURIComponent(treeId)}`);
-		const points = (reread.payload as { session: TreeSession }).session.branchPoints;
-		const point = points.find((candidate) => candidate.entryId === entry);
-		if (points.length !== 1 || point === undefined) fail(`the entry became ${points.length} branch point(s), not one`);
-		else if (point.options.length !== 2) fail(`the branch point has ${point.options.length} options, expected 2`);
-		else if (point.options.filter((option) => option.active).length !== 1) fail("no single option is marked active");
-		else pass(`the next prompt continued from the moved leaf: ${point.options.map((option) => `${option.role}:${option.label}`).join(" | ")}`);
+		const forked = (reread.payload as { session: TreeSession }).session.branchGraph;
+		const way = forked.branches.find((candidate) => candidate.attachTo === entry);
+		if (forked.branches.length !== 1 || way === undefined) fail(`the entry became ${forked.branches.length} branch way(s), not one`);
+		else if (way.nodes.length !== 1) fail(`the branch way has ${way.nodes.length} nodes, expected 1`);
+		else pass(`the next prompt continued from the moved leaf: main tail "${forked.main.at(-1)?.preview}" | way "${way.nodes[0]?.preview}"`);
 
 		// 树属于对话，不属于 leaf 碰巧坐在哪里。倒回到 fork 挂着的那条 entry——第一个问题，页面
 		// 的"回到开头"——fork 仍然被报告。链相对的报告在这里会丢掉它，这正是 branch 页面在一次
 		// 倒回后只显示半棵树的原因。
 		const rewound = await request("POST", `/api/sessions/${encodeURIComponent(treeId)}/branch`, { entryId: entry, descend: false });
-		const rewoundPoints = (rewound.payload as { session?: TreeSession }).session?.branchPoints ?? [];
-		const kept = rewoundPoints.find((candidate) => candidate.entryId === entry);
-		if (kept === undefined || kept.options.length !== 2) {
-			fail(`after a rewind the fork at ${entry} is ${kept === undefined ? "gone" : `down to ${kept.options.length} options`}`);
-		} else if (kept.anchor !== entry) {
-			fail(`the fork's card is ${kept.anchor}, expected the entry it hangs off`);
+		const rewoundGraph = (rewound.payload as { session?: TreeSession }).session?.branchGraph;
+		const kept = rewoundGraph?.branches.find((candidate) => candidate.attachTo === entry);
+		if (kept === undefined || kept.nodes.length !== 1) {
+			fail(`after a rewind the way off ${entry} is ${kept === undefined ? "gone" : `down to ${kept.nodes.length} nodes`}`);
 		} else {
-			pass("a rewind keeps the forks below it: the tree does not move with the leaf");
+			pass("a rewind keeps the ways below it: the tree does not move with the leaf");
 		}
 
 		const noEntry = await request("POST", `/api/sessions/${encodeURIComponent(treeId)}/branch`, {});

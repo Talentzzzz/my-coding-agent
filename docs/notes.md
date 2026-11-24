@@ -148,3 +148,22 @@
 3. **是一次真实取舍的结果？** 不够格。搬什么、不搬什么（backlog、teardown、失败措辞留给 mux）已在 `.scratch/hub-subscribe-baseline/spec.md` 逐条记录；被放弃的选项——继续让 mux 自己守住「注册后同拍写 baseline」的约定——没有留下需要未来读者绕开的坑，因为 smoke 已改测 hub 缝上的机制。
 
 结论：不写新 ADR，实况写进 `architecture.md` 的对应两节。与 [ADR-0013](adr/0013-table-holds-live-half-only.md) 的关系是**延伸而非矛盾**：那条定的是 per-session 的簿记归宿主，这次只是把「baseline 的读法」也归给宿主——`watchers` / `feedMap` 的形状与归属（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）原样不动。
+
+---
+
+## 九、为什么「`snapshot.ts` 并入 `agent.ts`」没有新 ADR
+
+2026-11-22，与 [ADR-0039](adr/0039-request-prompt-inlined.md)（`request-prompt.ts`）、[ADR-0040](adr/0040-settings-folded-into-agent.md)（`settings.ts`）同一批收的账：`packages/domain/src/agent/snapshot.ts` 退场，`EMPTY_USAGE` / `addUsage` / `sessionSnapshot` / `sessionUsage` 住进 `agent.ts` 新增的「快照」一节，位置在设置组合节之后、装配节之前——`readSessionSnapshot` 就在下一节，类上的 `projectionOf` 靠函数声明提升照旧可用。语义一字未动，公开面仍是同样四个名字（`index.ts` 的来源从 `./agent/snapshot.ts` 改成并入既有的 `agent.ts` 导出块）。
+
+按 [`adr/README.md`](adr/README.md) 的三条门槛逐条自查：
+
+1. **难以逆转？** 不够格。退回去要动的是：新开一个 98 行的文件、`agent.ts` 去掉一节并补一条 import、`index.ts` 换回来源、五处注释（本节节头、`types.ts` 三处、`index.ts` 一处）与四处文档（`AGENTS.md` 布局行、`architecture.md` 的目录布局、`packages/web/vite.config.ts` 的替身表注释、这里）改回按文件名指路。没有 wire、盘上格式、公开面或行为要跟着改。
+2. **没有上下文会让人困惑？** 不够格。读代码的人会问「快照的构造为什么住编排层」，答案在实况里：它只有两个读者，而两个读者都在这个文件里——活半 `projectionOf`（发布与 `snapshot` 都从这里回答）与冷半 `readSessionSnapshot`；节头把这件事写明了。0039 / 0040 之所以各开一条，是因为它们**部分取代**了明文把「一个文件」写成决定的旧 ADR（0038 的「根上多一个文件」是记过的代价、0019 的「一处纯函数」是决定的一部分），不写就会显得两篇 ADR 互相矛盾。这里没有那样一条旧 ADR：[0006](adr/0006-services-drop-instance-state.md) 与 [0033](adr/0033-per-package-types.md) 提到 `snapshot.ts` 只是当时的住址，不是一条决定。
+3. **是一次真实取舍的结果？** 不够格。取舍是真的（见下），但它没留下需要未来读者绕开的坑：四个函数仍是纯函数、不读文件、不持有任何东西，被放弃的选项（继续单占一个文件）也没有「下次别再试」的理由。
+
+代价如实记在这里，不另开一节：
+
+- **`agent.ts` 变长**：3414 → 3525 行，它已经是本仓库最长的文件。缓解的是位置与章节头，和 0040 的处置同一套。
+- **出包门面的路变宽了一点点**：`addUsage` / `EMPTY_USAGE` 仍由 `index.ts` 转出，窗口客户端仍在 `turn_end` 上按同一个加法折 usage（与服务端总额对得上，正因为是同一个函数）；但客户端模块图里提供这两个名字的模块从「98 行的叶子」变成了编排层本身。这不吃亏：barrel 本来就静态 import `agent.ts`（`createSessionAgent` / `openAgent` 一族），vite 的 `node:*` 替身表也早已覆盖 `node:path`——`npm run build:web` 907 个模块、122.72 kB，与并入前同一量级。
+- **验证**：`npm run check` 四棒绿（两处 tsc、tokens、layering）；smoke-projection / smoke-sessions / smoke-branch / smoke-session-view / smoke-sidebar 全绿，脚本一行未改；`npm run build:web` 通过。`smoke-sessions` 首跑报过一条失败、复跑即绿（同一条断言两次结果不同，与本次改动无因果关系，留下当观察项）。
+

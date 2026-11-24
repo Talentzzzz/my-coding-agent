@@ -1,38 +1,5 @@
-import { element, icon, type IconName } from "../dom.ts";
-
-/** 菜单的一行。`separator` 类型画分隔线并忽略其余。 */
-export interface MenuItem {
-	label?: string;
-	/**
-	 * 行的第二行，当一个选择需要比名字更多的一个事实时 —— 模式选择器的摘要就是它存在的原因。
-	 * 带 detail 的行把两行叠放；active 标记仍然落在第一行。
-	 */
-	detail?: string;
-	icon?: IconName;
-	/** 行携带的 tooltip，通常是一个标签被缩短前的完整路径。 */
-	title?: string;
-	/** 当前选择所在的那一行，标记出来而不是靠发现。 */
-	active?: boolean;
-	/** 破坏性的一行，用颜色和文字双重指名。 */
-	danger?: boolean;
-	onSelect?(): void;
-	kind?: "separator";
-}
-
-/**
- * 菜单相对锚点的位置。
- *
- * 锚点下方是页面中间的选择器想要的；锚点上方是 composer 席位想要的，因为它们贴着窗口下边缘，
- * 挂在下面的菜单无处安放。无论哪种，选择都是偏好而不是承诺：被要求的那一侧放不下时菜单取另一
- * 侧，且都被夹进视口。
- *
- * `align` 选择与锚点对齐的边：`"start"`（默认）对左缘，`"end"` 对右缘，这正是输入条右端的席位
- * 让菜单留在它所属的卡片里而不是跑出窗口的方式。
- */
-export interface MenuPlacement {
-	placement?: "above" | "below";
-	align?: "start" | "end";
-}
+import { element, icon } from "../dom.ts";
+import type { IconName, MenuItem, MenuPlacement } from "../types.ts";
 
 /**
  * 唯一自绘的下拉菜单，仅此一个。

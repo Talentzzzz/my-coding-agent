@@ -13,12 +13,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { start, type BootedServer } from "@my-agent/app";
-import { MuxClient, type ChannelState, type MuxSocket, type MuxSocketFactory, type MuxSocketHandlers } from "../packages/web/src/client.ts";
+import { MuxClient } from "../packages/web/src/client.ts";
+import type { ChannelState, MuxSocket, MuxSocketFactory, MuxSocketHandlers } from "../packages/web/src/types.ts";
 import { faultyProxy, type FaultyProxy } from "./wire/proxy.ts";
 import { until } from "./wire/client.ts";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
 import { type ModelConfig } from "@my-agent/domain";
-import type { ServerMessage } from "@my-agent/case/protocol";
+import type { ServerMessage } from "@my-agent/domain";
 
 let failures = 0;
 
@@ -84,7 +85,7 @@ async function running(base: string, sessionId: string): Promise<boolean> {
 const transport = createFakeTransport();
 const server: BootedServer = await start({ workDirAbsPath: root, port: 0, mux: { heartbeatIntervalMs: 50 }, chatTransport: transport.chatTransport, settingsHome: home });
 // 出生请求需要一行模型（ADR-0021：它自带第一条消息，于是那一轮当场开跑）。
-server.sessionHub.setModelConfigs(modelRows);
+server.agent.replaceModels(modelRows);
 const proxy: FaultyProxy = await faultyProxy(new URL(server.url));
 
 const observed: Observed = { channels: [], heartbeats: 0, baselines: [], ended: [], errors: [] };

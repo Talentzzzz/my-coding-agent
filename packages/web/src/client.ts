@@ -1,118 +1,15 @@
-import type { ConnectionFrame, ConnectionItem, ServerMessage, SessionSnapshot, StreamFrame } from "@my-agent/case/protocol";
-
-/**
- * 窗口对物理通道的认知。
- *
- * 三个状态，因为"能否连上服务端"有两个独立变化的答案：这个 socket 是否已打开**且被证明**可用，
- * 以及 REST 平面是否在应答。只有前者住在这里。
- *
- * - `connecting` —— 一次尝试正在进行，或尚未尝试过。
- * - `live` —— socket 已打开**且**本连接的第一个帧已到达。不是"已打开"：打开后陷入沉默的 socket
- *   正是客户端 otherwise 无法察觉的情形，把它叫 live 会让专门盯着这种情形的看门狗失效。
- * - `down` —— 上次尝试已结束、退避在休眠，或浏览器离线。
- */
-export type ChannelState = "connecting" | "live" | "down";
-
-/**
- * 这个窗口为什么在看一个会话。
- *
- * 引用计数在客户端按来源计数，因为服务的表只回答"这个连接订阅了什么"，刻意不回答"为什么" ——
- * 在那边计数会是没有人读的状态。存在两种来源，因为它们在真正不同的事件上释放：窗格的寿命与窗口
- * 看着会话的时长一致，send 的寿命与它开启的那次运行完全一致。
- */
-export type SubscriptionSource = "pane" | "send";
-
-/** 一条逻辑流在本连接上正在做什么。 */
-export type SubscriptionStatus =
-	/** `open` 已发出且服务端尚未结束它。 */
-	| "subscribed"
-	/**
-	 * 服务端发送了 `end`，这条流已结束。
-	 *
-	 * 唯一一个在重连后不被重新打开而保留的状态：服务端已判定这条逻辑流结束，每次断线后再问一次，
-	 * 对一个确实已消失的会话只会买回第二句"没有这个会话"。它在最后一个引用消失时清除，因此把
-	 * 窗格指去别处再指回来会正常重新订阅 —— 收到新的 `retain` 时也会清除，于是一个窗格仍指着的
-	 * 会话上新的一次 send 会复活这条流，而不是被记进一条死条目。
-	 */
-	| "ended";
-
-/** socket 能引发的三个事件，按本层需要的形式。 */
-export interface MuxSocketHandlers {
-	onOpen(): void;
-	onMessage(text: string): void;
-	onClose(): void;
-	onError(): void;
-}
-
-/** 本层的写入目标。浏览器的 socket，或冒烟测试里的假 socket。 */
-export interface MuxSocket {
-	send(text: string): void;
-	close(code: number, reason: string): void;
-}
-
-/** 构造一个 socket。注入是为了让冒烟测试在没有服务端的情况下驱动状态机。 */
-export type MuxSocketFactory = (handlers: MuxSocketHandlers) => MuxSocket;
-
-/**
- * 本层的定时器。
- *
- * 与 socket 同样的接缝理由：看门狗和退避没法靠 sleep 来检验，等真实秒数的测试套件既慢又 flaky。
- * 生产环境用全局对象，之后再不想它。
- */
-export interface MuxTimers {
-	setTimeout(fn: () => void, ms: number): unknown;
-	clearTimeout(handle: unknown): void;
-}
-
-/** 通道响应的两个网络事件。浏览器里是 `window`，冒烟测试里没有。 */
-export interface NetworkEvents {
-	addEventListener(type: "online" | "offline", listener: () => void): void;
-	removeEventListener(type: "online" | "offline", listener: () => void): void;
-}
-
-export interface MuxOptions {
-	/** 通道的位置。 */
-	url: string;
-	socket: MuxSocketFactory;
-	/** 默认为全局对象。 */
-	timers?: MuxTimers;
-	/** 默认为 `Math.random`。只有退避的抖动读它。 */
-	random?: () => number;
-	/** 浏览器的 `window`，冒烟测试里没有。没有它就没有 online/offline 处理。 */
-	network?: NetworkEvents;
-	/** 见 {@link READY_TIMEOUT_MS}。 */
-	readyTimeoutMs?: number;
-	/** 任何心跳上报间隔之前的容忍度。见 {@link WATCHDOG_MULTIPLIER}。 */
-	watchdogTimeoutMs?: number;
-	/** 一次导航等待其基线的时长。见 {@link OPEN_TIMEOUT_MS}。 */
-	openTimeoutMs?: number;
-	/** 每次断线那一行日志的去向。默认为 console。 */
-	log?: (line: string) => void;
-}
-
-export interface MuxHandlers {
-	/** 通道变了。窗口唯一的窗口级状态机经由这里上报。 */
-	onChannel(channelState: ChannelState): void;
-	/** 不属于任何会话的载荷：行表、一行变更，或心跳。 */
-	onConnectionItem(item: ConnectionItem): void;
-	/**
-	 * 某条会话流的一个帧。
-	 *
-	 * `baseline` 是那个一职两用的成员：它同时也是一次进行中导航的答案，所以向 `retain` 传了
-	 * `series` 的窗口会被通知两次 —— 一次经 promise，一次经这个 handler。两者是同一个快照，
-	 * 谁也不以谁为条件。
-	 */
-	onStreamMessage(sessionId: string, message: ServerMessage): void;
-	/** 服务端结束了这条流。重连不会重开它；新的 retain 会复活它。 */
-	onStreamEnd(sessionId: string): void;
-	/**
-	 * 一条流没有结束就失败了 —— 服务端拒绝的 `open`，或 `announce` 过的故障。
-	 *
-	 * 同时也是一次进行中导航的答案，所以等待基线的窗口可能听到同一个失败两次：一次在这里，一次
-	 * 作为 `retain` 返回的 promise 的拒绝。
-	 */
-	onStreamError(sessionId: string, message: string): void;
-}
+import type { ConnectionFrame, SessionSnapshot, StreamFrame } from "@my-agent/domain";
+import type {
+	ChannelState,
+	MuxHandlers,
+	MuxOptions,
+	MuxSocket,
+	MuxSocketFactory,
+	MuxTimers,
+	NetworkEvents,
+	SubscriptionSource,
+	SubscriptionStatus,
+} from "./types.ts";
 
 /**
  * 第一次延迟的上限：`500ms`，每次尝试翻倍，直至 {@link BACKOFF_CAP_MS}。

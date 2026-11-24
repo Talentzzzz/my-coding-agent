@@ -1,4 +1,5 @@
 import { element } from "../dom.ts";
+import type { TextDialogOptions } from "../types.ts";
 
 /**
  * 在卡片里问的一小段输入。
@@ -13,20 +14,6 @@ import { element } from "../dom.ts";
  * 一次一个，模块作用域，与菜单一样 —— 登记表就是屏幕上的那张卡，与离开它的唯一道路一起持有，
  * 所以没有卡片能被不回答地拿走。
  */
-
-/** 卡片被要求什么。 */
-export interface TextDialogOptions {
-	/** 标题，一句短话："重命名目录"。 */
-	title: string;
-	/** 字段上方的标签，也是字段被宣告为何的名字。 */
-	label: string;
-	/** 字段打开时的文本，已全选。 */
-	value: string;
-	/** 字段下面的一行，给用户从卡片本身看不到的那一件事。 */
-	hint?: string;
-	/** 确认按钮的词："重命名"。 */
-	confirm: string;
-}
 
 /**
  * 问一行文本。以输入的内容结算，没有被要求任何东西则为 `undefined`。

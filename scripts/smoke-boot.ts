@@ -132,7 +132,7 @@ try {
 	// pin 的那节。本节驱动的 session 是显式创建返回的那个。
 	const landing = await fetch(`${server.url}/api/sessions/current`);
 	const landingBody = (await landing.json()) as { sessionId: string | null };
-	const hubId = await server.sessionHub.currentSessionId();
+	const hubId = server.sessionId;
 	console.log(`current ${landing.status} sessionId=${landingBody.sessionId} hub=${hubId}`);
 	check("startup selects nothing", landingBody.sessionId === null && hubId === null, `sessionId=${landingBody.sessionId}`);
 
@@ -140,7 +140,7 @@ try {
 	check("the creation landed", created.status === 201, String(created.status));
 	const sessionId = ((created.payload ?? {}) as { sessionId?: string }).sessionId ?? "";
 	// 创建改变不了落点：未指名的连接永远不落在任何会话上，显式创建只把 id 交还给请求者自己。
-	check("the landing stays null after an explicit creation", (await server.sessionHub.currentSessionId()) === null);
+	check("the landing stays null after an explicit creation", server.sessionId === null);
 
 	// modes 面（ADR-0004）：patch 整表替换列表，snapshot 整份带回，与内置默认名——或与另一行
 	// ——撞名的请求被拒绝而不是被改得唯一。这里的一切都骑在临时 home 上，不会泄进机器的设置。
@@ -195,7 +195,7 @@ try {
 	await server.close();
 	check("close() returned with the worst case in residence", Date.now() - started < 5_000, `${Date.now() - started} ms`);
 	// 那个无人能应答的 run 在下落途中被 abort：没有东西留在等待里。
-	check("nothing is left running", !server.sessionHub.isLive(sessionId), String(server.sessionHub.isLive(sessionId)));
+	check("nothing is left running", !server.agent.hasLiveHalf(sessionId), String(server.agent.hasLiveHalf(sessionId)));
 
 	// 关闭的 listener 必须拒绝连接，否则外壳每次重启都会泄漏一台服务器。
 	try {

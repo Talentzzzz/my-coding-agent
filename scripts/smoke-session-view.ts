@@ -16,7 +16,7 @@
 // 运行：node scripts/smoke-session-view.ts
 import { SessionView } from "../packages/web/src/render/session-view.ts";
 import { renderMarkdown } from "../packages/web/src/render/markdown.ts";
-import type { Item } from "../packages/web/src/state.ts";
+import type { Item } from "../packages/web/src/types.ts";
 import { installDom, resetWork, work, type FakeNode } from "./dom-shim.ts";
 
 let failures = 0;

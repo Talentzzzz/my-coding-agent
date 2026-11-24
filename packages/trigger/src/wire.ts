@@ -1,4 +1,6 @@
-import type { ServerFrame } from "@my-agent/case/protocol";
+import type { ServerFrame } from "@my-agent/domain";
+// 连接缝与选项的声明半住 ./types.ts：接口集中一份，包内消费者与公开面从那里取。
+import type { FrameSink, ResolvedWireOptions, WireOptions } from "./types.ts";
 
 /**
  * 一条连接上"把帧写到 socket"的全部机制：有界队列、背压、停滞期限、ping、应用心跳、关闭。
@@ -59,51 +61,6 @@ export const CLOSE_GOING_AWAY = 1001;
  */
 const REASON_STOPPED_READING = "subscription client stopped reading";
 export const REASON_SHUTTING_DOWN = "server is shutting down";
-
-/**
- * 本层写入的对象，让队列可以在没有 socket 的情况下测试。
- *
- * 四个成员，恰好是策略需要的四个：socket 还收不收、如何问它一个协议层的问题、如何礼貌地关闭、以及停止应答时如何丢弃。再多一点就是这条缝伪装不了的 socket 了——这正是这条缝存在的意义。
- */
-export interface FrameSink {
-	/**
-	 * 写一帧。
-	 *
-	 * 返回 socket 自己的 `write()` 返回的值。`false` 意味着这条连接不再能被直接写入，它是整个停滞策略赖以成立的唯一信号。
-	 */
-	send(frame: ServerFrame): boolean;
-	/** 向 peer 问一个它必须应答的协议层问题。 */
-	ping(): void;
-	/** 礼貌地关闭，带上 peer 将看到的 code 和 reason。 */
-	close(code: number, reason: string): void;
-	/** 不等 peer，直接丢弃连接。 */
-	terminate(): void;
-	/** 这个 sink 是否已结束，无论由谁结束。 */
-	readonly isClosed: boolean;
-}
-
-/**
- * 本层的定时器和预算如何度量。
- *
- * 之所以是选项，只是为了让 smoke 用毫秒驱动它们；生产中没有任何东西设置它。与 `HubOptions.approvalGraceMs` 理由相同：测试够不到的定时器就是测试检查不了的定时器，而用 sleep 去够会让测试套件又慢又飘。
- */
-export interface WireOptions {
-	/** 见 {@link PING_INTERVAL_MS}。 */
-	pingIntervalMs?: number;
-	/** 见 {@link MAX_MISSED_PONGS}。 */
-	maxMissedPongs?: number;
-	/** 见 {@link HEARTBEAT_INTERVAL_MS}。 */
-	heartbeatIntervalMs?: number;
-	/** 见 {@link STALL_BUDGET_BYTES}。 */
-	stallBudgetBytes?: number;
-	/** 见 {@link STALL_DEADLINE_MS}。 */
-	stallDeadlineMs?: number;
-	/** 关于停滞连接的那一行日志的去处。默认是 console。 */
-	log?: (line: string) => void;
-}
-
-/** 所有选项解析完毕后的形态，连接和服务器实际接收的就是它。 */
-export type ResolvedWireOptions = Required<WireOptions>;
 
 /** 把选项补成完整形态。默认值只在这里写一次，服务器与连接因此不可能各说各话。 */
 export function resolveWireOptions(options: WireOptions = {}): ResolvedWireOptions {

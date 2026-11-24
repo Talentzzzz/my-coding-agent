@@ -3,11 +3,11 @@
 一个 Node 进程，一个窗口。agent、会话文件、以及供应商密钥都活在进程里；窗口只是它所服务的服务器的一个客户端。
 
 ```
-窗口 (packages/web)  --REST 命令-->  trigger (packages/trigger)  -->  case (packages/case)  -->  domain (packages/domain)  -->  供应商
-                     <--一条常驻 WebSocket--    传输面         会话应用层（SessionHub + 协议信封）    编排层 + 它身后的域服务
+窗口 (packages/web)  --REST 命令-->  trigger (packages/trigger)  -->  domain (packages/domain)  -->  供应商
+                     <--一条常驻 WebSocket--  传输面（controller + mux）    编排层 + 它身后的域服务
                         （其上是 N 条逻辑流）                                                      ▲
                                         infra (packages/infra) 实现 domain 声明的端口；app (packages/app) 是唯一的组合根，
-                                        把 home 路径翻译成 infra 实现、注入 domain、组装 case 与 trigger
+                                        把 home 路径翻译成 infra 实现、注入 domain、装配会话面与 trigger
 ```
 
 agent 不在浏览器里，原因有两个：凭据绝不能进入渲染进程；而读写文件是它的本职，浏览器做不到。它工作的地方是这台机器上**真实的目录**，不是虚拟文件系统。
@@ -18,25 +18,24 @@ agent 不在浏览器里，原因有两个：凭据绝不能进入渲染进程�
 
 ## 各 package 的职责
 
-包按模块分层（[ADR-0030](adr/0030-five-module-layering.md)、[ADR-0031](adr/0031-context-folded-into-session.md)）：**domain** 是无头的 agent 本体，**case** 与 **trigger** 把它架到线上，**infra** 是它对存储的实现，**app** 是唯一的组合根，**prompt** 是一片对本仓零依赖的叶子库（system prompt 拼装与项目指示收集，ADR-0031）。允许的 import 边只有 `app → {domain, infra, case, trigger, prompt}`、`trigger → case`、`case → domain`、`infra → {domain, prompt}`、`domain → prompt`（domain 唯一的一条本仓边——叶子库不背分层）；禁止一切反向边，trigger 对 domain 盲。`npm run check` 的 `check-layering` 守卫让这张方向表成为机器检查的不变量（R1 方向、R1b 成员禁令、R2 子包隔离、R3 domain 禁 fs；`scripts/` 豁免——smoke 有意直接 import 各包的名字）。
+包按模块分层（[ADR-0046](adr/0046-case-layer-retired.md) 起四模块，会话应用层 case 已退场；五模块的来历见 [ADR-0030](adr/0030-five-module-layering.md)、[ADR-0031](adr/0031-context-folded-into-session.md)、[ADR-0032](adr/0032-prompt-folded-into-domain.md)）：**domain** 是无头的 agent 本体，**trigger** 把它架到线上，**infra** 是它对存储的实现，**app** 是唯一的组合根（system prompt 拼装与项目指示收集自 [ADR-0032](adr/0032-prompt-folded-into-domain.md) 起就在 domain 里、不再是一片叶子库，[ADR-0038](adr/0038-prompt-split-systemprompt-instructions.md) 起拆成 `systemprompt` / `instructions` 两个平级子包，[ADR-0042](adr/0042-skills-subpackage.md) 再加技能的 `skill`）。允许的 import 边只有 `app → {domain, infra, trigger}`、`trigger → {domain, infra}`、`infra → {domain}`、`domain → 零本仓依赖`；禁止一切反向边。`npm run check` 的 `check-layering` 守卫让这张方向表成为机器检查的不变量（R1 方向、R1b 成员禁令、R2 子包隔离、R3 domain 禁 fs；`scripts/` 豁免——smoke 有意直接 import 各包的名字）。
 
 ```
 app（组合根，→ 全部）
-  ├── trigger（传输面）──→ case ──→ domain（零本仓依赖）
-  ├── case（会话应用层）─┘           ▲
-  ├── infra（存储实现）──────────────┘
+  ├── trigger（传输面）──→ domain（零本仓依赖）
+  ├── infra（存储实现）───┘        ▲
   └── domain
 ```
 
-**domain** 是无头的：工作目录、导入的模型、工具、会话管理器、系统提示词、审批闸门，对 HTTP 和 DOM 一无所知，也**不知道「真实的 home」**——它对存储只认自己声明的端口（见*分层与端口*），触盘的只有 infra。它是 **ADR-0006 的无属性服务**——账本、模型行、工具三个域平级互不依赖，`Agent` 是编排层、只做跨域编排（持常驻表的一处例外：`ToolManager` 的一张实例表，[ADR-0011](adr/0011-tool-manager-instance-table.md)；第二张常驻表——hold 的文件对簿记——随端口化住 infra 的 session-store，[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）；一个会话在内存里只有**一件东西** `AgentState`：`{ sessionId, live }`——`live` 是两条队列、在飞运行、partial、重试与挂起位，由 `Agent` 按 id 键控持有；会话记录不在里面，它就是那两个文件，每次操作现读（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。账本、工具表与各设置簇的持有者由 `createSessionAgent()` 在构造时按注入的端口造出、只被编排层消费（设置按关注点拆给三个持有者，每簇一份自己的文件，[ADR-0028](adr/0028-settings-ownership-per-manager.md)），公开面在命令与引擎之外另有会话生命周期、纯数据窄读与设置/模型目录三类方法（[ADR-0012](adr/0012-agent-facade.md)）。它发出 `AgentSessionEvent` 值 —— `types.ts` 的 `AgentEvent`，加上它自己的成员：队列深度、压缩、entry 落地、配置变更、重试。运行引擎是 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)）：一次运行的引擎、每轮填充与压缩的编排半、重试泵、两个工具闸门都写在编排层里，压缩的**算法半**是 session 包内的模块级函数、由编排层直调（[ADR-0031](adr/0031-context-folded-into-session.md)，见*分层与端口*），三个运行入口各自把三件值（`RunInput`：`agentState` / `session` / `start`）递给 `Agent.run`，一次运行只走一条链 `Agent.prompt → startPromptedRun → run → runEngine → prepareRequest → emit`（`emit` 是唯一的事件出口：落盘、清队列、投影的组合政策是编排层与窗口契约的另一半，实现 `dispatchEvent` 留在编排层）；运行与命令面读同一批服务；事件与投影走 `Agent` 的私有发布方法（[ADR-0017](adr/0017-fanout-folded-into-agent.md)）。模型那一侧的传输层也在这份源码树里（`agent/llm/`，[ADR-0010](adr/0010-llm-folded-into-core.md)），但它是 domain 的一个目录而不是一个包：domain 对 HTTP 与 DOM 一无所知，`llm/` 对会话与账本一无所知。
+**domain** 是无头的：工作目录、导入的模型、工具、会话管理器、系统提示词、审批闸门，对 HTTP 和 DOM 一无所知，也**不知道「真实的 home」**——它对存储只认自己声明的端口（见*分层与端口*），触盘的只有 infra。它是 **ADR-0006 的无属性服务**——账本、模型行、工具三个域平级互不依赖，`Agent` 是编排层、只做跨域编排（持常驻表的一处例外：`ToolManager` 的一张实例表，[ADR-0011](adr/0011-tool-manager-instance-table.md)；第二张常驻表——hold 的文件对簿记——随端口化住 infra 的 session-store，[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）；一个会话在内存里只有**一件东西** `AgentState`：`{ sessionId, live }`——`live` 是两条队列、在飞运行、partial、重试与挂起位，由 `Agent` 按 id 键控持有；会话记录不在里面，它就是那两个文件，每次操作现读（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。账本、工具表与各设置簇的持有者由 `createSessionAgent()` 在构造时按注入的端口造出、只被编排层消费（设置按关注点拆给三个持有者，每簇一份自己的文件，[ADR-0028](adr/0028-settings-ownership-per-manager.md)），公开面在命令与引擎之外另有会话生命周期、纯数据窄读与设置/模型目录三类方法（[ADR-0012](adr/0012-agent-facade.md)）。它发出 `AgentSessionEvent` 值 —— `types.ts` 的 `AgentEvent`，加上它自己的成员：队列深度、压缩、消息落地、配置变更、重试。运行引擎是 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)）：一次运行的引擎、每轮填充与压缩的编排半、重试泵、两个工具闸门都写在编排层里，压缩的**决策半**是 context 包的模块级函数、阶梯与记录动词由同一包的 `ContextManager` 执行（[ADR-0037](adr/0037-context-split-from-session.md)，施加半随账本下沉 infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)，见*分层与端口*），三个运行入口各自把三件值（`RunInput`：`agentState` / `session` / `start`）递给 `Agent.run`，一次运行只走一条链 `Agent.prompt → startPromptedRun → run → runEngine → prepareRequest → emit`（`emit` 是唯一的事件出口：落盘、清队列、投影的组合政策是编排层与窗口契约的另一半，实现 `dispatchEvent` 留在编排层）；运行与命令面读同一批服务；事件与投影走 `Agent` 的私有发布方法（[ADR-0017](adr/0017-fanout-folded-into-agent.md)）。模型那一侧的传输层也在这份源码树里（`agent/llm/`，[ADR-0010](adr/0010-llm-folded-into-core.md)），但它是 domain 的一个目录而不是一个包：domain 对 HTTP 与 DOM 一无所知，`llm/` 对会话与账本一无所知。
 
-**case** 是会话应用层：`SessionHub` 持有**一个**编排层 `Agent`，此外什么都没有——账本、工具表与各设置簇的持有者由 `createSessionAgent()` 在编排层构造时造出（原料是注入的存储端口，[ADR-0028](adr/0028-settings-ownership-per-manager.md)；端口由 app 的组合根翻译自 home 路径），hub 只认编排层的公开面（[ADR-0012](adr/0012-agent-facade.md)；`npm run check` 里的 `check-layering` R1b 成员禁令让「trigger 不知道 Manager」成为机器检查的不变量）；会话状态的那张表也由编排层自己持有：每 id 一份 `AgentState` 的 live 半（两条队列、在飞运行、partial、重试与挂起位），进程里唯一的跨栈内存会话态，由运行自己的结束路径与 `Agent.deleteSessionBySessionId` 删除（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。除此之外 hub 只记两样簿记：一张按会话的订阅表（`Map<sessionId, Set<SessionSubscription>>`）与一个全局通道（`Set<GlobalSubscription>`，这台机器上的列表）；侧栏的行**不在内存里**——它与 `SessionSnapshot` 同一个模式：读取时从磁盘现算（冷半扫描、活半从袋里叠），之后随事件推增量（[ADR-0027](adr/0027-rows-computed-not-stored.md)）；它也是订阅原语的宿主，`subscribe` 与 `snapshotFor` 在这里把注册、活冷分岔与 baseline 交付一体完成（见*谁拥有一个会话*；分层与理由见 [ADR-0024](adr/0024-mux-only-frames.md)）——改变会话的并发保护不住在这里，闸住 infra 的 session-store、经 `SessionRepository` 端口方法的原子性呈现，传输层与应用层一概不感知（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）。模型是**每次请求**都从 `models.json` 读，而不是缓存成一份目录；会话在每次请求前从它命名的那一行重新推导自己的模型，所以设置面板的一次编辑——密钥、端点、窗口、wire id——能抵达**每一个已经打开的会话**。
+**trigger** 拥有传输面：REST 路由与控制器、mux / wire / frames、静态文件。会话应用层退场后（[ADR-0046](adr/0046-case-layer-retired.md)），订阅表、baseline 交付与行折算**不在这一层**——它们随 hub 的能力一起住 `Agent`（[ADR-0047](adr/0047-subscriptions-into-agent.md)）；trigger 只有两份自己的簿记：每条连接的观看表（连接 × 会话、已上报的审批、baseline 前的扣帧队列，ADR-0025）与两个服务器默认值。`MuxConnection.open()` 在注册观看的同一拍调 `agent.subscribe(...)`，两处状态因此不可能漂移。侧栏的行**不在内存里**——它与 `SessionSnapshot` 同一个模式：读取时从磁盘现算（`Agent.rows()` 的冷半扫描 + 活半叠加），之后随事件推增量（[ADR-0027](adr/0027-rows-computed-not-stored.md)）。会话状态的那张表也归编排层：每 id 一份 `AgentState` 的 live 半（两条队列、在飞运行、partial、重试与挂起位），进程里唯一的跨栈内存会话态，由运行自己的结束路径与 `Agent.deleteSessionBySessionId` 删除（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。模型是**每次请求**都从 `models.json` 读，而不是缓存成一份目录；会话在每次请求前从它命名的那一行重新推导自己的模型，所以设置面板的一次编辑——密钥、端点、窗口、wire id——能抵达**每一个已经打开的会话**。
 
-**trigger** 拥有传输面：REST 路由与控制器、mux / wire / frames、静态文件。`Router` 把请求变成对某个控制器的一次调用；`mux.ts` 就是 WS 那一侧的对应物——`MuxServer` 只持连接集合（存活探测与关停），每条连接是一个 `MuxConnection`：观看表（连接 × 会话）、baseline 前的扣帧队列与审批读者计数都在它手里，帧长什么样交给 `frames.ts` 的纯函数，**订阅不占闸**（[ADR-0025](adr/0025-mux-is-the-connection-controller.md)、[ADR-0026](adr/0026-projection-folded-into-hub.md)）。trigger 对 domain 盲：会话的域词汇一律经 case 的 `protocol.ts` 网关到手（[ADR-0030](adr/0030-five-module-layering.md)）；对 infra 至多纯 fs 读——今天服务 `web/dist` 的 `static.ts` 直接用 `node:fs` 完成，不产生对 infra 的 import。
+**连接那一侧是 mux**：`Router` 把请求变成对某个 controller 的一次调用，而 `mux.ts` 是 WS 那一侧的对应物——`MuxServer` 只持连接集合（存活探测与关停），每条连接是一个 `MuxConnection`：观看表（连接 × 会话）、baseline 前的扣帧队列与审批读者计数都在它手里，帧长什么样交给 `frames.ts` 的纯函数，**订阅不占闸**（[ADR-0025](adr/0025-mux-is-the-connection-controller.md)、[ADR-0026](adr/0026-projection-folded-into-hub.md)）。域词汇与 wire 信封直接来自 `@my-agent/domain`（信封住它的 `wire.ts`，ADR-0046）——触发面不再经网关；对 infra 至多纯 fs 读——今天服务 `web/dist` 的 `static.ts` 直接用 `node:fs` 完成，不产生对 infra 的 import。
 
-**infra** 拥有存储：实现 domain 声明的全部端口（见*分层与端口*），按存储域三文件——`session-store.ts`（会话文件对全家：11 个端口方法 + hold 闸 + `removeGate` 测试缝 + 旧布局迁移 + 文件对路径规则）、`home-json.ts`（home JSON 文件族原语，一个实现满足三份同形设置声明）、`tool-results.ts`（归档只写）。infra import domain 的类型与错误词汇（`UnknownSessionError` 归 domain 声明、infra 抛出），不认识编排、不认识传输。
+**infra** 拥有存储：实现 domain 声明的全部端口（见*分层与端口*），按存储域三文件——`session-store.ts`（会话文件对全家：端口方法 + hold 闸 + `removeGate` 测试缝 + 旧布局迁移 + 文件对路径规则，外加账本的行、树与投影——`session-rows.ts` 的私有行词汇、视图投影与分支点导航，[ADR-0035](adr/0035-ledger-sinks-below-port.md)）、`home-json.ts`（home JSON 文件族原语，一个实现满足三份同形设置声明）、`tool-results.ts`（归档只写）。infra import domain 的类型与错误词汇（`UnknownSessionError` 归 domain 声明、infra 抛出），不认识编排、不认识传输。
 
-**app** 是组合根：把 home 路径翻译成 infra 实现、注入给 domain、构造 case 与 trigger（[ADR-0030](adr/0030-five-module-layering.md)）。`start(options)`（原 `bootServer`，随 server 包与 CLI 的退役改名）是服务器的唯一程序化入口：`close()` 编排（mux → hub → http）留在它手里；浏览器 dev 走薄脚本 `packages/app/scripts/serve.ts`（只收 `--workDir` / `--port` / `--vite`，SIGINT/SIGTERM 在这里承接），desktop 进程内 import 同一个 `start`（`port: 0` 让操作系统分配）；`AGENT_HOME` / `APP_NAME` 的解析住这里——生产从不传 homes，测试用一个临时 home 指全隔离。
+**app** 是组合根：把 home 路径翻译成 infra 实现、注入给 domain、一行 `createSessionAgent` 造出编排层，再交给 trigger（[ADR-0030](adr/0030-five-module-layering.md)、[ADR-0046](adr/0046-case-layer-retired.md)、[ADR-0047](adr/0047-subscriptions-into-agent.md)）。`start(options)`（原 `bootServer`，随 server 包与 CLI 的退役改名）是服务器的唯一程序化入口：`close()` 编排（mux → 编排层 → http）留在它手里；浏览器 dev 走薄脚本 `packages/app/scripts/serve.ts`（只收 `--workDir` / `--port` / `--vite`，SIGINT/SIGTERM 在这里承接），desktop 进程内 import 同一个 `start`（`port: 0` 让操作系统分配）；`AGENT_HOME` / `APP_NAME` 的解析住这里——生产从不传 homes，测试用一个临时 home 指全隔离。
 
 **web** 拥有呈现：协议消息进，视图模型，DOM 出。它持有一条常驻连接（`client.ts` 的 `MuxClient`），把每条逻辑流的帧喂给对应的一栏，把连接级载荷喂给侧边栏的行表。它永远看不到供应商 SDK、会话文件、或服务器没发过来的任何路径。
 
@@ -45,35 +44,42 @@ app（组合根，→ 全部）
 | 认证、流式、wire | domain（`agent/llm/`） | `llm/api/anthropic-messages.ts` —— 那份裁剪副本里留下的唯一一个 API 实现，导出为 `anthropicMessages` 传输层（[ADR-0010](adr/0010-llm-folded-into-core.md)；它与工具声明的关系见*工具契约*） |
 | 导入的模型 | 我们 | `domain 的 agent/llm/model-manager.ts`：用户手打的那些行，每行由**手写的一个名字**命名——这个名字既是该行的身份也是它的标签，因为会话记录、配置补丁、选择器三处必须指同一行——每一行都直接变成发请求时用的模型；旧行的 `label` 被读作它的 `name`，这保住了用户选定的名字，代价是一次性的：用旧 slug 构建的引用会失效。上游的 `builtinModels()`、它的每供应商工厂、以及在其中路由的 `Models`/`Provider` 注册表，是被**刻意删除**的 |
 | 运行引擎、steering、事件 | 我们 | `agent/agent.ts` 的 `Agent.run`、工具调用、流事件——引擎是编排层的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)） |
-| 工具 | 我们 | 基于 `node:fs` / `node:child_process` 的六个文件工具 |
+| 工具 | 我们 | 基于 `node:fs` / `node:child_process` 的六个文件工具（技能不走工具：清单带路径进 prompt，模型用 `read` 取正文，[ADR-0042](adr/0042-skills-subpackage.md)） |
 | 会话持久化 | 我们 | `SessionManager`：`.json` 快照（会话是什么）+ 同 stem 的只追加 JSONL 日志（说过什么），配对残缺即删（[ADR-0008](adr/0008-session-two-file-format.md)） |
-| 提示词、压缩、视图收缩 | 我们 | `@my-agent/prompt`（system prompt 拼装 `system-prompt.ts`、AGENTS.md 格式化 `agents-md.ts`、门面 `build-request-prompt.ts`）+ domain 的 session 包（压缩的算法半——`compaction.ts`、`trim-tool-call-args.ts`、`clear-tool-results.ts`、`spill.ts`、`types.ts`，ADR-0031 自 context 包并入；记录的施加半——`view.ts` 的 `trimToolCallArgs` / `clearToolResult`，由 `buildContextEntries` 施加） |
+| 提示词、压缩、视图收缩 | 我们 | domain 的 `systemprompt` 子包（`system-prompt.ts` 五段拼装）+ `instructions` 子包（一只 `InstructionsManager`：构造只收端口，一个对外方法 `instructionsForRun(abs)` 在进入运行循环之前一次收完项目指示并折成 prompt 的第四段、32k 预算；文件约定清单常量 `PROJECT_INSTRUCTION_FILES` 随它出包、没有静态动词，ADR-0048）+ `skill` 子包（一只 `SkillManager`：构造只收端口，两个对外方法——`getSkillNameList(abs)` 给前端「输入 `/` 弹列表」、`skillsForRun(abs, prompt)` 在进入运行循环之前一次做完收集 + 清单段 + prompt 点名展开，没有静态动词——解析与名字校验住 infra 的 `skill-file.ts`，磁盘约定常量随它出包，ADR-0042）+ 编排层 `prepareRequest` 里的那一次串联（ADR-0038 拆包、ADR-0039 取消中间文件）+ domain 的 context 包（压缩的决策半——`compaction.ts`、`trim.ts`、`clear.ts` + `ContextManager` 的两个时机与记录动词（请求前的 `prepare`、写边界的 `spillIfOversized`）+ 归档的纯机械 `spill.ts`，ADR-0037、ADR-0049）+ infra 的施加半（投影、截短/清空变换、分支点导航随账本下沉，`session-rows.ts`，ADR-0035） |
 | HTTP + WebSocket | trigger | `node:http`：命令走 REST，事件走一条常驻 WebSocket mux（`/mux`）；RFC6455 手写，不引入 `ws` 依赖 |
 | 桌面外壳 | 我们 + Electron | `packages/desktop`：窗口、标题栏、主题，以及进程内的服务器 |
 | 窗口 UI | 我们 | Vite + TypeScript，无框架，一个 DOM 渲染器架在常驻通道上 |
 
-运行时依赖里只有 domain 一份第三方清单：它的 package.json 只有 `@anthropic-ai/sdk`、`partial-json`、`typebox` 三行（infra 与 case 对第三方零依赖；trigger 的 `vite` 是 devDep，随 `http.ts` 迁入）。那份 pi-ai 的裁剪子集现在是一个**目录**，不是一个包：`packages/domain/src/agent/llm/`（[ADR-0010](adr/0010-llm-folded-into-core.md)），只追踪到本项目真正触达的文件，逐文件 `@ts-nocheck`。包边界撤掉之后，与它一起撤掉的还有那条结构性护栏——从前它们是另一个包的源码，只有进入 core 的 import 被仓库根更严格的 tsconfig 检查；现在它们就在仓库根的 `include` 里，`@ts-nocheck` 是唯一的屏障。上游对照已放弃（ADR-0007），它由本仓库自己维护。同源的循环（`packages/loop`，来自 `@earendil-works/pi-agent-core`）更早就不在了：引擎先在 ADR-0007 并入 core、随分层住进 domain，如今是 `agent/agent.ts` 里 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)），不再跟踪上游。`pi-tui`、`pi-mcp`、`pi-codemode`、`pi-durable` 和 pico3 harness 都没有取用。
+运行时依赖里只有 domain 一份第三方清单：它的 package.json 只有 `@anthropic-ai/sdk`、`partial-json`、`typebox` 三行（infra 与 trigger 对第三方零依赖；trigger 的 `vite` 是 devDep，随 `http.ts` 迁入）。那份 pi-ai 的裁剪子集现在是一个**目录**，不是一个包：`packages/domain/src/agent/llm/`（[ADR-0010](adr/0010-llm-folded-into-core.md)），只追踪到本项目真正触达的文件，逐文件 `@ts-nocheck`。包边界撤掉之后，与它一起撤掉的还有那条结构性护栏——从前它们是另一个包的源码，只有进入 core 的 import 被仓库根更严格的 tsconfig 检查；现在它们就在仓库根的 `include` 里，`@ts-nocheck` 是唯一的屏障。上游对照已放弃（ADR-0007），它由本仓库自己维护。同源的循环（`packages/loop`，来自 `@earendil-works/pi-agent-core`）更早就不在了：引擎先在 ADR-0007 并入 core、随分层住进 domain，如今是 `agent/agent.ts` 里 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)），不再跟踪上游。`pi-tui`、`pi-mcp`、`pi-codemode`、`pi-durable` 和 pico3 harness 都没有取用。
 
 ai 子集比"应用触达的那些文件"还要窄：它是**一个传输层**触达的文件。上游 pi-ai 实现了五种 chat API，把每个实现的 import 都推迟到 `api/*.lazy.ts` 之后，好让宿主只为它实际发送的那一种付费；它还通过一个带 OAuth 和环境变量兜底的凭据存储来解析凭据，并让每个请求都经过一个供应商注册表。本应用这些一个都不做：它**永远**说 Anthropic Messages，用的是用户敲进 `models.json` 的密钥。于是 `api/anthropic-messages.ts` 是静态 import 的，另外四个实现和那些懒包装是**被删除**而不是"仅仅不可达"，注册表也跟着它们一起没了：wire 上再没有任何东西提及供应商——`Model` 和 `AssistantMessage` 都不带这个字段——所以被重放的 thinking level 不再与产生它的那一行做匹配。它也不需要匹配，因为 level 表是**单独从 wire id 推导**的：两行命名同一个 wire id，只可能产出同一套 level，而按行匹配只会在这一个时候丢掉 level——用户把他一直在对话的那一行改了名或重新导入了。`llm/models.ts` 曾留下"一次请求所依赖的、关于某个模型的事实"，而不是曾经拥有这些事实的那次查找——后来连这一件也不剩：唯一的内容（思考档位表）搬进了 `model-manager.ts`，与模型行同住模型簇的持有者，文件随之删除。如此这一侧只剩下 `@anthropic-ai/sdk`（以及流式参数解析用的 `partial-json`）。
 
 ## 分层与端口
 
-domain 对存储只认**自己声明**的端口（[ADR-0030](adr/0030-five-module-layering.md)）：每个端口住在**消费方包**内的专用 `xxx-repository.ts` 里——不设独立的 ports 包；infra 逐存储域一个实现文件、import domain 的类型；组合根（app）构造实现、注入给工厂与 hub。端口面 = 触盘动词；袋子上的树操作不进端口。
+domain 对存储只认**自己声明**的端口（[ADR-0030](adr/0030-five-module-layering.md)）：唯一的接口
+`AgentRepository` 住 domain 的 `agent/agent-repository.ts` 一份（六个具名端口随 [ADR-0034](adr/0034-ports-consolidated.md)
+归一住址、随 [ADR-0036](adr/0036-agent-repository-one-interface.md) 并成一个——曾按消费方各住子包一份
+`xxx-repository.ts`），不设独立的 ports 包；infra 逐存储域一个实现文件、import domain 的类型，组合类
+`AgentFileStore` 把五个实现装进一只对象；组合根（app）构造它、单字段注入给会话面的装配与工厂。端口面 = 触盘动词；
+`AgentRepository` 的会话半说的是**会话的语言**（[ADR-0035](adr/0035-ledger-sinks-below-port.md)）：六种 entry
+行、树与投影是 infra 的私有实现，domain 只见会话视图与记录动词。
 
-| 端口 | 声明（消费方包内） | infra 实现 | 面 |
-|---|---|---|---|
-| `SessionRepository` | domain 的 session 包（`session/session-repository.ts`） | `session-store.ts` | 会话文件对 11 个方法（locate / fill / readSnapshot / loadEntries / createPair / appendEntry / writeSnapshot / remove / scanPairs / scanLedger / isDeleting），袋式写路径同步、发现半与 remove 异步——与端口化前一致 |
-| `SessionDefaultsRepository` / `ModelRepository` / `ToolDefaultsRepository` | domain 的 session / llm / tool 包各一份声明 | `home-json.ts`——**一个实现满足三份同形声明** | `read(file)` / `write(file, layer)`：`file` 是文件名（`"tools.json"` / `"models.json"` / `"sessions.json"`，以及 legacy 迁移源），文件名与迁移编排留 manager（簇知识），infra 只负责 join home + temp+rename 落盘 |
-| `ToolResultsRepository` | domain 的 session 包（`session/tool-results-repository.ts`，ADR-0031 自 context 包并入） | `tool-results.ts` | `writeIfAbsent(absPath, text)`——只写；读不进端口（模型用 read 工具），清理不发明 |
-| `AgentsMdRepository` | `@my-agent/prompt`（`agents-md-repository.ts`，ADR-0031——端口住消费方包内的同一条纪律） | `agents-md.ts` | `collect(workDirAbsPath)`——从工作目录向上收集 AGENTS.md/CLAUDE.md，单文件大小上限是实现自己的存储政策 |
+| `AgentRepository` 的成员半 | infra 实现 | 面 |
+|---|---|---|
+| 会话文件对（17 个成员） | `session-store.ts`（+ 私有的 `session-rows.ts` 行词汇） | 会话的语言：读 `load(absPath, at?) → SessionLedgerView`（fill 的 prune 与 `UnknownSessionError` 契约的继任）、`branchPoints` / `describe`；写 `appendMessage`（收据，唯一诞生者）/ `recordCompaction` / `recordTrimmedArgs` / `recordClearedResults` / `recordUsage` / `moveLeaf` / `forkLedger`（记录动词返回重投影视图）；`locate` / `isDeleting` / `remove` / `scanPairs` / `readSnapshot` / `writeSnapshot` 原样——袋式写路径同步、发现半与 remove 异步 |
+| `read(file)` / `write(file, layer)` | `home-json.ts`（经 `AgentFileStore` 转发） | home JSON 文件族：`file` 是文件名（`"tools.json"` / `"models.json"` / `"sessions.json"`，以及 legacy 迁移源），文件名与迁移编排留 manager（簇知识），infra 只负责 join home + temp+rename 落盘；home 唯一（ADR-0036） |
+| `writeIfAbsent(absPath, text)` | `tool-results.ts` | 只写归档；读不进端口（模型用 read 工具），清理不发明 |
+| `collect(workDirAbsPath)` | `project-instructions.ts` | 项目指示收集——从工作目录向上、按 domain 的 `PROJECT_INSTRUCTION_FILES` 收集 AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules / .github/copilot-instructions.md（ADR-0038），单文件大小上限是实现自己的存储政策 |
+| `collectSkills(workDirAbsPath, designatedNames?)` | `skill-store.ts` | 技能收集（ADR-0042）——全局根 `<home>/skills`、项目级根沿工作目录向上的 `.my-agent/skills`，同名近者赢；每条带目录事实（`name` / `description` / `absPath`），被 `designatedNames`（用户 `/名字` 点名的名字集）命中的技能还带 `content`（正文全文，同一次读取带回），没点名的没有这个字段，正文由模型用 `read` 按路径取；认哪些位置与 `SKILL.md` 的解析住 domain 的 skill 子包，单文件上限与遍历是实现自己的存储政策 |
 
-**hold 契约三条**写进 `SessionRepository` 的接口文档，闸簿记（`holds` 表、进闸出闸、`closing`）自 SessionManager 迁 infra 的 session-store：每个触碰文件对的端口方法对该文件对**原子**；撞闸、复活守卫失败、fill 打不开、remove 未知 id 全部以 `UnknownSessionError` 拒绝——类型归 domain（消费方词汇）、infra 抛出，读作「没有这个会话」；fill 是一次可能删除文件的读取（打不开的配对先 prune 再抛）。domain 连闸的存在都不知道，只见拒绝与错误种类（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）。
+**hold 契约三条**写进 `AgentRepository` 的接口文档，闸簿记（`holds` 表、进闸出闸、`closing`）自 SessionManager 迁 infra 的 session-store：每个触碰文件对的端口方法对该文件对**原子**；撞闸、复活守卫失败、load 打不开、remove 未知 id 全部以 `UnknownSessionError` 拒绝——类型归 domain（消费方词汇）、infra 抛出，读作「没有这个会话」；load 是一次可能删除文件的读取（打不开的配对先 prune 再抛）。domain 连闸的存在都不知道，只见拒绝与错误种类（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）。
 
-**组合根**是 app（[ADR-0030](adr/0030-five-module-layering.md)）。`start(options)` 的 options 面：`workDirAbsPath` 必填；`host` / `port` / `sessionId` / `settingsHome` / `modelsHome` / `chatTransport` / `mux` / `vite` 可选；`BootedServer` 名字与字段原样（url、port、workDirAbsPath、sessionHub、muxServer、httpServerHandle、close）。homes 是**路径**不是端口——app 是唯一把 home 翻译成 infra 实现的地方：`settingsHome` 翻译成 session store（指 `<settingsHome>/sessions`）+ 一份 home-json + tool-results 归档，`modelsHome`（缺省跟 settingsHome）翻译成第二份 home-json。`AGENT_HOME` / `APP_NAME` 的解析自 domain 迁入 app（`src/agent-home.ts`）；`setSessionsDir` 消亡——「settingsHome 与 storeRoot 两条缝」合一，生产从不传 homes，server 级 smoke 一个 home 指全隔离。`close()` 编排（mux → hub → http）留在 `start`；app 不装任何信号 handler——SIGINT/SIGTERM 归 dev 薄脚本，desktop 的 `shutdown.cjs` 原样。desktop 的依赖换 `@my-agent/app`，`main.cjs` 动态 import 包名调 `start({ workDirAbsPath, host: "127.0.0.1", port: 0, vite })`——四个选项一字不变。
+**组合根**是 app（[ADR-0030](adr/0030-five-module-layering.md)）。`start(options)` 的 options 面：`workDirAbsPath` 必填；`host` / `port` / `sessionId` / `settingsHome` / `chatTransport` / `mux` / `vite` 可选（`modelsHome` 已随 [ADR-0036](adr/0036-agent-repository-one-interface.md) 的 home 唯一退场）；`BootedServer` 的字段：url、port、workDirAbsPath、sessionId、agent、muxServer、httpServerHandle、close（`sessionHub` 随 case 退场换成 `sessionId` + `agent`，ADR-0046/0047）。home 是**路径**不是端口——app 是唯一把 home 翻译成 infra 实现的地方：`settingsHome` 翻译成一只 `AgentFileStore`（home JSON 文件族指 home 本身、会话文件对指 `<settingsHome>/sessions`）。`AGENT_HOME` / `APP_NAME` 的解析自 domain 迁入 app（`src/agent-home.ts`）；`setSessionsDir` 消亡——「settingsHome 与 storeRoot 两条缝」合一，生产从不传 home，server 级 smoke 一个 home 指全隔离。`close()` 编排（mux → 编排层 → http）留在 `start`；app 不装任何信号 handler——SIGINT/SIGTERM 归 dev 薄脚本，desktop 的 `shutdown.cjs` 原样。desktop 的依赖换 `@my-agent/app`，`main.cjs` 动态 import 包名调 `start({ workDirAbsPath, host: "127.0.0.1", port: 0, vite })`——四个选项一字不变。
 
-压缩的**算法半**（[ADR-0031](adr/0031-context-folded-into-session.md)，原 `ContextManager` 类已解散）是 domain 的 session 包里的模块级函数：触发计算、候选选择、token 估算、摘要产出与结果归档（`compaction.ts` / `trim-tool-call-args.ts` / `clear-tool-results.ts` / `spill.ts`），编排层直调，没有持有者要构造；触发序列、记账与发事件（编排半）仍是 `Agent` 的私有方法（ADR-0016）。system prompt 拼装（`buildRequestPrompt`，`AgentConfig.systemPrompt` 注入点已删——无任何消费者覆盖过的死缝）与 AGENTS.md 收集住 `@my-agent/prompt`：一片对本仓零依赖的叶子库，自带 `AgentsMdRepository` 端口声明，触盘半是 infra 的 `AgentsMdStore`。
+压缩的**决策半**（[ADR-0037](adr/0037-context-split-from-session.md) 自 session 拆出；曾于 [ADR-0031](adr/0031-context-folded-into-session.md) 并入 session，施加半随账本下沉 infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)）是 domain 的 context 包里的模块级函数：触发计算、候选选择、token 估算与摘要产出（`compaction.ts` / `trim.ts` / `clear.ts`），对会话视图作答。编排半的形态是 `ContextManager`（同一子包，无属性服务，构造只收 `AgentRepository`）：`prepare` 跑三段阶梯、每步经端口写 entry（不落盘会话就地施加）——它只收窗口与预算两个数字，模型、密钥与取消点都闭在编排层给的摘要回调里（[ADR-0050](adr/0050-context-request-window-and-budget.md)），编排层只提供摘要回调与事件出口；超大结果归档也归这只服务——`spillIfOversized`（2026-11-23，[ADR-0049](adr/0049-spill-decision-into-context-manager.md)）在写边界上跑（`finalizeToolResult`，一次），`spill.ts` 只剩门槛、路径推导与折视图的纯机械，两者与阶梯回答同一个「这一条占多少上下文」。system prompt 拼装与项目指示各自住 domain 的 `systemprompt` / `instructions` 两个平级子包（[ADR-0038](adr/0038-prompt-split-systemprompt-instructions.md)，曾同住 [ADR-0032](adr/0032-prompt-folded-into-domain.md) 的 prompt 包）：拼装是纯函数、只收一段已折好的文本；认哪些文件名是 instructions 的清单，折段落与 32k 预算同住该包的 `InstructionsManager`（[ADR-0048](adr/0048-instructions-manager.md)），段落在**进入运行循环之前**折一次、随每个请求带上。接起来的一行在 `prepareRequest` 里（[ADR-0039](adr/0039-request-prompt-inlined.md)：它没有状态也没有策略，不值得一个文件；`AgentConfig.systemPrompt` 注入点已删——无任何消费者覆盖过的死缝），触盘半是 infra 的 `ProjectInstructionsStore`，端口随 [ADR-0036](adr/0036-agent-repository-one-interface.md) 并入 `AgentRepository` 的 `collect` 半。**技能**自 [ADR-0042](adr/0042-skills-subpackage.md) 起走同一条形状的第三个子包：`skill/manager.ts` 的 `SkillManager`（构造只收端口，两个对外方法：`getSkillNameList(abs)` 给前端「输入 `/` 弹列表」、`skillsForRun(abs, prompt)` 在**进入运行循环之前**一次做完——收集（点名从 prompt 摘出，命中的技能带 `content`）、折清单段、把 prompt 里的 `/名字` 展开成技能的全部，展开后的 prompt 进账本与上下文；循环里的准备请求不碰技能，只带上准备好的清单段。`SkillManager` 没有静态动词——`SKILL.md` 的解析与名字校验住 infra 的 `skill-file.ts`，消费者只有存储实现）；正文默认不进 prompt，模型用它自己的 `read` 按清单里的路径取正文——progressive disclosure 的两半，清单在技能存在时无条件出现，不为任何工具做条件。唯一的例外是**点名**：用户消息开头的 `/名字` 由 `prepareRequest` 展开——命中的技能带 `content`（同一次读取带回的正文），那一段 token 在请求消息上被替换成技能的全部（名字、描述、路径与正文），账本里留的仍是用户原话（展开只发生在请求上，压缩决策量的也是原文字）。
 
-不端口化清单（用户工作目录的固有本地事实直接 `node:fs`）：六个工具的文件读写与 shell 执行、路径解析（AGENTS.md/CLAUDE.md 收集已随 [ADR-0031](adr/0031-context-folded-into-session.md) 端口化——`AgentsMdRepository` 住 prompt 包、infra 实现）；llm 的供应商 HTTP 同样不端口化——这些换 mysql 也不变。
+不端口化清单（用户工作目录的固有本地事实直接 `node:fs`）：六个文件工具的文件读写与 shell 执行、路径解析（技能的收集 `collectSkills` 在此之外、走端口——模型的 `read` 是运行期动作，不经这一层，ADR-0042）（AGENTS.md/CLAUDE.md 收集已随 [ADR-0031](adr/0031-context-folded-into-session.md) 端口化——`collect` 半住 agent 根归一文件的 `AgentRepository`、infra 实现）；llm 的供应商 HTTP 同样不端口化——这些换 mysql 也不变。
 
 ## 目录布局
 
@@ -84,67 +90,97 @@ my-coding-agent/
 │                     #   以及各个 smoke 脚本
 └── packages/
     ├── app/src/      # @my-agent/app - 组合根：start.ts（boot.ts 主半的改造——构造 infra、注入 domain、
-    │                 #   组装 case/trigger、close 编排；WEB_DIR / CLIENT_DIR 解析随迁）、
+    │                 #   装配会话面与 trigger、close 编排；WEB_DIR / CLIENT_DIR 解析随迁）、
     │                 #   agent-home.ts（AGENT_HOME / APP_NAME 解析）、
     │                 #   scripts/serve.ts（浏览器 dev 薄脚本：--workDir / --port / --vite）
     ├── trigger/src/  # @my-agent/trigger - 传输面：http.ts、http/（routing.ts 是唯一读 URL 的地方，
     │                 #   websocket.ts 是手写的 RFC6455）、
     │                 #   mux.ts（常驻连接、存活探测与关停；每条连接的 controller：观看表、扣帧队列、
     │                 #   审批读者计数）、frames.ts（帧构造、上行帧解析、审批差量、失败措辞——纯函数）、
-    │                 #   wire.ts（一条连接的帧队列与心跳）、controllers/（routes.ts 是 API 表、sessions.ts）
-    ├── case/src/     # @my-agent/case - 会话应用层：hub.ts（SessionHub：一个编排层 + 一张按会话的
-    │                 #   订阅表 + 一个全局通道 + birth / fork / rename / remove）、
-    │                 #   protocol.ts（协议信封 + 客户端/触发面共用的域词汇网关）
+    │                 #   wire.ts（一条连接的帧队列与心跳）、controllers/（routes.ts 是 API 表、sessions.ts）、
+    │                 #   paths.ts（出生落点的解析与检查；订阅与行在 domain 的 Agent 上，ADR-0047）
     ├── domain/src/agent/  # @my-agent/domain - 无头 agent：agent.ts（编排层：会话表、命令、审批、投影与事件契约，
-    │                 #   以及引擎、压缩编排半、重试、闸门，ADR-0016）、
-    │                 #   types.ts（三子包的共享内核 + 引擎与 hook 的契约 + 设置形状与默认值——原 config.ts 并入；
-    │                 #   政策常量 ARG_TRIM_TOOLS 一族）、
-    │                 #   hooks.ts（三个接缝）、session-factory.ts（createSessionAgent / openAgent）、
-    │                 #   settings.ts（resolveSettings）、
-    │                 #   session/（会话管理器、账本、快照、事件、状态 + session-repository /
-    │                 #   session-defaults-repository 端口声明 + 压缩的算法半与施加半：compaction、
-    │                 #   trim-tool-call-args、clear-tool-results、spill、types + tool-results-repository
-    │                 #   端口声明，ADR-0031 自 context 包并入）、
-    │                 #   tool/（每工具一个文件 + manager.ts + workdir + tool-defaults-repository 端口声明）、
+    │                 #   以及引擎、压缩编排半、重试、闸门，ADR-0016；文件尾是装配两个出口 createSessionAgent / openAgent
+    │                 #   ——原 session-factory.ts，2026-11-22 并入，与 assemble / readSessionSnapshot 同住一节；
+    │                 #   设置组合一节（`resolveSettings` 族，ADR-0040 自原 settings.ts 并入）；快照一节
+    │                 #   （`sessionSnapshot` 族，活半 projectionOf 与冷半 readSessionSnapshot 的唯一构造者，
+    │                 #   2026-11-22 自原 snapshot.ts 并入）；写边界一节（`boundToolContent` 与 200 KB 上限
+    │                 #   ——spill 写不出去时的兜底，ADR-0041 自原 hooks.ts 并入））、
+    │                 #   types.ts（八子包的共享内核 + 引擎与 hook 的契约 + 设置形状与默认值——原 config.ts 并入；
+    │                 #   政策常量 ARG_TRIM_TOOLS 一族；agent 根与跨子包的导出类型也集中在这里，ADR-0033）、
+    │                 #   hooks/（三个接缝的注册表，ADR-0041：registry.ts（createHooks——注册序即运行序、
+    │                 #   apply 逐字段合并）、index.ts；形状半住根 types.ts，本包没有 types.ts）、
+    │                 #   agent-repository.ts（唯一的存储端口：AgentRepository（会话视图 +
+    │                 #   记录动词，ADR-0035）+ 一对 read/write 的 home JSON 文件族 +
+    │                 #   writeIfAbsent 的归档 + collect 的项目指示收集 +
+    │                 #   collectSkills 的技能收集 + UnknownSessionError，
+    │                 #   ADR-0036）、
+    │                 #   context/（上下文策略，ADR-0037 自 session 拆出：compaction、
+    │                 #   trim、clear 三个决策半 + manager.ts 的
+    │                 #   ContextManager（阶梯顺序与记录动词，落盘经 AgentRepository 写 entry）+
+    │                 #   spill.ts（门槛、归档路径与头尾折视图——判定在 ContextManager.spillIfOversized，
+    │                 #   ADR-0049）+ types.ts；施加半随账本下沉 infra，
+    │                 #   ADR-0035）、
     │                 #   llm/（pi-ai 的裁剪副本，一个传输层：api/、model.ts、types.ts（Context 住这里；Tool 与
-    │                 #   消息词汇在根 types.ts）、utils/；@ts-nocheck + model-manager.ts +
-    │                 #   model-repository 端口声明）
-    ├── infra/src/    # @my-agent/infra - 存储实现：session-store.ts（会话文件对全家：11 个端口方法 + hold 闸 +
-    │                 #   removeGate 测试缝 + 旧布局迁移 + 文件对路径规则）、home-json.ts（home JSON 文件族
-    │                 #   原语，一个实现满足三份同形声明）、tool-results.ts（归档只写）、
-    │                 #   agents-md.ts（AGENTS.md/CLAUDE.md 收集，@my-agent/prompt 的端口实现，ADR-0031）
-    ├── prompt/src/   # @my-agent/prompt - 指令文本叶子库：agents-md.ts（AgentsMdFile 类型 + formatAgentsMd）、
-    │                 #   agents-md-repository.ts（端口声明）、system-prompt.ts（身份 + 环境 + 工具 + 项目
-    │                 #   说明四段拼装）、build-request-prompt.ts（收 AGENTS.md + 拼装的组合门面）、index.ts
+    │                 #   消息词汇在根 types.ts）、utils/、model-manager.ts；@ts-nocheck）、
+    │                 #   session/（会话管理器、会话视图袋、快照、事件、状态）、
+    │                 #   systemprompt/（五段拼装子包，ADR-0038：system-prompt.ts（身份 + 环境 + 工具 +
+    │                 #   技能清单 + 项目指示；后两段由调用方递进来）、types.ts（SystemPromptInput，ADR-0033）、
+    │                 #   index.ts）、
+    │                 #   instructions/（项目指示子包，ADR-0038：manager.ts（InstructionsManager——文件约定清单
+    │                 #   PROJECT_INSTRUCTION_FILES：AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules /
+    │                 #   .github/copilot-instructions.md + 一个对外方法 instructionsForRun（进循环前一次收取
+    │                 #   并折段：32k 预算、
+    │                 #   最近的放最后）+ 没有静态动词，收集转发端口的 collect）、types.ts
+    │                 #   （ProjectInstructionFile）、index.ts；2026-11-23 整合成一只 Manager，ADR-0048）、
+    │                 #   skill/（技能子包，ADR-0042：manager.ts（SkillManager——磁盘约定常量
+    │                 #   GLOBAL_SKILLS_DIR / PROJECT_SKILLS_DIR / SKILL_FILE_NAME + 两个对外方法：
+    │                 #   getSkillNameList（前端弹列表的名字）与 skillsForRun（进循环前一次做完收集/清单段/
+    │                 #   prompt 点名展开）+ 没有静态动词，解析与名字校验住 infra 的 skill-file.ts）、
+    │                 #   types.ts（Skill——
+    │                 #   技能的全部形状只住这一份，作用域只是收集顺序不是字段）、index.ts）、
+    │                 #   tool/（每工具一个文件 + manager.ts + workdir）
+    │                 #   ——组合点不在文件里：进循环前 agent.ts 的 runEngine 调 SkillManager.skillsForRun
+    │                 #   （收集/清单段/点名展开），循环前 instructionsForRun 收项目指示并折段、循环里
+    │                 #   prepareRequest 只做 systemprompt 拼装（带上两段准备好的文本）（ADR-0038、ADR-0039、ADR-0042、ADR-0048）
+    ├── infra/src/    # @my-agent/infra - 存储实现：session-store.ts（会话文件对全家：端口方法 + hold 闸 +
+    │                 #   removeGate 测试缝 + 旧布局迁移 + 文件对路径规则）+ session-rows.ts（账本的私有
+    │                 #   行词汇、视图投影与分支点导航，ADR-0035）、home-json.ts（home JSON 文件族
+    │                 #   原语）、tool-results.ts（归档只写）、project-instructions.ts（按 domain 的清单
+    │                 #   收集项目指示，ADR-0031 端口化、ADR-0032 端口随包并入、ADR-0038 归 instructions）、
+    │                 #   skill-store.ts（技能收集：全局根 + 项目级根、同名近者赢，ADR-0042）、
+    │                 #   agent-file-store.ts（组合类
+    │                 #   AgentFileStore——五个存储域装进一只对象满足唯一的 AgentRepository，ADR-0036）
     ├── desktop/      # @my-agent/desktop - Electron 外壳：main.cjs、preload.cjs、scripts/launch.mjs、
     │                 #   scripts/inspect.cjs
     └── web/src/      # @my-agent/web - 窗口客户端：main.ts、api.ts、client.ts（MuxClient）、
-                      #   rows.ts（连接级行表）、state.ts、composer.ts、dom.ts、ui-settings.ts（ADR-0029 的
+                      #   types.ts（本包导出类型的集中地，ADR-0033）、rows.ts（连接级行表）、state.ts、
+                      #   composer.ts、dom.ts、ui-settings.ts（ADR-0029 的
                       #   客户端设置存储）、tokens.css、style.css、render/
 ```
 
 ## 装配与设置
 
-`Agent` 只用被交给它的东西，别的什么也不用：构造只收**服务**——会话管理器、工具表（`ToolManager`）、模型簇持有者（`ModelManager`，retry 随模型簇住在 `models.json`——设置按关注点拆给三个持有者，每簇一份自己的文件，[ADR-0028](adr/0028-settings-ownership-per-manager.md) 及其 2026-11-20 修正；UI 簇不归服务端，它随 [ADR-0029](adr/0029-ui-settings-move-to-client.md) 迁往客户端自己的存储）、传输层、hook 表面与提示词构建器——它的每个公开方法都以会话 id 打头，每样数据在用到它的那一行向属主现取：**live 的一半**是 `agentState.live`（两条队列、在飞运行、partial、重试与挂起位）——一份状态是一件东西（[ADR-0013](adr/0013-table-holds-live-half-only.md) 的形状）；**durable 的一半不在这份状态里**：会话就是那两个文件，每次操作现开一只袋、用完就丢（一次运行读一次、带着走；一条命令读一次），所以进程里不存在一份会漂的副本（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。这六个构造字段由 `createSessionAgent()` 依注入的端口现造后递进（见下），递东西的手不是 hub。状态经 `Agent.assembleAgentStateBySession`（类私有，装配并进表）进表、由运行自己的结束路径与 `Agent.deleteSessionBySessionId` 出表——公开面上剩 `createAndPrompt`（造，[ADR-0021](adr/0021-lazy-session-identity.md)）、`snapshotOf` / `readSessionSnapshot`（读）与删除动词（出表），何时装配、递哪只会话袋子进表不是调用方的动词（[ADR-0012](adr/0012-agent-facade.md) 决定 2）；工作目录从会话自己的快照设置半读（`session.settings.workDirAbsPath`），"这个会话在哪个模型上"是每次现算的组合（`resolveSettings` 的模型半：文件记录的选择 → 设置里的默认行，见*输入框的模型座位*）。它不读设置文件、不构建工具、也不挑模型（项目指令 `AGENTS.md` 是每次请求现读的提示词输入，本身不进状态），所以打开一个会话和恢复一个会话是同一条链（装配出 live 半、经那扇私有的门进表，[ADR-0005](adr/0005-stateless-session-architecture.md) §2；会话由 `fillSession` 每次现读，见*SessionManager 是真相之源*）。
+`Agent` 只用被交给它的东西，别的什么也不用：构造只收**服务**——会话管理器、工具表（`ToolManager`）、模型簇持有者（`ModelManager`，retry 随模型簇住在 `models.json`——设置按关注点拆给三个持有者，每簇一份自己的文件，[ADR-0028](adr/0028-settings-ownership-per-manager.md) 及其 2026-11-20 修正；UI 簇不归服务端，它随 [ADR-0029](adr/0029-ui-settings-move-to-client.md) 迁往客户端自己的存储）、传输层、hook 表面与项目指示 / 技能收集（`AgentRepository` 的 `collect` / `collectSkills` 半，ADR-0031 端口化、ADR-0032 随子包并入、ADR-0036 并入单接口、ADR-0038 归 instructions 子包、ADR-0042 加技能）——它的每个公开方法都以会话 id 打头，每样数据在用到它的那一行向属主现取：**live 的一半**是 `agentState.live`（两条队列、在飞运行、partial、重试与挂起位）——一份状态是一件东西（[ADR-0013](adr/0013-table-holds-live-half-only.md) 的形状）；**durable 的一半不在这份状态里**：会话就是那两个文件，每次操作现开一只袋、用完就丢（一次运行读一次、带着走；一条命令读一次），所以进程里不存在一份会漂的副本（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。这六个构造字段由 `createSessionAgent()` 依注入的端口现造后递进（见下），递东西的手是组合根的会话面装配。状态经 `Agent.assembleAgentStateBySession`（类私有，装配并进表）进表、由运行自己的结束路径与 `Agent.deleteSessionBySessionId` 出表——公开面上剩 `createAndPrompt`（造，[ADR-0021](adr/0021-lazy-session-identity.md)）、`snapshotOf` / `readSessionSnapshot`（读）与删除动词（出表），何时装配、递哪只会话袋子进表不是调用方的动词（[ADR-0012](adr/0012-agent-facade.md) 决定 2）；工作目录从会话自己的快照设置半读（`session.settings.workDirAbsPath`），"这个会话在哪个模型上"是每次现算的组合（`resolveSettings` 的模型半：文件记录的选择 → 设置里的默认行，见*输入框的模型座位*）。它不读设置文件、不构建工具、也不挑模型（项目指令 `AGENTS.md` 是每次运行现读的提示词输入，本身不进状态），所以打开一个会话和恢复一个会话是同一条链（装配出 live 半、经那扇私有的门进表，[ADR-0005](adr/0005-stateless-session-architecture.md) §2；会话由端口的 `load` 每次现读成会话视图袋，见*SessionManager 是真相之源*）。
 
-构造只收服务这件事有一条直接的后果：**一个进程只需要一个编排层**。case 的 hub 在构造时以一行 `createSessionAgent({ …五个存储端口, chatTransport })` 建它一次——端口由 app 的组合根翻译自 home 路径——此后每个会话都经它、以 id 调用（[ADR-0012](adr/0012-agent-facade.md)：hooks、transport 是进程级不可变配置，不是会话状态；工具表是同一类构造注入的进程级东西，只是它可增键，[ADR-0011](adr/0011-tool-manager-instance-table.md)）；而"想独占一个会话"的调用者——一个 smoke、或只跑一个会话的调用方——自己组一个，两条路走的是同一对函数：
+构造只收服务这件事有一条直接的后果：**一个进程只需要一个编排层**。组合根在装配会话面时以一行 `createSessionAgent({ agentRepository, chatTransport, sink: events.sink })` 建它一次——端口由 app 的组合根翻译自 home 路径——此后每个会话都经它、以 id 调用（[ADR-0012](adr/0012-agent-facade.md)：hooks、transport 是进程级不可变配置，不是会话状态；工具表是同一类构造注入的进程级东西，只是它可增键，[ADR-0011](adr/0011-tool-manager-instance-table.md)）；而"想独占一个会话"的调用者——一个 smoke、或只跑一个会话的调用方——自己组一个，两条路走的是同一对函数：
 
 ```
 assemble(sessionManager, tools, modelManager, { session, … })                                                          # 装配出一份 AgentState（live 半，只装配、不激活）
-createSessionAgent({ sessionRepository, modelRepository, toolDefaultsRepository,                                       # 一个编排层，各 Manager 与设置持有者由它按
-                    sessionDefaultsRepository, toolResultsRepository, chatTransport?, toolManager?, sink? })           # 注入的端口现造（toolManager / sink 缝仅测试）；默认 hooks 已装
+createSessionAgent({ agentRepository, chatTransport?, toolManager?, sink? })                                           # 一个编排层，各 Manager 与设置持有者由它按
+                                                                                                                        # 注入的端口现造（toolManager / sink 缝仅测试）；默认 hooks 已装
         -> agent.assembleAgentStateBySession(options)  -> agent.prompt(sessionId, …)                                   # 状态经那扇私有的门入表；公开方法一律以 id 打头
 
 openAgent(options) == createSessionAgent(…) + agent.assembleAgentStateBySession(options)   # 一次性的那对，给测试与子会话
 ```
 
-`openAgent()` / `createSessionAgent()`（domain 的 `agent/session-factory.ts`）与装配（`agent/agent.ts` 里的 `assemble` / `readSessionSnapshot`）负责向外伸手。各 Manager 与设置持有者不再是调用者的决定（[ADR-0012](adr/0012-agent-facade.md)）：工厂照注入的端口现造它们，test-only 的 `toolManager` / `sink` 缝除外；存储端口全必填——domain 造不出 infra，「缺省真实 home」不再是 domain 的知识。"要打开**哪一个**会话"仍是宿主的问题，但答案现在是打给编排层公开面的一个方法：hub 用 `birth` 回答它，测试在 `openAgent` 的 `session` 上递一只内存里的会话袋。要自己的设置的冒烟在临时 homes 上播种（自造 infra 实现指临时目录、注入端口，例如 `createToolManager({ toolDefaultsRepository: new HomeJsonStore({ home }) })`，像 `scripts/smoke-tools.ts` 那样），完全不碰机器自己的文件。模型及其 level 在任何地方都遵循同一套优先级：文件记录的选择 → 设置里的默认行 → `off`（没人要求过，就不要求）；这套顺序只有一个实现，就是 `resolveSettings`（[ADR-0019](adr/0019-settings-two-layers.md)、[ADR-0028](adr/0028-settings-ownership-per-manager.md)）的模型半。
+`openAgent()` / `createSessionAgent()`（domain 的 `agent/agent.ts` 文末的两个出口）与装配（同一个文件里的 `assemble` / `readSessionSnapshot`）负责向外伸手。各 Manager 与设置持有者不再是调用者的决定（[ADR-0012](adr/0012-agent-facade.md)）：工厂照注入的端口现造它们，test-only 的 `toolManager` / `sink` 缝除外；存储端口全必填——domain 造不出 infra，「缺省真实 home」不再是 domain 的知识。"要打开**哪一个**会话"仍是宿主的问题，但答案现在是打给编排层公开面的一个方法：controller 的出生端点用 `createAndPrompt` 回答它，测试在 `openAgent` 的 `session` 上递一只内存里的会话袋。要自己的设置的冒烟在临时 homes 上播种（自造 infra 实现指临时目录、注入端口，例如 `createToolManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) })`，像 `scripts/smoke-tools.ts` 那样），完全不碰机器自己的文件。模型及其 level 在任何地方都遵循同一套优先级：文件记录的选择 → 设置里的默认行 → `off`（没人要求过，就不要求）；这套顺序只有一个实现，就是 `resolveSettings`（[ADR-0019](adr/0019-settings-two-layers.md)、[ADR-0028](adr/0028-settings-ownership-per-manager.md)）的模型半。
 
-设置不再共用一只门——曾经共用一只 `SettingManager`（[ADR-0019](adr/0019-settings-two-layers.md)），设置归属重构把它拆散（[ADR-0028](adr/0028-settings-ownership-per-manager.md)）——而是按关注点分给三个持有者，每簇一个、且只有一个，各有一份自己的文件：工具簇（`tools` / `modes` / `approval` / `bash`）归 `ToolManager`（`tools.json`），会话簇（`steeringMode` / `followUpMode`）归 `SessionManager`（`sessions.json`），模型簇归 `ModelManager`（`models.json` 的行加 `defaultModel` / `defaultModelSeeded` / `retry` 三个可选键——retry 曾住编排层私有的 `engine.json`（`EngineSettings`），2026-11-20 的 ADR-0028 修正把它并入模型簇，旧持有者与文件退场）。持有者全部无状态、每次现读、构造只收注入的端口（`ToolDefaultsRepository` / `SessionDefaultsRepository` / `ModelRepository`——infra 的 home-json 一个实现满足三份同形声明，[ADR-0030](adr/0030-five-module-layering.md)），读写各内联十几行、不共享抽象。旧的 `<agent home>/settings.json` 只作迁移源：各持有者首次读取时若自己的文件不存在且旧文件存在，就捡走自己的簇、补默认落盘（簇字段全缺省也写——让「迁移过」成为磁盘事实）；`models.json` 例外，它今天就存在，按「键」迁移——缺 `defaultModel` / `defaultModelSeeded` / `retry` 键且旧文件有对应字段才捡（`retry` 的旧来源按优先级：退场持有者的 `engine.json` → 旧 `settings.json`），`false` 的 seeded 标记是值不是缺席、原样搬运。旧文件此后被完全忽略，永不删除、永不写入。UI 簇（外观、隐藏目录、目录改名）不在服务端的表上：它是窗口自己的视图决定，随 [ADR-0029](adr/0029-ui-settings-move-to-client.md) 迁往客户端自己的存储（`packages/web/src/ui-settings.ts` 的双路适配器——桌面外壳经 preload 桥写 Electron userData 下的文件，浏览器回落 origin 作用域的 `localStorage`），服务端对目录列表也不再过滤。类型与规范化函数随簇搬进各持有者的文件；`GlobalSettings`（设置形状与默认值住根 `types.ts` 文末一节，原是独立的 `config.ts`）留守作门面读模型与补丁的形状。`Settings`（domain 的 `agent/settings.ts`）是会话快照的设置半（`Session.settings`：模式指针、审批增量、模型选择）与 `ToolManager` / `ModelManager` 各一次现读在**每次读取时现算**的组合（`resolveSettings(session, toolDefaults, modelView, known)`）——活跃工具集、有效审批、模式座位与完整模型行，闸门、prompt、请求构建与快照从这同一份作答，产物用完即丢，从不进任何袋。编排层读持有者，控制器经编排层公开面读它（[ADR-0012](adr/0012-agent-facade.md)）：`Agent.settings()` 从三个持有者现读、组装出 `GlobalSettings` 形状的读模型——设置面板的读模型，不是所有权壳；`Agent.applySettings(patch)` 按字段名逐簇分发，每簇独立原子落盘。要自己的设置的冒烟在临时 homes 上播种（见上）。`applyConfig` 搬运会话自己的东西——两条队列的模式（队列住在 `agentState.live` 里，循环只在取走点拉取）——而把值经 `SessionManager` 写回文件。模型和 thinking level 根本不在补丁里：两者都属于某一次对话，也都随使用它们的消息一起到达（见*输入框的模型座位*）。
+设置不再共用一只门——曾经共用一只 `SettingManager`（[ADR-0019](adr/0019-settings-two-layers.md)），设置归属重构把它拆散（[ADR-0028](adr/0028-settings-ownership-per-manager.md)）——而是按关注点分给三个持有者，每簇一个、且只有一个，各有一份自己的文件：工具簇（`tools` / `modes` / `approval` / `bash`）归 `ToolManager`（`tools.json`），会话簇（`steeringMode` / `followUpMode`）归 `SessionManager`（`sessions.json`），模型簇归 `ModelManager`（`models.json` 的行加 `defaultModel` / `defaultModelSeeded` / `retry` 三个可选键——retry 曾住编排层私有的 `engine.json`（`EngineSettings`），2026-11-20 的 ADR-0028 修正把它并入模型簇，旧持有者与文件退场）。持有者全部无状态、每次现读、构造只收注入的端口（单字段 `agentRepository`——infra 的 `AgentFileStore` 一只组合实现满足全部存储域，[ADR-0036](adr/0036-agent-repository-one-interface.md)），读写各内联十几行、不共享抽象。旧的 `<agent home>/settings.json` 只作迁移源：各持有者首次读取时若自己的文件不存在且旧文件存在，就捡走自己的簇、补默认落盘（簇字段全缺省也写——让「迁移过」成为磁盘事实）；`models.json` 例外，它今天就存在，按「键」迁移——缺 `defaultModel` / `defaultModelSeeded` / `retry` 键且旧文件有对应字段才捡（`retry` 的旧来源按优先级：退场持有者的 `engine.json` → 旧 `settings.json`），`false` 的 seeded 标记是值不是缺席、原样搬运。旧文件此后被完全忽略，永不删除、永不写入。UI 簇（外观、隐藏目录、目录改名）不在服务端的表上：它是窗口自己的视图决定，随 [ADR-0029](adr/0029-ui-settings-move-to-client.md) 迁往客户端自己的存储（`packages/web/src/ui-settings.ts` 的双路适配器——桌面外壳经 preload 桥写 Electron userData 下的文件，浏览器回落 origin 作用域的 `localStorage`），服务端对目录列表也不再过滤。类型与规范化函数随簇搬进各持有者的文件；`GlobalSettings`（设置形状与默认值住根 `types.ts` 文末一节，原是独立的 `config.ts`）留守作门面读模型与补丁的形状。`Settings`（domain 的 `agent/types.ts`，类型随 ADR-0033 归拢）是会话快照的设置半（`Session.settings`：模式指针、模型选择）与 `ToolManager` / `ModelManager` 各一次现读在**每次读取时现算**的组合（`resolveSettings(session, toolDefaults, modelView, known)`）——活跃工具集、有效审批、模式座位与完整模型行，闸门、prompt、请求构建与快照从这同一份作答，产物用完即丢，从不进任何袋。编排层读持有者，控制器经编排层公开面读它（[ADR-0012](adr/0012-agent-facade.md)）：`Agent.settings()` 从三个持有者现读、组装出 `GlobalSettings` 形状的读模型——设置面板的读模型，不是所有权壳；`Agent.applySettings(patch)` 按字段名逐簇分发，每簇独立原子落盘。要自己的设置的冒烟在临时 homes 上播种（见上）。`applyConfig` 搬运会话自己的东西——两条队列的模式（队列住在 `agentState.live` 里，循环只在取走点拉取）——而把值经 `SessionManager` 写回文件。模型和 thinking level 根本不在补丁里：两者都属于某一次对话，也都随使用它们的消息一起到达（见*输入框的模型座位*）。
 
 变更一律写到被点名的簇自己的文件。嵌套对象做合并，所以一个只命名某个工具审批的补丁不会动到文件里的其他条目。文件按它写下的原样保留，未知键也在内，而补默认后的视图是单独归一化的；写之前会重读文件，所以进程运行期间的手工编辑能存活。写入是同步的，而一个无法解析的设置文件会**抛出并点名该文件**，而不是悄悄按默认值跑下去。（曾经的项目级 `<workDir>/.my-agent/settings.json` 层由 [ADR-0019](adr/0019-settings-two-layers.md) 删除——磁盘上的旧文件被忽略，不迁移不删除；旧的全局 `settings.json` 在 [ADR-0028](adr/0028-settings-ownership-per-manager.md) 的迁移之后同样被忽略。）
 
-工具簇的文件（`tools.json`）为 `approval` 与 `tools`（全局默认活跃工具集，缺省即全量）提供的是**一个新会话打开时的默认值**。会话自己的选择记录在它 `.json` 快照的 `mode`（模式指针）与 `approval`（会话自己的审批增量）字段里，并在它存活期间覆盖那些文件——所以 `PATCH /api/settings` 移动的是默认值，`PATCH /api/sessions/{id}` 移动的是该会话。窗口里没有单独编辑会话那半边的入口：它的工具与审批由输入框左下角的模式座位施加，那正是这条 PATCH 的 `mode` 键。
+工具簇的文件（`tools.json`）为 `approval` 与 `tools`（全局默认活跃工具集，缺省即全量）提供的是**一个新会话打开时的默认值**。会话自己的选择记录在它 `.json` 快照的 `mode`（模式指针）字段里，并在它存活期间覆盖那些文件——所以 `PATCH /api/settings` 移动的是默认值，`PATCH /api/sessions/{id}` 移动的是该会话。窗口里没有单独编辑会话那半边的入口：它的工具与审批由输入框左下角的模式座位施加，那正是这条 PATCH 的 `mode` 键。
 
 **模式是这两半的命名预设，不是第三个状态层**（[ADR-0004](adr/0004-modes-are-a-tool-config-choice.md)、[ADR-0018](adr/0018-session-holds-mode-pointer.md)）。`modes` 字段整表存在工具簇的文件里（`tools.json`；`ModeSettings[] = { name, tools, approval }`，`PATCH /api/settings` 一次替换整份）；内置「默认」模式不被存储——它就是全局默认的活视图，所以选「默认」就是让会话的指针缺席。设置 → 模式里「默认」与普通模式读起来一样：一行摘要，点开是同一套行内表单；它的名字只读，保存写的是全局 `tools`/`approval`，不写 `modes` 列表。会话存的是**指针不是值**：施加一个模式就是审批 `PATCH` 一条命令（`{ mode: 名字 | null }`），写快照的 `mode` 字段，激活集与审批基线随它每次读取活态解析——模式改了内容，指向它的会话跟着变；指针悬空（改名/删除）读作默认但保留，模式再出生时重新挂上。输入框的座位显示哪个模式，就是快照的 `mode` 字段本身。
 
@@ -152,20 +188,20 @@ openAgent(options) == createSessionAgent(…) + agent.assembleAgentStateBySessio
 
 哪个模型来回答、以及被要求思考得多用力，是输入框上的**一个**控件——也是**一个**随消息同行的值：`POST /api/sessions/{id}/messages` 携带 `{ text, behavior?, model?, thinkingLevel? }`，`Agent.prompt` 在运行开始前施加这一对（`applyModelSelection`）。
 
-它之所以不是一次独立的配置变更，是因为这两半在"用它们发出一次请求"之前都**不是真的**。会话的 `.json` 快照只存**当前值**——`model` 与 `thinkingLevel` 两个字段——而 `applyModelSelection` 在收到的当下就改写它（[ADR-0013](adr/0013-table-holds-live-half-only.md)：袋不再留在内存里，所以"等请求来了再写"没有地方寄存）。写进去的是三样：行名、行当前的 wire id、以及 level——wire id 必须一起写，因为磁盘格式在两半都在时才落一行，只写名字的 `flushMeta` 会得到一份"没有模型"的快照。`prepareRequest` 顶上的 `recordSelection` 因此通常是一次空操作，它只补一件手势不知道的事：这一行**现在**的 wire id 与快照里记的比起来是不是动了（行被编辑、端点换了），动了就重写一次。四种「最后一条赢」的配置 entry（`rename`、`model_change`、`thinking_level_change`、`tool_config`）随两文件格式一起消失了（[ADR-0008](adr/0008-session-two-file-format.md)）——它们的历史从来无人读，快照只留当前值。
+它之所以不是一次独立的配置变更，是因为这两半在"用它们发出一次请求"之前都**不是真的**。会话的 `.json` 快照只存**当前值**——`model` 与 `thinkingLevel` 两个字段——而 `applyModelSelection` 在收到的当下就改写它（[ADR-0013](adr/0013-table-holds-live-half-only.md)：袋不再留在内存里，所以"等请求来了再写"没有地方寄存）。写进去的是三样：行名、行当前的 wire id、以及 level——wire id 必须一起写，因为磁盘格式在两半都在时才落一行，只写名字的 `flushState` 会得到一份"没有模型"的快照。`prepareRequest` 顶上的 `recordSelection` 因此通常是一次空操作，它只补一件手势不知道的事：这一行**现在**的 wire id 与快照里记的比起来是不是动了（行被编辑、端点换了），动了就重写一次。四种「最后一条赢」的配置 entry（`rename`、`model_change`、`thinking_level_change`、`tool_config`）随两文件格式一起消失了（[ADR-0008](adr/0008-session-two-file-format.md)）——它们的历史从来无人读，快照只留当前值。
 
-「这个会话在哪个模型上」不是一个被存下来的值，而是**派生**：`resolveSettings(session, toolDefaults, modelView, known)`（domain 的 `agent/settings.ts`，[ADR-0019](adr/0019-settings-two-layers.md) 的组合视图半由 [ADR-0028](adr/0028-settings-ownership-per-manager.md) 原样保留）的模型半按「文件记录的选择 → 设置里的默认行」现算，并直接给出从目录现查的完整行（`Settings.model.config`），每次快照、每次请求、每次压缩各算一次。没有 `model` 行、也从没选过的会话仍然**在**某个默认行上，派生让这两件事不矛盾。出生时的选择（随 `POST /api/sessions` 的 body 一起到达的 `mode` / `model` / `thinkingLevel`）由 `createAndPrompt` 在第一条消息落盘之前写到快照上（[ADR-0021](adr/0021-lazy-session-identity.md)）——两个文件在出生那一刻就带着它，不存在「还没有文件的选择」这种状态。
+「这个会话在哪个模型上」不是一个被存下来的值，而是**派生**：`resolveSettings(session, toolDefaults, modelView, known)`（domain 的编排层 `agent.ts` 设置组合一节，[ADR-0040](adr/0040-settings-folded-into-agent.md)；其类型 `Settings` 随 [ADR-0033](adr/0033-per-package-types.md) 归拢进 `agent/types.ts`；[ADR-0019](adr/0019-settings-two-layers.md) 的组合视图半由 [ADR-0028](adr/0028-settings-ownership-per-manager.md) 原样保留）的模型半按「文件记录的选择 → 设置里的默认行」现算，并直接给出从目录现查的完整行（`Settings.model.config`），每次快照、每次请求、每次压缩各算一次。没有 `model` 行、也从没选过的会话仍然**在**某个默认行上，派生让这两件事不矛盾。出生时的选择（随 `POST /api/sessions` 的 body 一起到达的 `mode` / `model` / `thinkingLevel`）由 `createAndPrompt` 在第一条消息落盘之前写到快照上（[ADR-0021](adr/0021-lazy-session-identity.md)）——两个文件在出生那一刻就带着它，不存在「还没有文件的选择」这种状态。
 
 level 本身骑在模型上（`Model.thinkingLevel`，由 `createModel(config, level)` 在构造之后设定、由 `reconfigure` 在原地重算），而不是在传输层选项里待在它旁边。这就是"哪个端点"和"多用力"成为**一个**发请求时用的对象的原因，也是发请求只有一个入口（`Model.stream`，转给它携带的 transport）的原因：effort 在 `buildParams` 里从模型上读取，而一个不带 level 的模型与 `off` 是同一次请求——都是显式把开关关掉。四档（`off`、`low`、`high`、`max`）对每一行都一样，所以档位是客户端的：输入框随消息带来它，行上没有默认档，`GET /api/models` 发出的 `thinkingLevels` 只是让输入框有一个能读的形状。
 
 ## 循环（`Agent.run`），端到端
 
-这一段里的「循环」就是 `Agent.run`——引擎是 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)；在此之前它的归属往返过五次）；账本、settings、tools、hooks、transport 都在编排层自己身上，prompt 装配委托 `@my-agent/prompt` 的 `buildRequestPrompt`、压缩的算法是 session 包内的模块级函数（[ADR-0031](adr/0031-context-folded-into-session.md)，见*分层与端口*），下面每一步里「循环做的事」都是 `agent.ts` 里的编排与它委托出去的算法半。
+这一段里的「循环」就是 `Agent.run`——引擎是 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)；在此之前它的归属往返过五次）；账本、settings、tools、hooks、transport 都在编排层自己身上，prompt 装配在 `prepareRequest` 里把两段进入循环之前折好的文本（项目指示、技能清单）交给 `systemprompt`（[ADR-0038](adr/0038-prompt-split-systemprompt-instructions.md)、[ADR-0039](adr/0039-request-prompt-inlined.md)、[ADR-0048](adr/0048-instructions-manager.md)）、压缩的决策半是 context 包的模块级函数、阶梯与记录动词由同一包的 `ContextManager` 执行（[ADR-0037](adr/0037-context-split-from-session.md)，施加半随账本下沉 infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)，见*分层与端口*），下面每一步里「循环做的事」都是 `agent.ts` 里的编排与它委托出去的决策半。
 
 1. 输入框发送 `POST /api/sessions/{id}/messages`，带 `{ text, behavior?, model?, thinkingLevel? }`。会话的第一条消息走的是另一条路：`POST /api/sessions` 是出生证明（[ADR-0021](adr/0021-lazy-session-identity.md)），body 必填 `text`、可选 `workDirAbsPath?` / `behavior?` / `mode?` / `model?` / `thinkingLevel?`，会话与两个文件在同一个请求里原子出生，应答 201 `{ sessionId }`。
 2. `SessionController.prompt` 认领会话，在它上面调用 `prompt`，并回答 `202`。
 3. 会话施加这个选择，追加用户消息，并调用 `Agent.prompt(sessionId, message)` —— 当一次运行正在流式时，同一个入口按 `behavior` 把消息排进会话自己的 steer / followUp 队列，等循环在取走点取走。
-4. `prepareRequest` 重读活行、记录移动了什么（`recordSelection`）、从这只**运行自己的袋**（开跑时读的一次，`buildSessionContext()`）取得会话 —— 压缩和分支就住在那里 —— 会话在它前面放一条新的打头 system 消息，`context` hook 施加在这一对之上，然后交给这次请求的模型开始流式：`Context` 带着这一轮声明的工具（`tools` 是必填字段，元素是工具表里按本轮活跃名单取出的实例）交给 `Model.stream`，每个工具在那里被削成声明、拼进请求体。
+4. `prepareRequest` 重读活行、记录移动了什么（`recordSelection`），先把 prompt 与这一轮的工具面拼好并量出消息之外那部分的大小（压缩的触发线量的是整份请求，[ADR-0051](adr/0051-compaction-measures-whole-request.md)），再从这只**运行自己的袋**（开跑时读的一次，袋里的 `messages`）取得会话 —— 压缩和分支就住在那里 —— 会话在它前面放一条新的打头 system 消息，`context` hook 施加在这一对之上，然后交给这次请求的模型开始流式：`Context` 带着这一轮声明的工具（`tools` 是必填字段，元素是工具表里按本轮活跃名单取出的实例）交给 `Model.stream`，每个工具在那里被削成声明、拼进请求体。
 5. 工具调用到达：`beforeToolCall` 跑 `before_tool` hook，后者在设置要求时默认请求审批；`afterToolCall` 跑 `after_tool`，后者的改写即定稿；写边界（`appendMessage`）兜底归档没人约束过的超大结果。
 6. 每个会话事件都作为 `{ type: "event", event }` 发给每一条订阅了该会话的逻辑流；连接级的心跳与行表走 `streamId: null` 那条道。
 7. `message_end` 把消息持久化到 JSONL 文件；浏览器从事件增量修补它的 DOM。
@@ -180,15 +216,15 @@ level 本身骑在模型上（`Model.thinkingLevel`，由 `createModel(config, l
 
 执行模式是**每个工具上的字段**，不是表的状态：`read`、`glob`、`grep` 是 `parallel`；`write` 和 `edit` 是 `sequential`，因为对同一个文件的两次并发编辑会竞争；`bash` 是 `sequential`，因为并发命令交错在一起的输出无法阅读。
 
-`write` 和 `edit` 的回答不只是文本。除了模型读到的那份内容，它们结果的 `details` 还携带一个 `FileDiff` —— 形状在 `protocol.ts` 里 —— 包含这次变更的每一行、它在旧文件和新文件里的行号、哪些行是新增、以及一条被重写且**确实不同**的行的字符范围。`tool/diff.ts` 只计算一次：剥掉公共的头和尾，然后对剩下的部分做 LCS，并做了预算控制，使得整段都是变更的中间部分被报告为**一次重写**而不是一张二次方的表，最后按三行上下文切成 hunk。`diffText` 把同一份报告的"模型那一半"投影出来，所以模型据以自查的文本和读者看到的卡片不可能描述不同的变更。这份报告骑在循环自己的 `tool_execution_end` 事件上，所以 wire 不需要为它加成员；而循环记录整个结果——因此会话把报告保留在工具文本旁边。**它永远不会被发给任何供应商**：一次请求只携带工具结果的 content，且只有 content，而 `estimateTokens` 量的是同一个字段，所以一份报告既不花 token，也不会导致更早的压缩。
+`write` 和 `edit` 的回答不只是文本。除了模型读到的那份内容，它们结果的 `details` 还携带一个 `FileDiff` —— 形状在 domain 的 `types.ts`、经 `protocol.ts` 网关转发（ADR-0033）—— 包含这次变更的每一行、它在旧文件和新文件里的行号、哪些行是新增、以及一条被重写且**确实不同**的行的字符范围。`tool/diff.ts` 只计算一次：剥掉公共的头和尾，然后对剩下的部分做 LCS，并做了预算控制，使得整段都是变更的中间部分被报告为**一次重写**而不是一张二次方的表，最后按三行上下文切成 hunk。`diffText` 把同一份报告的"模型那一半"投影出来，所以模型据以自查的文本和读者看到的卡片不可能描述不同的变更。这份报告骑在循环自己的 `tool_execution_end` 事件上，所以 wire 不需要为它加成员；而循环记录整个结果——因此会话把报告保留在工具文本旁边。**它永远不会被发给任何供应商**：一次请求只携带工具结果的 content，且只有 content，而 `estimateTokens` 量的是同一个字段，所以一份报告既不花 token，也不会导致更早的压缩。
 
-`setActiveTools(names)` 记录这个决定（改写快照的字段，不是写进表），而这一轮的名单就是循环判活的依据——它随每次请求经 `prepareRequest` 派生一次、作为 `ReadonlySet<string>` 穿过执行链，也是循环对一次脚本化调用说"不"的依据：`prepareToolCall` 先问名单、再问表，名单外的名字（包括一个已经停用、表里却仍有实例的工具）拿到 `Tool <name> not found`，一个错误结果，而不是静默成功。会话的**打头 system 消息**只装提示词，每次请求**重建**而非追加——第二份提示词描述的是一个已经不存在的状态。**工具是请求的参数，不是消息内容**：`prepareRequest` 把这一轮名单在表上取出的实例放进上下文的 `tools`，循环用 `toToolDeclaration` 削成声明，传输层直接拼成请求体的 `tools`，所以改工具集只需要下一次请求。构建器拿到的是这一轮活跃的工具名，和会话的**有效审批映射**——设置在下面、本会话自己的选择在上面，**包括那些未激活的工具**，所以一个被收窄掉的受闸工具仍然被声明为受闸，而不是被静默丢掉。重建发生在下一次请求；一次已经在飞的运行保持它启动时的那套。
+`setActiveTools(names)` 记录这个决定（改写快照的字段，不是写进表），而这一轮的名单就是循环判活的依据——它随每次请求经 `prepareRequest` 派生一次、作为 `ReadonlySet<string>` 穿过执行链，也是循环对一次脚本化调用说"不"的依据：`prepareToolCall` 先问名单、再问表，名单外的名字（包括一个已经停用、表里却仍有实例的工具）拿到 `Tool <name> not found`，一个错误结果，而不是静默成功。会话的**打头 system 消息**只装提示词，每次请求**重建**而非追加——第二份提示词描述的是一个已经不存在的状态。**工具是请求的参数，不是消息内容**：`prepareRequest` 把这一轮名单在表上取出的实例放进上下文的 `tools`，循环用 `toToolDeclaration` 削成声明，传输层直接拼成请求体的 `tools`，所以改工具集只需要下一次请求。构建器拿到的是这一轮活跃的工具名，和会话的**有效审批映射**——模式（或全局默认）的基线，**包括那些未激活的工具**，所以一个被收窄掉的受闸工具仍然被声明为受闸，而不是被静默丢掉。重建发生在下一次请求；一次已经在飞的运行保持它启动时的那套。
 
-两张映射都是**会话自己的**，由 `setActiveTools` 和 `applyConfig` 写进 `.json` 快照的 `activeTools` 与 `approval` 字段——两者一份快照，因为在 UI 里"启用一个工具"和"选择它的审批"是同一个决定。设置文件保持它们的角色：新会话打开时的默认值；一个会话里的切换不再抵达该目录上的其他每个会话。`applyConfig` 把 `approval` 写成会话自己的增量（快照的字段），队列模式则归会话簇——经 `SessionManager.applySessionDefaults` 落 `sessions.json`；会话级命令不触碰任何全局默认文件。这两个字段是**状态，绝不是对话**：`prepareRequest` 每一轮都从当下的选择重建请求，所以它们对提示词毫无贡献。
+模式指针是**会话自己的**，由 `applyConfig` 写进 `.json` 快照的 `mode` 字段——两者一份快照，因为在 UI 里"启用一个工具"和"选择它的审批"是同一个决定。设置文件保持它们的角色：新会话打开时的默认值；一个会话里的切换不再抵达该目录上的其他每个会话。`applyConfig` 写快照的 `mode` 字段，队列模式则归会话簇——经 `SessionManager.applySessionDefaults` 落 `sessions.json`；会话级命令不触碰任何全局默认文件。这个字段是**状态，绝不是对话**：`prepareRequest` 每一轮都从当下的选择重建请求，所以它对提示词毫无贡献。。
 
 ## Hook
 
-三个接缝从前接在 `Agent` 内部；现在它们是一个注册表，domain 的 `agent/hooks.ts` 里的 `createHooks()`。处理器按注册顺序运行，`apply` 逐字段合并它们返回的东西，所以后一个处理器细化前一个的答案；`on` 返回一个可以再次移除它的调用。`createSessionAgent` 在任何宿主能注册之前先装好默认值（内部就是 `installDefaultHooks`）。
+三个接缝从前接在 `Agent` 内部；现在它们是一个注册表，domain 的 `agent/hooks/` 子包里的 `createHooks()`（2026-11-22 自 agent 根的 `hooks.ts` 独立成包，[ADR-0041](adr/0041-hooks-subpackage.md)；形状半 `HookMap` 族仍住根 `types.ts`）。处理器按注册顺序运行，`apply` 逐字段合并它们返回的东西，所以后一个处理器细化前一个的答案；`on` 返回一个可以再次移除它的调用。`createSessionAgent` 在任何宿主能注册之前先装好默认值（内部就是 `installDefaultHooks`，住 `agent.ts`）。
 
 这个表面是**进程级**配置（[ADR-0012](adr/0012-agent-facade.md)），一个实例服务本进程跑的所有会话（工具表是另一处进程级的构造注入，只是它可增键，[ADR-0011](adr/0011-tool-manager-instance-table.md)），所以每个事件都点名它属于哪个会话——处理器用这个 id 现取它要的其余东西（目录、账本、审批映射），而不是靠闭包记住一个会话。
 
@@ -200,7 +236,7 @@ level 本身骑在模型上（`Model.thinkingLevel`，由 `createModel(config, l
 
 - **`context`** 是一个纯覆盖接缝：没有注册任何处理器时，供应商拿到的正是会话自己本来会发的那些。
 - **`before_tool`** 是审批闸门。审批集合决定哪些工具要问，UI 通过审批端点 / `denyAllApprovals` / `snapshot.pendingApprovals` 回答，而这个 hook 把一次未答的审批变成 `{ suspend: true }`——运行在这里结束而不是等在内存里，tool call 不写结果、在账本里悬空，答案经审批端点到达后启动恢复运行，由引擎的恢复机器按 `toolCallId` 配对续跑：grant 重跑该调用、deny 合成结果，无答案的孤儿合成错误结果收尾（ADR-0005 §5）。**问题比任何一次运行与进程都活得长**：重启后账本里的悬空 call 仍可回答，侧边栏的冷启动琥珀点由快照的 `suspended` 显示标记点亮——标记只服务那一瞥，批/拒/恢复只读账本（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。后一个处理器可以**细化**这道闸门，但不能**撤掉**它。
-- **`after_tool`** 没有默认处理器，因为在这里改写就是**定稿**：消息落盘那一刻，content 就是最终版本，账本不再存第二份。要截断一个结果，先自己把全文归档——`archiveToolResult()`（domain 的 session 包 `spill.ts` 的包级函数，一行调用，路径推导同包）把全文写进工作目录的 `.my-agent/tool-results/<session id>/` 并返回带路径的头尾视图——再把返回的内容放进 `{ content }`。不强制：强制不了，也不该强制。没人约束的超大结果由**写边界**兜底（`finalizeToolResult`，`appendMessageEntry` 内的一次性裁决，[ADR-0017](adr/0017-fanout-folded-into-agent.md)）：超过 80,000 字符（`SPILL_RESULT_CHARS`）的整份归档、模型拿头尾各 2,000 字符加归档路径；归档写不出去时 `boundToolContent` 仍把文本限制在 `MAX_TOOL_RESULT_BYTES`（200 KB）。
+- **`after_tool`** 没有默认处理器，因为在这里改写就是**定稿**：消息落盘那一刻，content 就是最终版本，账本不再存第二份。要截断一个结果，先自己把全文归档——`archiveToolResult()`（domain 的 context 包 `spill.ts` 的包级函数，一行调用，路径推导同包）把全文写进工作目录的 `.my-agent/tool-results/<session id>/` 并返回带路径的头尾视图——再把返回的内容放进 `{ content }`。不强制：强制不了，也不该强制。没人约束的超大结果由**写边界**兜底（`finalizeToolResult`，`appendMessageEntry` 内的一次性裁决，[ADR-0017](adr/0017-fanout-folded-into-agent.md)）：超过 80,000 字符（`SPILL_RESULT_CHARS`）的整份归档、模型拿头尾各 2,000 字符加归档路径；归档写不出去时 `boundToolContent` 仍把文本限制在 `MAX_TOOL_RESULT_BYTES`（200 KB；这两个自 2026-11-22 起折进 `agent.ts` 的「写边界」一节，ADR-0041——它要复用 tool 包的 `truncate`，而子包之间不许互指，所以两个子包都装不下它）。
 
 由此得出一条规则：**改写即定稿，账本存的就是你返回的那个版本。** 过去这里是「两半」——账本存工具的原话、一条 `tool_result_view` entry 记 hook 留给模型的 `shown`，每次请求现配——现在那一机制已删，连老文件里的重放层也随 v≤4 文件的删除一起消失：hook 的返回就是消息的内容，落盘即冻结，请求、快照、重启后的进程读到的都是同一份。代价是两条约束：截断的决定必须在 `after_tool` 即时做出且不可反悔；归档的完整性从此依赖工作目录（路径由 session id + call id 推导），不依赖账本——fork 只复制 entry 流，原目录在就能读全文，原目录没了就只剩截短版。
 
@@ -217,7 +253,7 @@ type AgentSessionEvent =
   | { type: "compaction_failed"; message: string }
   | { type: "tool_results_cleared"; cleared: number; tokensBefore: number; contextTokens: number }
   | { type: "tool_call_args_trimmed"; trimmed: number; tokensBefore: number; contextTokens: number }
-  | { type: "entry_appended"; entryId: string; kind: SessionEntry["type"] }
+  | { type: "entry_appended"; entryId: string; kind: "message" }
   | { type: "config_changed"; model?: string; thinkingLevel?: string; approvals?: Record<string, boolean>; tools?: string[] }
   | { type: "retry_scheduled"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
   | { type: "retry_start"; attempt: number; maxAttempts: number }
@@ -228,14 +264,16 @@ type AgentSessionEvent =
 
 `message_update` 是唯一一个**被替换**而不是照搬的成员。循环的版本同时带着整条 partial 消息和供应商的 delta；会话只把 delta 发出去——两个 delta 之间真正移动的只有一个增量，而每 token 重传整条回答会让帧长随答案线性增长，客户端还得重读全文才知道变了什么。整条消息仍走三处：`message_start`、`message_end`，以及中途接入时基线里的 `snapshot.partial`（没有它，一个在回答写到一半时打开的窗口只能从下一个 delta 开始画）。toolcall 的 delta 不占帧：工具卡由工具事件建。
 
+工具输出是同一条原则的另一半，但形状没换：`tool_execution_update` 多了一个可选的 `textDelta`。`bash` 这类工具每 150ms 报一次「此刻的全部输出」，原样转发会让一次长输出的线上字节随输出长度**平方**增长（256KB 上限、十几帧就是数倍放大），窗口还得每帧整卡重排。所以累积文本以旧的为前缀时只发后缀，窗口接在卡片已有的输出后面；替换、回退、以及掺了图片/推理块的结果（窗口的文本提取不是简单拼接）仍发完整 `partialResult`，而 `tool_execution_end` 永远带全量 result——任何失配都在那一帧收口。判定住在 `agent.ts` 里并排的两个纯函数——`appendableTextOf` 与 `messageDeltaOf`，两个消费者（`dispatchEvent` 的热路径、工具 update sink）也都在那个文件里：能增量就别重发，判断不了就全量。
+
 | 成员 | 何时发出 |
 |---|---|
 | `queue_update` | 队列**真正变化**的三个地方：一条消息被接受进 follow-up 队列时、取走点取走消息时、以及随运行丢弃未取走消息时。事件带的是队列的**内容**（`QueuedPrompt[]`），不是计数；没有去重基线——调用了就是变了，steer 入队、无害的清空都不发 |
 | `compaction` | `maybeCompact` 的末尾，在会话管理器记录该 entry 之后 |
 | `compaction_failed` | 同一位置，当摘要请求抛出时：会话未被改动 |
-| `tool_results_cleared` | 同一位置，在 `appendClearToolResults` 命名了被清掉的结果之后——它们没有自己的 entry，所以这是唯一说明它发生过的东西 |
-| `tool_call_args_trimmed` | 同一位置，在 `appendTrimToolCallArgs` 命名了被缩短的参数之后 |
-| `entry_appended` | 每一条 message entry 落地之后，来自 `prompt` 和来自 `handleEvent` |
+| `tool_results_cleared` | 同一位置，在 `recordClearedResults` 命名了被清掉的结果之后——它们没有自己的行，所以这是唯一说明它发生过的东西 |
+| `tool_call_args_trimmed` | 同一位置，在 `recordTrimmedArgs` 命名了被缩短的参数之后 |
+| `entry_appended` | 每一条 message 行落地之后，来自 `prompt` 和来自 `handleEvent`（今天只有消息行发它，`kind` 恒为 `"message"`） |
 | `config_changed` | `applyModelSelection`、`applyConfig`、`setActiveTools` —— 只带变化了的字段 |
 | `retry_scheduled`、`retry_start`、`retry_end` | 重试策略的三个回调，各一个事件 |
 
@@ -276,60 +314,60 @@ type AgentSessionEvent =
 
 ## SessionManager 是真相之源
 
-`Agent` 自己不保留会话记录，`SessionManager`（domain 的 `session/session-manager.ts`）也不保留——它是**一个无状态门面**（[ADR-0006](adr/0006-services-drop-instance-state.md)；曾经的例外——一张按会话文件对键控的持有簿记表——已随端口化迁 infra 的 session-store，Manager 的触盘方法经 `SessionRepository` 端口各自的原子性呈现，[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)），不是会话记得去写的一个文件，也不是一份缓存：它只提供"读这两个文件、往这两个文件追加"的那些动词（`fillSession` / `appendMessage` / `buildContextEntries` / `setTitle` / `flushMeta` …），每次调用都作用在调用方递进来的那只袋上（[ADR-0006](adr/0006-services-drop-instance-state.md)、[ADR-0013](adr/0013-table-holds-live-half-only.md)）。所以"发给供应商的"、"恢复的进程看到的"、"磁盘上的"是同一件东西，而不是三件需要保持同步的东西——中间没有第二份可以漂的副本；唯一的缓存是快照里的 `suspended` 显示标记：它住在盘上而不在内存里，随时可从账本重放重建，只服务侧边栏的冷启动那一瞥，任何控制流不读它（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。账本的形状是 ADR-0005 的：`SessionState`（袋）是纯数据，`fillSession` 是磁盘到状态的**唯一**入口——打开一个会话、读一份快照、进程重启后重开，走的都是它，而这三种情形读到的都是**新的一份**；经端口落盘的每次写入都在闸内（闸本身住 infra 的实现），运行在飞的写入由删除否决序的第一步（中止 + 等收尾）覆盖——两半相加是全部写入方（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)），追加与快照重写都即时落盘。
+`Agent` 自己不保留会话记录，`SessionManager`（domain 的 `session/session-manager.ts`）也不保留——它是**一个无状态门面**（[ADR-0006](adr/0006-services-drop-instance-state.md)；曾经的例外——一张按会话文件对键控的持有簿记表——已随端口化迁 infra 的 session-store，Manager 的触盘方法经 `AgentRepository` 端口各自的原子性呈现，[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)），不是会话记得去写的一个文件，也不是一份缓存：它提供"打开一个会话收一份视图、往它记一道记录"的那些动词（`open` / `appendMessage` / `appendUsage` / `adoptView` / `moveLeaf` / `setTitle` / `flushState` …），每次调用都作用在调用方递进来的那只袋上（[ADR-0006](adr/0006-services-drop-instance-state.md)、[ADR-0013](adr/0013-table-holds-live-half-only.md)）。**账本怎么存、怎么重放是 infra 的事**（[ADR-0035](adr/0035-ledger-sinks-below-port.md)）：六种 kind 的行（`message` / `compaction` / `clear_tool_result` / `trim_tool_call_arg` / `leaf` / `usage`）、行串成的树、以及把行投影成消息的施加半——全部是 infra 的 `session-store` 的私有实现；domain 只见端口递来的**会话视图**：投影后的 `messages`（切口/截短/清空已应用）、对齐的 `messageIds` 与 `stamps`、`leafId`、整份文件的 `usageRecords`、标题回落 `firstUserText`、时间戳下限 `lastStamp`。所以"发给供应商的"、"恢复的进程看到的"、"磁盘上的"是同一件东西，而不是三件需要保持同步的东西——记录动词返回重投影后的视图、domain 用它整体替换袋的对齐数组，施加半只有一个家（不落盘会话的唯一内存镜像住 context 包的 `ContextManager`，[ADR-0037](adr/0037-context-split-from-session.md)）；唯一的缓存是快照里的 `suspended` 显示标记：它住在盘上而不在内存里，随时可从账本重放重建，只服务侧边栏的冷启动那一瞥，任何控制流不读它（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。账本的形状是 ADR-0005 的：`Session`（袋）是纯数据，端口的 `load` 是磁盘到状态的**唯一**入口——打开一个会话、读一份快照、进程重启后重开，走的都是它，而这三种情形读到的都是**新的一份**；经端口落盘的每次写入都在闸内（闸本身住 infra 的实现），运行在飞的写入由删除否决序的第一步（中止 + 等收尾）覆盖——两半相加是全部写入方（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)），追加与快照重写都即时落盘。
 
-在磁盘上，一个会话是**两个**文件，位于 `<agent home>/sessions/<id>.{json,jsonl}`，按 stem 配对（[ADR-0008](adr/0008-session-two-file-format.md)、[ADR-0014](adr/0014-flat-session-store.md)）。store 是**平的**，id **就是**地址：定位一个会话是一次存在性检查，不是一次全店遍历；它属于哪个项目记在快照的 `workDir` 字段里，侧边栏的分组从这里来，而不是从目录名来。**`.json` 是快照**：`SessionMeta` 的五个身份字段（`version`、`id`、`timestamp`、`workDir`、`parentSession`）加五个当前值（`title`、`model`、`thinkingLevel`、`activeTools`、`approval`——缺席意味着「从未选择」，这是区分「选了 off」和「没选过」的东西），另有一个不是选择的字段 `suspended`：停在审批闸门的显示缓存，仅 true 落盘、缺省即 false，版本不动、不迁移（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。每次变更整体原子重写（temp + rename），`CURRENT_SESSION_VERSION = 5` 的判定落在这份文件上。**`.jsonl` 是日志**：不可变的 entry 流，每一行是一条 entry，携带 `id`、`parentId`、`timestamp` 和一种 kind。父链接是让这个文件成为一棵树的东西；`leafId` 是对话当前所在之处，而移动它就是窗口在这棵树上行走的方式——见*会话树*。存在六种 kind：
+在磁盘上，一个会话是**两个**文件，位于 `<agent home>/sessions/<id>.{json,jsonl}`，按 stem 配对（[ADR-0008](adr/0008-session-two-file-format.md)、[ADR-0014](adr/0014-flat-session-store.md)）。store 是**平的**，id **就是**地址：定位一个会话是一次存在性检查，不是一次全店遍历；它属于哪个项目记在快照的 `workDir` 字段里，侧边栏的分组从这里来，而不是从目录名来。**`.json` 是快照**：`SessionState` 的四个身份字段（`version`、`id`、`timestamp`、`workDir`）加四个当前值（`title`、`model`、`thinkingLevel`、`mode`——缺席意味着「从未选择」，这是区分「选了 off」和「没选过」的东西），另有一个不是选择的字段 `suspended`：停在审批闸门的显示缓存，仅 true 落盘、缺省即 false，版本不动、不迁移（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。每次变更整体原子重写（temp + rename），`CURRENT_SESSION_VERSION = 6` 的判定落在这份文件上。**`.jsonl` 是日志**：不可变的行流，每一行携带 `id`、`parentId`、`timestamp` 和一种 kind——**这些行词汇是 infra 的私有实现**（[ADR-0035](adr/0035-ledger-sinks-below-port.md)）：domain 不认识任何一种 kind，它从端口收到的是投影后的会话视图。父链接是让这个文件成为一棵树的东西；`leafId` 是对话当前所在之处，而移动它就是窗口在这棵树上行走的方式——见*会话树*。存在六种 kind：
 
 - `message`，持有循环产生的或用户发出的 `Message`；
 - `compaction`，一个检查点（见下）；
 - `clear_tool_result`，它命名那些其文本被从视图中清掉的工作结果（见下）；
 - `trim_tool_call_arg`，它命名那些其记录的 tool-call 参数被缩短的 assistant 消息（见下）；
-- `leaf`，对话**去了哪里**的记录——`branch()` / `resetLeaf()` 在位置真的移动时写出的一条状态 entry，`buildIndex()` 重放它，让一次移动活过变冷与进程退出（见*会话树*）；
+- `leaf`，对话**去了哪里**的记录——`branch()` / `resetLeaf()` 在位置真的移动时写出的一条状态行，重放（infra）让它活过变冷与进程退出（见*会话树*）；
 - `usage`，一笔**不挂在任何消息上**的模型花销：`operation`、`model` 与整份 `usage`。这个构建已经不再写它（委派不在第一版范围内），但读取照旧——老文件里的记录照样按文件序计入总额，未知的 `operation` 按普通花销读，不拒绝。
 
 别的任何东西都整份保留并原样交回：**这个构建不认识的 kind 必须能活过一次读取**，因为是更新的构建写了它，而日志从不被重写。读取是逐行独立解析的，所以一行读不了不会让会话的其余部分也读不了。`prune` 和 `argtrim` 这两个更早构建的名字则不复存在——它们只出现在 v≤4 文件里，而那样的文件整对删除（见下），归一化这一层随之消失。
 
-配对残缺或版本不对的会话**直接删，不迁移**：扫描（`settleSessionFiles`）按 stem 配对两文件，只有一半、`.json` 版本不是本构建的、`.jsonl` 空而 `.json` 在——一律删两边；`fillSession` 打不开时同样先删再抛（[ADR-0008](adr/0008-session-two-file-format.md)）。
+配对残缺或版本不对的会话**直接删，不迁移**：扫描（`settleSessionFiles`）按 stem 配对两文件，只有一半、`.json` 版本不是本构建的、`.jsonl` 空而 `.json` 在——一律删两边；`load` 打不开时同样先删再抛（[ADR-0008](adr/0008-session-two-file-format.md)）。
 
-**侧边栏的冷启动读标记，不读账本。** 启动扫描（`buildSessionInfo`）从快照拿身份与当前值（含 `suspended` 标记），对日志只逐行过一遍做统计；`toSessionRow` 从标记派生行的 `pending`——被标记即报 1，不带数量，精确数字是点开后从账本派生的事实；`running` 构造上为 false，那从未被写下来。活半在场的会话由投影以账本派生的 live 值覆盖行，袋散去后以一次冷读（`snapshotOf`）settle 行，进程重启后从标记点亮（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。
+**侧边栏的冷启动读标记，不读账本。** 启动扫描（`buildSessionRow`）从快照拿身份与当前值（含 `pendingApproval` 标记），最近活动与标题回落由端口的 `describe` 一次给出——派生住 infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)；`toSessionRow` 从标记派生行的 `pending`——被标记即 true，侧栏要的只有有无，不带数量；`running` 构造上为 false，那从未被写下来。活半在场的会话由投影以账本派生的 live 值覆盖行，袋散去后以一次冷读（`snapshotOf`）settle 行，进程重启后从标记点亮（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。
 
-`buildContextEntries` 把分支变成仍在上下文里的 entry，施加那三个被记录成 entry 的决定：沿父链接从根走到 `leafId`，在那条分支上找到最新的 `compaction`，从它的 `firstKeptEntryId` 起全部取用、并丢掉之前的（换成这个检查点），然后清掉任何 `clear_tool_result` 记录命名的结果、缩短任何 `trim_tool_call_arg` 记录命名的参数。`buildSessionContext` 把这份清单投影成发给模型的东西，并报告快照里记录的 thinking level 和模型。
+**把行变成发给模型的东西是 infra 的投影**（[ADR-0035](adr/0035-ledger-sinks-below-port.md)）：沿父链接从根走到 `leafId`，在那条分支上找到最新的 `compaction` 行，从它的 `firstKeptEntryId` 起全部取用、并丢掉之前的（换成这个检查点），然后清掉任何 `clear_tool_result` 记录命名的结果、缩短任何 `trim_tool_call_arg` 记录命名的参数，再把这条链投影成消息——检查点投影成包着标签的 user 轮次，其余状态行不贡献任何东西。domain 从端口收到的 `messages` 就是这条投影的产物；记录动词返回的也是它——施加半只有一个家。
 
-写入是同步的，两类各走各的格式：六个 append 方法（`appendMessage`、`appendUsage`、`appendCompaction`、`appendTrimToolCallArgs`、`appendClearToolResults`、`appendLeafRecord`）把新 entry 链接到 leaf、移动 leaf，并往日志追加一行；五个快照方法（`setTitle`、`setModel`、`setThinkingLevel`、`setToolConfig`、`setSuspended`）改内存 meta，文件在手则当场整体重写，值没变不重写。`SessionManager.create()` **不写任何东西**：两份文件随第一条 user/assistant 消息**同时**出现（`persistEntry` 里 `hasConversation` 那道闸）——先 `.jsonl` 全量、后 `.json` 快照，所以 `.json` 的存在就是「会话存在」的 commit marker，出生半途而废留下的单边文件由扫描清掉。没人说过话的会话在盘上没有痕迹、在侧边栏没有一行；出生之前 meta 的变更只留内存，随出生写出。pi 的延迟创建因此被保留下来，代价是 id 在那之前不可寻址，而这段窗口由编排层的那张表承担——创建即装配并入表，id 从此可寻址，因为唯一会把这个 id 发出去的就是 hub 自己；进程重启，这份窗口一并消失，那条会话本来也没有内容可丢。标题在快照里有 `title` 时用它，没有才从第一条**有文本的**用户消息推导——活会话和列表一视同仁，读的都是同一份快照。
+写入是同步的，两类各走各的格式：记录动词（`appendMessage`、`recordUsage`、`recordCompaction`、`recordTrimmedArgs`、`recordClearedResults`、`moveLeaf`）把新行链接到 leaf、移动 leaf，并往日志追加一行（domain 收回收据或重投影视图）；五个快照方法（`setTitle`、`setModel`、`setThinkingLevel`、`setMode`/`setApprovalOverride`、`setSuspended`）改内存 state，文件在手则当场整体重写，值没变不重写。**会话随第一条 user/assistant 消息出生**：两份文件在那条消息的追加里**同时**出现（诞生的角色检查住 infra 的 `appendMessage`，`SessionManager.create()` 不写任何东西）——先 `.jsonl` 全量、后 `.json` 快照，所以 `.json` 的存在就是「会话存在」的 commit marker，出生半途而废留下的单边文件由扫描清掉。没人说过话的会话在盘上没有痕迹、在侧边栏没有一行；出生之前 state 的变更只留内存，随出生写出。pi 的延迟创建因此被保留下来，代价是 id 在那之前不可寻址，而这段窗口由编排层的那张表承担——创建即装配并入表，id 从此可寻址，因为唯一会把这个 id 发出去的就是服务端自己；进程重启，这份窗口一并消失，那条会话本来也没有内容可丢。标题在快照里有 `title` 时用它，没有才从第一条**有文本的**用户消息推导——活会话和列表一视同仁，读的都是同一份快照。
 
-**用量是按文件记的账，不是按分支。** 状态行的 token 总数由 `sessionUsage` 从**整个文件**的 entry 折出——assistant 消息身上的 `usage`、`compaction` entry 存的摘要调用花销、`usage` entry 记的委派花销，三处来源、一个总数——而不是从活跃分支的消息折：被切走的分支上烧掉的 token 也烧掉了，压缩之前的消息不再出现在上下文里、可它们的请求曾经发出，这两个事实都不随 leaf 在哪而改变。总和里唯一的例外是 `contextTokens`（当前上下文占用）：它不是累计值，而是活跃分支最后一条带 usage 的 assistant 消息报出的占用量，属于 leaf 所在的那条分支。窗口客户端在 `turn_end` 上增量折 assistant 消息、由 `status` 帧与服务端的总额对齐，所以一笔 `usage` entry 落账后，客户端在下一个状态帧到来时收回这笔账。
+**用量是按文件记的账，不是按分支。** 状态行的 token 总数由 `sessionUsage` 从视图的 `usageRecords`——**整个文件**按文件序收集的三处来源（assistant 消息身上的 `usage`、`compaction` 行存的摘要调用花销、`usage` 行记的委派花销）——折出一个总数，而不是从活跃分支的消息折：被切走的分支上烧掉的 token 也烧掉了，压缩之前的消息不再出现在上下文里、可它们的请求曾经发出，这两个事实都不随 leaf 在哪而改变。总和里唯一的例外是 `contextTokens`（当前上下文占用）：它不是累计值，而是活跃分支最后一条带 usage 的 assistant 消息报出的占用量，属于 leaf 所在的那条分支。窗口客户端在 `turn_end` 上增量折 assistant 消息、由 `status` 帧与服务端的总额对齐，所以一笔 `usage` 记录落账后，客户端在下一个状态帧到来时收回这笔账。
 
-这就是 `prepareRequest` 要紧的原因：它让供应商请求和文件一致，无论会话是一秒前创建的还是重启后恢复的。hook 改写过的工具结果不是例外，也不需要任何按请求的现算：落盘的 content 就是最终版（写边界兜底归档超大结果），请求、快照与 wire 读到的是同一份；result 被清掉时 clear 后到后赢，被压缩折掉时消息连同它的版本一起离开视图。
+这就是 `prepareRequest` 要紧的原因：它让供应商请求和文件一致，无论会话是一秒前创建的还是重启后恢复的——请求读的就是袋里的 `messages`，而袋是端口视图的原样。hook 改写过的工具结果不是例外，也不需要任何按请求的现算：落盘的 content 就是最终版（写边界兜底归档超大结果），请求、快照与 wire 读到的是同一份；result 被清掉时 clear 后到后赢，被压缩折掉时消息连同它的版本一起离开视图。
 
 ### 压缩
 
-一段长对话是**被折叠**的，不是被截断的。触发条件是模型的上下文窗口减去固定的 33,000 token 保留量（`compactionThresholdFor`），所以同一份会话在小窗口模型下会压缩，在大窗口下不会；这份保留量覆盖估计看不到的东西——打头的系统提示词、工具声明、以及即将生成的那条回复——而一个拿不出 33k 的窗口改为拿出自己的一半，因为非正的触发条件会被读成"永不压缩"。
+一段长对话是**被折叠**的，不是被截断的。触发条件是**整个请求**：`estimateTokens` 量的消息加上 prompt 与工具声明（`prepareRequest` 在拼好那两处之后量一次、作为 `overheadTokens` 递进 context 包，[ADR-0051](adr/0051-compaction-measures-whole-request.md)），与模型的上下文窗口减去固定的 33,000 token 保留量（`compactionThresholdFor`）比较，所以同一份会话在小窗口模型下会压缩，在大窗口下不会。保留量如今只兜住两件量不到的事——即将生成的那条回复、以及「四个字符一个 token」对中文这类文本的低估；一个拿不出 33k 的窗口改为拿出自己的一半，因为非正的触发条件会被读成"永不压缩"。报告出去的两个数字（`tokensBefore` / `contextTokens`）仍是消息自己的估算，与事件和账本一贯的含义一致。
 
 **先截参数，再清结果，只有还不够时才摘要。** `maybeCompact` 走三步：
 
-1. `write` 和 `edit` 记录下来的参数——`ARG_TRIM_TOOLS`（根 `types.ts` 的政策常量，由 session 包的决策半消费）里仅有的两个——携带的正文就活在它们改过的那些文件里，所以一旦某次调用的结果上了分支，视图就只保留它们的前 200 个字符加一个 `... [truncated] ...` 标记。这一步不花钱、也不需要时钟，所以即使会话是热的它也照跑。
-2. 一小时没有请求，意味着供应商已经丢掉了这个提示词的缓存，所以此后每个没人看过一眼的结果都在被全额计费；session 包 `clear-tool-results.ts` 的决策半命名那些**可重新取得**的——`REFETCHABLE_TOOLS`，一次运行通过重新跑一遍就能产出的所有东西——**除了最新的五个**。这份清单说的是"哪些可以走"，不是"哪些必须留"：一份只写过一次的报告、或对话本身产出的任何其他答案，无论多旧都保留，因为再问一次也复现不出来。
+1. `write` 和 `edit` 记录下来的参数——`ARG_TRIM_TOOLS`（根 `types.ts` 的政策常量，由 context 包的决策半消费）里仅有的两个——携带的正文就活在它们改过的那些文件里，所以一旦某次调用的结果上了分支，视图就只保留它们的前 200 个字符加一个 `... [truncated] ...` 标记。这一步不花钱、也不需要时钟，所以即使会话是热的它也照跑。
+2. 一小时没有请求，意味着供应商已经丢掉了这个提示词的缓存，所以此后每个没人看过一眼的结果都在被全额计费；context 包 `clear.ts` 的决策半命名那些**可重新取得**的——`REFETCHABLE_TOOLS`，一次运行通过重新跑一遍就能产出的所有东西——**除了最新的五个**。这份清单说的是"哪些可以走"，不是"哪些必须留"：一份只写过一次的报告、或对话本身产出的任何其他答案，无论多旧都保留，因为再问一次也复现不出来。
 3. 只有到这时才为一份摘要付费。
 
 缓存是否已经没了，是从最新的 **assistant** 消息——最后一次供应商调用——量的，而不是从最新的 entry 量：用户刚敲的消息只有几秒大，关于被缓存了什么它什么也没说。如果截短后或清空后的视图已经在触发条件之下，那就到此为止、不发请求——这正是排序的意义所在，因为重写一段供应商已经读过的提示词的中间部分，比它省下的 token 更贵。
 
-前两步是决定，并且被**记录成决定**：`appendTrimToolCallArgs` 和 `appendClearToolResults` 写出命名了它们所覆盖内容的 `trim_tool_call_arg` 和 `clear_tool_result` entry，而 `buildContextEntries` 施加它们，所以下一次请求、窗口、以及明天读这个文件的进程，看到的都是同一份会话，不必重新决策。它们命名的东西在文件里原封未动——这种格式从不重写一行——这正是让文件保持为完整记录、而会话只是它的一个视图的原因。
+前两步是决定，并且被**记录成决定**：`ContextManager` 调 `recordTrimmedArgs` 和 `recordClearedResults`，写出命名了它们所覆盖内容的 `trim_tool_call_arg` 和 `clear_tool_result` 行，施加半（infra 的投影）施加它们并随重投影视图交回，所以下一次请求、窗口、以及明天读这个文件的进程，看到的都是同一份会话，不必重新决策（决策半住 context 包、施加半下沉 infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)、[ADR-0037](adr/0037-context-split-from-session.md)）。它们命名的东西在文件里原封未动——这种格式从不重写一行——这正是让文件保持为完整记录、而会话只是它的一个视图的原因。
 
-摘要**不逐字保留任何东西**。每一个已完成的轮次都被折叠，只有**正在飞的那一轮**——最新的 turn start 及其之后的一切——作为消息存活；尾部没有 token 预算，所以一个不断压缩的会话会不断扩展**同一份**摘要。切口就是那个最新的 turn start，在 `prepareCompaction` / `findCutPoint`（session 包 `compaction.ts`）里，而遍历从最新的检查点之后开始。只有 turn start 能作为候选，因为供应商会拒绝一个其调用缺失的工具结果。
+摘要**不逐字保留任何东西**。每一个已完成的轮次都被折叠，只有**正在飞的那一轮**——最新的 turn start 及其之后的一切——作为消息存活；尾部没有 token 预算，所以一个不断压缩的会话会不断扩展**同一份**摘要。切口就是那个最新的 turn start，在 `prepareCompaction` / `findCutPoint`（context 包 `compaction.ts`，ADR-0037）里，而遍历从最新的检查点之后开始。只有 turn start 能作为候选，因为供应商会拒绝一个其调用缺失的工具结果。
 
 这次请求是**一次**供应商调用：`summarizationPrompt()` 把对话写出来——会话里的消息本就是模型可读的形状，压缩检查点是包着标签的 user 消息——，并加上 pi 的结构化检查点指令——在扩展上一份摘要时用 update 变体，再加 `SUMMARIZATION_SYSTEM_PROMPT` 作为 system 消息——而 `Agent.summarize` 用**会话自己的模型**来发它，那个模型携带的 key、端点和窗口与对话发送时所用的一致，并带 `cacheRetention: "none"`，因为一次性的摘要永远不会再被发送。它不经过循环，所以它自己归一化上下文，而不是继承循环为某一轮准备的东西。响应的 `stopReason` 必须是干净的：`error` 和 `length` 都抛出，因为一份残缺的摘要会静默丢掉它声称代表的那段历史。它是唯一一次不经过循环的认证调用，所以 key 被点名在它上面，而调用方不点名时传输层回落到模型自己的 key——一个点名了端点却没点名凭据的请求会在 setup 阶段被拒绝，而这正是从前"某个会话的行一直都有 key，摘要却失败"的原因。写下来的是一条 `compaction` entry：`summary`、`firstKeptEntryId`、`tokensBefore`、摘要调用的 usage。提示词不在其中——它每次请求都重建，恢复时拿到的就是当下的那份。产不出摘要的压缩把会话原样留下，并被报告为 `compaction_failed` 而不是抛出：为它让这一轮失败，会用请求路径内部的一次崩溃去替换一个清楚的上下文溢出错误。
 
 ## 谁拥有一个会话
 
-`SessionHub`（case 的 `src/hub.ts`）持有一个编排层，此外什么都没有：编排层是本进程唯一的一份，方法一律以会话 id 调用；账本、工具表（`ToolManager`，[ADR-0011](adr/0011-tool-manager-instance-table.md)）与各设置簇的持有者由 `createSessionAgent()` 按注入的端口造、只被编排层消费（[ADR-0028](adr/0028-settings-ownership-per-manager.md)），hub 只认编排层的公开面（[ADR-0012](adr/0012-agent-facade.md)；模型行归 `ModelManager`，见*装配与设置*）；会话状态的那张表在编排层手里——每 id 一份 `AgentState` 的 live 半（两条队列、在飞运行），进程重启即从零重建（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。除此之外 hub 只记两个容器：一张按会话的订阅表（`Map<sessionId, Set<SessionSubscription>>`，编排层经构造注入的 sink 查这张表分发）与一个全局通道（`Set<GlobalSubscription>`，这台机器上的列表）；分层与理由见 [ADR-0024](adr/0024-mux-only-frames.md)。改变会话的并发保护不住在这里——闸住 infra 的 session-store（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）：一张按会话文件对键控的持有计数表（键是 `.jsonl` 的规范文件键，锁的单位与它保护的 `.json` + `.jsonl` 重合），触碰文件对的端口方法各自原子，`remove` 是唯一跨 await 的持有者、闸罩它全程；撞上闸内的一次删除即以 `UnknownSessionError` 拒绝——读作「没有这个会话」。**闸不拼装任何东西**——袋由运行自己装配、空闲自散（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。**订阅不拥有会话**：一条逻辑流是 `MuxConnection` 观看表里的一行（连接 × 会话），它不占闸、也不让会话跑起来。所以一个会话可以在没人在看的情况下运行，而一个开着却闲置的窗口连一份状态都不必替它留着——它要的每一帧都来自一次读或一次运行。
+会话应用层退场后（[ADR-0046](adr/0046-case-layer-retired.md)、[ADR-0047](adr/0047-subscriptions-into-agent.md)），本进程只剩一个编排层：它是唯一的一份，方法一律以会话 id 调用，controller 直接拼它；账本、工具表（`ToolManager`，[ADR-0011](adr/0011-tool-manager-instance-table.md)）与各设置簇的持有者由 `createSessionAgent()` 按注入的端口造、只被编排层消费（[ADR-0028](adr/0028-settings-ownership-per-manager.md)）；编排层对上层只暴露公开面（[ADR-0012](adr/0012-agent-facade.md)；模型行归 `ModelManager`，见*装配与设置*）；会话状态的那张表在编排层手里——每 id 一份 `AgentState` 的 live 半（两条队列、在飞运行），进程重启即从零重建（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。它另外记两个容器：一张按会话的订阅表（`Map<string, Set<SessionSubscription>>`，emit 点直查它分发）与一个全局通道（`Set<GlobalSubscription>`，这台机器上的列表——行与整表重发都从这里扇出）；分层与理由见 [ADR-0024](adr/0024-mux-only-frames.md)。改变会话的并发保护不住在这里——闸住 infra 的 session-store（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）：一张按会话文件对键控的持有计数表（键是 `.jsonl` 的规范文件键，锁的单位与它保护的 `.json` + `.jsonl` 重合），触碰文件对的端口方法各自原子，`remove` 是唯一跨 await 的持有者、闸罩它全程；撞上闸内的一次删除即以 `UnknownSessionError` 拒绝——读作「没有这个会话」。**闸不拼装任何东西**——袋由运行自己装配、空闲自散（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。**订阅不拥有会话**：一条逻辑流是 `MuxConnection` 观看表里的一行（连接 × 会话），它不占闸、也不让会话跑起来。所以一个会话可以在没人在看的情况下运行，而一个开着却闲置的窗口连一份状态都不必替它留着——它要的每一帧都来自一次读或一次运行。
 
-读会话不算在内，而且**读不装配任何东西、也不留下任何东西**（[ADR-0013](adr/0013-table-holds-live-half-only.md)）：`SessionController.read()` 不占闸，hub 的 `snapshotOf()` 转发编排层同名公开面，后者现开一只袋、从两个文件重放、回答、丢掉——表里的成员资格既不增加也不减少。没有驱逐边，也没有哪次读取替谁收尾：袋的离开是它自己的事——运行自己的结束路径散袋、`abort` 的弃置清扫末尾自己散、停驻在审批闸门上的袋拒绝散。**窗口打开一个会话也不走这条路**：打开与切换都是一次订阅，`open` 帧以一份基线作答（[ADR-0009](adr/0009-open-session-over-mux.md)），导航路径上没有一次读取；`read()` 是命令面的读一半，脚本与诊断用它。页面加载是唯一的例外，而且是"开哪一个"的例外：先问一次 `GET /api/sessions/current`，再由同一帧 `open` 把它打开（见*API*一节）。订阅也一样：`SessionHub.subscribe(sessionId, 订阅)` 把元素挂进那张按会话的表，兴趣由「实现了哪几个可选方法」表达——窗口声明 `event` / `state` / `baseline` / `baselineFailed` / `gone` / `failure` 里它要的那几个，侧栏的行没有自己的订阅——增量直接站在编排层的 sink 里折算成 `SessionRowPatch` 推给全局通道（[ADR-0027](adr/0027-rows-computed-not-stored.md)），服务端不为行养任何内存。注册的**同一拍**就交付 baseline（在声明了 `baseline` 时）：活半同步交回袋里的在飞状态，冷半读盘后异步交回，恰好一次；冷读失败交 `baselineFailed`，此后这个订阅不再有交付。`gone` 只在会话被删除或进程收摊时到达，观看中的流以 `end` 作别。退订宽容且幂等，且只清「这一次订阅拿到的那一格」——迟到的退订不得替同 id 上后来的订阅清表。它不拼装、不持有任何东西，观看不占闸、也不让会话跑。
+读会话不算在内，而且**读不装配任何东西、也不留下任何东西**（[ADR-0013](adr/0013-table-holds-live-half-only.md)）：`SessionController.read()` 不占闸，直接调编排层的 `snapshotOf()`，后者现开一只袋、从两个文件重放、回答、丢掉——表里的成员资格既不增加也不减少。没有驱逐边，也没有哪次读取替谁收尾：袋的离开是它自己的事——运行自己的结束路径散袋、`abort` 的弃置清扫末尾自己散、停驻在审批闸门上的袋拒绝散。**窗口打开一个会话也不走这条路**：打开与切换都是一次订阅，`open` 帧以一份基线作答（[ADR-0009](adr/0009-open-session-over-mux.md)），导航路径上没有一次读取；`read()` 是命令面的读一半，脚本与诊断用它。页面加载是唯一的例外，而且是"开哪一个"的例外：先问一次 `GET /api/sessions/current`，再由同一帧 `open` 把它打开（见*API*一节）。订阅也一样：`Agent.subscribe(sessionId, 订阅)` 把元素挂进那张按会话的表，兴趣由「实现了哪几个可选方法」表达——窗口声明 `event` / `state` / `baseline` / `baselineFailed` / `gone` / `failure` 里它要的那几个，侧栏的行没有自己的订阅——增量在 emit 点就地折算成 `SessionRow` 推给全局通道（[ADR-0027](adr/0027-rows-computed-not-stored.md)），服务端不为行养任何内存。注册的**同一拍**就交付 baseline（在声明了 `baseline` 时）：活半同步交回袋里的在飞状态，冷半读盘后异步交回，恰好一次；冷读失败交 `baselineFailed`，此后这个订阅不再有交付。`gone` 只在会话被删除或进程收摊时到达，观看中的流以 `end` 作别。退订宽容且幂等，且只清「这一次订阅拿到的那一格」——迟到的退订不得替同 id 上后来的订阅清表。它不拼装、不持有任何东西，观看不占闸、也不让会话跑。
 
-no-gap——先看到状态，再看到其后的每个变更，按发生顺序——是一份**两半保证**，两半各有各的家。**hub 半是机制**：`subscribe` 在 hub 内部一体完成注册、活冷分岔与 baseline 交付——活半在返回之前的同一个同步块里 `snapshotNow` 并同步交回快照（`baseline(snapshot)` 也在这一拍，注册后、快照前没有任何 `await`、没有任何事件循环拍）；冷半读盘（`snapshotOf`）后异步交回**恰好一次**；冷读取失败交回原始 error，**恰好一次**，此后除 `gone` 的告别外不再有交付。于是旧写法里「注册之后必须在同一同步块内写 baseline」那条**约定**退场了：分岔在 hub 内部完成，调用方只收结果——没有拿到"一半决策权"的写法，想违反都没有违反的写法。重发路径（已订阅流上的第二个 `open`、分支移动）不重新订阅，走 `snapshotFor`：同一个分岔的第二个交付时机，判定与读取仍只在 hub 内部的那一处。
+no-gap——先看到状态，再看到其后的每个变更，按发生顺序——是一份**两半保证**，两半各有各的家。**编排层半是机制**：`subscribe` 在 `Agent` 内部一体完成注册、活冷分岔与 baseline 交付——活半在返回之前的同一个同步块里 `snapshotNow` 并同步交回快照（`baseline(snapshot)` 也在这一拍，注册后、快照前没有任何 `await`、没有任何事件循环拍）；冷半读盘（`snapshotOf`）后异步交回**恰好一次**；冷读取失败交回原始 error，**恰好一次**，此后除 `gone` 的告别外不再有交付。于是旧写法里「注册之后必须在同一同步块内写 baseline」那条**约定**退场了：分岔在编排层内部完成，调用方只收结果——没有拿到"一半决策权"的写法，想违反都没有违反的写法。重发路径（已订阅流上的第二个 `open`、分支移动）不重新订阅，走 `snapshotFor`：同一个分岔的第二个交付时机，判定与读取仍只在 `subscribe` / `snapshotFor` 内部的那一处。
 
 **连接半是帧序**：baseline 帧先于本观看 backlog 里的任何帧写出。`subscribe` 返回前 `baseline` 已同步回调、回调里同步写帧，而任何 emit 只能落在下一个事件循环拍，所以该帧天然排在前面——JS 单线程下由同步写成立，不是靠排队论证。
 
-**缝在交付结果与帧序之间**：hub 只交结果（快照或原始 error），`MuxConnection` 决定帧序与失败的措辞。冷读取期间到达的帧先进 backlog、baseline 写出后按序冲刷，这是单条流上的帧秩序，留在连接层——hub 不认识帧。判据是分层那一条：离开 HTTP/WS 还成立的问题归 hub，所以读盘归 hub、错误归因的文案留帧层（`frames.ts` 的 `baselineFailureText`）。
+**缝在交付结果与帧序之间**：编排层只交结果（快照或原始 error），`MuxConnection` 决定帧序与失败的措辞。冷读取期间到达的帧先进 backlog、baseline 写出后按序冲刷，这是单条流上的帧秩序，留在连接层——编排层不认识帧。判据是分层那一条：离开 HTTP/WS 还成立的问题归编排层，所以读盘归它、错误归因的文案留帧层（`frames.ts` 的 `baselineFailureText`）。
 
 ```
 一条常驻连接 ─┐ 订阅表（连接 × 会话，不占闸）
@@ -342,11 +380,11 @@ no-gap——先看到状态，再看到其后的每个变更，按发生顺序�
 
 （图里的两半写入方各归各的覆盖：闸罩「经端口的写入」，运行在飞的一轮由删除否决序的第一步——中止 + 等收尾——覆盖，两半相加恰好是全部写入方（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）。）
 
-每个 id 一份所有权就是全部要点：**把所有权按连接而不是按会话来决策**，就意味着同一个会话上的两个标签页各自往同一对文件上跑、各自独立地追加，而没有一处能回答"这个会话现在是谁在跑"。（编排层本身已经是全进程一份，所以这条代价今天不再表现为两个 `Agent` 对象，而是表现为两条运行争一份会话——结论没变，形状变轻了。）文件闸是唯一数进闸的东西——经端口改变会话文件对的每个方法都经过它（在 infra 内部）——而订阅故意绕开它："谁在改变这个会话文件对"（闸回答的）与"这条连接要不要这个会话的内容"（订阅回答的）是两个永不互相换算的问题（[ADR-0001](adr/0001-transport-websocket-mux.md)；该论证里默认多客户端互不知情的那一半已由 [ADR-0022](adr/0022-drop-send-reference.md) 撤销，分离本身仍成立）。一个标签页落在哪个会话上由它记住的 id 决定，所以重载恢复的是它当时在看的那段对话，而不是 hub 会默认到的那个。
+每个 id 一份所有权就是全部要点：**把所有权按连接而不是按会话来决策**，就意味着同一个会话上的两个标签页各自往同一对文件上跑、各自独立地追加，而没有一处能回答"这个会话现在是谁在跑"。（编排层本身已经是全进程一份，所以这条代价今天不再表现为两个 `Agent` 对象，而是表现为两条运行争一份会话——结论没变，形状变轻了。）文件闸是唯一数进闸的东西——经端口改变会话文件对的每个方法都经过它（在 infra 内部）——而订阅故意绕开它："谁在改变这个会话文件对"（闸回答的）与"这条连接要不要这个会话的内容"（订阅回答的）是两个永不互相换算的问题（[ADR-0001](adr/0001-transport-websocket-mux.md)；该论证里默认多客户端互不知情的那一半已由 [ADR-0022](adr/0022-drop-send-reference.md) 撤销，分离本身仍成立）。一个标签页落在哪个会话上由它记住的 id 决定，所以重载恢复的是它当时在看的那段对话，而不是服务器会默认到的那个。
 
 一条逻辑流结束（客户端 `cancel`）只是停止转发：它**刻意不**中止——正在飞的运行继续跑、继续持久化，所以刷新页面、关掉标签页、或切换会话都不可能截断一份会话记录。观看不需要任何重绑：分发按 id 查那张按会话的订阅表，冷会话与活会话的订阅者拿的是同一张表的入口，观看中的会话开始运行的那一刻事件自然流入。`undefined`（一帧 `end`）只在一个时刻到达：会话被删除（或进程收摊）——"从来没在跑"与"看着的会话停了"都不是它的时刻。
 
-出闸是即时的，但**仅此而已**：最后一个持有者离开只是把计数减到零、条目删除——没有收摊（reap），没有宽限，没有随之而来的任何生命周期机器。**"开着"这个概念不存在了**：袋随运行生灭——运行自己的结束路径散袋、`abort` 的弃置清扫末尾自己散、停驻在审批闸门上的袋拒绝散——磁盘上的两个文件才是唯一事实。一个停在审批上的会话因此可以停驻任意久：袋就在表上，答案经审批端点到达后启动恢复运行，恢复运行的结束路径把袋还回去。真正没人来接的问题由两条路关闭：`abort` 末尾的 `denyAllApprovals` 把悬空调用合成错误结果收尾（"The run was aborted."）；进程收摊走 `hub.close()` → `Agent.closeAll()`——运行比发起它的请求活得久（202 语义），只有编排层的表知道谁在跑：
+出闸是即时的，但**仅此而已**：最后一个持有者离开只是把计数减到零、条目删除——没有收摊（reap），没有宽限，没有随之而来的任何生命周期机器。**"开着"这个概念不存在了**：袋随运行生灭——运行自己的结束路径散袋、`abort` 的弃置清扫末尾自己散、停驻在审批闸门上的袋拒绝散——磁盘上的两个文件才是唯一事实。一个停在审批上的会话因此可以停驻任意久：袋就在表上，答案经审批端点到达后启动恢复运行，恢复运行的结束路径把袋还回去。真正没人来接的问题由两条路关闭：`abort` 末尾的 `denyAllApprovals` 把悬空调用合成错误结果收尾（"The run was aborted."）；进程收摊走 `events.close()` → `Agent.closeAll()`——运行比发起它的请求活得久（202 语义），只有编排层的表知道谁在跑：
 
 ```
 出闸     -> 计数减一、归零删条目，仅此而已（袋的去留与它无关）
@@ -356,7 +394,7 @@ no-gap——先看到状态，再看到其后的每个变更，按发生顺序�
             -> 闸内 rm（先 .json 提交标记、后 .jsonl 流） -> 出表；202 应答先到
 ```
 
-删除不再以「有人在用」为由失败——409 退场，删除的失败只剩真正的病态（文件已损、id 非法）。删除的串行化在文件闸的 `closing` 上（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）：删除在闸内立起它，rm 的 await 窗口里一切进闸尝试撞上它、以 `UnknownSessionError` 拒绝——读作「没有这个会话」，而不是等待后在文件消失之处打开。遗忘是安全的，因为磁盘上的两个文件才是持久副本。由此有三个后果：持久化不依赖传输层监听者，所以没人看的一轮也照样落盘；一个无视自己中止信号的工具会让它的会话常驻，所以 `bash` 遵守它，未来任何长跑工具也必须遵守；关闭会先结束每条连接（`MuxServer.close()` 让它们放弃订阅），正是这一点让 `SessionHub.close()` 得以完成。
+删除不再以「有人在用」为由失败——409 退场，删除的失败只剩真正的病态（文件已损、id 非法）。删除的串行化在文件闸的 `closing` 上（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）：删除在闸内立起它，rm 的 await 窗口里一切进闸尝试撞上它、以 `UnknownSessionError` 拒绝——读作「没有这个会话」，而不是等待后在文件消失之处打开。遗忘是安全的，因为磁盘上的两个文件才是持久副本。由此有三个后果：持久化不依赖传输层监听者，所以没人看的一轮也照样落盘；一个无视自己中止信号的工具会让它的会话常驻，所以 `bash` 遵守它，未来任何长跑工具也必须遵守；关闭会先结束每条连接（`MuxServer.close()` 让它们放弃订阅），正是这一点让 `Agent.closeAll()` 得以完成。
 
 **谁限制写？** 一条常驻连接就是一个 `Writable`，而对端不读时"继续写"的官方后果是无界缓冲，直到进程被自己的内存压垮。所以写侧**必须有界**：`write()` 返回 `false` 之后停写，后续帧进一个有界队列（4 MiB / 10 秒），超限用 `1013`（"try again later"）关掉**整条连接**。这是隔离性付的账——一条连接卡住不会拖住 agent 循环，代价是恢复要靠客户端重连 + 逐条重放订阅 + 一份新基线。这个上限（10 秒）刻意低于客户端的读超时（15 秒），好让"通道卡住"以服务端的 close 收场，而不是等客户端把 watchdog 耗完。
 
@@ -372,15 +410,15 @@ entry 自格式变更起就携带 `id` / `parentId`，所以一个会话的文�
 
 让这棵树可导航的是 `getBranchPoints()`：一条对话从它**以多于一种方式继续过**的消息，每种继续方式一个选项。一个子节点只在**有一条消息能通过它抵达**时才算数。`compaction`、`clear_tool_result`、`trim_tool_call_arg`、`leaf`、`usage` entry 是状态，而不是对话可以被恢复到的位置，所以一条位于消息之前的状态 entry 会被**穿过去**，而不是被当作一个空选项提供出来——回退、切换模型、再问一次是**一条**继续，不是两条。每个选项用它下方最早的那条消息来打标签，这正是让窗口能说出"它**没有**展示的那个选项通向哪里"的东西。
 
-**报告的是整份日志，不是活跃链。** 一次走遍文件里的每一条 entry，把每一处分叉都报出来，只有 `options[].active` 是与链相关的（哪一条选项是 leaf 现在走的那条）。这是树的**归属**问题：树是这段对话的形状，不是 leaf 当前位置的形状。只报链上的分叉时，回退到第一条之后，它下面的岔就从图上消失了——同一个会话，同一个文件，位置一动就少一半树，而"我能回到哪里去"正是这张图唯一要回答的问题。每个分支点因此还带一个 `anchor`：窗口按 entry 摆卡片（线上的一句 user 消息，或更早某个分叉点已经画出来的那条走法），`anchor` 就是这个点上方最近的那张卡。点本身不一定在线上，`anchor` 一定是它的祖先——所以按文件序折进来的窗口，永远在摆一个点之前就摆好了它要挂上去的那张卡。
+**报告的是整份日志，不是活跃链。** 一次走遍文件里的每一条 entry，把每一处分叉都报出来，只有 `options[].current` 是与链相关的（哪一条选项是 leaf 现在走的那条）。这是树的**归属**问题：树是这段对话的形状，不是 leaf 当前位置的形状。只报链上的分叉时，回退到第一条之后，它下面的岔就从图上消失了——同一个会话，同一个文件，位置一动就少一半树，而"我能回到哪里去"正是这张图唯一要回答的问题。每个分支点因此还带一个 `anchor`：窗口按 entry 摆卡片（线上的一句 user 消息，或更早某个分叉点已经画出来的那条走法），`anchor` 就是这个点上方最近的那张卡。点本身不一定在线上，`anchor` 一定是它的祖先——所以按文件序折进来的窗口，永远在摆一个点之前就摆好了它要挂上去的那张卡。
 
 **选择是会话的，不是分支的。** 两文件格式之前，工具与审批配置随分支走——`branchTo` 移动 leaf 后重放目标分支的 `tool_config` entry。快照化之后这套重放不存在了：`activeTools` 与 `approval` 是会话 `.json` 里的当前值，与模型、标题同属「会话是什么」的那一半，移 leaf 改不了它们，`branchTo` 因此不再发 `config_changed`（[ADR-0008](adr/0008-session-two-file-format.md)）。要改选择，走的仍是与分支无关的那两个命令。
 
 **只有 entry id 在传。** `BranchOption` 携带子节点的 id 和一个标签——**从不**携带那个选择所通向的 tip。一条分支在它的 tip 上生长，所以一个被记住的 tip 在那条分支被继续的那一刻就成了过期指针，而一个持有它的窗口会回退到对话早已离开的地方；服务器在做选择时从 id 往下走。`SessionSnapshot.branchPoints` 就是这条 wire 的全部，所以一个无视它的客户端画的仍然只是它一直在画的那一条链。
 
-在 HTTP 上，一次移动是 `POST /api/sessions/{id}/branch`，带 `{ entryId, descend? }`，用会话的新状态作答。一棵变了的树不只是发问客户端的私事，所以 `Agent` 发出 `branch_changed`，而每条订阅用一帧新的 `baseline` 来回应它——`MuxConnection` 的 `pushBaseline` 走 hub 的 `snapshotFor`（不重新订阅，活冷分岔仍只在 hub 内部），自己只布防 backlog，让读盘期间到达的帧排在 baseline 之后。有两样东西发出它，而它们是同一件事从两侧看：一个移动了的 leaf（一个窗口选了另一条走法——否则显示旧链的第二个标签页会把它的下一条 prompt 发往一条它并未在展示的分支），以及在一条**已有继续**的消息**之后**追加（回退再问一次就是这样把那条消息变成一个分支点的）。没有第二种情况，窗口会一直留着它从旧快照读到的分支点，而它刚写下的那条走法的切换器要等到重载才出现。
+在 HTTP 上，一次移动是 `POST /api/sessions/{id}/branch`，带 `{ entryId, descend? }`，用会话的新状态作答。一棵变了的树不只是发问客户端的私事，所以 `Agent` 发出 `branch_changed`，而每条订阅用一帧新的 `baseline` 来回应它——`MuxConnection` 的 `pushBaseline` 走 `agent.snapshotFor`（不重新订阅，活冷分岔仍只在编排层内部），自己只布防 backlog，让读盘期间到达的帧排在 baseline 之后。有两样东西发出它，而它们是同一件事从两侧看：一个移动了的 leaf（一个窗口选了另一条走法——否则显示旧链的第二个标签页会把它的下一条 prompt 发往一条它并未在展示的分支），以及在一条**已有继续**的消息**之后**追加（回退再问一次就是这样把那条消息变成一个分支点的）。没有第二种情况，窗口会一直留着它从旧快照读到的分支点，而它刚写下的那条走法的切换器要等到重载才出现。
 
-leaf 自己也在文件里。一次**真的移动了位置**的移动——`branch()` / `resetLeaf()`，也就是 `Agent.branchTo` 落到存储层的那个动作——写出一条 `leaf` 状态 entry：`leafId` 字段记对话**去了哪里**（一个 entry id，或 null 意为"第一条 entry 之前"），而 entry 自己以移动前那个 leaf 为父节点追加、且这次追加**不推进** leafId——树的位置记"这次追加发生在哪"，`leafId` 字段记"对话去了哪"，两个事实各占一个字段。移动到当前所在之处不写（`recordSelection` 同款守卫），所以连续的空移动不增长文件；普通的追加推着 leaf 走，不需要记录——文件最后一条 entry 就是位置。`buildIndex()` 按文件序重放：`leaf` entry 把 leafId 设成它记录的位置，其余每种 entry 把 leafId 设成自己——后写的是最后的话，一条旧记录像一条旧的 `compaction` 一样自然过期；记录的目标不在文件里时（只有手改的文件能造出来）回落到 entry 自己的树位置。`leaf` 记录的加入不需要换版本号——kind 集合本来就是开放的，这个构建不认识的 kind 原样带过；换版本号的是文件的**代**，上一次换它的是两文件格式（[ADR-0008](adr/0008-session-two-file-format.md)）。
+leaf 自己也在文件里。一次**真的移动了位置**的移动——`moveLeaf`，也就是 `Agent.branchTo` 落到存储层的那个动作——写出一条 `leaf` 状态行：`leafId` 字段记对话**去了哪里**（一个行 id，或 null 意为"第一条行之前"），而行自己以移动前那个 leaf 为父节点追加、且这次追加**不推进** leafId——树的位置记"这次追加发生在哪"，`leafId` 字段记"对话去了哪"，两个事实各占一个字段。移动到当前所在之处不写（`recordSelection` 同款守卫），所以连续的空移动不增长文件；普通的追加推着 leaf 走，不需要记录——文件最后一条行就是位置。重放（infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)）按文件序：`leaf` 行把 leafId 设成它记录的位置，其余每种行把 leafId 设成自己——后写的是最后的话，一条旧记录像一条旧的 `compaction` 一样自然过期；记录的目标不在文件里时（只有手改的文件能造出来）回落到行自己的树位置。`leaf` 记录的加入不需要换版本号——kind 集合本来就是开放的，这个构建不认识的 kind 原样带过；换版本号的是文件的**代**，上一次换它的是两文件格式（[ADR-0008](adr/0008-session-two-file-format.md)）。
 
 没有 `leaf` 记录的文件**不补写**：读路径不得为补一条记录而开始写（"Reading a session must not be an event in it"），第一条 `leaf` entry 由第一次真的移动写出；在那之前，文件按最后一条 entry 读，行为与从来逐字节相同。而这份记录让一次移动第一次活过了进程退出：袋散去之后，下一个读取方——冷读的快照、重开的进程——从文件记录的位置恢复，而不是从最后被写下的那条分支。
 
@@ -392,11 +430,11 @@ leaf 自己也在文件里。一次**真的移动了位置**的移动——`bran
 SessionManager.forkFrom(sourcePathInput, entryId, storeDirInput?)   # 写出一个持有该分支的新文件
 ```
 
-`forkFrom` 是唯一的静态方法：它从**源的两个文件**开始，而不是一个活的管理器，这正是让 hub 能 fork 一个它并未在运行的会话的原因。它把**包含** `entryId` 的那条分支复制进新 `.jsonl`（`entryId` 为 null 时是整份日志），被复制的那段前缀保持它**原本的** entry id，因为那些就是父级已经写下的 id：这正是让一个 fork 能追溯回它所来自的那些 entry 的东西。然后写出新 `.json`：新 id、目标 workDir、`parentSession` 设为源的 **`.jsonl` 路径**，title、model、thinkingLevel、activeTools、approval 五个当前值与 `suspended` 标记随拷（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。是路径而不是 id，因为一个手里拿着某个文件的读取者，手里拿着的就是它。什么都不被重写，源只被读取，而它自己的 leaf 不会因为一次 fork 而移动。
+`forkFrom` 是唯一的静态方法：它从**源的两个文件**开始，而不是一个活的管理器，这正是让一个并未在运行的会话也能被 fork 的原因。链的挑选与复制走端口的 `forkLedger`（[ADR-0035](adr/0035-ledger-sinks-below-port.md)）：它把**包含** `entryId` 的那条分支复制进新 `.jsonl`（`entryId` 为 null 时是整份日志），被复制的那段前缀保持它**原本的** entry id，因为那些就是父级已经写下的 id：这正是让一个 fork 能追溯回它所来自的那些 entry 的东西。然后写出新 `.json`：新 id、目标 workDir，title、model、thinkingLevel、activeTools、approval 五个当前值与 `suspended` 标记随拷（[ADR-0015](adr/0015-snapshot-suspended-marker.md)）。快照不带任何出身字段：fork 出来的会话与普通会话没有任何区别。什么都不被重写，源只被读取，而它自己的 leaf 不会因为一次 fork 而移动。
 
-`SessionHub.fork(sessionId, entryId)` 拥有这个操作，因为一条分支必须比请求它的那个请求活得更久。在 HTTP 上它是 `POST /api/sessions/{id}/forks`，用新 id 作答；调用方随后订阅那个 id，走的是其他每个会话都走的同一条 `open` 帧。`SessionSnapshot` 携带 `parentSession`、`leafId`、以及每条消息一个 entry id，所以一份会话可以就一条它并未看着被写下的消息提供"从这里 fork"。
+分叉由 `Agent.forkFrom` 直接完成，controller 只把新 id 答回去——一条分支比请求它的那个请求活得更久，但不需要一个门面替它保存。在 HTTP 上它是 `POST /api/sessions/{id}/forks`，用新 id 作答；调用方随后订阅那个 id，走的是其他每个会话都走的同一条 `open` 帧。`SessionSnapshot` 携带 `leafId` 以及每条消息一个 entry id，所以一份会话可以就一条它并未看着被写下的消息提供"从这里 fork"。
 
-快照记录父级的**路径**，因为那是一个手里拿着某个文件的读取者所持有的东西。列表是两端同时已知的**第一个**地方，所以 `linkForkParents` 把那个路径解析成父级的 **id**——是 id 而不是路径，因为侧边栏其他每一行都是用 id 命名的——而 `SessionRef.parentId` 携带它。父级在该目录之外的 fork 保持未解析、显示为根，这是诚实的读法：那里也没有东西能打开它。用它的是侧边栏，它把一个目录的会话按深度优先铺开，一个 fork 放在它所来自的那个会话下面。
+fork 出来的会话在列表里与普通会话没有任何区别——没有出身字段、没有父子解析，每个会话都是平铺的一行，用自己的存储标题。被复制的条目保留源写入的 id 与 parent 链接（那是账本树内部的行链接），但这只是让 fork 之后的分支导航照常工作，不构成会话层面的任何关系。
 
 ## 委派（第一版不做）
 
@@ -415,21 +453,21 @@ SessionManager.forkFrom(sourcePathInput, entryId, storeDirInput?)   # 写出一�
 | `PUT` | `/api/models` | `{ models: ModelInput[] }` | `{ models: ModelOption[] }` |
 | `GET` | `/api/settings` | — | `{ settings: SettingsSnapshot }` |
 | `PATCH` | `/api/settings` | `{ patch: { approval?, tools?, modes?, bash? } }` | `{ settings }` —— 目录**默认值**，在任何会话存在之前读取；按会话的审批变更发往 `PATCH /api/sessions/{id}`；`modes` 整表替换（ADR-0004）。外观与目录视图不在补丁里：它们随 ADR-0029 归客户端自己的存储 |
-| `GET` | `/api/directories` | — | `{ directories: DirectoryGroup[] }`——每组的 `sessions` 是 `SessionRow[]`（含 `modified` / `running` / `pending`）；机器的全部目录都在其中，客户端按自己的隐藏列表过滤（ADR-0029） |
-| `GET` | `/api/sessions` | — | `{ sessions: SessionRef[] }` |
-| `GET` | `/api/sessions/current` | — | `{ sessionId, sessions }` |
-| `POST` | `/api/sessions` | `{ absWorkDir?: string }`（可为空体） | `201 { sessionId, sessions }`——带 `absWorkDir` 时会话落在那个目录，`sessions` 列**该目录**的会话 |
+| `GET` | `/api/directories` | — | `{ directories: DirectoryGroup[] }`——每组的 `sessions` 是 `SessionRow[]`（含 `modifyTime` / `running` / `pending`）；机器的全部目录都在其中，客户端按自己的隐藏列表过滤（ADR-0029） |
+| `GET` | `/api/sessions` | — | `{ sessions: SessionRow[] }`——唯一的列表端点，为脚本与诊断作答 |
+| `GET` | `/api/sessions/current` | — | `{ sessionId }`——`null` 表示停在欢迎态；列表不随应答走（侧栏的行有唯一写入者：通道或 `GET /api/directories`） |
+| `POST` | `/api/sessions` | `{ absWorkDir?: string }`（可为空体） | `201 { sessionId }`——带 `absWorkDir` 时会话落在那个目录；行随通道的 `session_row` 帧到达 |
 | `GET` | `/api/sessions/{id}` | — | `{ session: SessionSnapshot }` |
 | `POST` | `/api/sessions/{id}/messages` | `{ text, behavior? }` | `202 { accepted }` |
 | `POST` | `/api/sessions/{id}/abort` | — | `{ stopped }` |
 | `PATCH` | `/api/sessions/{id}` | `{ patch: ConfigPatch }` | `{ session }` |
 | `PUT` | `/api/sessions/{id}/tools` | `{ names: string[] }` | `{ session }` |
 | `POST` | `/api/sessions/{id}/approvals/{toolCallId}` | `{ approved }` | `{ toolCallId, approved }` |
-| `POST` | `/api/sessions/{id}/forks` | `{ entryId: string \| null }` | `201 { sessionId, sessions }` |
+| `POST` | `/api/sessions/{id}/forks` | `{ entryId: string \| null }` | `201 { sessionId }`——行随通道到达，列表不随应答走 |
 | `DELETE` | `/api/sessions/{id}` | — | `202 { removed: true }`——否决式删除（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）：存在性校验同步通过后应答先到，中止与收尾在后台跑完；无所指的 id 是 404，第二次删除也是 404 |
 | `POST` | `/api/sessions/{id}/branch` | `{ entryId: string, descend?: boolean }` | `{ session }` |
 
-这里没有一行是会话事件的端点——唯一的流式通道是 `/mux`（不在 `/api` 之下，因为它不是一个 REST 资源）；`abort` 也留在 REST 上，不帧化。`/api/directories` 的行是这个进程知道的每一行，而**无人在看时一个会话的行也照样更新**（它由事件折算的增量喂，不由某条恰好开着的流喂）；通道不可用时，客户端把 `GET /api/directories` 当作侧边栏行表的 REST 兜底。**被搁置的目录是这里唯一的例外，而它只有一条规则**（`SessionHub.listsDirectory`）：REST 列表与通道概览都按它过滤，所以两条路永远说同一件事——只过滤概览会让一个被删掉的分组在它某个会话下次变动时自己长回来。搁置或取回不改变任何一行，所以它由**重发一份概览**（hub 的 `publishResync()`，每条流以一份新的 `sessions` 帧作答）通知，而不是靠 `session_row`。
+这里没有一行是会话事件的端点——唯一的流式通道是 `/mux`（不在 `/api` 之下，因为它不是一个 REST 资源）；`abort` 也留在 REST 上，不帧化。`/api/directories` 的行是这个进程知道的每一行，而**无人在看时一个会话的行也照样更新**（它由事件折算的增量喂，不由某条恰好开着的流喂）；通道不可用时，客户端把 `GET /api/directories` 当作侧边栏行表的 REST 兜底。目录的搁置与取回是客户端自己的视图决定（[ADR-0029](adr/0029-ui-settings-move-to-client.md)），服务端不替它过滤任何一行：REST 列表与通道概览说的是同一件事，过滤只发生在窗口里。
 
 `ModelOption` 是用户导入的一行、**去掉密钥**——`hasApiKey` 说明是否存了一个，而密钥从不离开服务器。`PUT /api/models` 替换整份清单，因为设置面板编辑的是一份清单，而一份被半途施加的清单是没人能推理的状态；一行不带 `apiKey` 送来时，保留存在它名下的那个，这正是让面板能够往返一行"它从未被展示过密钥"的数据的原因。名字是一行的**身份**——会话记录它、配置补丁命名它——所以重复会被 `400` 拒绝（`The name "X" is already in use`），而不是在用户背后把它改成唯一的：一个加了后缀的名字会改变**每一条**命名它的会话记录的含义，而显示这次冲突的那个面板才是修复该发生的地方。变更能抵达活会话而不必重新打开它们，因为编排层每次请求都经 `ModelManager.catalog()` 现读存储而不是复制一行、并每次都从活行重新推导自己的模型——所以端点、窗口和 wire id 都随密钥一起移动。
 
@@ -441,7 +479,7 @@ SessionManager.forkFrom(sourcePathInput, entryId, storeDirInput?)   # 写出一�
 
 ## wire
 
-服务器推给客户端的一切都住 case 的 `protocol.ts`——协议信封本体，外加客户端与触发面共用的域词汇网关（域词汇本体各归属主：session / llm / tool / agent 根，这里只转发；trigger 对 domain 盲，所以信封必须住在它可达的最近一层，[ADR-0030](adr/0030-five-module-layering.md)）——分三层：一份 `ServerMessage`（一条逻辑流的内容）、一层 `StreamFrame` / `ConnectionFrame`（一条逻辑流或整条连接的帧），以及最外面的信封 `ServerFrame`。一条 WebSocket 消息就是一个信封，套着一帧；用哪个键载 id，就把两种帧分开了：
+服务器推给客户端的一切都住 domain 的 `wire.ts`（[ADR-0046](adr/0046-case-layer-retired.md)；曾住 case 的 `protocol.ts`，[ADR-0033](adr/0033-per-package-types.md)）——客户端与触发面都直接 import 它，信封因此只需要一个主人——分三层：一份 `ServerMessage`（一条逻辑流的内容）、一层 `StreamFrame` / `ConnectionFrame`（一条逻辑流或整条连接的帧），以及最外面的信封 `ServerFrame`。一条 WebSocket 消息就是一个信封，套着一帧；用哪个键载 id，就把两种帧分开了：
 
 ```ts
 type ServerFrame =
@@ -466,7 +504,7 @@ type ServerMessage =
   | { type: "error"; message: string };
 ```
 
-`baseline` 是一次订阅的**全部起点**：`open` 之后的第一帧就是它。这条保证分两半落地：hub 的 `subscribe` 在返回前的同一个同步块里完成注册、活冷分岔与 baseline 交付（活半同步交快照，冷半读盘后异步恰好一次，见*谁拥有一个会话*），连接层只负责帧序——baseline 帧先于本观看 backlog 里的任何帧写出。活半的注册与基线落在同一个没有 `await` 的同步块里，冷半的读盘窗口由 backlog 扣住，所以"基线与增量之间没有缺口"是构造出来的、不是论证出来的。重开一条逻辑流拿到的是一份**新的** `baseline`（替换，不是追加），恢复因此收敛到"现在长什么样"，而不是"我错过了哪几帧"。**`open` 是幂等的**（[ADR-0009](adr/0009-open-session-over-mux.md) 决定 1）：重复订阅不被拒绝，而是再送一份基线，所以"send 还持有引用时切走又切回"这种不产生新订阅的落点，拿到的也是当下的快照——正在跑的会话那份带 `partial`。因此一条逻辑流上的 `baseline` **不止一份**（分支移动的 `pushBaseline` 同样如此），"第一帧"是事实，"只有一份"不是；窗口按基线到达时自己的点击序号（`openSeries`）决定画不画，迟到的整帧丢弃。
+`baseline` 是一次订阅的**全部起点**：`open` 之后的第一帧就是它。这条保证分两半落地：`Agent.subscribe` 在返回前的同一个同步块里完成注册、活冷分岔与 baseline 交付（活半同步交快照，冷半读盘后异步恰好一次，见*谁拥有一个会话*），连接层只负责帧序——baseline 帧先于本观看 backlog 里的任何帧写出。活半的注册与基线落在同一个没有 `await` 的同步块里，冷半的读盘窗口由 backlog 扣住，所以"基线与增量之间没有缺口"是构造出来的、不是论证出来的。重开一条逻辑流拿到的是一份**新的** `baseline`（替换，不是追加），恢复因此收敛到"现在长什么样"，而不是"我错过了哪几帧"。**`open` 是幂等的**（[ADR-0009](adr/0009-open-session-over-mux.md) 决定 1）：重复订阅不被拒绝，而是再送一份基线，所以"send 还持有引用时切走又切回"这种不产生新订阅的落点，拿到的也是当下的快照——正在跑的会话那份带 `partial`。因此一条逻辑流上的 `baseline` **不止一份**（分支移动的 `pushBaseline` 同样如此），"第一帧"是事实，"只有一份"不是；窗口按基线到达时自己的点击序号（`openSeries`）决定画不画，迟到的整帧丢弃。
 
 连接级的那条道（`ConnectionFrame`）也是 `item` / `error` 两种形状，但 `item` 装的是 `ConnectionItem`——**不属于任何会话**的载荷：
 
@@ -489,7 +527,7 @@ type ClientFrame =
 
 `open` 订阅一条会话，**重复也照发**（见上：答案是再一份基线）——`cancel` 取消订阅（关一条逻辑流，同 DSH 的 `cancel`；**中止运行只叫 `abort`、只在 REST 上**，两个词不混用）。两条都是**连接上的状态**，不是会话上的：同一会话在一条连接上至多一条逻辑流，所以会话 id 就是全部地址，没有单独的订阅句柄要同步。抵达一条未知 `type` 的上行帧会被丢弃并记一行日志，而不是关掉连接。曾经的第三种话——`wait` / `unwait`（send 引用的服务端信号）——已由 [ADR-0022](adr/0022-drop-send-reference.md) 撤销：单用户产品里删除不需要守卫替用户裁决，删除语义是「最后一个动作赢」（残留的那几道守卫随后也被 [ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md) 的否决式取代——守卫变成动作）。
 
-一个会话 id 可以被多于一条连接订阅，并被任意多个请求读取。hub 为它运行**一个** agent 循环，并把它的事件转发给每一条订阅它的逻辑流，所以 `event` 和 `status` 是**按订阅者**的，尽管它们背后的会话是共享的。这条流是单向的：命令从不是它上面的一帧。扩展任一侧的规则：如果浏览器需要知道某件事，它进一条消息或一个端点；如果只有服务器端需要，它就留在 domain。本构建注册的工具名清单是**进程级事实**而不是会话状态，所以不在快照的合同里（[ADR-0020](adr/0020-tool-names-endpoint.md)）：`GET /api/tools` 作答它，窗口启动时取一次。
+一个会话 id 可以被多于一条连接订阅，并被任意多个请求读取。编排层为它运行**一个** agent 循环，并把它的事件转发给每一条订阅它的逻辑流，所以 `event` 和 `status` 是**按订阅者**的，尽管它们背后的会话是共享的。这条流是单向的：命令从不是它上面的一帧。扩展任一侧的规则：如果浏览器需要知道某件事，它进一条消息或一个端点；如果只有服务器端需要，它就留在 domain。本构建注册的工具名清单是**进程级事实**而不是会话状态，所以不在快照的合同里（[ADR-0020](adr/0020-tool-names-endpoint.md)）：`GET /api/tools` 作答它，窗口启动时取一次。
 
 `models`、`sessions`、`directories`、`settings` 从前是这条流上的帧；它们现在是端点，因为一个无法订阅任何会话的页面仍然需要填充它的侧边栏、设置面板和窗口 chrome。连接级载荷里唯一替代了旧行为的是 `sessions` / `session_row`：一个窗口的行表由投影喂，不再由它恰好在看的那条流喂——**没人在看时一个会话的行也照样更新**。
 
@@ -502,10 +540,10 @@ type ClientFrame =
   -> POST /api/sessions/{id}/messages          一次 fetch，回答 202
   -> trigger/http/routing.ts                   路由表匹配 method + path
   -> trigger/controllers/sessions.ts           控制器：认领、调用、应答
-  -> case/hub.ts                               会话应用层簿记 + 编排层（本进程唯一的一份，只认它的公开面）
+  -> trigger/mux.ts                            连接的观看表与帧序；domain 的 agent.ts 是编排层（本进程唯一的一份，订阅表与行也在它身上）
   -> domain/agent/agent.ts                     Agent.prompt → startPromptedRun → run：流、工具调用、before_tool / after_tool
   -> domain/agent/llm/model.ts, llm/api/*      Model.stream：把 Context（含工具声明）拼成请求体，流式读回
-  -> domain/agent/hooks.ts                     context、审批闸门、工具输出兜底
+  -> domain/agent/hooks/                       context、审批闸门（before_tool / after_tool 的注册表，ADR-0041）
   -> domain/agent/tool/*                       经 ToolManager 取实例，在服务器文件系统上执行
   -> domain/agent/agent.ts                     追加每条消息和每个工具结果（appendMessageEntry 是写入口）
   -> trigger/mux.ts                            这条连接的 controller：订阅、baseline、扣帧队列，把每条 ServerMessage 装进信封，经 wire 写出
@@ -531,14 +569,14 @@ type ClientFrame =
 | 沙箱与 GPU 开关 | **一条都不加**——Chromium 默认的沙箱与进程模型原样使用，`webPreferences.sandbox: true` 因此是生效的配置 | 曾经加过四条（`no-sandbox` 等）来自一段**从未提交**的本机规避；为什么删、什么条件下按什么顺序加回来，全在 [ADR-0003](adr/0003-shell-sandbox-switches-removed.md) |
 | 打包 | 未构建 | 安装包、签名、更新、ASAR 布局，在决定要发布之前都太早 |
 
-外壳必须通过 `scripts/launch.mjs` 启动，而不是直接调 `electron` 二进制：环境里**任何地方**设置了 `ELECTRON_RUN_AS_NODE` 都会把 Electron 变成普通 Node，而应用会死在 `require("electron")` 返回一个路径而不是 API 上。客户端从不 import domain 的传输层（`agent/llm/`）、也不 import 它的引擎与其他内部模块——它只看得到 case 的 `protocol.ts` 网关转发的类型，这正是让第二个界面（终端、RPC）成为一个**新客户端**而不是一次 domain 改动的原因。
+外壳必须通过 `scripts/launch.mjs` 启动，而不是直接调 `electron` 二进制：环境里**任何地方**设置了 `ELECTRON_RUN_AS_NODE` 都会把 Electron 变成普通 Node，而应用会死在 `require("electron")` 返回一个路径而不是 API 上。客户端从不 import domain 的传输层（`agent/llm/`）、也不 import 它的引擎与其他内部模块——它只看得到 domain 的 `wire.ts` 与公开类型，这正是让第二个界面（终端、RPC）成为一个**新客户端**而不是一次 domain 改动的原因。
 
 ## 与原计划的偏离
 
 | 原计划 | 实际构建 | 原因 |
 |---|---|---|
 | 一条 WebSocket 同时承载命令和事件 | 命令走 REST，事件走一条常驻 WebSocket mux；`channel.ts` 长成 `mux.ts` | 浏览器发的一切都是带状态码的请求，服务器发的一切都是单向的；命令面留在 REST 不动，而事件合流到一条常驻连接上（[ADR-0001](adr/0001-transport-websocket-mux.md)） |
-| `channel.ts` 拥有会话 | `hub.ts` 一个编排层 + 传输层簿记；并发保护住在 `SessionManager` 的文件闸（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)，**订阅不占闸**） | 同一个会话 id 上的两条连接会构建两个 agent 循环、跑在同一对文件上并各自独立追加 |
+| `channel.ts` 拥有会话 | 一个编排层（domain，订阅表与行也在它身上）；并发保护住在 `SessionManager` 的文件闸（[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)，**订阅不占闸**） | 同一个会话 id 上的两条连接会构建两个 agent 循环、跑在同一对文件上并各自独立追加 |
 | 每个会话读一次 `settings.json`，用一个 `SettingsStore` 去写 | 每个目录一个管理器，两层 | 一个目录上的两个会话持有同一个文件的两个版本，最后写的人赢 |
 | pi-ai 内置的模型目录 | `<agent home>/models.json`，前面没有注册表 | 存在哪些端点、它们的上下文多大，是**用户的事实**；一行本来就**是**一个端点加一个密钥，所以"每行一个 provider"持有的只是行自己已经有的一个字符串——而那个字符串现在就是该行的 `name`，它既是选择器显示的标签，也是会话记录的身份 |
 | 每行一个传输层 | 每一行都走 Anthropic Messages，每模型能力从 wire id 推导 | 本应用只说一种 API，所以传输层选择会是一个没人能采取行动的选择；某个 Claude 模型接受什么仍然必须按模型来，而 wire id 是手打的一行所携带的唯一事实 |
@@ -551,13 +589,13 @@ type ClientFrame =
 | 模型和 thinking level 作为 `PATCH /api/sessions/{id}` 的补丁字段 | 消息体上的一个 `ModelSelection`，由 `prepareRequest` 记录 | 配置变更在发出的那一刻就被施加——为的是一个两者都没用它发过请求的会话。会话记录只交代"什么回答了某一轮"，所以记录发生在 `prepareRequest` 改写快照的那一刻，而不是用户指向某个东西的那一刻 |
 | thinking level 作为流上的一个选项（`SimpleStreamOptions.reasoning`） | 模型上的一个字段（`Model.thinkingLevel`） | 这里的模型就是一次请求的配置，而 level 是它的一部分：level 待在模型旁边时，wire 就有了同一个强度的两个来源，而 `streamSimple` 原本就是为了把一个翻译成另一个而存在。放在模型上，effort 就在端点所在之处被读取，翻译失去了对象，两个入口也随之合并成一个 `stream` |
 | 压缩建立在 vendored 循环的辅助函数上 | 我们的切口规则加 pi 的提示词对，作用在我们的 entry 上（提示词对随引擎一起搬进了 `agent.ts`） | pi 的压缩期望它自己的 entry 格式；切口是我们的——每个已完成的轮次折叠、正在飞的轮次保留——而提示词对是 pi 的 |
-| `server/protocol.ts` | `case/src/protocol.ts`（信封随五模块分层住 case，[ADR-0030](adr/0030-five-module-layering.md)） | 客户端 import 同一套 wire 类型，所以它们属于双方都能触达的地方 |
+| `server/protocol.ts` | `packages/domain/src/wire.ts`（信封随 case 退场回到 domain，[ADR-0046](adr/0046-case-layer-retired.md)；曾住 `case/src/types.ts` + `protocol.ts`，[ADR-0033](adr/0033-per-package-types.md)） | 客户端 import 同一套 wire 类型，所以它们属于双方都能触达的地方 |
 | 审批作为 `Agent` 内部的逻辑 | `settings.approval` 加默认的 `before_tool` hook | 会话上下文、闸门和工具输出兜底是同一个 hook 表面上的默认值，而不是会话内部的逻辑 |
 | `scripts/` 按原计划的样子 | 加了 `install-deps.ts`、各个 smoke 脚本、`fake-transport.ts` | 这台机器上 npm 取不到最大的那些 packument；而这些脚本在没有供应商密钥的情况下验证循环、会话注册表、导入的模型、审批往返、以及 HTTP 表面；脚本化传输层住在这里而不是 `llm/` 里，因为它是本应用的测试替身，而 pi-ai 附带的那个是建立在那个已经消失的注册表之上的 |
 
 ## 未构建的东西
 
-插件、扩展、MCP、skills、图像输入、多用户访问、部署、桌面打包。每一样都会在循环配得上之前先给循环加一个概念。
+插件、扩展、MCP、图像输入、多用户访问、部署、桌面打包。每一样都会在循环配得上之前先给循环加一个概念。
 
 **第一次真实的模型往返也仍未验证**，因为这台机器上没有配置供应商密钥：token 流式、一次重试退避、压缩的摘要调用，都从未被真实供应商回答过。它们周围的一切由 `scripts/fake-transport.ts` 覆盖；见 `README.md` 里的 *验证一次构建*。
 

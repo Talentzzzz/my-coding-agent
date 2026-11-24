@@ -8,11 +8,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createToolManager } from "@my-agent/domain";
-import { HomeJsonStore } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 
-/** 端口化后的 manager 构造：HomeJsonStore 实现满足 ToolDefaultsRepository 声明（spec §4.2）。 */
+/** 单端口 manager 构造（ADR-0036 的「一只 AgentRepository」）：AgentFileStore 指到临时家。 */
 function toolsOf(home: string): ReturnType<typeof createToolManager> {
-	return createToolManager({ toolDefaultsRepository: new HomeJsonStore({ home }) });
+	return createToolManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) });
 }
 
 let failures = 0;

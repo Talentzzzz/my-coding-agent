@@ -6,10 +6,11 @@
 // baseline that arrives after the pane has moved on is handed over to be dropped whole.
 // Nothing here touches the network or the DOM, so no server and no provider key are needed.
 // Run with: node scripts/smoke-mux-client.ts
-import { MuxClient, type ChannelState, type MuxHandlers, type MuxOptions, type MuxSocket, type MuxSocketFactory, type MuxTimers } from "../packages/web/src/client.ts";
+import { MuxClient } from "../packages/web/src/client.ts";
 import { SessionRows } from "../packages/web/src/rows.ts";
-import { reduceEnd, initialState, reduce, type ViewState } from "../packages/web/src/state.ts";
-import type { ServerMessage, SessionRow, SessionSnapshot } from "@my-agent/case/protocol";
+import { reduceEnd, initialState, reduce } from "../packages/web/src/state.ts";
+import type { ChannelState, MuxHandlers, MuxOptions, MuxSocket, MuxSocketFactory, MuxTimers, ViewState } from "../packages/web/src/types.ts";
+import type { ServerMessage, SessionRow, SessionSnapshot } from "@my-agent/domain";
 
 let failures = 0;
 
@@ -112,13 +113,13 @@ function snapshot(sessionId: string, running = false): SessionSnapshot {
 	return {
 		id: sessionId,
 		workDirAbsPath: "/tmp",
-		createdAt: 1,
+		createTime: 1,
 		title: sessionId,
 		model: "m/1",
 		thinkingLevel: "off",
 		messages: [],
 		messageEntryIds: [],
-		branchPoints: [],
+		branchGraph: { main: [], branches: [] },
 		leafId: null,
 		running,
 		queued: [],
@@ -351,8 +352,8 @@ process.stdout.write("\nmux client: 按 streamId 分派\n");
 
 process.stdout.write("\n行 store：一个写者\n");
 
-function row(id: string, modified: number, running = false, pending = 0): SessionRow {
-	return { id, workDirAbsPath: "/w", createdAt: 1, title: id, modified, running, pending };
+function row(id: string, modified: number, running = false, pending = false): SessionRow {
+	return { id, workDirAbsPath: "/w", createTime: 1, title: id, modifyTime: modified, running, pending };
 }
 
 {
@@ -362,8 +363,8 @@ function row(id: string, modified: number, running = false, pending = 0): Sessio
 	// Newest activity first, and groups ordered by their own newest row — the same rule the server's
 	// hub's row store applies, so a live channel and a REST fallback draw the same list.
 	const groups = sessionRows.groups();
-	check("组内按 modified 降序", groups[0]?.sessions.map((r) => r.id).join(",") === "b,a", JSON.stringify(groups[0]?.sessions.map((r) => r.id)));
-	check("整行替换", sessionRows.get("a")?.modified === 100);
+	check("组内按 modifyTime 降序", groups[0]?.sessions.map((r) => r.id).join(",") === "b,a", JSON.stringify(groups[0]?.sessions.map((r) => r.id)));
+	check("整行替换", sessionRows.get("a")?.modifyTime === 100);
 
 	sessionRows.put({ ...row("a", 100), running: true });
 	check("增量替换整行", sessionRows.get("a")?.running === true);

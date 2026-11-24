@@ -2,25 +2,25 @@
 	"extends": "./tsconfig.base.json",
 	"compilerOptions": {
 		"noEmit": true,
+		// web 客户端的导出类型集中住在 packages/web/src/types.ts，其 handler 形状引用 DOM 全局
+		// （HTMLElement）；根工程收录的冒烟脚本（smoke-liveness、smoke-default-model）经 web 源码
+		// 传递性地把它拉进编译，所以这里也要带上 DOM 库 —— 与 packages/web/tsconfig.json 同理，
+		// 只增声明，不改任何既有检查结论。
+		"lib": ["ES2023", "DOM"],
 		"baseUrl": ".",
 		"paths": {
 			"@my-agent/app": ["./packages/app/src/index.ts"],
 			"@my-agent/trigger": ["./packages/trigger/src/index.ts"],
-			"@my-agent/case": ["./packages/case/src/index.ts"],
-			"@my-agent/case/protocol": ["./packages/case/src/protocol.ts"],
 			"@my-agent/infra": ["./packages/infra/src/index.ts"],
 			"@my-agent/domain": ["./packages/domain/src/index.ts"],
-			"@my-agent/domain/tool": ["./packages/domain/src/agent/tool/index.ts"],
-			"@my-agent/prompt": ["./packages/prompt/src/index.ts"]
+			"@my-agent/domain/tool": ["./packages/domain/src/agent/tool/index.ts"]
 		}
 	},
 	"include": [
 		"packages/app/src/**/*.ts",
 		"packages/trigger/src/**/*.ts",
-		"packages/case/src/**/*.ts",
 		"packages/domain/src/**/*.ts",
 		"packages/infra/src/**/*.ts",
-		"packages/prompt/src/**/*.ts",
 		"scripts/cdp.ts",
 		"scripts/smoke-projection.ts",
 		"scripts/smoke-subscribe.ts",
@@ -41,6 +41,7 @@
 		"scripts/smoke-ui-settings.ts",
 		"scripts/smoke-tools.ts",
 		"scripts/smoke-sessions.ts",
+		"scripts/smoke-stream.ts",
 		"scripts/smoke-approval.ts",
 		"scripts/smoke-approval-endpoint.ts",
 		"scripts/smoke-approval-queue.ts",

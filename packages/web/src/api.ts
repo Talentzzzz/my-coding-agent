@@ -1,33 +1,14 @@
 import type {
-	BashSettings,
 	ConfigPatch,
-	ModeSettings,
+	DirectoryGroup,
+	GlobalSettingsSnapshot,
 	ModelInput,
 	ModelOption,
 	ModelSelection,
 	PromptBehavior,
 	SessionSnapshot,
-	GlobalSettingsSnapshot,
-	DirectoryGroup,
-} from "@my-agent/case/protocol";
-
-/** 设置面板能改的东西。比服务端自己的补丁窄，这正是目的。 */
-export interface PanelSettingsPatch {
-	/** 新会话起始的行，格式为 `<name>/<wire id>`。 */
-	model?: string;
-	/** 窗口"已种下内置默认"的标记；见 `Settings.defaultModelSeeded`。 */
-	defaultModelSeeded?: boolean;
-	/** 全局默认活跃工具集，像会话级端点自己的那样整体发送。 */
-	tools?: string[];
-	/**
-	 * 用户的模式，像 `tools` 一样整体发送（ADR-0004）：面板编辑的是一个列表，半应用状态的列表
-	 * 是谁也无法推理的唯一状态。
-	 */
-	modes?: ModeSettings[];
-	approval?: Record<string, boolean>;
-	/** Partial 是为了让一个超时可以单独提交而不必指名另一个。 */
-	bash?: Partial<BashSettings>;
-}
+} from "@my-agent/domain";
+import type { PanelSettingsPatch } from "./types.ts";
 
 /**
  * 这个浏览器眼中的 API。
@@ -86,8 +67,8 @@ export class SessionApi {
 	 * `thinkingLevel` 是随这条消息出发的选择 —— 模式指针与模型行在出生写入之前落到快照上；
 	 * `behavior` 随消息携带，出生时不可能有在飞的运行。
 	 *
-	 * 答案指名新会话，让窗口把自己指过去。随之而来的列表被刻意不暴露：侧栏的行同一时刻只有一个
-	 * 写入者，通道可用时那个写入者是通道 —— 见 {@link sessionId}。
+	 * 答案指名新会话，让窗口把自己指过去。侧栏的行同一时刻只有一个写入者——通道可用时是通道，
+	 * 不可用时是 {@link listDirectories}——见 {@link sessionId}。
 	 */
 	async createSession(input: {
 		text: string;
@@ -141,9 +122,6 @@ export class SessionApi {
 	 * 服务端应答这个而不是客户端从列表里挑，因为选择是服务端的：`--session` 钉住一段对话，否则
 	 * 答案是服务端最后创建的会话，或 `null` —— 启动不选择任何东西，服务端也绝不会为了填这个答案
 	 * 而创建会话。自己挑"最新文件"的客户端会默默忽略钉住的会话。
-	 *
-	 * 随之返回的列表留着不读。侧栏的行在通道可用时来自通道，这个端点的副本只是通道不可用时的
-	 * 兜底 —— 无条件采用它意味着一张表两个写入者。
 	 */
 	async currentSession(): Promise<{ sessionId: string | null }> {
 		const answer = await this.send<{ sessionId: string | null }>("GET", "/api/sessions/current", undefined);
@@ -197,14 +175,10 @@ export class SessionApi {
 	}
 
 	/**
-	 * 以会话 id 加完整会话列表作答的三个端点之一，收窄到 id。
+	 * 出生与 fork 的应答都是 `{ sessionId }`：id 是这两个命令的全部答案。
 	 *
-	 * 收窄是目的而不是类型的意外：它们每一个都携带一份本客户端无权应用的列表，因为侧栏的行在通道
-	 * 可用时由通道写、不可用时由 {@link listDirectories} 写。返回完整 body 会招来第二个写入者，而
-	 * 第二个写入者就是一行说一个正在工作的会话空闲的行。
-	 *
-	 * wire 形状仍然在调用 `send` 时完整声明，所以这保持为一次收窄，而不是关于服务端发送什么的
-	 * 第二个更小的断言。
+	 * 侧栏的行不随任何应答走——通道可用时由通道写、不可用时由 {@link listDirectories} 写。无条件
+	 * 采用命令应答里的列表会招来第二个写入者，而第二个写入者就是一行说一个正在工作的会话空闲的行。
 	 */
 	private async sessionId(method: string, path: string, body: unknown): Promise<{ sessionId: string }> {
 		const answer = await this.send<{ sessionId: string }>(method, path, body);

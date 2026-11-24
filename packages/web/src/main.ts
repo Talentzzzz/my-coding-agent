@@ -3,19 +3,17 @@ import {
 	initialState,
 	reduce,
 	reduceEnd,
-	findWay,
-	type ViewState,
 } from "./state.ts";
 import { SessionApi, ApiError } from "./api.ts";
-import { browserSocket, MuxClient, muxUrl, type ChannelState } from "./client.ts";
+import { browserSocket, MuxClient, muxUrl } from "./client.ts";
 import { OncePerFrame } from "./frame.ts";
 import { SessionRows } from "./rows.ts";
-import { Composer, type ComposerSelection } from "./composer.ts";
+import { Composer } from "./composer.ts";
 import { TranscriptView } from "./render/transcript.ts";
 import { BranchView, shortId } from "./render/branch-view.ts";
 import { Sidebar, pagingOf, directoryName } from "./render/sidebar.ts";
 import { SettingsPanel, modeSummaryOf } from "./render/settings.ts";
-import { openMenu, openMenuAt, type MenuItem } from "./render/menu.ts";
+import { openMenu, openMenuAt } from "./render/menu.ts";
 import { StatusBar } from "./render/statusbar.ts";
 import { element, icon } from "./dom.ts";
 import { DEFAULT_THINKING_LEVEL, seedDefaultModel } from "./default-model.ts";
@@ -25,11 +23,16 @@ import {
 	loadUiSettings,
 	sameDirectory,
 	saveUiSettings,
-	type AppearanceSettings,
-	type DirectoryPaging,
-	type UiSettings,
-	type UiSettingsPatch,
 } from "./ui-settings.ts";
+import type {
+	ChannelState,
+	ComposerSelection,
+	DirectoryPaging,
+	MenuItem,
+	UiSettings,
+	UiSettingsPatch,
+	ViewState,
+} from "./types.ts";
 import type {
 	ConnectionItem,
 	DirectoryGroup,
@@ -37,7 +40,7 @@ import type {
 	ServerMessage,
 	SessionSnapshot,
 	SessionRow,
-} from "@my-agent/case/protocol";
+} from "@my-agent/domain";
 
 /**
  * 桌面外壳给页面增加的东西：操作系统自己的文件夹选择器，与 UI 设置的持久化桥。
@@ -81,7 +84,7 @@ interface DraftSession {
 	/** 草稿上选的模式指针；缺省就是内置「默认」，与快照的 `mode` 字段同一语义。 */
 	mode?: string | null;
 	/** 草稿创建的本地时刻，供侧栏行的时间字段。 */
-	createdAt: number;
+	createTime: number;
 }
 
 /** 一次失败的请求该说什么。状态码是它的一部分：404 和 409 意味着不同的事。 */
@@ -329,9 +332,10 @@ function main(): void {
 	 * 回答之后派生新分支。
 	 */
 	const branchView = new BranchView({
-		onSwitch: (entryId, landing) => {
+		onSwitch: (entryId) => {
 			setPane("chat");
-			void branch(entryId, landing === "tip");
+			// 落点住在节点的 tail 里（服务端算好的回答尾部），一律回退语义。
+			void branch(entryId, false);
 		},
 		onBack: () => setPane("chat"),
 	});
@@ -759,7 +763,10 @@ function main(): void {
 		// 每个模式读取者。
 		onSaveModes: (modes) => saveSettings({ modes }),
 		// *新*会话开启时的默认，所以它写设置文件。live 会话用的模型是 composer 的，绝不经过这里。
+		// 默认档位与默认模式同理（ADR-0044）：都是新会话默认，都落 sessions.json。
 		onDefaultModel: (name) => void saveSettings({ model: name }),
+		onDefaultThinkingLevel: (level) => void saveSettings({ thinkingLevel: level.length > 0 ? level : "" }),
+		onDefaultMode: (mode) => void saveSettings({ mode: mode.length > 0 ? mode : "" }),
 		onGlobalTools: (names) => saveSettings({ tools: names }),
 	});
 
@@ -935,11 +942,11 @@ function main(): void {
 			const row: SessionRow = {
 				id: draftSession.id,
 				workDirAbsPath: draftSession.workDirAbsPath ?? "",
-				createdAt: draftSession.createdAt,
+				createTime: draftSession.createTime,
 				title: "新会话",
-				modified: draftSession.createdAt,
+				modifyTime: draftSession.createTime,
 				running: false,
-				pending: 0,
+				pending: false,
 			};
 			// 没有目录的草稿没有组可进：它落进一个空键的假组（「未选择目录」），目录芯片一选定就
 			// 随新键归组。真实目录组永远以服务端的路径为键，空键只会由这里产生。
@@ -954,7 +961,7 @@ function main(): void {
 
 	/** 一组里最新的活动，组的排序依据，与行表自己的规则一致。 */
 	function newestGroupActivity(group: DirectoryGroup): number {
-		return group.sessions.reduce((latest, row) => Math.max(latest, row.modified), 0);
+		return group.sessions.reduce((latest, row) => Math.max(latest, row.modifyTime ?? 0), 0);
 	}
 
 	/**
@@ -1229,29 +1236,30 @@ function main(): void {
 				: undefined,
 		);
 
-		// 分支条目跟随会话的分支形状，基线或一条结束的消息都可能改变它，所以签名是树的同一性加上
-		// 裁出标签的三个数字。"none" 是单路形状 —— chip 站着但无物可指名 —— 树与"none"之间的任何
+		// 分支条目跟随会话的分支图，基线或一条结束的 user 消息都可能改变它，所以签名是图的同一性
+		// 加上裁出标签的要素。"none" 是单路形状 —— chip 站着但无物可指名 —— 图与"none"之间的任何
 		// 移动都会改变签名，所以它携带的标签总是随之重画。
-		const tree = viewState.branchTree;
+		const graph = viewState.branchGraph;
+		const mainLast = graph?.main.at(-1);
 		const branchSig =
-			tree === undefined ? "none" : `${tree.currentId ?? "-"}|${tree.points}|${tree.options}|${snapshot?.title ?? ""}`;
+			mainLast === undefined ? "none" : `${mainLast.entryId}|${graph?.branches.length ?? 0}|${snapshot?.title ?? ""}`;
 		if (branchSig !== branchChipDrawn) {
 			branchChipDrawn = branchSig;
 			// 永远可见：只有一条路的对话恰恰是最需要这扇门的，而它打开的页面给出使用说明。id 和
 			// 标签是另一回事：没有派生的会话只有一条分支，"我在哪一条上"自问自答，数字只说"最新的
 			// 用户消息" —— 噪声。派生存在时它们才出现，那时问题才有值得读的答案。
-			if (tree !== undefined && tree.currentId !== undefined && tree.points > 0) {
-				branchChipId.textContent = shortId(tree.currentId);
-				branchChipLabel.textContent = findWay(tree, tree.currentId)?.label ?? "";
+			if (mainLast !== undefined && (graph?.branches.length ?? 0) > 0) {
+				branchChipId.textContent = shortId(mainLast.entryId);
+				branchChipLabel.textContent = mainLast.preview;
 			} else {
 				branchChipId.textContent = "";
 				branchChipLabel.textContent = "";
 			}
 		}
 
-		// 分支页从同一棵树画自己，并在同样的稀有性上门控：除非基线改变了树或运行改变了锁，它的
+		// 分支页从同一张图画自己，并在同样的稀有性上门控：除非基线改变了图或运行改变了锁，它的
 		// render 只花一次比较。
-		branchView.render(tree, viewState.streaming);
+		branchView.render(graph, viewState.streaming);
 
 		// chip 是 composer 头部唯一的常驻者且永远在那里：输入上方的那行就是"下一个会话落在哪里"
 		// 属于的地方，无论上面的 transcript 在做什么。无目录草稿让这个问题没有答案 —— 标签把话说
@@ -1627,7 +1635,7 @@ function main(): void {
 		const draftSession: DraftSession = {
 			id: crypto.randomUUID(),
 			workDirAbsPath: workDirAbsPath ?? directoryForNewSession(),
-			createdAt: Date.now(),
+			createTime: Date.now(),
 		};
 		draftRowMap.set(draftSession.id, draftSession);
 		openDraft(draftSession.id);

@@ -1,9 +1,6 @@
 import { element } from "../dom.ts";
-import type { UsageTotals } from "@my-agent/case/protocol";
-
-export interface StatusState {
-	usage: UsageTotals;
-}
+import type { UsageTotals } from "@my-agent/domain";
+import type { StatusState } from "../types.ts";
 
 /**
  * composer 下面的一行。

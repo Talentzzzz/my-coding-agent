@@ -11,15 +11,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { muxUpgrade, sessionListeners } from "@my-agent/trigger";
 import { createMuxServer } from "@my-agent/trigger";
-import { SessionHub } from "@my-agent/case";
+import { createSessionAgent } from "@my-agent/domain";
 import { SessionController, SystemController } from "@my-agent/trigger";
 import { createRoutes } from "@my-agent/trigger";
 import { Router } from "@my-agent/trigger";
 import { createServer } from "@my-agent/trigger";
 import { createFakeTransport, fakeAssistantMessage, type FakeTransport } from "./fake-transport.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
-import type { SessionRow, SessionSnapshot, ModelConfig } from "@my-agent/domain";
-import { AgentsMdStore, HomeJsonStore, SessionFileStore, ToolResultsArchive } from "@my-agent/infra";
+import type { Agent, SessionRow, SessionSnapshot, ModelConfig } from "@my-agent/domain";
+import { AgentFileStore } from "@my-agent/infra";
 
 let failures = 0;
 
@@ -54,7 +54,7 @@ interface ReadSession {
 	running: boolean;
 	messages: unknown[];
 	messageEntryIds: (string | null)[];
-	branchPoints: { entryId: string }[];
+	branchGraph: { main: unknown[]; branches: unknown[] };
 }
 
 async function readSession(base: string, sessionId: string): Promise<ReadSession | undefined> {
@@ -102,7 +102,7 @@ const rows: ModelConfig[] = [
 
 interface Rig {
 	url: string;
-	sessionHub: SessionHub;
+	agent: Agent;
 	transport: FakeTransport;
 	close(): Promise<void>;
 }
@@ -112,27 +112,22 @@ const TOKENS_PER_SECOND = 400;
 
 async function openRig(): Promise<Rig> {
 	const root = await mkdtemp(join(tmpdir(), "my-agent-mux-"));
-	// 自造 infra 实现指临时目录（分层重构 §7 步 5）：hub 只认端口，home → 实现的翻译在这里——
-	// 模型行与设置落进本 smoke 自己的临时 home，不再是机器自己的。
-	const homeJson = new HomeJsonStore({ home: join(root, "agent-home") });
+	// 单端口装配（ADR-0036 的「一只 AgentRepository」）：表面只收一只组合实现，home 与 store
+	// 两个存储域的翻译在这里——模型行与设置落进本 smoke 自己的临时 home，不再是机器自己的。
 	const transport = createFakeTransport({ tokensPerSecond: TOKENS_PER_SECOND });
-	const sessionHub = new SessionHub({
-		workDirAbsPath: root,
+	const agent = createSessionAgent({
 		chatTransport: transport.chatTransport,
-		sessionRepository: new SessionFileStore({ storeDir: join(root, "sessions") }),
-		sessionDefaultsRepository: homeJson,
-		modelRepository: homeJson,
-		toolDefaultsRepository: homeJson,
-		toolResultsRepository: new ToolResultsArchive(),
-		agentsMdRepository: new AgentsMdStore(),
+		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: join(root, "sessions") }),
 	});
-	sessionHub.setModelConfigs(rows);
+	agent.replaceModels(rows);
 
-	const muxServer = createMuxServer({ sessionHub }, { heartbeatIntervalMs: 150 });
+	const listeners = sessionListeners({ agent });
+	const deps = { agent, workDirAbsPath: root };
+	const muxServer = createMuxServer({ agent }, { heartbeatIntervalMs: 150 });
 	const router = new Router(
 		createRoutes({
-			systemController: new SystemController(sessionHub),
-			sessionController: new SessionController(sessionHub, sessionListeners({ sessionHub })),
+			systemController: new SystemController(deps, listeners),
+			sessionController: new SessionController(deps, listeners),
 		}),
 	);
 	const httpServerHandle = await createServer({ router, clientDir: "packages/web/dist", onUpgrade: muxUpgrade(muxServer) });
@@ -141,10 +136,10 @@ async function openRig(): Promise<Rig> {
 
 	return {
 		url,
-		sessionHub,
+		agent,
 		transport,
 		close: async () => {
-			await sessionHub.close();
+			await agent.closeAll();
 			await httpServerHandle.close();
 			await rm(root, { recursive: true, force: true });
 		},
@@ -300,8 +295,8 @@ try {
 	// re-open 成为一次诚实的冷读：活半在场时的 baseline 读的是袋里的在飞状态。
 	check(
 		"the settled run's state is gone, so the re-open is an honest cold one",
-		await until(() => !rig.sessionHub.isLive(laneId), 10_000),
-		String(rig.sessionHub.isLive(laneId)),
+		await until(() => !rig.agent.hasLiveHalf(laneId), 10_000),
+		String(rig.agent.hasLiveHalf(laneId)),
 	);
 
 	const baselinesBefore = baselinesOn(wire, laneId);
@@ -370,14 +365,14 @@ try {
 			.filter((row): row is SessionRow => row?.id === unwatchedId);
 	// birth 即第一条消息（ADR-0021）：行随出生即到，连连接级座位上都看得到它——不需要任何
 	// 逻辑流。等那一行落地，下面的 run 才有"之前"的时间戳可比。
-	check("the born session had a row at once", await until(() => (rowsForSession()[0]?.modified ?? 0) > 0, 5_000), JSON.stringify(rowsForSession()));
-	const modifiedBefore = rowsForSession()[0]?.modified;
+	check("the born session had a row at once", await until(() => (rowsForSession()[0]?.modifyTime ?? 0) > 0, 5_000), JSON.stringify(rowsForSession()));
+	const modifiedBefore = rowsForSession()[0]?.modifyTime;
 
 	rig.transport.setResponses([fakeAssistantMessage("unwatched run ".repeat(20))]);
 	check("the prompt was accepted", (await prompt(rig.url, unwatchedId, "run without a viewer")) === 202);
 	// running:true 的行是锚点：下面的"结束"指的是在它*之后*到达的行，不是随便哪行说 false 的
 	// ——run 前的那行也说 false，而且这个装置的剧本化回答带着比 prompt 更老的时间戳，它的条目
-	// 永远不推进 `modified`，两行共享同一个戳。到达顺序是这里唯一诚实的"之后"。
+	// 永远不推进 `modifyTime`，两行共享同一个戳。到达顺序是这里唯一诚实的"之后"。
 	check("the run announced itself on its row", await until(() => rowsForSession().some((row) => row.running === true), 5_000), JSON.stringify(rowsForSession()));
 	const runningIndex = rowsForSession().findIndex((row) => row.running === true);
 	check("it settled", await settleRun(rig.url, unwatchedId));
@@ -398,9 +393,9 @@ try {
 	);
 	check(
 		"and the run stamped the row again",
-		allRows.some((row) => typeof row.modified === "number" && row.modified > (modifiedBefore ?? 0)),
+		allRows.some((row) => typeof row.modifyTime === "number" && row.modifyTime > (modifiedBefore ?? 0)),
 		// 增量帧各自只带事件自带的字段（ADR-0027）：modified 随消息落地的增量到达，不在最后一帧。
-		`before=${modifiedBefore} stamps=${JSON.stringify(allRows.map((row) => row.modified))}`,
+		`before=${modifiedBefore} stamps=${JSON.stringify(allRows.map((row) => row.modifyTime))}`,
 	);
 
 	// ---------------------------------------------------------------------------------------------

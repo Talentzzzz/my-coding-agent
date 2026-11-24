@@ -1,0 +1,243 @@
+// 会话视图的不变量 smoke（ADR-0035）：袋就是重放，重放就是袋。
+//
+// ADR-0035 把六种 entry 行、树与投影下沉 infra，domain 的袋持有 `SessionLedgerView`——这条缝变深
+// 之后，最重要的不变量是：**无论经过多少记录动词与叶子移动，`open(id)` 重放出的袋与端口 `load`
+// 交给它的视图逐字段一致**——不存在两份投影逻辑互为镜像，记录动词返回的视图就是重放会给出的那
+// 份。这里驱动一个会话走完全部动词（追加、压缩、截短、清空、移叶、fork、state 变更），每一步都对
+// 齐一次；顺带钉住 `load(at)` 的问法（descend 的 tip、未知 id 的两种失败、null 的空视图）与
+// 标题随首条 user 消息落进快照。不需要供应商密钥。Run with: node scripts/smoke-ledger-view.ts
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	createSession,
+	ContextManager,
+	fillSession,
+	SessionManager,
+	type Message,
+	type Session,
+	type SessionAppendResult,
+	type SessionLedgerView,
+	type SessionState,
+} from "@my-agent/domain";
+import { AgentFileStore } from "@my-agent/infra";
+
+const root = await mkdtemp(join(tmpdir(), "my-agent-ledger-"));
+const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-ledger-store-"));
+// 单端口装配（ADR-0036 的「一只 AgentRepository」）：门面只收一只组合实现，会话文件与
+// 设置的存储域都在它身后；变量保留原名，测试里对存储的直接读法不变。
+const sessionStore = new AgentFileStore({ home: join(root, "agent-home"), storeDir: storeRoot });
+const sessionManager = new SessionManager({ agentRepository: sessionStore });
+const contextManager = new ContextManager({ agentRepository: sessionStore });
+let failures = 0;
+
+function check(label: string, condition: boolean, detail = ""): void {
+	process.stdout.write(`${condition ? "  ok  " : "  FAIL"} ${label}${condition ? "" : ` ${detail}`}\n`);
+	if (!condition) failures += 1;
+}
+
+function userMessage(text: string, at: number): Message {
+	return { role: "user", content: [{ type: "text", text }], timestamp: at };
+}
+
+function assistantMessage(text: string, at: number): Message {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "t",
+		model: "m",
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "stop",
+		timestamp: at,
+	};
+}
+
+function resultMessage(callId: string, toolName: string, text: string, at: number): Message {
+	return { role: "toolResult", toolCallId: callId, toolName, content: [{ type: "text", text }], isError: false, timestamp: at };
+}
+
+/** 袋与端口视图的对齐断言：消息半逐字段，设置半经 stateOf 对盘上快照。 */
+function checkViewAligned(label: string, session: Session, view: SessionLedgerView): void {
+	const mismatches: string[] = [];
+	if (JSON.stringify(session.messages) !== JSON.stringify(view.messages)) mismatches.push("messages");
+	if (JSON.stringify(session.messageIds) !== JSON.stringify(view.messageIds)) mismatches.push("messageIds");
+	if (JSON.stringify(session.stamps) !== JSON.stringify(view.stamps)) mismatches.push("stamps");
+	if (session.leafId !== view.leafId) mismatches.push("leafId");
+	if (JSON.stringify(session.usageRecords) !== JSON.stringify(view.usageRecords)) mismatches.push("usageRecords");
+	if (session.firstUserText !== view.firstUserText) mismatches.push("firstUserText");
+	if (session.lastStamp !== view.lastStamp) mismatches.push("lastStamp");
+	check(label, mismatches.length === 0, mismatches.join(","));
+}
+
+/** 袋的设置半与快照读半的对齐：`stateOf` 重建的扁平字段就是盘上那份。 */
+function checkStateAligned(label: string, session: Session, state: SessionState): void {
+	const rebuilt = sessionManager.getState(session);
+	check(label, JSON.stringify(rebuilt) === JSON.stringify(state), `${JSON.stringify(rebuilt)} vs ${JSON.stringify(state)}`);
+}
+
+try {
+	process.stdout.write("the bag is the replay\n");
+	const session = createSession(root, storeRoot);
+	const first = sessionManager.appendMessage(session, userMessage("第一问", 1));
+	sessionManager.appendMessage(session, assistantMessage("第一答", 2));
+	const answered = sessionManager.appendMessage(session, {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-big", name: "write", arguments: { path: "src/big.ts", content: "x".repeat(3_000) } }],
+		api: "t",
+		model: "m",
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "toolUse",
+		timestamp: 3,
+	});
+	sessionManager.appendMessage(session, resultMessage("call-big", "write", "Created src/big.ts.", 4));
+	sessionManager.appendMessage(session, userMessage("第二问", 5));
+
+	{
+		const reopened = sessionManager.open(session.sessionId);
+		checkViewAligned("append 之后，重放与袋逐字段一致", reopened, sessionStore.load(reopened.sessionFileAbsPath!).view);
+		checkStateAligned("append 之后，快照与袋的设置半一致", reopened, sessionStore.readSnapshot(reopened.sessionFileAbsPath!));
+	}
+
+	// 记录动词的返回视图就是重放：截短 → 清空 → 检查点，每步都对齐一次。
+	sessionManager.adoptView(session, contextManager.recordTrimmedArgs(session, session.sessionFileAbsPath, [answered.id], 100));
+	{
+		const view = sessionStore.load(session.sessionFileAbsPath!).view;
+		checkViewAligned("截短之后，重放与袋逐字段一致", session, view);
+		check("截短已施加于视图（正文成了通知）", JSON.stringify(view.messages).includes("... [truncated] ..."));
+	}
+	sessionManager.adoptView(session, contextManager.recordClearedResults(session, session.sessionFileAbsPath, [session.messageIds[3] ?? ""], 90));
+	{
+		const view = sessionStore.load(session.sessionFileAbsPath!).view;
+		checkViewAligned("清空之后，重放与袋逐字段一致", session, view);
+		check("清空已施加于视图", JSON.stringify(view.messages).includes("cleared after an hour idle"));
+	}
+	sessionManager.adoptView(session, contextManager.recordCompaction(session, session.sessionFileAbsPath, {
+		summary: "两轮问答的摘要",
+		firstKeptEntryId: session.messageIds[4] ?? "",
+		tokensBefore: 80,
+		summarized: 2,
+	}));
+	{
+		const view = sessionStore.load(session.sessionFileAbsPath!).view;
+		checkViewAligned("压缩之后，重放与袋逐字段一致", session, view);
+		check("切口已施加于视图（检查点领跑，第一问折进摘要）", view.messages.length === 2 && JSON.stringify(view.messages[0]).includes("两轮问答的摘要"));
+		check("检查点投影的消息行 id 为 null", view.messageIds[0] === null);
+	}
+
+	// 叶子移动：移叶是「记录 + 视图」，袋跟着返回的视图走。目标取视图里第一个非 null 的行 id
+	//（检查点投影出的消息没有自己的行）。
+	sessionManager.appendMessage(session, userMessage("分支上的第三问", 6));
+	const rewindTarget = session.messageIds.find((id) => id !== null) ?? "";
+	const branchedLeaf = sessionManager.branch(session, rewindTarget, true);
+	{
+		const view = sessionStore.load(session.sessionFileAbsPath!).view;
+		checkViewAligned("移叶之后，重放与袋逐字段一致", session, view);
+		check("移叶落到子树的 tip", session.leafId === branchedLeaf && branchedLeaf !== null);
+		const openBag = sessionManager.open(session.sessionId);
+		check(
+			"端口的 branchGraph 与门面转发回答同一棵树",
+			JSON.stringify(sessionStore.branchGraph(session.sessionFileAbsPath!)) === JSON.stringify(sessionManager.getBranchGraph(openBag)),
+		);
+	}
+	sessionManager.resetLeaf(session);
+	{
+		const view = sessionStore.load(session.sessionFileAbsPath!).view;
+		checkViewAligned("resetLeaf 之后，重放与袋逐字段一致", session, view);
+		check("「第一条之前」也是一个位置", session.leafId === null && view.messages.length === 0);
+	}
+
+	// 冷读与活读共用同一条 load：fillSession 的袋 == open 的袋。
+	const cold = fillSession(sessionStore.locate(session.sessionId)!, sessionStore);
+	checkViewAligned("fillSession 与 open 回答同一只袋", cold, sessionStore.load(cold.sessionFileAbsPath!).view);
+
+	process.stdout.write("load(at) 的问法\n");
+	const atSession = createSession(root, storeRoot);
+	const a1 = sessionManager.appendMessage(atSession, userMessage("q1", 1)).id;
+	const a2 = sessionManager.appendMessage(atSession, assistantMessage("a1", 2)).id;
+	const a3 = sessionManager.appendMessage(atSession, userMessage("q2", 3)).id;
+	{
+		const atTip = sessionStore.load(atSession.sessionFileAbsPath!, { id: a1, descend: true });
+		check("descend 从 a1 走到 tip", atTip.view.leafId === a3, `${atTip.view.leafId} vs ${a3}`);
+		const atSelf = sessionStore.load(atSession.sessionFileAbsPath!, { id: a1 });
+		check("不 descend 就是那一行自己", atSelf.view.leafId === a1);
+		check("位置是读出来的，文件不动", sessionManager.getBranchTip(atSession, a1) === a3);
+		const atNull = sessionStore.load(atSession.sessionFileAbsPath!, { id: null });
+		check("null 是「第一条之前」的空视图", atNull.view.messages.length === 0 && atNull.view.leafId === null);
+		const refused = ((): unknown => {
+			try {
+				sessionStore.load(atSession.sessionFileAbsPath!, { id: "no-such-row" });
+				return undefined;
+			} catch (error) {
+				return error;
+			}
+		})();
+		check("目标未知以 Entry not found 拒绝", refused instanceof Error && (refused as Error).message.includes("no-such-row"), String(refused));
+		check("getBranchTip 的问法落在同一个错误上", (() => {
+			try {
+				sessionManager.getBranchTip(atSession, "no-such-row");
+				return false;
+			} catch (error) {
+				return (error as Error).message.includes("no-such-row");
+			}
+		})());
+		// 收据 id 为准：追加推进到的叶子就是收据说的那一行。
+		const receipt: SessionAppendResult = sessionManager.appendMessage(atSession, userMessage("q3", 4));
+		check("收据 id 就是袋推进到的叶子", atSession.leafId === receipt.id && sessionManager.getBranchTip(atSession, a1) === receipt.id);
+	}
+
+	process.stdout.write("标题随首条 user 消息落进快照\n");
+	{
+		const scan = sessionStore.locate(atSession.sessionId)!;
+		const state = sessionStore.readSnapshot(scan);
+		check("首条 user 消息的截短标题进了快照", state.title === "q1", String(state.title));
+		check("快照标题与 getTitle 同源", state.title === sessionManager.getTitle(atSession), `${state.title} vs ${sessionManager.getTitle(atSession)}`);
+		const row = await sessionManager.findSessionRowById(atSession.sessionId);
+		check("侧栏行直接用快照标题与文件时间", row !== undefined && row.title === "q1" && typeof row.modifyTime === "number" && row.modifyTime > 0, JSON.stringify(row));
+	}
+
+	process.stdout.write("fork 复制的行就是源的前缀\n");
+	const forkParent = createSession(root, storeRoot);
+	const f1 = sessionManager.appendMessage(forkParent, userMessage("fork 前缀", 1)).id;
+	sessionManager.appendMessage(forkParent, assistantMessage("fork 尾巴", 2));
+	const forkTarget = join(storeRoot, `${"f".repeat(8)}-fork-target.jsonl`);
+	// fork 的快照带一个自己的 id（与 SessionManager.forkFrom 的诞生命名同一规则）；当前值随行。
+	const forkState = { ...sessionManager.getState(forkParent), id: "fa11aaaa-fa11-7fa1-afa1-fa11fa11fa11" };
+	sessionStore.forkLedger(forkParent.sessionFileAbsPath!, forkTarget, f1, forkState);
+	{
+		const forked = fillSession(forkTarget, sessionStore);
+		check("fork 的视图是源在 fork 点上的前缀", forked.messages.length === 1 && forked.messageIds.join() === f1);
+		checkViewAligned("fork 的袋与它的重放一致", forked, sessionStore.load(forkTarget).view);
+		// 未知 fork 点沿老回落：指名不到的 id 读作「从最后一行走」，复制整份日志——报错文案只为
+		// 空源保留（配对在法律上不可能有空流，这是对损坏文件的防御）。
+		const againTarget = `${forkTarget}.again`;
+		sessionStore.forkLedger(forkParent.sessionFileAbsPath!, againTarget, "no-such-row", forkState);
+		const whole = fillSession(againTarget, sessionStore);
+		check("未知 fork 点沿老回落复制整份日志", whole.messages.length === forkParent.messages.length);
+	}
+	{
+		// 空源的报错文案：手写一个配对齐全但流为空的文件（扫描会清掉它，fork 直接读流）。
+		const emptyStem = join(root, "empty-source");
+		await writeFile(`${emptyStem}.jsonl`, "", "utf8");
+		await writeFile(`${emptyStem}.json`, `${JSON.stringify({ ...forkState, id: "empty-source" })}\n`, "utf8");
+		let message = "";
+		try {
+			sessionStore.forkLedger(`${emptyStem}.jsonl`, `${emptyStem}.fork`, null, forkState);
+		} catch (error) {
+			message = (error as Error).message;
+		}
+		check("空源被指名拒绝", message.includes("empty or invalid"), message);
+	}
+
+	process.stdout.write("usage 事实按文件序跨分支\n");
+	{
+		const view = sessionStore.load(forkParent.sessionFileAbsPath!).view;
+		check("assistant 消息的 usage 进视图", view.usageRecords.length >= 1 && view.usageRecords[0]?.totalTokens === 2);
+		check("袋的 usage 合计与视图一致", JSON.stringify(forkParent.usageRecords) === JSON.stringify(view.usageRecords));
+	}
+} finally {
+	await rm(storeRoot, { recursive: true, force: true });
+	await rm(root, { recursive: true, force: true });
+}
+
+process.stdout.write(failures === 0 ? "\nledger view ok\n" : `\n${failures} ledger-view check(s) failed\n`);
+process.exit(failures === 0 ? 0 : 1);

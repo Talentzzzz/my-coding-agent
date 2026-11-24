@@ -1,95 +1,8 @@
 import { element, icon, iconButton } from "../dom.ts";
-import type { ChannelState } from "../client.ts";
 import { openMenuAt } from "./menu.ts";
 import { askForText } from "./text-dialog.ts";
-import type { SessionRow, DirectoryGroup } from "@my-agent/case/protocol";
-import type { DirectoryPaging } from "../ui-settings.ts";
-
-export interface SidebarHandlers {
-	/**
-	 * 开始一段对话。
-	 *
-	 * `workDirAbsPath` 是请求发出*自*的目录，正是它让目录标题自己的「新建会话」落在右键所在处：
-	 * 顶行的按钮要选择器的目录（无参数），标题指名自己的。一扇门而不是两扇，因为新会话无论在
-	 * 哪里被要求都是同一件事。
-	 */
-	onNewSession(workDirAbsPath?: string): void;
-	onSelectSession(sessionId: string): void;
-	onToggleCollapsed(): void;
-	onOpenSettings(): void;
-	/** 系统文件夹选择器，是新目录进入列表的唯一道路。 */
-	onAddDirectory(): void;
-	/** 把这一行指名的会话整个复制，并打开副本。 */
-	onForkSession(sessionId: string): void;
-	/** 删除这一行指名的会话，会话记录和一切。 */
-	onDeleteSession(sessionId: string): void;
-	/**
-	 * 给这一行指名的会话一个存储在服务端的名字。
-	 *
-	 * 行不在这里变：名字是服务端的真实存储，行等到连接的 `session_row` 帧送达新名时才变 ——
-	 * 所有其他行事实走的同一条路，刻意不是本地修改、之后还要这一列去协调。
-	 */
-	onRenameSession(sessionId: string, title: string): void;
-	/** 目录标题被点击：折叠到标题，或以保存的页重新打开。 */
-	onToggleDirectory(workDirAbsPath: string): void;
-	/** 目录的「展开其余」被点击：再显示一页它的对话。 */
-	onPageDirectory(workDirAbsPath: string): void;
-	/** 目录的「收起」被点击：展开退回一页。 */
-	onCollapseDirectory(workDirAbsPath: string): void;
-	/**
-	 * 给这一标题指名的目录一个新标签（票 06）。
-	 *
-	 * `workDirAbsPath` 是卡片打开其上的组，`name` 是用户输入的。两者都不指名磁盘上的任何东西：
-	 * 标签是设置记住的一个视图，所以窗口唯一的职责是存它、并重画戴着它的标题。
-	 */
-	onRenameDirectory(workDirAbsPath: string, name: string): void;
-	/**
-	 * 把这一标题指名的目录从列表移除，磁盘上什么都不碰。
-	 *
-	 * 菜单里叫 `delete`，因为那正是用户从他所坐的位置在做的事；handler 的职责 —— 和端点的名字
-	 * —— 是更窄的「hide」。
-	 */
-	onDeleteDirectory(workDirAbsPath: string): void;
-}
-
-export interface SidebarState {
-	/** 每个有存储会话的目录，最近使用在前。 */
-	directories: readonly DirectoryGroup[];
-	activeSessionId?: string;
-	/**
-	 * 本窗口的草稿会话，按本地 id；缺失表示没有草稿。
-	 *
-	 * 草稿是只存在于这个窗口里、还没发过第一条消息的会话：它的行由调用方直接混进 `directories`，
-	 * 这里携带的是"哪些 id 是草稿"—— 行的样式（未发送的灰显）与菜单（只有丢弃，没有派生/重命名）
-	 * 由它分岔。服务端对草稿一无所知，所以行事实的另一条路（`session_row` 帧）永远轮不到它。
-	 */
-	drafts?: ReadonlySet<string>;
-	collapsed: boolean;
-	/**
-	 * 按目录路径分页的状态，本窗口 UI 设置持有的样子（ADR-0029）。
-	 *
-	 * 这里只读：侧栏从它绘制、上报点击，而拥有设置写入的窗口以新映射作答。它骑在 UI 设置上——
-	 * 客户端自己的存储（外壳桥或 localStorage），而不是桌面外壳换端口就会搁浅的 origin 作用域
-	 * `localStorage` 的裸读。
-	 */
-	paging: Record<string, DirectoryPaging>;
-	/**
-	 * 用户给目录起的名字，按路径，本窗口 UI 设置持有的样子。
-	 *
-	 * 有 `directoryNames[workDirAbsPath]` 时标题戴着它，否则戴文件夹自己的名字。条目是一个
-	 * *视图*：磁盘上的文件夹从不改名，所以这就是一次改名改变的全部 —— 也是它骑客户端自己的
-	 * 设置而不是服务端列出的组的原因。
-	 */
-	directoryNames?: Record<string, string>;
-	/**
-	 * 常驻通道是否可用。
-	 *
-	 * 一个画在这里而不是状态行上的窗口级事实，因为它属于窗口而不属于任何一段对话。住在
-	 * `SidebarState` 而不是 `ViewState` 的理由与行相同：连接不是会话，所以不该是会话的基线能
-	 * 覆盖的东西。
-	 */
-	channel: ChannelState;
-}
+import type { SessionRow, DirectoryGroup } from "@my-agent/domain";
+import type { ChannelState, DirectoryPaging, SidebarHandlers, SidebarState } from "../types.ts";
 
 /**
  * 行的席位在说什么，即 tooltip 点亮时多出来的那行。
@@ -101,7 +14,7 @@ export interface SidebarState {
  * "已打开"不需要席位：它就是 `aria-current` 的背景本身，行已经在说自己就是屏幕上的那个。
  */
 function busyOf(sessionRow: SessionRow): string | undefined {
-	if (sessionRow.pending > 0) return sessionRow.pending > 1 ? `待审批 ${sessionRow.pending}` : "待审批";
+	if (sessionRow.pending) return "待审批";
 	if (sessionRow.running) return "运行中";
 	return undefined;
 }
@@ -109,7 +22,7 @@ function busyOf(sessionRow: SessionRow): string | undefined {
 /**
  * 导航列。
  *
- * 它拥有关于*哪个*对话在屏幕上的一切 —— 目录分组、每组下面的树、新建会话控件、进入设置的路
+ * 它拥有关于*哪个*对话在屏幕上的一切 —— 目录分组、每组下面的会话行、新建会话控件、进入设置的路
  * —— 而对对话本身一无所知。正是这个拆分让右列可替换：侧栏从不读会话记录。
  *
  * 行原地更新。行现在在没人点击时也会变 —— 一个会话结束回合会动自己的行，后台会话开始回合会
@@ -148,8 +61,8 @@ export class Sidebar {
 	/**
 	 * 上一次渲染的行，按会话 id。
 	 *
-	 * 树行是行的显示标题被算出来的地方，重命名编辑器正需要它：它编辑的干净名字是去掉后缀的标签，
-	 * 只有树知道。每次渲染重建，所以重命名永远从屏幕上实际有的东西播种。
+	 * 行的显示标题在这里算出，重命名编辑器正需要它：它编辑的是干净的存储标题。每次渲染重建，
+	 * 所以重命名永远从屏幕上实际有的东西播种。
 	 */
 	private readonly treeRowMapById = new Map<string, TreeRow>();
 	/** 进行中的重命名编辑器，若有。一次一个，与这里每个弹窗一样。 */
@@ -177,7 +90,7 @@ export class Sidebar {
 		const headActions = element("div", "list-head-actions");
 		headActions.append(
 			iconButton("search", "搜索会话", () => this.toggleSearch()),
-			// 刻意只看不改：排序保持 `modified` 降序，控件放在这里是让这一行读起来像参考布局，
+			// 刻意只看不改：排序保持 `modifyTime` 降序，控件放在这里是让这一行读起来像参考布局，
 			// 而不是让它可用。点击说明这一点。
 			iconButton("sliders", "视图选项（暂未启用）", () => {}),
 			iconButton("folder-add", "添加目录", () => this.handlers.onAddDirectory()),
@@ -271,8 +184,7 @@ export class Sidebar {
 			const wrapper = this.groupFor(group.workDirAbsPath, entry, label);
 			const rows = rowsOf(group);
 			for (const row of rows) this.treeRowMapById.set(row.session.id, row);
-			// 按行*戴着*的标签匹配，而不是它存储的标题：派生的后缀是人读到的东西的一部分，所以
-			// "（1）"收窄到那个派生，而不是它的每个兄弟。
+			// 按行*戴着*的标签匹配，而不是别的什么：标签是人读到的东西。
 			const kept =
 				filter === ""
 					? rows
@@ -307,7 +219,7 @@ export class Sidebar {
 			// 全部收起、只留表头，标题下面的分页行会与它所在的折叠矛盾。
 			const paged = open && filter === "";
 			const hidden = paged ? rows.length - shown.length : 0;
-			const conversations = rows.filter((row) => row.depth === 0).length;
+			const conversations = rows.length;
 			const more = paged && hidden > 0;
 			const back = paged && entry.page > 1 && conversations > PAGE_SIZE;
 			if (more || back) {
@@ -556,9 +468,8 @@ export class Sidebar {
 	/**
 	 * 把一行的标题原地变成编辑器。
 	 *
-	 * 编辑器持有*干净*的名字 —— 派生行戴的 `（1）` 是它出身的事实，人不该被迫重新输入 —— 所以
-	 * 种子来自树行的 base。Enter 提交，Escape 保持行原样，点别处也提交，因为失去了听众的编辑器
-	 * 没有理由扔掉输入。
+	 * 编辑器持有*干净*的名字 —— 行的存储标题，显示层的任何修饰都不进编辑器。Enter 提交，Escape
+	 * 保持行原样，点别处也提交，因为失去了听众的编辑器没有理由扔掉输入。
 	 *
 	 * 提交不在这一行上改变任何东西。名字是服务端的真实存储，行在连接的 `session_row` 帧到达时
 	 * 戴上新的 —— 所有其他行事实的同一条路，刻意不是本地修改、之后还要这一列去协调。
@@ -616,29 +527,30 @@ export class Sidebar {
 		// 每个时间戳格式化一次并保存。每帧重组字符串是廉价的；为从不变的日期每帧调 `Intl` 不是，
 		// 而且它按行、按帧、对屏幕上每行都在跑。
 		let created = parts.created;
-		if (created === undefined || created.at !== treeRow.session.createdAt) {
-			created = { at: treeRow.session.createdAt, text: formatDate(treeRow.session.createdAt) };
+		if (
+			treeRow.session.createTime !== undefined &&
+			(created === undefined || created.at !== treeRow.session.createTime)
+		) {
+			created = { at: treeRow.session.createTime, text: formatDate(treeRow.session.createTime) };
 			parts.created = created;
 		}
 		// 草稿的 tooltip 是它自己的话：还没有任何记录可谈，目录与"未发送"就是全部。busy 对它
-		// 永远缺席 —— 没说过的会话不可能在运行。
-		// 父级按它*戴着*的名字指名，而不是它存的：派生的派生把后缀挂在父级自己的上面，所以
-		// tooltip 指名的是人真正在上面的行看到的行。busy 行骑在末尾：圆点是扫一眼，文字是细看。
+		// 永远缺席 —— 没说过的会话不可能在运行。busy 行骑在末尾：圆点是扫一眼，文字是细看。
 		const busy = busyOf(treeRow.session);
-		const draftDirectory = treeRow.session.workDirAbsPath.length === 0 ? "未选择目录" : treeRow.session.workDirAbsPath;
-		const tooltip = isDraft
-			? `${treeRow.label}\n${draftDirectory}\n未发送 —— 发出第一条消息时才创建`
-			: (treeRow.parentLabel === undefined
-					? `${treeRow.label}\n${treeRow.session.workDirAbsPath}\n创建于 ${created.text}`
-					: `${treeRow.label}\n${treeRow.session.workDirAbsPath}\n派生自 ${treeRow.parentLabel}\n创建于 ${created.text}`) +
-				(busy === undefined ? "" : `\n${busy}`);
+		const rowDirectory = treeRow.session.workDirAbsPath ?? "";
+		const draftDirectory = rowDirectory.length === 0 ? "未选择目录" : rowDirectory;
+		const tooltip =
+			(isDraft
+				? `${treeRow.label}\n${draftDirectory}\n未发送 —— 发出第一条消息时才创建`
+				: `${treeRow.label}\n${rowDirectory}${created === undefined ? "" : `\n创建于 ${created.text}`}`) +
+			(busy === undefined ? "" : `\n${busy}`);
 		if (parts.tooltip !== tooltip) {
 			parts.tooltip = tooltip;
 			button.title = tooltip;
 		}
 
 		if (parts.title.textContent !== treeRow.label) parts.title.textContent = treeRow.label;
-		this.paintTime(parts, treeRow.session.modified);
+		this.paintTime(parts, treeRow.session.modifyTime ?? treeRow.session.createTime ?? 0);
 		this.paintSlot(parts, busy);
 
 		// 草稿的灰显是属性开关，与其他一切一样原地补丁：行从草稿转正（create 完成、真实行到达）
@@ -822,114 +734,50 @@ export function pagingOf(paging: Record<string, DirectoryPaging>, workDirAbsPath
 }
 
 /**
- * 一个目录 `pageCount` 页对话之后的行：前 `pageCount * PAGE_SIZE` 个对话，各带来自它的派生，
- * 且永远包含窗口所在的那一个。
+ * 一个目录 `pageCount` 页对话之后的行：前 `pageCount * PAGE_SIZE` 行，且永远包含窗口所在的那一行。
  *
- * 最后一部分正是不是 `slice` 的原因：被派生过的会话往往比第一页最新的更旧，列表仍然要说屏幕上
- * 的对话从哪来。派生算作它分出的对话的一部分而不是自己的一行，这让重度派生的目录不挤占其他
- * 目录 —— 也是分页在这里按对话数（上限真正约束的单位）而不是按行数计的原因，后者是形状原型
- * demo 的做法。
+ * 后半句正是不是 `slice(limit)` 的原因：窗口所在的会话往往比第一页最新的更旧，列表仍然要说屏幕上
+ * 的对话从哪来。
  *
  * `Infinity` 是过滤绘制传入的页数：正在收窄的列表显示每组的每个匹配，什么都不扣。
  */
 function pagedRows(rows: readonly TreeRow[], activeSessionId: string | undefined, pageCount: number): TreeRow[] {
 	const limit = pageCount * PAGE_SIZE;
-	const roots: number[] = [];
-	const rootOf = rows.map((row, index) => {
-		if (row.depth === 0) roots.push(index);
-		return roots[roots.length - 1] ?? 0;
-	});
-
-	const visible = new Set(roots.slice(0, limit));
 	const active = activeSessionId === undefined ? -1 : rows.findIndex((row) => row.session.id === activeSessionId);
-	if (active >= 0) visible.add(rootOf[active]!);
-
-	return rows.filter((_row, index) => visible.has(rootOf[index]!));
+	return rows.slice(0, Math.max(limit, active + 1));
 }
 
 /**
  * 目录列表的一行：一个会话，和它画出来的名字。
  *
  * 刻意与协议的 `SessionRow` 区分开，因为两者不是同一个东西，差别容易漏。协议行是会话加三个只有
- * 运行中的进程才知道的事实（`running`、`pending`、`modified`）；这个是协议行加它在派生树里的
- * 位置、以及那个位置挣来的显示标题。
+ * 运行中的进程才知道的事实（`running`、`pending`、`modifyTime`）；这个是协议行加它戴的显示标题。
  *
- * `label` 是行戴的，`base` 是重命名编辑的：两者恰好相差行自己的 `（N）`，那个数字在这里画而
- * 不是存在任何地方 —— 它是行在同一父级下的兄弟中按创建时序排的位次。base 在行的存储标题成为
- * 它自己的事实那一刻（一次改名让它成为）是行自己的存储标题，在它仍是父级携带的同一字符串时是
- * 父级的 label，这正是堆叠后缀的机制：派生的派生读作 标题（1）（1），于是同一家族没有两行戴
- * 同一个名字。
+ * `label` 是行戴的，`base` 是重命名编辑的：两者在平铺列表里是同一个字符串，分开保留是因为
+ * 重命名编辑的是*干净*的名字——将来任何显示层修饰都加在 label 上、不进编辑器。
  */
 interface TreeRow {
 	session: SessionRow;
-	/** 自己一个会话为 0，一个的派生为 1，每代再加一。顺序仍然骑在它上面。 */
-	depth: number;
 	/** 行的干净名字：重命名编辑的，标签由它构建。 */
 	base: string;
-	/** 完整显示标题，后缀含在内。 */
+	/** 完整显示标题。 */
 	label: string;
-	/** 本会话派生自的那个会话的标签，给行自己的 tooltip。 */
-	parentLabel?: string;
 }
 
 /**
- * 把一个目录的会话摆成它们本来的树，并为每行指名。
+ * 把一个目录的会话摆成平铺的列表，并为每行指名。
  *
- * 派生以文件路径记录父级，列表把路径解析成 id，这里就是 id 变成行的地方：根按最近活跃排序，
- * 每个派生直接坐在它来自的会话下面，让派生的派生留在它下面而不是旁边，兄弟按创建顺序 ——
- * 正是后缀的数字所数的。
+ * fork 出来的会话与普通会话没有区别：没有出身字段、没有树、没有后缀、没有继承的名字，
+ * 每行就是它自己的存储标题。
  *
  * 排序在这里做而不是信任列表，这就是要点。行的位置现在是一个在无人点击时也会移动的字段的
  * 函数，所以顺序必须每次渲染从行重新计算 —— 继承它意味着两个来源分歧的那一刻，列表悄悄违背
- * 规则，而这恰是人正在读顺序的时候。它只花一次对目录根的排序。
- *
- * 父级不在这个列表里的派生，对其他一切目的早已是根，在这里也保持 —— 父级已被删除的派生同样
- * 如此：没有父级、没有后缀、名字独立成立。被手工编辑成环的文件绝不能让行丢给一个永不返回的
- * 遍历，所以下降没够到的任何东西都被放到顶层，而不是丢弃。
+ * 规则，而这恰是人正在读顺序的时候。它只花一次排序。
  */
 function rowsOf(group: DirectoryGroup): TreeRow[] {
-	const byId = new Map(group.sessions.map((session) => [session.id, session]));
-	const children = new Map<string, SessionRow[]>();
-	const roots: SessionRow[] = [];
-
-	for (const session of group.sessions) {
-		const parent = session.parentId === undefined ? undefined : byId.get(session.parentId);
-		if (parent === undefined) {
-			roots.push(session);
-			continue;
-		}
-		const siblings = children.get(parent.id);
-		if (siblings === undefined) children.set(parent.id, [session]);
-		else siblings.push(session);
-	}
-
-	// 后缀按创建时间数兄弟的位次，所以摆行的遍历读的是与计数相同的顺序：派生行按出生顺序出现在
-	// 父级下面。
-	for (const siblings of children.values()) siblings.sort((a, b) => a.createdAt - b.createdAt);
-	roots.sort((a, b) => b.modified - a.modified);
-
-	const rows: TreeRow[] = [];
-	const placed = new Set<string>();
-	const place = (session: SessionRow, depth: number, parent: TreeRow | undefined, index: number): void => {
-		if (placed.has(session.id)) return;
-		placed.add(session.id);
-		const suffix = parent === undefined ? "" : `（${index}）`;
-		// base 在行的名字成为它自己的事实那一刻 —— 一次改名写过一个 —— 是行自己的，在它仍是
-		// 父级携带的同一字符串时继承父级的 label。两半都重要：继承是后缀沿未改名家族堆叠下来的
-		// 机制，在第一个不同的名字处停止继承，才让改过名的行戴上它的服务端行实际携带的名字。
-		const inherited = parent !== undefined && session.title === parent.session.title;
-		const base = inherited ? parent.label : session.title;
-		const treeRow: TreeRow = { session, depth, base, label: base + suffix };
-		if (parent !== undefined) treeRow.parentLabel = parent.label;
-		rows.push(treeRow);
-		for (const [position, child] of (children.get(session.id) ?? []).entries()) {
-			place(child, depth + 1, treeRow, position + 1);
-		}
-	};
-
-	for (const root of roots) place(root, 0, undefined, 0);
-	for (const session of group.sessions) place(session, 0, undefined, 0);
-	return rows;
+		return [...group.sessions]
+			.sort((a, b) => (b.modifyTime ?? 0) - (a.modifyTime ?? 0))
+			.map((session) => ({ session, base: session.title ?? "", label: session.title ?? "" }));
 }
 
 /**
@@ -953,7 +801,7 @@ export function directoryName(workDirAbsPath: string): string {
  * 刻意粗略：列表是被扫描的，不是被读的，"3天"就是扫一眼能区分条目的东西。更精确的在行的
  * tooltip 里。
  *
- * 从 `modified` 读而不是 `createdAt`。按对话最后活跃排序、却用创建时间标注，行会排在第二位却
+ * 从 `modifyTime` 读而不是 `createTime`。按对话最后活跃排序、却用创建时间标注，行会排在第二位却
  * 读着"3天前" —— 关于同一会话的两个事实在光天化日下打架。
  *
  * 最老的分支按时间戳缓存。超过一周后标签是月和日 —— 只关于时间戳本身的事实，里面没有"现在"

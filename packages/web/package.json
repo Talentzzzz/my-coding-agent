@@ -10,7 +10,7 @@
 		"preview": "vite preview"
 	},
 	"dependencies": {
-		"@my-agent/case": "workspace:*"
+		"@my-agent/domain": "workspace:*"
 	},
 	"devDependencies": {
 		"typescript": "^7.0.2",

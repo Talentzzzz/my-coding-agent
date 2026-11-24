@@ -14,6 +14,9 @@ import type {
 	ThinkingLevel,
 	SimpleStreamOptions,
 } from "./types.ts";
+// 模型行的公开事实（`ModelConfig`）自 2026-11-22 类型归拢起住根 types.ts（被 case/infra 消费）；
+// 本文件从内核取用——R2 下子包向上的相对 import 只许指到它。
+import type { ModelConfig } from "../types.ts";
 import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
 /** 本构建说的唯一协议，也是未指名 `api` 时的取值。 */
@@ -24,39 +27,6 @@ const DEFAULT_INPUT: ("text" | "image")[] = ["text"];
 
 /** 无实测开销。费率按每百万 token 计；不指名费率的 config 即声明为零。 */
 const ZERO_COST: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-
-/**
- * 一个模型，作为一个值：端点、到达它的 key、以及一次请求需要的事实。
- *
- * 这是模型被写下的唯一形状。`models.json` 的一行是它，设置面板编辑的是它，{@link Model} 也是从它
- * 构建的——不存在第二种「存储形态」需要某个翻译步骤转换成它。因此一个 config 在唯一重要的意义上
- * 是完整的：由它构建的模型恰好发出一种请求。
- *
- * config 很少指名的字段——`api`、`input`、`cost` 和下面的其余——带默认值而不是必填，因为对本构建
- * 它们只能意味着一件事，让用户在每一行上输入 `"anthropic-messages"` 是让他们抄写一个常量。什么
- * 都不指名的 config 仍然意味着「一个接受 text、实测开销为零的 Anthropic-Messages 端点」，这正是
- * 本应用能驱动的那个东西的诚实描述。
- */
-export interface ModelConfig<TApi extends Api = Api> {
-	/** 端点认识这个模型的 wire id。 */
-	id: string;
-	/** 这一行的身份兼标签：会话记录记录的、配置补丁指名的东西。 */
-	name: string;
-	baseUrl: string;
-	apiKey?: string;
-	contextWindow: number;
-	maxTokens: number;
-	/** 默认为本构建驱动的唯一协议。 */
-	api?: TApi;
-	input?: ("text" | "image")[];
-	cost?: ModelCost;
-	inputLimits?: ModelInputLimits;
-	headers?: Record<string, string>;
-	thinkingLevel?: ThinkingLevel;
-	promptCache?: ModelPromptCache;
-	samplingParams?: Record<string, unknown>;
-	compat?: AnthropicMessagesCompat;
-}
 
 /**
  * config 决定的每个字段，连同本构建能提供的默认值。

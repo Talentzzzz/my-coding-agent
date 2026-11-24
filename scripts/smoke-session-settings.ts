@@ -1,4 +1,4 @@
-// SessionDefaults smoke：对一个临时 agent home 驱动 SessionManager 新增的会话簇设置面——
+// SessionDefaultSetting smoke：对一个临时 agent home 驱动 SessionManager 新增的会话簇设置面——
 // `sessions.json`（两条队列的全局默认模式）与它的读时迁移。写入经由 SessionManager 完成，再用对
 // 相同路径的*全新*读读回，因此必须能穿过 JSON.stringify → parse 回来。
 // 旧 `settings.json` 在这里是迁移源：它只被捡走自己的簇，此后被完全忽略——永不删除、永不写入。
@@ -8,18 +8,17 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSession, SessionManager, type Session } from "@my-agent/domain";
-import { HomeJsonStore, SessionFileStore } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 
 /** legacy settings.json（迁移源）。 */
 function legacyPathOf(home: string): string {
 	return join(home, "settings.json");
 }
 
-/** 端口化后的 manager 构造（spec §5.2）：两个必填端口，HomeJsonStore/SessionFileStore 指到各自的临时家。 */
+/** 单端口装配（ADR-0036 的「一只 AgentRepository」）：AgentFileStore 指到临时家，会话文件与设置同住一只实现。 */
 function sessionsOf(home: string): SessionManager {
 	return new SessionManager({
-		sessionRepository: new SessionFileStore({ storeDir: join(home, "sessions") }),
-		sessionDefaultsRepository: new HomeJsonStore({ home }),
+		agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }),
 	});
 }
 
@@ -63,9 +62,11 @@ process.stdout.write("\nsessions：settings.json 里的队列模式被一次性�
 		check("followUpMode 从旧文件回来", view.followUpMode === "one-at-a-time", JSON.stringify(view));
 
 		// 迁移落盘的是补默认后的视图，也只有自己的簇：别的字段留在它们自己的持有者那里。
+		// ADR-0044 之后 model 是会话簇的键——旧文件里的它被捡走（ADR-0028 的旧断言随之翻转）。
 		const migrated = diskSessions(home);
 		check("sessions.json 已落盘且写着捡走的值", migrated.steeringMode === "all" && migrated.followUpMode === "one-at-a-time", JSON.stringify(migrated));
-		check("别的簇没有跟着搬", !("model" in migrated) && !("appearance" in migrated), JSON.stringify(migrated));
+		check("model 被捡走", migrated.model === "a/b", JSON.stringify(migrated));
+		check("别的簇没有跟着搬", !("appearance" in migrated), JSON.stringify(migrated));
 
 		// 旧文件只读不写：迁移前后一个字节都不动，删除更无从谈起。
 		check("旧 settings.json 原封不动", readFileSync(legacyPathOf(home), "utf8") === legacyOnDisk);
@@ -93,9 +94,10 @@ process.stdout.write("\nsessions：旧文件没有簇字段时也写出补默认
 		const view = manager.sessionDefaults();
 		check("缺省的 steeringMode 补上默认", view.steeringMode === "one-at-a-time", JSON.stringify(view));
 		check("缺省的 followUpMode 补上默认", view.followUpMode === "one-at-a-time", JSON.stringify(view));
+		check("旧文件的 model 捡来作默认", view.model === "a/b", JSON.stringify(view));
 		check("字段全缺省也写出了 sessions.json", existsSync(sessionsPathOf(home)));
 		const migrated = diskSessions(home);
-		check("落盘的就是补默认后的视图", migrated.steeringMode === "one-at-a-time" && migrated.followUpMode === "one-at-a-time", JSON.stringify(migrated));
+		check("落盘的就是补默认后的视图", migrated.steeringMode === "one-at-a-time" && migrated.followUpMode === "one-at-a-time" && migrated.model === "a/b", JSON.stringify(migrated));
 		check("旧文件依旧原封不动", readFileSync(legacyPathOf(home), "utf8") === legacyOnDisk);
 
 		// 手编的坏值被吸收而不是被采信：不是两种队列模式的取值回落默认。
@@ -211,6 +213,75 @@ process.stdout.write("\nsessions：零参 new SessionManager() 照旧可用，�
 		rmSync(workRoot, { recursive: true, force: true });
 		rmSync(homeA, { recursive: true, force: true });
 		rmSync(homeB, { recursive: true, force: true });
+	}
+}
+
+// --------------------------------- 7. model 的按键迁移（ADR-0044）：models.json 优先，键已在则忽略
+
+process.stdout.write("\nsessions：model 按键迁移——models.json 的 defaultModel 优先，键已在或空白则不动\n");
+
+{
+	const home = mkdtempSync(join(tmpdir(), "my-agent-session-defaults-"));
+	try {
+		// 队列迁移早已完成（sessions.json 在），但 model 键缺席——models.json 的 defaultModel 被捡走。
+		writeFileSync(sessionsPathOf(home), `${JSON.stringify({ steeringMode: "all" }, null, "\t")}\n`, "utf8");
+		writeFileSync(join(home, "models.json"), `${JSON.stringify({ models: [], defaultModel: "mine/wire-1" }, null, "\t")}\n`, "utf8");
+		const manager = sessionsOf(home);
+		check("defaultModel 被捡进 sessions.json", manager.sessionDefaults().model === "mine/wire-1", JSON.stringify(manager.sessionDefaults()));
+		check("捡走落盘了", diskSessions(home).model === "mine/wire-1", JSON.stringify(diskSessions(home)));
+		const modelsOnDisk = JSON.parse(readFileSync(join(home, "models.json"), "utf8")) as Record<string, unknown>;
+		check("models.json 原样未动", modelsOnDisk.defaultModel === "mine/wire-1", JSON.stringify(modelsOnDisk));
+
+		// 键已在：手编的值赢过 models.json，后者不再被读。
+		const owned = mkdtempSync(join(tmpdir(), "my-agent-session-defaults-"));
+		try {
+			writeFileSync(sessionsPathOf(owned), `${JSON.stringify({ model: "手编的" }, null, "\t")}\n`, "utf8");
+			writeFileSync(join(owned, "models.json"), `${JSON.stringify({ defaultModel: "别抢" }, null, "\t")}\n`, "utf8");
+			check("键已在时 models.json 被忽略", sessionsOf(owned).sessionDefaults().model === "手编的", JSON.stringify(sessionsOf(owned).sessionDefaults()));
+		} finally {
+			rmSync(owned, { recursive: true, force: true });
+		}
+
+		// 空白的 defaultModel 读作未设置，不捡。
+		const blank = mkdtempSync(join(tmpdir(), "my-agent-session-defaults-"));
+		try {
+			writeFileSync(join(blank, "models.json"), `${JSON.stringify({ defaultModel: "   " }, null, "\t")}\n`, "utf8");
+			check("空白 ref 不被捡走", sessionsOf(blank).sessionDefaults().model === undefined, JSON.stringify(sessionsOf(blank).sessionDefaults()));
+		} finally {
+			rmSync(blank, { recursive: true, force: true });
+		}
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+}
+
+// --------------------------------- 8. 新会话默认三键：写入、读回与坏值吸收（ADR-0044）
+
+process.stdout.write("\nsessions：model/thinkingLevel/mode 写入读回，坏值读作缺席\n");
+
+{
+	const home = mkdtempSync(join(tmpdir(), "my-agent-session-defaults-"));
+	try {
+		const manager = sessionsOf(home);
+		manager.applySessionDefaults({ model: "mine/wire-1", thinkingLevel: "high", mode: "reader" });
+		const view = manager.sessionDefaults();
+		check("三个键写下去当场可读", view.model === "mine/wire-1" && view.thinkingLevel === "high" && view.mode === "reader", JSON.stringify(view));
+
+		// 另一只 manager 以盘上的文件作答——JSON 往返无损。
+		const reread = sessionsOf(home).sessionDefaults();
+		check("全新读读回同一份", reread.model === "mine/wire-1" && reread.thinkingLevel === "high" && reread.mode === "reader", JSON.stringify(reread));
+
+		// 手编的坏值被吸收：非字符串、空白、数字都读作缺席，不采信。
+		writeFileSync(
+			sessionsPathOf(home),
+			`${JSON.stringify({ model: 42, thinkingLevel: "   ", mode: { nested: true }, steeringMode: "all" }, null, "\t")}\n`,
+			"utf8",
+		);
+		const bad = sessionsOf(home).sessionDefaults();
+		check("坏值读作缺席", bad.model === undefined && bad.thinkingLevel === undefined && bad.mode === undefined, JSON.stringify(bad));
+		check("队列键照常解析", bad.steeringMode === "all", JSON.stringify(bad));
+	} finally {
+		rmSync(home, { recursive: true, force: true });
 	}
 }
 

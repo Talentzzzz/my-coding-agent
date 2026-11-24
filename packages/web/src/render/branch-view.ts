@@ -1,27 +1,25 @@
 import { element } from "../dom.ts";
-import { findWay, type BranchTree, type BranchWay } from "../state.ts";
+import type { BranchGraph, BranchNode, BranchViewOptions } from "../types.ts";
 
 /*
- * 分支页：**正在读的线，从左往右画，离开它的路挂在下面** —— 列 = 右边多一条用户消息，行 = 另一条路。
+ * 分支页：**主 list 平铺成一条横线，从左往右画，离开它的路挂在各节点的下面** —— 列 = 右边一个
+ * 节点，行 = 另一条路。
  *
- * 线是主干且总是画出，即使什么都没派生过：没有分支点的对话仍然有它的问题，而"我想回到哪个问题"
- * 正是这个页面回答的问题。一次派生是挂在它离开的卡片下面的卡片，被读的那条路保有顶行，于是它
- * 从头到尾读作一条水平线。
+ * 图就是协议的 `BranchGraph` 本体，窗口不折叠：`main` 是正在读的那条路，`branches` 各自带挂载点。
+ * 主 list 永远画出，即使什么都没派生过：没有分支的对话仍然有它的问题，而"我想回到哪个问题"正是
+ * 这个页面回答的问题。一条分支是挂在它离开的节点下面的节点链，祖先的路先到，所以挂载点在处理时
+ * 总已放好。
  *
- * 交互是原型定下的两拍：点击卡片只是**选中**，固定头部的按钮才移动会话并回到对话。线上的卡片
- * 落在其问题产出的回答上（见 {@link BranchWay.replyId}），离开线的卡片沿它走到自己工作停下的
- * 地方 —— 页面本身不带任何说明文字：卡片就是全部的解释，装得下窗口的树读起来就只是那些卡片。
- * 卡片上方也不挂任何东西：卡片没有 tooltip，因为树才是页面要展示的东西，遮住下一行的悬停是在
- * 回答没人问过的问题。
+ * 交互是原型定下的两拍：点击节点只是**选中**，固定头部的按钮才移动会话并回到对话。主链上的节点
+ * 回退到它自己（落点随后顺到它产出的回答，那一步归调用者），分支上的节点沿它走到那条路停下的
+ * 地方 —— 页面本身不带任何说明文字：节点就是全部的解释。
  *
  * 画布表现得像地图而不是滚动盒：层只带一个 `translate` 和一个 `scale`，按住直接移动 translate，
- * 滚轮平移。过去它靠往 overflow 盒里写 `scrollLeft` / `scrollTop` 来平移，滚动范围就是图自身的
- * 大小 —— 于是装得下窗口的图（`enter` 正是把它装到窗口里的）完全没有范围，拖动什么都不做。
- * 平移没有这种前提：比窗口小的地图照样能拖。
+ * 滚轮平移。平移没有范围前提：比窗口小的地图照样能拖。
  */
 
 const NODE_W = 268; // 卡片宽度。
-const STEP_X = 300; // 下一条消息再向右多少。
+const STEP_X = 300; // 下一个节点再向右多少。
 const DOT_R = 4.5; // 线上的圆点。
 const DOT_X = 12; // 圆点距其卡片左缘的距离。
 const PAD = 24; // 图被装下时四周保留的空隙。
@@ -31,27 +29,25 @@ const ZOOM_MAX = 3;
 const SHORT_ID = 7;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-export interface BranchViewOptions {
-	/**
-	 * 把会话移到一条路上并回到对话。
-	 *
-	 * `entryId` 是叶子落地的条目：对离开线的卡片，是那条路自己的条目（调用者沿它走到尖端）；对
-	 * 线上的卡片，是问题产出的回答（若有），没有则是问题本身。
-	 */
-	onSwitch(entryId: string, landing: BranchWay["landing"]): void;
-	/** 不移动、只回到对话。 */
-	onBack(): void;
-}
-
-/** 一张已布局的卡片：一条路，放在网格里。 */
+/** 一个已布局的节点：图上的一个 user 消息，放在网格里。 */
 interface LaidNode {
-	way: BranchWay;
+	node: BranchNode;
 	depth: number;
 	lane: number;
+	/** 主 list 上的节点为 true，画实线、亮圆点。 */
+	onMain: boolean;
+}
+
+/** 一条已布局的分支 list：挂载点加上它自己的节点链。 */
+interface LaidList {
+	attach: LaidNode;
+	nodes: LaidNode[];
 }
 
 interface Layout {
 	nodes: LaidNode[];
+	byId: Map<string, LaidNode>;
+	lists: LaidList[];
 	width: number;
 	height: number;
 }
@@ -72,7 +68,7 @@ export class BranchView {
 	private readonly zoomIn: HTMLButtonElement;
 	private readonly zoomFit: HTMLButtonElement;
 
-	private tree: BranchTree | undefined;
+	private graph: BranchGraph | undefined;
 	private streaming = false;
 	/** 页面是否是屏幕上的那一个；绘制等它，因为装下需要尺寸。 */
 	private open = false;
@@ -80,7 +76,7 @@ export class BranchView {
 	/** 层的平移量，视口像素 —— 平移的全部。 */
 	private x = PAD;
 	private y = PAD;
-	/** 页面已选中但尚未应用的路；从正在读的那条开始。 */
+	/** 页面已选中但尚未应用的节点；从叶子所在的那一个开始。 */
 	private selected: string | undefined;
 	private laid: Layout | undefined;
 
@@ -174,15 +170,15 @@ export class BranchView {
 	}
 
 	/**
-	 * 折入最新的分支形状。
+	 * 折入最新的分支图。
 	 *
-	 * 什么都不动时很便宜：树只在基线上变化，所以未变的引用只花一次比较。页面隐藏期间变化的树
+	 * 什么都不动时很便宜：图只在基线上变化，所以未变的引用只花一次比较。页面隐藏期间变化的图
 	 * 在进入时绘制，那也是唯一能测量视口的时刻。
 	 */
-	render(tree: BranchTree | undefined, streaming: boolean): void {
-		const changed = tree !== this.tree;
-		this.tree = tree;
-		if (changed) this.selected = tree?.currentId;
+	render(graph: BranchGraph | undefined, streaming: boolean): void {
+		const changed = graph !== this.graph;
+		this.graph = graph;
+		if (changed) this.selected = graph?.main.at(-1)?.entryId;
 		if (streaming !== this.streaming) {
 			this.streaming = streaming;
 			this.paintTools();
@@ -194,7 +190,7 @@ export class BranchView {
 		}
 	}
 
-	/** 显示页面：画最新的树、装下它、把工具行放进头部。 */
+	/** 显示页面：画最新的图、装下它、把工具行放进头部。 */
 	enter(): void {
 		this.open = true;
 		this.toolsBar.hidden = false;
@@ -208,10 +204,10 @@ export class BranchView {
 	}
 
 	/**
-	 * 重读样式表的几何并重画，应对树无法报告的变化。
+	 * 重读样式表的几何并重画，应对图无法报告的变化。
 	 *
 	 * 卡片的高度和所在的行是 token（`cardMetrics`），唯一移动它们的是窗口的字号设置 —— 那不是
-	 * 一棵新树，所以 `render` 的那一次比较会跳过绘制，让每张卡片保持滑块移动前的高度。未打开的
+	 * 一张新图，所以 `render` 的那一次比较会跳过绘制，让每张卡片保持滑块移动前的高度。未打开的
 	 * 页面什么都不需要：`enter` 会在进来时绘制。
 	 */
 	remeasure(): void {
@@ -221,9 +217,9 @@ export class BranchView {
 	// ------------------------------------------------------------------ 绘制
 
 	private paint(): void {
-		const tree = this.tree;
-		if (tree === undefined) {
-			// 没有树就没有图：页面空等第一个问题落地。
+		const graph = this.graph;
+		if (graph === undefined || graph.main.length === 0) {
+			// 没有图就没有图：页面空等第一个问题落地。
 			this.zoomLayer.replaceChildren();
 			this.laid = undefined;
 			this.paintTools();
@@ -231,7 +227,7 @@ export class BranchView {
 		}
 
 		const metrics = cardMetrics(this.viewport);
-		const laid = (this.laid = layout(tree, metrics));
+		const laid = (this.laid = layout(graph, metrics));
 
 		const svg = document.createElementNS(SVG_NS, "svg");
 		svg.setAttribute("class", "graph-svg");
@@ -241,7 +237,6 @@ export class BranchView {
 		const colors = laneColors();
 		const dotX = (depth: number) => depth * STEP_X + DOT_X;
 		const dotY = (lane: number) => lane * metrics.lane + metrics.lane / 2;
-		const at = new Map(laid.nodes.map((node) => [node.way.entryId, node]));
 
 		const drawEdge = (d: string, lane: number, solid: boolean): void => {
 			const edge = document.createElementNS(SVG_NS, "path");
@@ -253,73 +248,85 @@ export class BranchView {
 			svg.append(edge);
 		};
 
-		for (const node of laid.nodes) {
-			const ax = dotX(node.depth) + DOT_R;
-			const ay = dotY(node.lane);
-			// 沿线：下一条用户消息在同一行右侧一列。
-			if (node.way.next !== undefined && at.has(node.way.next.entryId)) {
-				drawEdge(`M${ax},${ay} H${dotX(node.depth + 1) - DOT_R}`, node.lane, true);
-			}
-			// 离线：沿主干跑到分支自己那一列之前的空隙，从空隙落下，再向右拐进卡片。空隙 —— 父列
-			// 的卡片在 `NODE_W` 处结束、分支列的卡片从下一步开始之间 —— 是主干行之下没有卡片会占据
-			// 的唯一一条 x 带，所以下降绝不会像过去从圆点垂直下落那样切在卡片背后。扇形从空隙右缘
-			// 往回数，所以更晚的兄弟总是从更早兄弟的进入路径**左侧**下降，两者永不相交；超出空隙
-			// 宽度时，下降共享最左的行而不是另开。
-			node.way.branches.forEach((branch, index) => {
-				const to = at.get(branch.entryId);
-				if (to === undefined) return;
-				const by = dotY(to.lane);
-				const bx = dotX(to.depth) - DOT_R;
-				const gapLeft = node.depth * STEP_X + NODE_W + 4;
-				const gapRight = (node.depth + 1) * STEP_X - 16;
-				const drop = Math.max(gapRight - index * 6, gapLeft);
-				const pre = 14;
-				const sign = by > ay ? 1 : -1;
+		// 路 = 一条横线：主 list 与每条分支 list 的相邻节点之间，一条水平边。
+		const rows: LaidNode[][] = [
+			laid.nodes.filter((node) => node.onMain),
+			...laid.lists.map((list) => list.nodes),
+		];
+		for (const row of rows) {
+			for (let at = 1; at < row.length; at += 1) {
+				const from = row[at - 1]!;
+				const to = row[at]!;
 				drawEdge(
-					`M${ax},${ay} H${drop - pre}` +
-						` Q${drop},${ay} ${drop},${ay + sign * 10}` +
-						` V${by - sign * 10}` +
-						` Q${drop},${by} ${drop + 10},${by}` +
-						` H${bx}`,
+					`M${dotX(from.depth) + DOT_R},${dotY(from.lane)} H${dotX(to.depth) - DOT_R}`,
 					to.lane,
-					false,
+					from.onMain,
 				);
-			});
+			}
 		}
+
+		// 挂载边：从挂载节点沿主干跑到分支自己那一列之前的空隙，从空隙落下，再向右拐进卡片。
+		// 空隙 —— 父列的卡片在 `NODE_W` 处结束、分支列的卡片从下一步开始之间 —— 是主干行之下没有
+		// 卡片会占据的唯一一条 x 带，所以下降绝不会切在卡片背后。扇形从空隙右缘往回数，所以更晚的
+		// 兄弟总是从更早兄弟的进入路径**左侧**下降，两者永不相交；超出空隙宽度时，下降共享最左的
+		// 行而不是另开。
+		laid.lists.forEach((list, index) => {
+			const to = list.nodes[0];
+			if (to === undefined) return;
+			const from = list.attach;
+			const ax = dotX(from.depth) + DOT_R;
+			const ay = dotY(from.lane);
+			const by = dotY(to.lane);
+			const bx = dotX(to.depth) - DOT_R;
+			const gapLeft = from.depth * STEP_X + NODE_W + 4;
+			const gapRight = (from.depth + 1) * STEP_X - 16;
+			const drop = Math.max(gapRight - (index % 12) * 6, gapLeft);
+			const pre = 14;
+			const sign = by > ay ? 1 : -1;
+			drawEdge(
+				`M${ax},${ay} H${drop - pre}` +
+					` Q${drop},${ay} ${drop},${ay + sign * 10}` +
+					` V${by - sign * 10}` +
+					` Q${drop},${by} ${drop + 10},${by}` +
+					` H${bx}`,
+				to.lane,
+				false,
+			);
+		});
 
 		for (const node of laid.nodes) {
 			const color = colors[node.lane % colors.length] ?? "currentColor";
-			const onLine = tree.line.has(node.way.entryId);
 			const dot = document.createElementNS(SVG_NS, "circle");
 			dot.setAttribute("cx", String(dotX(node.depth)));
 			dot.setAttribute("cy", String(dotY(node.lane)));
-			dot.setAttribute("r", String(node.way.entryId === this.selected ? DOT_R + 1.5 : DOT_R));
-			dot.setAttribute("fill", onLine ? color : "none");
+			dot.setAttribute("r", String(node.node.entryId === this.selected ? DOT_R + 1.5 : DOT_R));
+			dot.setAttribute("fill", node.onMain ? color : "none");
 			dot.setAttribute("stroke", color);
 			dot.setAttribute("stroke-width", "1.8");
-			dot.setAttribute("stroke-opacity", onLine ? "1" : "0.6");
+			dot.setAttribute("stroke-opacity", node.onMain ? "1" : "0.6");
 			svg.append(dot);
 		}
 
+		const currentId = graph.main.at(-1)?.entryId;
 		const cards: HTMLElement[] = laid.nodes.map((node) => {
-			const way = node.way;
-			const card = element("button", "gnode", undefined, { type: "button", "data-id": way.entryId });
+			const card = element("button", "gnode", undefined, { type: "button", "data-id": node.node.entryId });
 			card.style.left = `${node.depth * STEP_X}px`;
 			card.style.top = `${dotY(node.lane) - metrics.node / 2}px`;
 			card.style.width = `${NODE_W}px`;
 			card.style.height = `${metrics.node}px`;
 			// 没有 `title`：卡片就是页面关于一条路要说的一切，悬停时把消息再展开一遍会盖住树 ——
 			// 而树正是页面存在的理由。
-			if (way.entryId === this.tree?.currentId) card.dataset.current = "";
-			if (way.entryId === this.selected) card.dataset.selected = "";
-			if (tree.line.has(way.entryId)) card.dataset.onPath = "";
+			if (node.node.entryId === currentId) card.dataset.current = "";
+			if (node.node.entryId === this.selected) card.dataset.selected = "";
+			if (node.onMain) card.dataset.onPath = "";
 
-			const label = element("span", "lbl", way.label);
+			// 开场没有文字的问题（比如只带了图）用短 id 指名：卡片只有一行，没有名字的卡片是树上
+			// 的一个洞。
+			const label = element("span", "lbl", node.node.preview.length > 0 ? node.node.preview : shortId(node.node.entryId));
 			const meta = element("span", "meta");
-			meta.append(element("span", undefined, shortId(way.entryId)));
-			if (way.turn > 0) meta.append(element("span", undefined, `轮 ${way.turn}`));
-			if (way.entryId === this.tree?.currentId) meta.append(element("span", "tag", "当前"));
-			else if (way.entryId === this.selected) meta.append(element("span", "tag", "已选中"));
+			meta.append(element("span", undefined, shortId(node.node.entryId)));
+			if (node.node.entryId === currentId) meta.append(element("span", "tag", "当前"));
+			else if (node.node.entryId === this.selected) meta.append(element("span", "tag", "已选中"));
 			card.append(label, meta);
 			return card;
 		});
@@ -330,26 +337,34 @@ export class BranchView {
 	}
 
 	/**
-	 * 如果按下出口按钮，页面将移到的那条路；没有树、没有选中、或选中的就是正在读的那条路时为
+	 * 如果按下出口按钮，页面将移到的落点；没有图、没有选中、或选中的就是叶子所在的那一个时为
 	 * `undefined`。
 	 *
 	 * 按钮的标签、主色调、禁用状态和按下的行为都取决于这一个事实，所以它在这里推导一次，而不是
 	 * 在它们各自那里再写一遍。
 	 */
-	private movingWay(): BranchWay | undefined {
-		const tree = this.tree;
+	private moving(): { entryId: string; onMain: boolean } | undefined {
+		const graph = this.graph;
 		const id = this.selected;
-		if (tree === undefined || id === undefined || id === tree.currentId) return undefined;
-		return findWay(tree, id);
+		if (graph === undefined || id === undefined || graph.main.length === 0) return undefined;
+		// 落点住在节点上：tail 是这条路走到下一条 user 消息之前的最后一行（含终端的状态行），
+		// 缺席落在问题自己身上。
+		const onMain = graph.main.find((node) => node.entryId === id);
+		if (onMain !== undefined) {
+			// 链尾无路可移——选中的就是叶子所在的那一问。
+			return onMain === graph.main.at(-1) ? undefined : { entryId: onMain.tail ?? id, onMain: true };
+		}
+		const off = graph.branches.flatMap((list) => list.nodes).find((node) => node.entryId === id);
+		return off === undefined ? undefined : { entryId: off.tail ?? id, onMain: false };
 	}
 
 	/** 固定头部的那一行：缩放兜底，和唯一的出路。 */
 	private paintTools(): void {
-		const moving = this.movingWay();
+		const moving = this.moving();
 		this.back.textContent =
-			moving === undefined ? "回到对话" : moving.landing === "here" ? "从这里继续" : "切到这一条并回到对话";
+			moving === undefined ? "回到对话" : moving.onMain ? "从这里继续" : "切到这一条并回到对话";
 		this.back.classList.toggle("primary", moving !== undefined);
-		// 运行正在写按钮要移动的树，所以移动等它结束 —— 但只有*移动*等。「回到对话」是窗口更换
+		// 运行正在写按钮要移动的图，所以移动等它结束 —— 但只有*移动*等。「回到对话」是窗口更换
 		// 显示的页面，永远允许，按钮说出它拒绝的是两者中的哪个，而不是看起来能按却毫无反应。每次
 		// 绘制都重写它，所以运行的结束就是把它重新打开的东西。
 		this.back.disabled = moving !== undefined && this.streaming;
@@ -370,20 +385,15 @@ export class BranchView {
 	 * 离开页面的唯一出路：应用选中的，或者只是回去。
 	 *
 	 * 运行检查只守**移动**。回到对话是本窗口更换显示的页面，没有运行能半途拦住这件事。
-	 *
-	 * 线上的卡片落在其问题产出的**回答**上，而不是问题本身 —— 对话回来时显示问题和它说的话，
-	 * 下一个提示在回答之后派生新分支，那正是新问题该在的地方。还没有回答的路，和离开线的卡片，
-	 * 落在自己的条目上。
 	 */
 	private applySelection(): void {
-		const moving = this.movingWay();
+		const moving = this.moving();
 		if (moving === undefined) {
 			this.options.onBack();
 			return;
 		}
 		if (this.streaming) return;
-		const entryId = moving.landing === "here" && moving.replyId !== undefined ? moving.replyId : moving.entryId;
-		this.options.onSwitch(entryId, moving.landing);
+		this.options.onSwitch(moving.entryId);
 	}
 
 	// ------------------------------------------------------------------ 地图
@@ -433,13 +443,13 @@ export class BranchView {
 	}
 }
 
-	// --------------------------------------------------------------------- 布局
+// --------------------------------------------------------------------- 布局
 
-	/**
-	 * 卡片的高度与它所在的行，按样式表解析出的值。
-	 *
-	 * 每次绘制读取，理由与调色板相同：绘制很少发生，而字号滑块能在两次绘制之间同时移动两者。
-	 */
+/**
+ * 卡片的高度与它所在的行，按样式表解析出的值。
+ *
+ * 每次绘制读取，理由与调色板相同：绘制很少发生，而字号滑块能在两次绘制之间同时移动两者。
+ */
 interface CardMetrics {
 	node: number;
 	lane: number;
@@ -467,26 +477,49 @@ function cardMetrics(host: HTMLElement): CardMetrics {
 }
 
 /**
- * 放置卡片：线沿第 0 行走，每条消息一列，每次派生的备选项占据它离开的卡片下面的行。
+ * 放置节点：主 list 沿第 0 行走，每个节点一列；每条分支 list 占据它挂载节点下面的一行。
  *
- * 只有一条规则 —— **`next` 保有行，`branches` 开新行** —— 正是它让正在读的路成为一条水平直线、
- * 其余挂在上面。备选项自己也带分支（没人读的路再往下的一次派生仍然是一次派生），所以遍历递归，
- * 那些分支落在自己卡片下面的行上，与任何其他路一样向右一列。
+ * 只有一条规则 —— **`main` 保有行，`branches` 开新行** —— 正是它让正在读的路成为一条水平直线、
+ * 其余挂在上面。分支 list 的节点在自己的行里向右一列一列排下去；分支挂分支（挂载点在另一条分支
+ * 的节点上）落在那一行的下面，与任何其他路一样向右一列。挂载点不在图上的 list 被丢弃 —— 数据
+ * 保证它先到，这一条只是手改文件的兜底。
  */
-function layout(tree: BranchTree, metrics: CardMetrics): Layout {
+function layout(graph: BranchGraph, metrics: CardMetrics): Layout {
 	const nodes: LaidNode[] = [];
+	const byId = new Map<string, LaidNode>();
+	const lists: LaidList[] = [];
 	let lane = 1;
-	const walk = (way: BranchWay, depth: number, row: number): void => {
-		nodes.push({ way, depth, lane: row });
-		for (const branch of way.branches) walk(branch, depth + 1, lane++);
-		if (way.next !== undefined) walk(way.next, depth + 1, row);
-	};
-	walk(tree.trunk, 0, 0);
 
-	const depths = Math.max(...nodes.map((node) => node.depth)) + 1;
-	const lanes = Math.max(...nodes.map((node) => node.lane)) + 1;
+	graph.main.forEach((node, depth) => {
+		const laid: LaidNode = { node, depth, lane: 0, onMain: true };
+		nodes.push(laid);
+		byId.set(node.entryId, laid);
+	});
+
+	for (const list of graph.branches) {
+		const attach = byId.get(list.attachTo);
+		if (attach === undefined) continue;
+		const row = lane++;
+		const laidNodes: LaidNode[] = [];
+		let depth = attach.depth;
+		for (const node of list.nodes) {
+			depth += 1;
+			// 节点 id 全图唯一（服务端的前缀路规则保证）；重见即被手改成环的文件，丢掉多余的。
+			if (byId.has(node.entryId)) continue;
+			const laid: LaidNode = { node, depth, lane: row, onMain: false };
+			laidNodes.push(laid);
+			nodes.push(laid);
+			byId.set(node.entryId, laid);
+		}
+		if (laidNodes.length > 0) lists.push({ attach, nodes: laidNodes });
+	}
+
+	const depths = nodes.reduce((max, node) => Math.max(max, node.depth), 0) + 1;
+	const lanes = Math.max(lane, 1);
 	return {
 		nodes,
+		byId,
+		lists,
 		width: (depths - 1) * STEP_X + DOT_X + NODE_W,
 		height: lanes * metrics.lane,
 	};

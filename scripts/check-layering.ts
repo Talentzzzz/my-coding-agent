@@ -1,24 +1,35 @@
-// 分层依赖方向的机械守卫（分层重构 spec §6，步 3 随 server 三分诞生；2026-11-21 起六模块，ADR-0031）：
+// 分层依赖方向的机械守卫（分层重构 spec §6，步 3 随 server 三分诞生；2026-11-22 起五模块——
+// ADR-0032 撤掉 prompt 叶子包、恢复 ADR-0030 的五模块形状）：
 //
-//   R1  依赖方向——六个模块（app / case / trigger / domain / infra / prompt）的 import 边不许越过
-//       允许的方向：app → 全部；trigger → { case, infra }；case → domain；infra → { domain, prompt }；
-//       domain → { prompt }（唯一的一条本仓边：prompt 是一片对本仓零依赖的叶子库，ADR-0031）；
-//       prompt → 零本仓依赖。违规即失败。
-//   R1b 成员禁令——case 与 trigger 不得拼写的成员访问：原 `check-server-facade` 的
+//   R1  依赖方向——四个模块（app / trigger / domain / infra）的 import 边不许越过允许的方向：
+//       app → 全部；trigger → { domain, infra }；infra → { domain }；
+//       domain → 零本仓依赖（system prompt 拼装与项目指示各自是 domain 自己的 systemprompt /
+//       instructions 子包，ADR-0038；ADR-0032 起就在 domain 里，两条特例边随之消失）。违规即失败。
+//   R1b 成员禁令——trigger 不得拼写的成员访问：原 `check-server-facade` 的
 //       bannedMembers 面随 server 包退役迁到这里继续扫（spec §6；ADR-0012/0023 族——会话操作
 //       走 Agent 公开面，hold 簿记对传输层与应用层零感知）。
-//   R2  子包隔离——domain/src/agent/ 的三个子包（llm / session / tool）只准 import
-//       根 types.ts、自己包内的文件、node 内建与外部依赖；互不 import，哪怕单向（spec §6 R2、
-//       §2.2；context 子包已并入 session、AgentsMdRepository 端口迁 @my-agent/prompt，
-//       ADR-0031）。被别的子包消费的定义独占在根 types.ts（共享内核），所以子包向上的相对 import
-//       只许指到它。随步 4 激活。
+//   R2  子包隔离——domain/src/agent/ 的八个子包（context / hooks / instructions / llm / session /
+//       skill / systemprompt / tool）只准 import 根 types.ts、根 agent-repository.ts、自己包内的文件、
+//       node 内建与外部依赖；互不 import，哪怕单向（spec §6 R2、§2.2；context 子包 2026-11-22 自
+//       session 拆出，ADR-0037；曾并入 session，ADR-0031；prompt 包并入，ADR-0032；同日再拆成
+//       systemprompt / instructions，ADR-0038——两者的组合点住编排层 `agent.ts` 的
+//       `prepareRequest`（ADR-0039 取消了根上的中间文件），所以没有新增跨包边；hooks 子包同日自
+//       agent 根的 hooks.ts 立起，ADR-0041——写边界的字节上限折回 `agent.ts` 而非进子包，正是这条规则的
+//       后果：它要复用 tool 包的 `truncate`，两个包都装不下它；skill 子包 2026-11-22 立起，ADR-0042
+//       ——清单进 prompt 的那一次调用同样住 `prepareRequest`，清单带文件路径、模型用 `read` 读
+//       正文，所以 tool/ 里没有 skill 工具）。被别的子包
+//       消费的定义独占在根——
+//       types.ts（共享内核）与 agent-repository.ts（六份端口声明的归一文件，ADR-0034）——所以
+//       子包向上的相对 import 只许指到这两处。
 //
 // R3  domain 禁 fs（随步 5 激活）——domain/src/agent/ 不 import node:fs / node:fs/promises，
 //      node:child_process 同题；例外 tool/ 包（用户工作目录事实，spec §4.5）。存储走注入的端口：
-//      SessionRepository / 三份 home-json / ToolResultsRepository / AgentsMdRepository，infra 实现、
-//      组合根注入——domain 从此不知道「真实的 home」，触盘的只有 infra。（AGENTS.md 收集曾住
-//      context 包的 agents-md.ts，§4.5 当时明文不端口化；ADR-0031 随 prompt 包端口化迁 infra——
-//      fs 是 infra 的，豁免随之删除。）
+//      唯一的 AgentRepository（会话文件对 / 三份 home-json / tool-results / 项目指示 / 技能，
+//      ADR-0036、ADR-0042），
+//      infra 实现、组合根注入——domain 从此不知道「真实的 home」，触盘的只有 infra。（项目指示
+//      收集曾住 context 包的 agents-md.ts，§4.5 当时明文不端口化；ADR-0031 随端口化迁 infra，
+//      ADR-0032 端口随 prompt 子包并入 domain，ADR-0038 归 instructions 子包——fs 是 infra 的，
+//      豁免随之删除。）
 //
 // 与 check-tokens / check-server-facade 同一套先例：一个用正则的小脚本，接进 `npm run check`，
 // 让不变量被机器检查而不是靠一条会腐烂的注释；import 说明符 → 包名映射判方向（facade 守卫的
@@ -29,27 +40,24 @@ import { relative, resolve } from "node:path";
 
 const packagesRoot = process.argv[2] ?? "packages";
 
-const MODULES = ["app", "case", "trigger", "domain", "infra", "prompt"] as const;
+const MODULES = ["app", "trigger", "domain", "infra"] as const;
 type Module = (typeof MODULES)[number];
 
-/** R1：每个模块允许 import 的本仓包。prompt 的清单是空的——叶子库对任何本仓包都盲；domain 只认 prompt。 */
+/** R1：每个模块允许 import 的本仓包。domain 的清单是空的——对本仓零依赖（ADR-0030；prompt
+ * 叶子包已随 ADR-0032 并回 domain 自己身上，两条特例边随之消失）。 */
 const allowedImports: Record<Module, readonly Module[]> = {
-	app: ["domain", "infra", "case", "trigger", "prompt"],
-	trigger: ["case", "infra"],
-	case: ["domain"],
-	infra: ["domain", "prompt"],
-	domain: ["prompt"],
-	prompt: [],
+	app: ["domain", "infra", "trigger"],
+	trigger: ["domain", "infra"],
+	infra: ["domain"],
+	domain: [],
 };
 
-/** 模块 → 包名：import 说明符按它映射到方向。子路径导出（`@my-agent/case/protocol`）按包名前缀归。 */
+/** 模块 → 包名：import 说明符按它映射到方向。子路径导出（`@my-agent/domain/tool`）按包名前缀归。 */
 const packageNames: Record<Module, string> = {
 	app: "@my-agent/app",
 	trigger: "@my-agent/trigger",
-	case: "@my-agent/case",
 	infra: "@my-agent/infra",
 	domain: "@my-agent/domain",
-	prompt: "@my-agent/prompt",
 };
 
 function moduleOfSpecifier(name: string): Module | undefined {
@@ -71,8 +79,8 @@ const bannedMembers: [RegExp, string][] = [
 	[/\.holds\b/, ".holds"],
 ];
 
-/** R1b 扫描的模块：成员禁令只住触发面与会话应用层（spec §6；domain 的边界由 R2/R3 另管）。 */
-const memberScannedModules: readonly Module[] = ["case", "trigger"];
+/** R1b 扫描的模块：成员禁令只住触发面（spec §6；domain 的边界由 R2/R3 另管）。 */
+const memberScannedModules: readonly Module[] = ["trigger"];
 
 async function sources(dir: string): Promise<string[]> {
 	const out: string[] = [];
@@ -118,14 +126,19 @@ function normalize(path: string): string {
 	return path.replaceAll("\\", "/");
 }
 
-// R2 的扫描面：domain/src/agent/ 下的三个子包目录与共享内核（根 types.ts）的住址。
+// R2 的扫描面：domain/src/agent/ 下的八个子包目录，与子包向上的两处合法住址（根 types.ts 与根
+// agent-repository.ts——端口归一文件，ADR-0034）。agent 根不是子包：`agent.ts` 从不被任何子包
+// import，所以它能同时 import 三个 prompt 子包（systemprompt / instructions / skill）、把它们串起来
+// （ADR-0039、ADR-0042），也能 import tool 包的
+// `truncate` 做写边界的兜底（折进 `agent.ts` 的写边界一节，ADR-0041）。
 const domainAgentDir = resolve(packagesRoot, "domain", "src", "agent");
-const subpackageDirs = ["llm", "session", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
+const subpackageDirs = ["context", "hooks", "instructions", "llm", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
 const rootTypesFile = normalize(resolve(domainAgentDir, "types.ts"));
+const rootRepositoryFile = normalize(resolve(domainAgentDir, "agent-repository.ts"));
 
 // R3 的扫描面（随步 5 激活）：domain 禁 node:fs 一族 import（fs / fs/promises），node:child_process
 // 同题——存储走注入的端口（SessionRepository / 三份 home-json / ToolResultsRepository /
-// AgentsMdRepository），infra 实现、组合根注入。**例外：tool/ 包**（spec §4.5 的不端口化清单——
+// AgentRepository），infra 实现、组合根注入。**例外：tool/ 包**（spec §4.5 的不端口化清单——
 // 用户工作目录的固有本地事实：六工具的文件读写与 shell；child_process 属同一个例外）。
 const fsBannedSpecifiers = new Set(["node:fs", "node:fs/promises", "node:child_process"]);
 const toolDir = normalize(resolve(domainAgentDir, "tool"));
@@ -165,12 +178,17 @@ for (const module of MODULES) {
 				if (into !== undefined) {
 					findings.push(`${where}:${lineOf(text, offset)} 相对 import 跨进 ${into} ——跨包一律走包名`);
 				}
-				// R2：子包的相对 import 只许落在自己包内或指到根 types.ts——其余一切（别的子包、
-				// agent 根的其他文件）都是被禁的边。
+				// R2：子包的相对 import 只许落在自己包内、根 types.ts 或根 agent-repository.ts——
+				// 其余一切（别的子包、agent 根的其他文件）都是被禁的边。
 				const owningSubpackage = subpackageOf(path);
-				if (owningSubpackage !== undefined && target !== rootTypesFile && !target.startsWith(`${owningSubpackage}/`)) {
+				if (
+					owningSubpackage !== undefined
+					&& target !== rootTypesFile
+					&& target !== rootRepositoryFile
+					&& !target.startsWith(`${owningSubpackage}/`)
+				) {
 					findings.push(
-						`${where}:${lineOf(text, offset)} ${specifier} ——子包只准 import 根 types.ts、自己包内、node 内建与外部依赖（R2）`,
+						`${where}:${lineOf(text, offset)} ${specifier} ——子包只准 import 根 types.ts、根 agent-repository.ts、自己包内、node 内建与外部依赖（R2）`,
 					);
 				}
 				continue;

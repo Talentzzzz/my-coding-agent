@@ -3,11 +3,12 @@
 // 表单整表提交清单，内置的名字被拒绝，菜单行带着摘要行到达 DOM。不触网，无需服务器和
 // provider key。
 // 运行：node scripts/smoke-modes.ts
-import { SettingsPanel, modeSummaryOf, type SettingsHandlers } from "../packages/web/src/render/settings.ts";
-import { Composer, type ComposerHandlers } from "../packages/web/src/composer.ts";
+import { SettingsPanel, modeSummaryOf } from "../packages/web/src/render/settings.ts";
+import { Composer } from "../packages/web/src/composer.ts";
 import { openMenu } from "../packages/web/src/render/menu.ts";
+import type { ComposerHandlers, SettingsHandlers } from "../packages/web/src/types.ts";
 import { installDom, type FakeNode } from "./dom-shim.ts";
-import type { ModeSettings, GlobalSettingsSnapshot } from "@my-agent/case/protocol";
+import type { ModeSettings, GlobalSettingsSnapshot } from "@my-agent/domain";
 
 let failures = 0;
 

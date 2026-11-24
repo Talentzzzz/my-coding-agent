@@ -13,6 +13,16 @@
 分层重构 spec §3（`.scratch/layered-modules/spec.md`）的「决策半归 context、施加半搬 session 包」
 两半拆分与「agents-md 不搬出 context」——决策半与施加半今天同住 session 包，AGENTS.md 收集随
 端口化迁 infra（历史 spec 是记录，不再改写）
+取代者：[0032](0032-prompt-folded-into-domain.md)（部分，2026-11-22——决定 3 的「拆为独立叶子包
+`@my-agent/prompt`」整条退场：五个文件并入 domain 作第四个子包 `agent/prompt/`，决定 5 的守卫半
+改写回五模块、两条特例边消失。决定 1/2/4 与端口化纪律原样成立——`AgentsMdRepository` 仍住消费方
+包内，只是包从叶子变成了 domain 自己的子包）、
+[0034](0034-ports-consolidated.md)（部分，2026-11-22——决定 4 的 `AgentsMdRepository` 住址半：
+六份端口声明归一住 agent 根的一份 agent-repository.ts，prompt 子包不再自带仓储）、
+[0037](0037-context-split-from-session.md)（部分，2026-11-22——决定 1 的四个文件
+（`compaction.ts` / `trim.ts` / `clear.ts` / `spill.ts`）与压缩类型搬回
+`context/` 子包，决定 2 的 `ContextManager` 重新立起来（内容不同：阶梯与记录动词，不再是五个薄
+转发）。决定 4/5 的端口化与守卫半的原样成立）
 
 ## 背景
 

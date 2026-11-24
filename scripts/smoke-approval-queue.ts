@@ -26,13 +26,10 @@ import {
 	type ModelSelection,
 	type Session,
 } from "@my-agent/domain";
-import { AgentsMdStore, HomeJsonStore, SessionFileStore, ToolResultsArchive } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-approval-queue-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval-queue--store-"));
-// 自造 infra 实现指临时目录（分层重构 §7 步 5）：domain/case 级的构造只认端口，home → 实现的翻译在这里。
-const store = new SessionFileStore({ storeDir: storeRoot });
-const archive = new ToolResultsArchive();
 let failures = 0;
 
 function check(label: string, ok: boolean, detail = ""): void {
@@ -131,24 +128,20 @@ let homeSeq = 0;
 
 async function openSession(overrides: { approval?: Record<string, boolean>; chatTransport?: ChatTransport } = {}): Promise<Agent> {
 	// 设置归属重构（spec §8）后内存后端退场，分层重构步 5 后 home 也不在 domain 的知识里：审批映射
-	// 与模型行先种进临时 home 的真实文件（tools.json / models.json），端口注入给 openAgent——与
-	// 生产同一条构造路，只是实现指到了无人问津的目录。
+	// 与模型行先种进临时 home 的真实文件（tools.json / models.json），一只 AgentRepository
+	// （ADR-0036）就地造好、注入给 openAgent——与生产同一条构造路，只是实现指到了无人问津的
+	// 目录（会话文件对仍指 storeRoot）。
 	const session = createSession(root, storeRoot);
 	const home = join(root, `agent-home-${homeSeq++}`);
-	const settingsStore = new HomeJsonStore({ home });
-	const toolManager = createToolManager({ toolDefaultsRepository: settingsStore });
+	const agentStore = new AgentFileStore({ home, storeDir: storeRoot });
+	const toolManager = createToolManager({ agentRepository: agentStore });
 	if (overrides.approval !== undefined) toolManager.applyToolDefaults({ approval: overrides.approval });
-	const modelManager = new ModelManager({ modelRepository: settingsStore });
+	const modelManager = new ModelManager({ agentRepository: agentStore });
 	modelManager.replaceRows(rows);
 	const agent = await openAgent({
 		session,
 		chatTransport: overrides.chatTransport ?? fake.chatTransport,
-		sessionRepository: store,
-		sessionDefaultsRepository: settingsStore,
-		modelRepository: settingsStore,
-		toolDefaultsRepository: settingsStore,
-		toolResultsRepository: archive,
-		agentsMdRepository: new AgentsMdStore(),
+		agentRepository: agentStore,
 	});
 	// 会话随第一条消息出生（ADR-0021），而编排层按 id 现开文件：这里直接对袋追加一条 user
 	// 消息让文件落地——不跑引擎、不耗剧本。模型选择随每条 prompt 的 selection 抵达，与生产一致。

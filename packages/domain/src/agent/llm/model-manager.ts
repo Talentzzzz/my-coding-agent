@@ -5,69 +5,15 @@ import {
 	type ChatTransport,
 	createAssistantMessageEventStream,
 	Model,
-	type ModelConfig,
-	type ThinkingLevel,
 } from "./index.ts";
-import type { ModelRepository } from "./model-repository.ts";
-import { DEFAULT_GLOBAL_SETTINGS, type RetrySettings } from "../types.ts";
+import type { AgentRepository } from "../agent-repository.ts";
+// 模型行的公开词汇（`ModelConfig` / `ModelOption`）与档位自 2026-11-22 类型归拢起住根 types.ts
+// （被 case/protocol 与 infra 消费）；本文件从内核取用——R2 下子包向上的相对 import 只许指到它。
+import { DEFAULT_GLOBAL_SETTINGS, type ModelConfig, type ModelOption, type ThinkingLevel } from "../types.ts";
+import type { RetrySettings } from "./types.ts";
 
 /** 类本身，让只想要「一个模型」的调用方不必伸手进传输层包。 */
 export { Model };
-
-/** 一行写下来时的形状，转发出去让调用方不必点名它所在的包。 */
-export type { ModelConfig };
-
-/**
- * 用户输入的一个模型，以客户端看到的样子。
- *
- * API 密钥有意缺席——客户端可以添加或替换一把，但永远不会被回发一把，所以密钥无法经由仅仅渲染
- * 列表的页面泄露。表单显示的是 `hasApiKey`，让「存了密钥」与「这一行没有密钥」保持可区分。
- *
- * `name` 是行的身份，所以既是面板显示的，也是客户端指名这一行时回发的。`api` 是为会话记录而
- * 报告的，且永远是同一个值：本应用只说一种传输层，所以它是关于构建的事实，不是表单编辑的字段。
- */
-export interface ModelOption {
-	/** wire id，也是提交 config 时指名该模型所用的字段。 */
-	id: string;
-	name: string;
-	api: string;
-	baseUrl: string;
-	contextWindow: number;
-	maxTokens: number;
-	/**
-	 * 该行上的会话可能处于的每个档位，从低到高。
-	 *
-	 * 每行都是同样四个——effort 是 wire 携带的唯一强度——但报告出来而不是假定出来，这样无论行是
-	 * 存储的、本地种下的还是会话快照描述的，输入框读的都是同一个形状。
-	 */
-	thinkingLevels: string[];
-	hasApiKey: boolean;
-}
-
-/**
- * 一行被客户端提交时的样子。
- *
- * 每个字段都可选，这正是它与 {@link ModelConfig} 的全部差别：省略的字段让已存的值原地不动，这才让
- * 「补丁」（这一行的密钥是新的）成为可表达的东西——整份 config 得把行里已有的每条事实重述一遍。
- * 形状是派生的而不是重述的，所以加进 config 的字段客户端就能发，不在这份列表里的（`api`、`input`、
- * `cost`）就不能。
- */
-export type ModelInput = Partial<
-	Pick<ModelConfig, "id" | "name" | "baseUrl" | "apiKey" | "contextWindow" | "maxTokens">
->;
-
-/**
- * 哪个模型回答一条消息，以及被要求多用力地思考。
- *
- * 它随消息一起走，而不是作为会话自己的命令，因为两半在被请求真正使用之前都不为真：从未被用过的
- * 选择不是发生过的事，所以它不是会话记录的条目，也不是配置变更。缺失的字段让那一半保持会话
- * 已有的样子。
- */
-export interface ModelSelection {
-	/** 行的名字——设置面板显示、会话记录记录的身份。 */
-	model?: string;
-	thinkingLevel?: string;
-}
 
 /**
  * 本安装能驱动的每个模型被请求的 level，从低到高。
@@ -89,9 +35,10 @@ export function getSupportedThinkingLevels(): ThinkingLevel[] {
  * 这些行成为的一切——可存储的形状、发起请求的模型、无行时的占位与自述失败、选择的窄形状与
  * 客户端视图（原 `models.ts`，2026-11-20 并入；档位表更早随 `llm/models.ts` 的删除搬来）。
  *
- * 设置归属重构（ADR-0028）把前三样交给模型自己：它们原本住在两份
- * 文件里——行在 `models.json`，另两样在旧 `settings.json`——现在同住 `models.json` 的两个可选键
- * （`defaultModel`、`defaultModelSeeded`），旧文件缺键即「未设置」，天然向后兼容。
+ * 设置归属重构（ADR-0028）把目录行的种子标记交给模型自己：它原本住在旧 `settings.json`——现在住
+ * `models.json` 的可选键 `defaultModelSeeded`，旧文件缺键即「未设置」，天然向后兼容。默认 ref
+ * （`defaultModel`）曾同住这份文件，ADR-0044 把它交给会话簇——新会话默认是会话的配置，不是目录
+ * 的；`models.json` 只剩目录、种子标记与 retry。
  *
  * 重试（`retry`）同住这份文件（ADR-0028 修正，2026-11-20）：它描述的是「模型调用失败后怎么重试」，
  * 唯一合理的家就是模型簇自己的持有者。原 `EngineSettings`（`engine.json`）随迁退场——迁移按
@@ -102,10 +49,10 @@ export function getSupportedThinkingLevels(): ThinkingLevel[] {
  * 改了什么的人下一次调用就得到答案，没有需要失效的东西。文件读写直接内联，不引入存储抽象。
  */
 export class ModelManager {
-	private readonly modelRepository: ModelRepository;
+	private readonly agentRepository: AgentRepository;
 
 	constructor(options: ModelManagerOptions) {
-		this.modelRepository = options.modelRepository;
+		this.agentRepository = options.agentRepository;
 	}
 
 	/**
@@ -137,27 +84,17 @@ export class ModelManager {
 	}
 
 	/**
-	 * 新会话默认打开在哪一行：`name`，或 `<name>/<model-id>` ref。
+	 * 默认模型侧补默认后的窄读视图：种下标记。
 	 *
-	 * 非空字符串才算设置——与旧 `settings.json` 上 `model` 字段同一条 `stringOrUndefined` 规则，
-	 * 手编文件里的空白值读作「未设置」而不是一颗哑弹。
-	 */
-	defaultRef(): string | undefined {
-		return this.modelSettings().defaultModel;
-	}
-
-	/**
-	 * 默认模型侧补默认后的窄读视图：默认 ref 与种下标记。
+	 * 门面的读模型（`Agent.settings()` 组装 `GlobalSettings` 形状的视图）从这里取——与
+	 * {@link applyModelSettings} 的补丁字段同形，磁盘键（`defaultModelSeeded`）不外露。可选字段按
+	 * 「未设置」保持 undefined，与文件各自的缺席规则一致。
 	 *
-	 * 门面的读模型（`Agent.settings()` 组装 `GlobalSettings` 形状的视图）从这里取这两样——与
-	 * {@link applyModelSettings} 的补丁字段同形，磁盘键（`defaultModel`）不外露。可选字段按「未设置」
-	 * 保持 undefined，与文件各自的缺席规则一致。
+	 * （默认 ref 已不在这里：ADR-0044 把它交给会话簇，`sessions.json` 的 `model` 键是它唯一的家。）
 	 */
-	modelSettings(): { defaultModel?: string; defaultModelSeeded?: boolean } {
+	modelSettings(): { defaultModelSeeded?: boolean } {
 		const disk = this.load();
-		const view: { defaultModel?: string; defaultModelSeeded?: boolean } = {};
-		const ref = disk.defaultModel;
-		if (typeof ref === "string" && ref.trim().length > 0) view.defaultModel = ref.trim();
+		const view: { defaultModelSeeded?: boolean } = {};
 		if (typeof disk.defaultModelSeeded === "boolean") view.defaultModelSeeded = disk.defaultModelSeeded;
 		return view;
 	}
@@ -165,21 +102,16 @@ export class ModelManager {
 	/**
 	 * 应用一次默认模型侧的部分变更，返回前写盘。
 	 *
-	 * 只有被点名的字段移动，所以改默认 ref 的补丁不碰种下标记——`false` 是「要求重新种回内置行」
-	 * 的写法，必须能原样写下去，不得被读成缺席。写入只落在 `models.json` 上，行与未知键取自写前
-	 * 重读的文件。
+	 * 只有被点名的字段移动，所以改种下标记的补丁不碰行——`false` 是「要求重新种回内置行」的写法，
+	 * 必须能原样写下去，不得被读成缺席。写入只落在 `models.json` 上，行与未知键取自写前重读的文件。
 	 */
-	applyModelSettings(patch: { model?: string; defaultModelSeeded?: boolean }): void {
+	applyModelSettings(patch: { defaultModelSeeded?: boolean }): void {
 		// 与今天 applySettings 相同的点名规则：值缺席的字段不是变更。
 		const named = Object.entries(patch).filter(([, value]) => value !== undefined);
 		if (named.length === 0) return;
 
 		const disk = this.load();
-		for (const [field, value] of named) {
-			// 补丁沿用旧 `GlobalSettings` 的字段名（`model`），磁盘键是它搬进这张文件后的本名
-			// （`defaultModel`）——wire 与 REST 面不因搬家而改口。
-			disk[field === "model" ? "defaultModel" : field] = value;
-		}
+		for (const [field, value] of named) disk[field] = value;
 		this.persist(disk);
 	}
 
@@ -212,26 +144,22 @@ export class ModelManager {
 	/**
 	 * 文件此刻的内容：读 + 逐键迁移，本类一切方法的共同入口。
 	 *
-	 * 迁移按「键」裁决（`models.json` 今天就存在，不能整文件一刀切）：`defaultModel` 与
-	 * `defaultModelSeeded` 各自检查——缺这个键、且旧 `settings.json` 带着对应字段（`model` /
-	 * `defaultModelSeeded`），就从旧文件捡走、原子写回。`retry` 键同理，但旧持有者的 `engine.json`
-	 * 优先于旧 `settings.json`（原 `EngineSettings` 首读时已把 retry 正式落盘过）。一旦键已在，
-	 * 旧文件的对应字段被忽略；没有东西可捡时一个字节都不写，机器上没有 `models.json` 的现状保持
-	 * 原样。旧文件本身永不删除、永不写入。
+	 * 迁移按「键」裁决（`models.json` 今天就存在，不能整文件一刀切）：`defaultModelSeeded` 检查
+	 * ——缺这个键、且旧 `settings.json` 带着对应字段，就从旧文件捡走、原子写回。`retry` 键同理，
+	 * 但旧持有者的 `engine.json` 优先于旧 `settings.json`（原 `EngineSettings` 首读时已把 retry
+	 * 正式落盘过）。一旦键已在，旧文件的对应字段被忽略；没有东西可捡时一个字节都不写，机器上没有
+	 * `models.json` 的现状保持原样。旧文件本身永不删除、永不写入。
+	 *
+	 * （`defaultModel` 的迁移已随 ADR-0044 离开这里：默认模型归会话簇，捡它的动作在 SessionManager
+	 * 的会话簇迁移里——从本文件的 `defaultModel` 键或旧 `settings.json` 的 `model` 捡进
+	 * `sessions.json`。本类对盘上残留的 `defaultModel` 键不再读、不再写，未知键原样保留。）
 	 */
 	private load(): Record<string, unknown> {
-		const disk = this.modelRepository.read("models.json") ?? {};
+		const disk = this.agentRepository.read("models.json") ?? {};
 
 		const legacy = this.readLegacySettings();
 		let migrated = false;
 		if (legacy !== undefined) {
-			if (!("defaultModel" in disk)) {
-				const ref = legacy.model;
-				if (typeof ref === "string" && ref.trim().length > 0) {
-					disk.defaultModel = ref.trim();
-					migrated = true;
-				}
-			}
 			if (!("defaultModelSeeded" in disk)) {
 				// 两种取值都原样搬运：`false` 是手编文件要求重新种回内置行的写法，把它变成缺失会让
 				// 这个请求无法表达。
@@ -245,7 +173,7 @@ export class ModelManager {
 		// retry 的迁移源按优先级：engine.json（退场持有者的文件）→ 旧 settings.json。值原样搬运，
 		// 规范化是读路径的事（retryOr）——「不重试」（maxRetries=0）这样的显式设置不得被读成缺席。
 		if (!("retry" in disk)) {
-			const engine = this.modelRepository.read("engine.json") ?? {};
+			const engine = this.agentRepository.read("engine.json") ?? {};
 			const source = isRecord(engine.retry) ? engine : legacy;
 			if (source !== undefined && isRecord(source.retry)) {
 				disk.retry = source.retry;
@@ -255,7 +183,7 @@ export class ModelManager {
 
 		if (migrated) {
 			if (!("models" in disk)) disk.models = [];
-			this.modelRepository.write("models.json", disk);
+			this.agentRepository.write("models.json", disk);
 		}
 
 		return disk;
@@ -272,7 +200,7 @@ export class ModelManager {
 	 */
 	private persist(disk: Record<string, unknown>): void {
 		if (!("models" in disk)) disk.models = [];
-		this.modelRepository.write("models.json", disk);
+		this.agentRepository.write("models.json", disk);
 	}
 
 	/**
@@ -286,7 +214,7 @@ export class ModelManager {
 	 */
 	private readLegacySettings(): Record<string, unknown> | undefined {
 		try {
-			const layer = this.modelRepository.read("settings.json");
+			const layer = this.agentRepository.read("settings.json");
 			return isRecord(layer) ? layer : undefined;
 		} catch {
 			return undefined;
@@ -294,10 +222,10 @@ export class ModelManager {
 	}
 }
 
-/** {@link ModelManager} 的构造端口（分层重构 spec §5.2）：`models.json` 及其迁移源的读写。 */
+/** {@link ModelManager} 的构造端口（ADR-0036 的一只对象）：模型簇的读写从它现取。 */
 export interface ModelManagerOptions {
-	/** 模型行（`models.json`）与迁移源（`settings.json`、`engine.json`）的读写端口。 */
-	modelRepository: ModelRepository;
+	/** domain 对存储的唯一端口：模型行（`models.json`）与迁移源（`settings.json`、`engine.json`）的读写经它。 */
+	agentRepository: AgentRepository;
 }
 
 // ---------------------------------------------------------------------------- 规范化（随簇内联，一行不共享——ADR-0028）
@@ -513,7 +441,7 @@ export function rowFor(choice: ModelChoice, catalog: readonly ModelConfig[]): Mo
 /**
  * 选择点名的行，没有行应答时以占位行的事实、按被选的名字作答。
  *
- * 从 `modelFor` 的查找半抽出，供组合的设置（`settings.ts` 的 `resolveSettings`）与它共用：没有行
+ * 从 `modelFor` 的查找半抽出，供组合的设置（编排层的 `resolveSettings`，`agent.ts`；ADR-0040）与它共用：没有行
  * 应答的名字不抛错——会话横竖要能构建，快照、usage 表、失败消息都需要一个良构的模型——占位行
  * 替它作答，而传输层自己的「这个模型背后没有行」检查（{@link unconfiguredStream}）才是拒绝发送的
  * 东西。保留被选的名字而不是替换掉：窗口看着一个行被删掉的会话时，该说的是它失去了哪个模型，
@@ -592,14 +520,6 @@ export function listModelOptions(models: readonly ModelConfig[]): ModelOption[] 
 		};
 	});
 }
-
-/**
- * 会话可能处于的思考档位。
- *
- * 阶梯与模型行同住本文件（模型簇的持有者），转发出去让包内调用方不必为了拼一个档位伸手进传输层
- * 包——转发而不是重述，因为四个字符串字面量手写两份，正是本文件刚用一个类型消灭的漂移。
- */
-export type { ThinkingLevel };
 
 /**
  * 把被要求的档位变成本应用能记录的档位。
