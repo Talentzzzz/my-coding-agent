@@ -54,6 +54,7 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 	const agent = createSessionAgent({
 		agentRepository,
 		...(options.chatTransport === undefined ? {} : { chatTransport: options.chatTransport }),
+		...(options.modelPort === undefined ? {} : { modelPort: options.modelPort }),
 	});
 
 	// controller 与 mux 面对同一件东西：编排层本身；两个标量是服务器自己的默认值。

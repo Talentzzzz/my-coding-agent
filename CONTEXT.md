@@ -9,7 +9,8 @@
 
 **Agent（编排层）**：
 持有会话表、命令面、审批账本与投影的服务；运行的宿主。压缩的算法半是 context 包内的模块级函数、
-阶梯与记录动词由同一包的 `ContextManager` 执行（ADR-0037），编排层只提供摘要回调与事件出口；
+阶梯与记录动词由同一包的 `ContextManager` 执行（ADR-0037；record 动词自 ADR-0052 起转私有），
+编排层只解析设置值递入与事件出口——`Summarize` 摘要回调接缝已随 ADR-0052 退场；
 system prompt 拼装就地串起 `systemprompt` + `instructions` 两个子包（ADR-0038、ADR-0039）；
 项目指示那一段由 `InstructionsManager.instructionsForRun(abs)` 在进入循环之前折好、随每个请求带上
 （ADR-0048）。存储经自己声明的端口触达。
@@ -19,11 +20,12 @@ _Avoid_: orchestrator、编排器
 回答「这一次请求（或这一条结果）装多少上下文」。住 domain 的 `context/` 子包（ADR-0037，曾于
 ADR-0031 并入 session）：请求前的阶梯（触发计算、截短、清空、折叠）由决策半
 （`compaction.ts` / `trim.ts` / `clear.ts`）与服务 `ContextManager`
-（阶梯顺序 + `recordTrimmedArgs` / `recordClearedResults` / `recordCompaction`，落盘经
-`AgentRepository` 写 entry、不落盘会话就地施加）组成；阶梯只收窗口与预算两个数字，模型与取消点
-闭在调用方的摘要回调里（ADR-0050）；写边界的超大结果归档也归这只服务
+（阶梯顺序；`recordTrimmedArgs` / `recordClearedResults` / `recordCompaction` 已转类私有，
+落盘经 `AgentRepository` 写 entry、不落盘会话就地施加）组成；模型值与取消点随 `ContextRequest`
+以值旅行（ADR-0050 的「只收值」精神、经 ADR-0052 的字面反转），摘要补全走构造收进的
+`ModelPort`；写边界的超大结果归档也归这只服务
 （`spillIfOversized`，ADR-0049；`spill.ts` 只剩门槛、路径与折视图的纯机械）——时机不同
-（结果落账前一次 vs 每次请求前），问题相同。
+（结果落账前一次 vs 每次请求前），问题相同。公开面恰好是两个作用对应的符号（ADR-0052 的收敛）。
 _Avoid_: 压缩管理器、session 包的压缩半、prompt builder
 
 **压缩的算法半（compaction）**：
@@ -47,7 +49,17 @@ domain 对存储只认**自己声明**的唯一接口 `AgentRepository`（住 `p
 一份——曾按消费方各住子包一份 `xxx-repository.ts`，ADR-0034 起归一、ADR-0036 起六个具名接口并成一个；
 infra 的组合类 `AgentFileStore` 装五个存储域实现、组合根单字段注入）；
 端口面 = 触盘动词，hold 契约写在 `AgentRepository` 的接口文档里（ADR-0030、ADR-0031）。
+「唯一」指存储域：模型那一侧另有兄弟端口 `ModelPort`（见下），端口归一按外界分两份（ADR-0052）。
 _Avoid_: ports 包、storage layer、子包自带的仓储文件、SessionRepository 等旧端口名
+
+**ModelPort（模型端口）**：
+domain 对模型的兄弟端口（住 `packages/domain/src/agent/model-port.ts`，与存储端口归一文件并排
+同级，ADR-0052）：一个 `complete(request): Promise<AssistantMessage>` 的一次性补全——不流式、
+无工具声明、无重试循环、`cacheRetention: "none"` 固定在实现内；请求只收值（模型配置行 +
+`thinkingLevel?` + `systemPrompt?` + `prompt` + `maxTokens` + `signal?`），不收 `Model` 对象、
+不收 `ChatTransport`。现役消费者是 context 阶梯的摘要；实现与缺省住 llm 包的
+`modelPortOf(chatTransport)` 工厂，llm 拆分后随实现半搬 infra、端口面不动。
+_Avoid_: 模型回调、summarize seam、ModelRepository（它不仓储）、ports 包
 
 **skill（技能）**：
 一段可复用的流程，落成一个目录一份 `SKILL.md`——frontmatter 的 `name` / `description` 加正文。两种作用域：

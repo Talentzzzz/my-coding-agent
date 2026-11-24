@@ -68,7 +68,6 @@ import { DEFAULT_MODE_NAME, describeToolCall } from "./types.ts";
 import type { HookEvent, HookResult, Hooks } from "./hooks/types.ts";
 import type { RetrySettings } from "./llm/types.ts";
 import type { SessionRow } from "./session/types.ts";
-import type { Summarize } from "./context/types.ts";
 import { ContextManager } from "./context/manager.ts";
 import { estimateTextTokens } from "./context/compaction.ts";
 import { UnknownSessionError, type AgentRepository } from "./agent-repository.ts";
@@ -93,6 +92,7 @@ import {
 	rowOrPlaceholder,
 	unconfiguredStream,
 } from "./llm/model-manager.ts";
+import { modelPortOf } from "./llm/model-port.ts";
 import { ModelManager } from "./llm/model-manager.ts";
 import { createAgentState, createLive } from "./agent-state.ts";
 import {
@@ -1600,7 +1600,7 @@ export class Agent {
 			session,
 			Date.now(),
 			signal,
-			model,
+			resolved.model,
 			requestOverheadTokens(prompt, toolFace.declared),
 		);
 		// 请求携带的工具结果按重放侧读取（袋的视图已应用账本自己的记录），所以没有按请求对它们的
@@ -1790,9 +1790,11 @@ export class Agent {
 	 *
 	 * 阶梯本体在 context 包的 `ContextManager.prepare`（ADR-0037）：触发计算、截短、清空与折叠都
 	 * 住那里，记录动词也住那里——落盘会话经 `AgentRepository` 写 entry、infra 的重投影把施加带回，
-	 * 不落盘的会话由它自己施加。这里只剩编排层自己的两件事：摘要要用的模型与传输（`Summarize`
-	 * 回调），以及**事件契约**——把 prepare 交回的 fact 翻成 `tool_call_args_trimmed` /
-	 * `tool_results_cleared` / `compaction` / `compaction_failed`（ADR-0016）。
+	 * 不落盘的会话由它自己施加；摘要经它构造时收进的模型端口（spec：模型端口，Summarize 接缝
+	 * 退场）。这里只剩编排层自己的两件事：把会话现行设置解析出的模型值递进去——「用哪个模型」是
+	 * 编排层解析成值递入的设置事实，端口不解析设置（ADR-0013 纪律不变）——以及**事件契约**，把
+	 * prepare 交回的 fact 翻成 `tool_call_args_trimmed` / `tool_results_cleared` / `compaction` /
+	 * `compaction_failed`（ADR-0016）。
 	 *
 	 * 视图先收进袋、事件后发，让作出反应的监听者读回相同的数字。返回要发送的消息：没有任何一步
 	 * 改变东西时是袋原样的那些，走完足够的一步后是 prepare 带回的视图。
@@ -1805,55 +1807,34 @@ export class Agent {
 		session: Session,
 		now: number,
 		signal: AbortSignal | undefined,
-		model: Model,
+		modelValues: Settings["model"],
 		overheadTokens: number,
 	): Promise<Message[]> {
-		// 压缩唯一完成的一件事：与那一轮相同的模型，带着摘要指令。它是调用方的模型——本次请求构建所
-		// 用的那一个——所以摘要携带与它所概括的对话相同的密钥、端点与窗口，而不是另起一份配置。
-		// 取消点也闭在这里：context 包只收窗口、预算与一份量好的非消息开销，不转手 model，也不转手
-		// signal。
-		const summarize: Summarize = async (request) => {
-			// 与一轮会碰到的同一个缺席：没有行的会话以一句「该加什么」作答，而不是向占位端点发摘要
-			// 请求。
-			if (this.modelCatalog().find((userModel) => userModel.name === model.name) === undefined) {
-				return unconfiguredStream(model).result();
-			}
-			const messages: Message[] = [
-				{ role: "user", content: [{ type: "text", text: request.prompt }], timestamp: Date.now() },
-			];
-			return model
-				.stream({ messages, system: createSystemMessage(request.systemPrompt), tools: [] }, {
-					// 行的密钥，在这里说出而不是只由模型携带：这是唯一不经引擎的一次调用，而把密钥抄进
-					// options 的正是引擎。
-					apiKey: model.apiKey,
-					maxTokens: request.maxTokens,
-					// 一次性的摘要不会再发第二次，为它付缓存的费用买不到任何东西。
-					cacheRetention: "none",
-					...(signal === undefined ? {} : { signal }),
-				})
-				.result();
-		};
-
 		const outcome = await this.contextManager.prepare({
 			// 袋与端口交出的会话视图同形（ADR-0035）；prepare 只读它、用新对象作答。
 			view: session,
 			// 还没诞生的会话没有 entry 可写，由 context 自己施加（与 SessionManager.onDisk 同一判据）。
 			absJsonl: this.sessionManager.ledgerPathOf(session),
-			// 它只借窗口与预算两个数字：超窗判定与摘要的最大输出。模型的其他事实（端点、密钥、
-			// 名字）不归它管。
-			contextWindow: model.contextWindow,
+			// 它只借窗口与预算两个数字：超窗判定与摘要的最大输出。端点与密钥骑在配置行上、随值旅行。
+			contextWindow: modelValues.config.contextWindow,
 			// 触发线看整个请求，所以非消息那两处由调用方量好递进来——本方法只搬得动消息。
 			overheadTokens,
-			maxTokens: model.maxTokens,
+			maxTokens: modelValues.config.maxTokens,
 			now,
-			summarize,
+			// 摘要与那一轮相同的模型：配置行就是本请求构建所用的那一份（上面刚解析的
+			// `resolved.model`），不是另起一份配置。档位在这里规范化，与模型的档位纪律一致。
+			model: modelValues.config,
+			...(modelValues.thinkingLevel === undefined
+				? {}
+				: { thinkingLevel: normalizeThinkingLevel(modelValues.thinkingLevel) }),
+			...(signal === undefined ? {} : { signal }),
 		});
 
 		if (outcome.view !== undefined) this.sessionManager.adoptView(session, outcome.view);
 		if (outcome.trimmed !== undefined) this.emitEvent(agentState, { type: "tool_call_args_trimmed", ...outcome.trimmed });
 		if (outcome.cleared !== undefined) this.emitEvent(agentState, { type: "tool_results_cleared", ...outcome.cleared });
 		// abort 不是压缩失败：运行正在结束。判断住在编排层，因为 signal 在这里、而 context 只报告
-		// 结果（它不再拿取消点）。
+		// 结果。
 		if (outcome.failure !== undefined && signal?.aborted !== true) {
 			this.emitEvent(agentState, { type: "compaction_failed", message: outcome.failure });
 		}
@@ -1865,7 +1846,7 @@ export class Agent {
 	 * 对一只袋点名的会话跑压缩阶梯——{@link Agent.maybeCompact} 的落点。
 	 *
 	 * 填充链在每个请求里、循环内部跑同样三步；这个私有形状让编排层可以对着自己点名的会话驱动它们，
-	 * 演练修剪阶梯的 smoke 正是这么做的。模型在这里现算：按会话现行的选择从目录派生。
+	 * 演练修剪阶梯的 smoke 正是这么做的。模型值在这里现算：按会话现行的选择从目录解析（ADR-0013）。
 	 *
 	 * 非消息部分按 0 计：这条路不装配请求（没有 prompt、没有这一轮的声明数组），它演练的是阶梯
 	 * 本身；真实运行的触发线还会加上那两处（{@link Agent.prepareRequest}，ADR-0051）。
@@ -1875,11 +1856,9 @@ export class Agent {
 		session: Session,
 		now: number,
 		signal?: AbortSignal,
-		chatTransport?: ChatTransport,
 	): Promise<Message[]> {
 		const resolved = this.resolvedSettings(session);
-		const model = createModel(resolved.model.config, resolved.model.thinkingLevel, chatTransport);
-		return this.compactFor(agentState, session, now, signal, model, 0);
+		return this.compactFor(agentState, session, now, signal, resolved.model, 0);
 	}
 
 	// ---------------------------------------------------------------------------- 运行的事件半
@@ -2317,18 +2296,17 @@ export class Agent {
 	 * 对按 id 点名的会话跑压缩阶梯。
 	 *
 	 * 填充链在每个请求里、循环内部跑同样三步；这个公开形状让调用方可以对着自己点名的会话驱动它们
-	 * ——演练修剪阶梯的 smoke 正是这么做的。本方法只递会话与压缩自己的调用值：模型与上下文由
-	 * {@link Agent.compact} 现算，消息就是袋自己的对齐数组（ADR-0035）。
+	 * ——演练修剪阶梯的 smoke 正是这么做的。本方法只递会话与压缩自己的调用值：模型值由
+	 * {@link Agent.compact} 从会话现行设置现解析，消息就是袋自己的对齐数组（ADR-0035）。
 	 */
 	maybeCompact(
 		id: string,
 		now: number,
 		signal?: AbortSignal,
-		chatTransport?: ChatTransport,
 	): Promise<Message[]> {
 		const session = this.getSessionBySessionId(id);
 		// 压缩只经袋分发事件（id）——表内袋与表外弃置袋在此同形，外界不创建。
-		return this.compact(this.agentStateMap.get(id) ?? this.liveHalfOf(session), session, now, signal, chatTransport);
+		return this.compact(this.agentStateMap.get(id) ?? this.liveHalfOf(session), session, now, signal);
 	}
 
 	// ---------------------------------------------------------------------------- 配置报告
@@ -3797,12 +3775,17 @@ export function createSessionAgent(options: CreateSessionAgentOptions): Agent {
 	// 只解析一次并交给编排层，它是读取一次运行可执行集合的唯一表，也是命令收窄的唯一表：在这里做
 	// 第二次解析，会让调用方自己的工具到达其中一者而到不了另一者。
 	const toolManager = options.toolManager ?? createToolManager({ agentRepository: options.agentRepository });
+	// 模型端口与传输层同一次解析：缺席时按同一条缺省推导造出（spec：模型端口，Implementation
+	// Decision 3——`?? anthropicMessages` 是同一性质的 wart，随 llm 拆分票清算）。它的现役消费者是
+	// 上下文阶梯的摘要（Implementation Decision 4/6：Summarize 接缝退场，编排层只解析设置值递入）。
+	const modelPort = options.modelPort ?? modelPortOf(options.chatTransport ?? anthropicMessages);
 	const agent = new Agent({
 		// 账本服务与各设置簇持有者（spec §8）：各持同一个端口（ADR-0036 的一只对象），消费方各取自己
 		// 用到的那几行。它们什么都不持有，每次读取都是对端口背后存储的一次新读。
 		sessionManager: new SessionManager({ agentRepository: options.agentRepository }),
-		// 上下文阶梯的服务（ADR-0037）：同一个端口、同一份装配纪律，只认「这一次请求装什么」。
-		contextManager: new ContextManager({ agentRepository: options.agentRepository }),
+		// 上下文阶梯的服务（ADR-0037）：同一个端口、同一份装配纪律，只认「这一次请求装什么」；摘要
+		// 经它构造时收进的模型端口（与 SessionManager 的两端口构造纪律同形）。
+		contextManager: new ContextManager({ agentRepository: options.agentRepository, modelPort }),
 		modelManager: new ModelManager({ agentRepository: options.agentRepository }),
 		toolManager,
 		hooks,

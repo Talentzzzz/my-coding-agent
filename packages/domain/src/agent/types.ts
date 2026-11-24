@@ -22,6 +22,7 @@
 import type { AgentRepository } from "./agent-repository.ts";
 import type { ContextManager } from "./context/manager.ts";
 import type { HookEvent, HookResult, Hooks } from "./hooks/types.ts";
+import type { ModelPort } from "./model-port.ts";
 import type { AssistantMessageEvent, AnthropicMessagesCompat, ChatTransport, Context } from "./llm/types.ts";
 import type { RetrySettings } from "./llm/types.ts";
 import type { Model } from "./llm/model.ts";
@@ -1285,6 +1286,12 @@ export interface CreateSessionAgentOptions {
 	agentRepository: AgentRepository;
 	/** 该编排层发出的每个请求走的传输层。默认 Anthropic Messages。 */
 	chatTransport?: ChatTransport;
+	/**
+	 * 子包调模型的端口（spec：模型端口，Implementation Decision 3）。缺席时缺省
+	 * `modelPortOf(chatTransport ?? anthropicMessages)`——与传输层的既有缺省是同一性质的 wart
+	 * （`?? anthropicMessages` 的清算另立 spec），本票不单独修。smoke 要注入假端口时递它。
+	 */
+	modelPort?: ModelPort;
 	/** 仅测试的接缝：调用方自己的工具表，取代六个内置工具。 */
 	toolManager?: ToolManager;
 }

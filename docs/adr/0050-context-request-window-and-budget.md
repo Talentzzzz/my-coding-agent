@@ -7,6 +7,13 @@ tsc；`smoke-session` / `smoke-tools` 全绿，含「摘要失败被播报」那
 不取代：0037 的拆包与决策/编排两半、[0036](0036-agent-repository-one-interface.md) 的端口、
 [0037](0037-context-split-from-session.md) 的「阈值从窗口现算」。
 
+**取代者注记（2026-11-24，[0052](0052-model-port-and-context-convergence.md)）**：
+`ContextRequest` 重新收模型值与 signal——对本文的**字面反转**。当年移出 `Model` 与 `signal` 的
+理由是「回调闭包拿着」（见下文决定 3）；`Summarize` 接缝退场后闭包没有了，值必须旅行。
+「只收值」的精神保留：现在收的是配置行与档位（外加一份量好的非消息开销，ADR-0051），不收
+`Model` 对象、不收 `ChatTransport`；abort 与失败的判别仍住编排层（本文决定 4 不动）。
+正文按落地时的原文保留，未改写。
+
 ## 背景
 
 `ContextRequest` 原来带 `model: Model` 与 `signal?: AbortSignal`。实际用法是：

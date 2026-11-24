@@ -110,6 +110,11 @@ export {
 	UnknownSessionError,
 	type AgentRepository,
 } from "./agent/agent-repository.ts";
+// 模型端口的归一文件（spec：模型端口）：domain 对模型的兄弟端口，与存储端口并排、同级。接口
+// 声明住 agent 根的 model-port.ts；实现与缺省住 llm 包的 `modelPortOf(chatTransport)` 工厂——
+// 实现半仍住 domain 的现状延续，llm 拆分落地后随实现半搬 infra，端口面与消费者不动。
+export type { ModelPort, ModelRequest } from "./agent/model-port.ts";
+export { modelPortOf } from "./agent/llm/model-port.ts";
 // ProjectInstructionFile 是 `collect` 的返回形状，与端口一并转出（类型本身住 instructions 子包的
 // types.ts，ADR-0038）；`PROJECT_INSTRUCTION_FILES` 是认哪些文件名的政策，infra 的收集实现按它走
 // ——加一家约定只改这一行。`InstructionsManager` 是这一段文本的唯一生产者：收取（转发端口的
@@ -131,29 +136,37 @@ export type { Skill } from "./agent/skill/index.ts";
 // UI 簇已迁往客户端存储（ADR-0029）：UiSettingsManager、UI 类型与规范化器随簇退场。
 export { ModelManager, type ModelManagerOptions } from "./agent/llm/model-manager.ts";
 // 上下文阶梯自 2026-11-22 起住 context 子包（ADR-0037，2026-11-21 曾并入 session、ADR-0031）：
-// 服务 `ContextManager` 跑阶梯并记录每一步（落盘经 AgentRepository 写 entry），编排层只提供摘要
-// 回调与事件出口。`prepareCompaction` 等包内原语供演练直接驱动；system prompt 拼装与项目指示
-// 各自住 systemprompt / instructions 两个平级子包（ADR-0038，曾同住 prompt 包、ADR-0032），
-// 两者的组合点在 `Agent.prepareRequest` 里、不是公开面（ADR-0039 取消了中间文件）；公开面只有端口（见上）。
+// 服务 `ContextManager` 跑阶梯并记录每一步（落盘经 AgentRepository 写 entry、摘要经构造收进的
+// ModelPort，spec：模型端口——Summarize 接缝退场），编排层只解析设置值并递入、只发事件出口。
+// 子包公开面收敛为两个作用对应的符号；三个 fact 类型内联进 `ContextOutcome`（字段名不变，事件
+// 消费方零改动）。下面从 compaction / trim / clear / spill 实现文件直出的算法层函数是「smoke
+// 测试缝」——不再是子包公开面，经根门面以这个身份继续可达（scripts 豁免守卫的既有先例，同
+// `removeGate`），smoke 的 import 零改形。system prompt 拼装与项目指示各自住 systemprompt /
+// instructions 两个平级子包（ADR-0038，曾同住 prompt 包、ADR-0032），两者的组合点在
+// `Agent.prepareRequest` 里、不是公开面（ADR-0039 取消了中间文件）；公开面只有端口（见上）。
 export { ContextManager } from "./agent/context/manager.ts";
+export type {
+	ContextManagerOptions,
+	ContextOutcome,
+	ContextRequest,
+	SpillRequest,
+} from "./agent/context/types.ts";
+// 压缩决策半的算法层（smoke 测试缝）：触发、估算、折叠准备与摘要产出，供演练直接驱动。
+// 三段摘要 prompt 文本随同一身份转出（spec：模型端口与 context 包收敛，Implementation Decision 6
+// 的「逐字节不变」pin）：canned 假端口记录到的请求面对同一常量来源断言，避免 smoke 里硬编码副本。
 export {
 	compact,
 	compactionThresholdFor,
 	estimateTextTokens,
 	estimateTokens,
 	shouldCompact,
+	SUMMARIZATION_PROMPT,
+	SUMMARIZATION_SYSTEM_PROMPT,
+	UPDATE_SUMMARIZATION_PROMPT,
 } from "./agent/context/compaction.ts";
-export {
-	type CompactionPreparation,
-	type CompactionResult,
-	type ContextOutcome,
-	type ContextRequest,
-	type SpillRequest,
-	type Summarize,
-	type SummarizeRequest,
-} from "./agent/context/types.ts";
-// 截短的施加半（`ARG_KEEP_CHARS` / `ARG_TRIM_MARKER` 与变换）随 ADR-0035 下沉 infra——domain 只留
-// 政策常量与决策半；常量留守根 types.ts，infra 经端口词汇共享它们。
+// 截短与清空的决策半（smoke 测试缝）：不再是子包公开面，经根门面继续可达（spec：模型端口与
+// context 包收敛）。截短的施加半（`ARG_KEEP_CHARS` / `ARG_TRIM_MARKER` 与变换）随 ADR-0035 下沉
+// infra——domain 只留政策常量与决策半；常量留守根 types.ts，infra 经端口词汇共享它们。
 export {
 	ARG_KEEP_CHARS,
 	ARG_TRIM_MARKER,
@@ -174,6 +187,7 @@ export {
 // 超大结果归档自 2026-11-22 随上下文策略一起搬进 context 包（ADR-0037）；2026-11-23 起写侧的判定
 // 收进 `ContextManager.spillIfOversized`（ADR-0049），这里只剩两样：hook 的显式归档入口与归档路径
 // 推导（smoke 与 infra 的注释用它核对布局）。落盘仍走 AgentRepository 的 `writeIfAbsent`。
+// 两个符号同属「smoke 测试缝」——不再是子包公开面，经根门面继续可达。
 export { archiveToolResult, spillPathFor } from "./agent/context/spill.ts";
 // hooks 的形状半（HookMap 族）随类型归拢住根 types.ts；注册表自 2026-11-22 起住 `agent/hooks/`
 // 子包（ADR-0041），写边界的两个上限随 `truncate` 的复用折进 `agent.ts` 的「写边界」一节。
@@ -289,5 +303,5 @@ export { defaultLauncher } from "./agent/tool/shell.ts";
 export { type Launcher } from "./agent/tool/types.ts";
 
 // `prepareCompaction` 是决策半的演练缝（ADR-0037 自 session 包拆回 context；ADR-0035 起对袋的
-// `messages + messageIds` 作答），smoke 直接驱动它。
+// `messages + messageIds` 作答），smoke 直接驱动它——同为「smoke 测试缝」，不再是子包公开面。
 export { prepareCompaction } from "./agent/context/compaction.ts";

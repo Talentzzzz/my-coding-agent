@@ -3,8 +3,33 @@
 // （manager.ts——记账经 AgentRepository 落 entry）与 Agent 的事件出口；施加半（记录施加到视图上
 // 长什么样）随账本下沉 infra——记录动词返回重投影后的视图，施加只有一个家。检查点标签
 // `compactionSummaryOf` 住根 types.ts 共享内核（infra、context、session 三处消费）。
-import { compactionSummaryOf, contentText, type AssistantMessage, type Message } from "../types.ts";
-import type { CompactionPreparation, CompactionResult, Summarize } from "./types.ts";
+import { compactionSummaryOf, contentText, type AssistantMessage, type Message, type ModelConfig, type ThinkingLevel, type Usage } from "../types.ts";
+import type { ModelPort } from "../model-port.ts";
+
+/**
+ * 一次压缩的产物，随时可用 `ContextManager.recordCompaction` 写入。
+ *
+ * 包内类型（公开面收敛，spec：模型端口与 context 包收敛）：只有 manager 与本文件的 `compact`
+ * 消费它，不再出门面。
+ */
+export interface CompactionResult {
+	summary: string;
+	firstKeptEntryId: string;
+	tokensBefore: number;
+	/** 摘要现在代表多少条消息。 */
+	summarized: number;
+	usage?: Usage;
+}
+
+/** 决定一次压缩会摘要什么——`prepareCompaction` 的答案，只在本文件与摘要 prompt 的折算里旅行。 */
+interface CompactionPreparation {
+	firstKeptEntryId: string;
+	/** 被摘要替换的消息，按顺序。 */
+	messagesToSummarize: Message[];
+	tokensBefore: number;
+	/** 上一次压缩写的摘要，当本次是在其上精修而不是从头再来。 */
+	previousSummary?: string;
+}
 
 /**
  * 粗略 token 估算：约四个字符一个 token。
@@ -115,7 +140,9 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
 /**
  * 压缩会话记录：摘要一切已结束的内容，报告要保留的 turn。
  *
- * 摘要由 session 正在用的同一个模型生成，所以代价是一次请求。这里什么都不写：调用方把结果交给
+ * 摘要由 session 正在用的同一个模型生成，所以代价是一次请求。模型值（配置行 + 档位）与取消点由
+ * 编排层解析成值递入，补全经注入的模型端口（`ModelPort`，spec：模型端口——Summarize 接缝退场后
+ * 的正路）；三段 prompt 文本、预算与失败判别逐字节逐分支不变。这里什么都不写：调用方把结果交给
  * `ContextManager.recordCompaction`，这让盘上的账本成为所发生之事的唯一记录，袋的对齐数组由
  * 记录动词返回的视图整体替换（ADR-0035）。
  */
@@ -123,15 +150,21 @@ export async function compact(
 	messages: readonly Message[],
 	messageIds: readonly (string | null)[],
 	maxTokens: number,
-	summarize: Summarize,
+	model: ModelConfig,
+	thinkingLevel: ThinkingLevel | undefined,
+	signal: AbortSignal | undefined,
+	modelPort: ModelPort,
 ): Promise<CompactionResult | undefined> {
 	const preparation = prepareCompaction(messages, messageIds);
 	if (!preparation) return undefined;
 
-	const response = await summarize({
+	const response = await modelPort.complete({
+		model,
+		...(thinkingLevel === undefined ? {} : { thinkingLevel }),
 		systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
 		prompt: summarizationPrompt(preparation),
 		maxTokens: summarizationMaxTokens(maxTokens),
+		...(signal === undefined ? {} : { signal }),
 	});
 
 	const failure = summarizationFailure(response);
@@ -193,7 +226,9 @@ export const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assi
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
 
-const SUMMARIZATION_PROMPT = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+// 三段 prompt 文本与预算常量出文件（spec：模型端口与 context 包收敛——逐字节不变的 pin，经根门面
+// 以「smoke 测试缝」的身份转出，canned 假端口对同一常量来源断言请求字节；不是子包公开面）。
+export const SUMMARIZATION_PROMPT = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
 
 Use this EXACT format:
 
@@ -226,7 +261,7 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
-const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+export const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
 
 Update the existing structured summary with new information. RULES:
 - PRESERVE all existing information from the previous summary

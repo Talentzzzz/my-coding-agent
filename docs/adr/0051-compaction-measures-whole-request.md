@@ -4,7 +4,10 @@
 两处 tsc；`smoke-tools` 与 `smoke-session` 全绿，含新增的三条断言）
 部分取代：[0050](0050-context-request-window-and-budget.md) 的「阶梯只借窗口与预算两个数字」那半句
 ——数字仍由调用方取，但**多了一个量好的非消息开销**；0050 的其余决定（取消点归回调、abort 与失败
-的判别住编排层）不动。
+的判别住编排层）不动。（取代者注记，2026-11-24：0050 的「取消点归回调」那一半由
+[0052](0052-model-port-and-context-convergence.md) 反转——Summarize 回调退场，取消点随
+`ContextRequest` 的 `signal?` 值旅行；「abort 与失败的判别住编排层」不动。本文的 `overheadTokens`
+计量与「值进、对象不进」纪律全部成立。）
 不取代：[0037](0037-context-split-from-session.md) 的拆包与「阈值从窗口现算」、
 [0035](0035-ledger-sinks-below-port.md) 的施加半下沉、[0036](0036-agent-repository-one-interface.md)
 的端口。
