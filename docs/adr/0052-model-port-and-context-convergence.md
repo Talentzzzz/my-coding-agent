@@ -36,15 +36,17 @@ options 袋）、三个公开 record 动词（外层可绕过阶梯直接改账�
    写进接口文档：**不流式**（内部收干事件流、只回终局消息）、**无工具声明**、**无重试循环**
    （重试策略归引擎）、`cacheRetention: "none"` 固定在实现内、取消经 signal（abort 照旧折成
    `stopReason: "aborted"` 的终局消息）。请求只收值：模型配置行 + `thinkingLevel?` +
-   `systemPrompt?` + `prompt` + `maxTokens` + `signal?`——不收 `Model` 对象、不收
-   `ChatTransport`，「只收值」是 ADR-0050 精神的延续。名字用 `ModelPort` 不是
+   `systemPrompt?` + `prompt` + `maxTokens` + `signal?`——`systemPrompt` 亦为可选，与
+   `thinkingLevel?` 同理：编排层解析出的值本可缺席，缺席即请求无 system 段；不收 `Model` 对象、
+   不收 `ChatTransport`，「只收值」是 ADR-0050 精神的延续。名字用 `ModelPort` 不是
    `ModelRepository`——它不仓储任何东西。窄端口：未来的第二个消费者出现再扩，不预置
    tools/stream。
    **实现与缺省**：`modelPortOf(chatTransport)` 工厂今天住 llm 包（实现半仍住 domain 的现状
    延续——R1 允许 infra→domain；llm 拆分落地后工厂随实现半搬 infra，端口面与消费者不动）；
    `CreateSessionAgentOptions.modelPort` 可选，缺席时缺省
    `modelPortOf(chatTransport ?? anthropicMessages)`——与 `chatTransport` 的既有缺省是同一性质的
-   wart，随 llm 拆分票一起清算，本票不动。`HubOptions` 透传。
+   wart，随 llm 拆分票一起清算，本票不动。组合根透传（补记）：`HubOptions` 已随 ADR-0047 退场，
+   透传实际落在 `StartOptions.modelPort`（`packages/app/src/types.ts`）。
 2. **`Summarize` 接缝退场**：`Summarize` / `SummarizeRequest` 类型、`ContextRequest.summarize`
    字段、`compactFor` 的闭包（catalog 检查 + `unconfiguredStream` + `cacheRetention` 那几行）
    全部消亡。摘要的模型选择照旧走会话现行的 `resolvedSettings`——「用哪个模型」是编排层解析成
@@ -55,6 +57,8 @@ options 袋）、三个公开 record 动词（外层可绕过阶梯直接改账�
    ADR-0050 决定 4 不动）；摘要调用改走端口——`compact` 的签名从「收 summarize 回调」改为
    「收端口 + 模型值 + signal」，三段 prompt 文本、预算函数（80% × 16384 与模型上限取小）、
    失败判别（error / length / aborted / toolCall 妄图 / 空摘要）逐字节与逐分支不变。
+   公开面随之收窄一处，补记在案：`Agent.maybeCompact` / `compact` 删除了 `chatTransport?`
+   参数——模型访问归构造端口后的直接后果；调用方仅 smoke，已同步；REST 面未动。
 4. **context 包公开面收敛为两个作用**。公开面恰好是两个作用对应的符号：
    - 子包 index 只出六个：`ContextManager`、`ContextManagerOptions`、`ContextRequest`、
      `ContextOutcome`、`SpillRequest`、`estimateTextTokens`（编排层量 overhead 用，ADR-0051
@@ -101,7 +105,10 @@ ADR-0036）——塞进 HTTP 会让每个读接口的人问「为什么文件仓
 - **测试面**：smoke-tools / smoke-ledger-view 直接构造 `ContextManager` 的两处补一只假端口
   （canned 实现：记录调用、可编程 stopReason 与正文）；`createSessionAgent` / `openAgent` 的
   调用点零改形（缺省推导吃掉）；smoke-session 的假 transport 经缺省推导
-  （`modelPortOf(假 transport)`）继续全覆盖压缩全链。
+  （`modelPortOf(假 transport)`）继续全覆盖压缩全链。摘要请求的断言面如实为两档：golden 场景
+  （精修请求）把 canned 端口记录到的 prompt 全文抄成字面逐字节钉住——spec Testing Decisions
+  「摘要请求文本逐字节一致」由此兑现；其余场景用出货常量自拼，钉的只是 `<conversation>` 包装
+  格式与预算，prompt 本体不在其列。
 - **llm 拆分的铺路**：端口面（根 `model-port.ts`）与实现住址（llm 包的工厂）解耦——实现搬
   infra 那天，端口声明、消费者、smoke 全部不动。
 
