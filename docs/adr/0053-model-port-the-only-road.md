@@ -21,6 +21,12 @@ entry 形状、spill 路径与文案、三段摘要 prompt 文本、重试面（
 （ADR-0050 精神）、[0028](0028-settings-ownership-per-manager.md) 的 `ModelManager` 职责、
 0051 的整请求计量、0049 的两个时机一个主语。
 
+> **2026-11-24 补记（[0054](0054-llm-subpackage-model-cluster.md)）**：本篇决定 4 的「domain 的
+> `llm/` 目录消亡，子包清单回到七个」与「`agent/model-manager.ts` 留在 agent 根」被部分调整——
+> llm 子包以「模型簇管理」的身份回归（`ModelManager` 持有者 + `rows.ts` 行与目录管理词汇），
+> wire 半与 `RetrySettings` / `ModelChoice` 留守根 `model-wire.ts`；**机械半搬 infra 与端口统一
+> 原样有效**。子包清单回到八个。
+
 ## 背景
 
 ADR-0052 落地后，模型访问仍有**两条形态**：引擎走 `ChatTransport.stream(model, context,

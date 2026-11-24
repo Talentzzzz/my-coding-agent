@@ -26,10 +26,10 @@ _Avoid_: 实体；在别的包里另造 `{name, description, absPath}` 副本。
 
 **共享内核（root types.ts）**:
 被两个以上子包消费的纯形状词汇的唯一住址——`Message`、`Tool`、`SessionLedgerView`、模型事实族。它不是"多个领域的公共倾倒场"：只有形状没有权威的类型才进，单主词汇住属主子包（ADR-0043）。
-_Avoid_: 把子包之间的 import 限制（R2）理解成"限界上下文不能互用"——七个子包是同一上下文的子域；真正的上下文边界在 infra 的 `llm/` wire 翻译与 trigger 的语言发布处。
+_Avoid_: 把子包之间的 import 限制（R2）理解成"限界上下文不能互用"——八个子包是同一上下文的子域；真正的上下文边界在 infra 的 `llm/` wire 翻译与 trigger 的语言发布处。
 
 **子域（subdomain）**:
-agent 限界上下文内部的七个子包。同一门语言（"一条消息""一次请求"各方同义）内的分工，按权威划分：session 管账本、tool 管工具、context 管预算；wire 翻译不住子包——模型的传输机械随网络归 infra 的 `llm/`（ADR-0053）。
+agent 限界上下文内部的八个子包。同一门语言（"一条消息""一次请求"各方同义）内的分工，按权威划分：session 管账本、tool 管工具、context 管预算、llm 管模型列表与配置（ADR-0054）；wire 翻译不住子包——模型的传输机械随网络归 infra 的 `llm/`（ADR-0053）。
 _Avoid_: 把子包称作"限界上下文"——上下文边界是语义边界（一个词开始有两个含义），不是目录边界。
 
 **限界上下文（bounded context）**:

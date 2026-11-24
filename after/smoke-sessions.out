@@ -1,0 +1,175 @@
+one session per id
+  ok   the birth leaves the session idle
+the file is the whole session
+  ok   and nothing was ever assembled for it
+the JSONL file is what survives
+  ok   and it still carries the session
+creation never moves the landing spot
+a fork is the branch up to one entry
+  ok   the fork is a new session id
+  ok   it holds the prefix through that message
+  ok   with the same entry ids
+  ok   and the message entry ids line up
+  ok   its leaf is that entry's id
+  ok   the source keeps the entries the fork did not take
+forking without an entry copies the whole log
+  ok   every entry came with it
+  ok   and the session matches
+  ok   its leaf is the source's leaf
+forking leaves the source alone
+  ok   the source keeps its own leaf
+  ok   its file is byte-identical afterwards
+  ok   nothing was assembled by any of the forks
+a fork and its parent run side by side
+  ok   appending to the parent leaves the fork's session alone
+  ok   and the fork's leaf did not move
+  ok   appending to the fork leaves the parent's session alone
+reopening a fork restores its state
+  ok   and the same leaf
+  ok   with the messages it had
+forking a session nobody is watching
+  ok   an on-disk session forks too
+  ok   it is not running until someone holds it
+  ok   its branch ends where it was told to
+  ok   the other fork is a session of its own
+a listing treats a fork like any session
+  ok   the fork is listed
+  ok   and a fork of a fork is listed too
+  ok   every listed session carries its own title
+  ok   the directory listing carries the fork
+  ok   and every row there is an ordinary row
+a rename is stored and outlives a reopen
+  ok   a live session reports the stored name
+  ok   the file's row carries the stored name
+  ok   a reopen reports it too
+  ok   a fork lands with the source's stored name
+  ok   renaming the fork leaves the source alone
+a state change rewrites the snapshot whole
+  ok   the snapshot sits beside the stream it commits
+  ok   the stream is byte-identical after the choices
+  ok   the snapshot carries every current value and the identity
+  ok   no temp file survived the rewrite
+  ok   an unchanged value does not rewrite the snapshot
+  ok   a reopen restores the model and level
+  ok   and the tool choices
+  ok   a fork is two files on disk
+  ok   the fork's snapshot carries the source's current values
+an unknown id fails instead of quietly starting one
+  ok   an unknown id resolves to no file
+  ok   and nothing entered the registry
+the settings files name the tools a session that never chose opens on
+  ok   a session with no entry reports the default seat
+  ok   the default view resolves the configured set
+  ok   a recorded pointer wins over the default
+  ok   and the resolved set is the preset's
+  ok   returning to the default clears the pointer
+  ok   a branch move leaves the recorded pointer in force
+  ok   the cold read answers the seat exactly as the live snapshot does
+reading a session does not assemble one
+  ok   the session is idle before the read
+  ok   GET /api/sessions/{id} answers 200
+  ok   the cold session is not empty
+  ok   and it reports the session as idle
+  ok   reading it twice gives the same answer
+  ok   an unknown id is still 404
+  ok   the cold read matches the live session field for field
+  ok   and differs only in what a loop answers
+POST /api/sessions takes the directory it is given
+  ok   a new directory is accepted (201)
+  ok   and the session runs where it was told
+  ok   the answer names the session it just born
+  ok   and the directories listing holds it at birth
+  ok   a directory that does not exist is refused (400)
+  ok   a path that is not a directory is refused (400)
+  ok   a non-string workDirAbsPath is refused (400)
+  ok   an empty POST is refused (400)
+  ok   a POST with no text is refused (400)
+the settings endpoint validates the default tool set
+  ok   `tools` must be an array (400)
+  ok   every entry must be a string (400)
+directories are listed, and survive what the client does to its own view
+  ok   two new directories are listed as two groups
+  ok   the folder is exactly where it was
+  ok   the session still names its own directory
+  ok   and its session is still under that key
+  ok   the listing draws the path, not any label
+  ok   the other directory is still listed
+  ok   the directory itself is gone
+  ok   a new session puts the directory back (201)
+  ok   and the folder exists again
+a rename stores a name and a delete removes the session
+  ok   a blank name is refused (400)
+  ok   a non-string name is refused (400)
+  ok   a rename is accepted (201)
+  ok   the answer carries the stored name
+  ok   and the snapshot reports it
+  ok   an idle session is deleted (202)
+  ok   the answer says what happened
+  ok   and then it is a 404
+  ok   a second delete is a 404 too
+  ok   and the file is really gone
+the stateless form replays the ledger per request
+  ok   a fresh state has a path but no file yet
+  ok   the first message created the file
+  ok   and the context follows the leaf
+  ok   a replay lands on the same leaf
+  ok   and rebuilds the same session
+  ok   and the same title
+  ok   a stateless branch moves the leaf
+  ok   while the state appended to stays put
+  ok   the branch move is replayed from the file
+  ok   the service and the stateless form agree
+  ok   a write through the cold session reaches the file
+  ok   open refuses an id with no file behind it
+the manager holds the file pairs it touches
+  ok   two opens answer the same file
+  ok   and a write through one open reaches what both name
+  ok   open refuses an unknown id with UnknownSessionError
+  ok   and so does remove, before the gate
+  ok   the removal reaches the gate between the two rm steps
+  ok   the commit marker goes first, the stream waits in the middle
+  ok   and the id reads as missing mid-removal
+  ok   a state setter inside the gate reads as missing
+  ok   an append inside the gate reads as missing too
+  ok   and a cold open during the removal is refused, not half-read
+  ok   the removal finished once the gate let go
+  ok   and no file of the session survived
+  ok   the colliding removal reaches the gate
+  ok   an append from a bag opened before the deletion is refused
+  ok   and so is a state setter from the same stale bag
+  ok   the deletion finished once the gate let go
+  ok   an append on the stale bag after the deletion completed is refused too
+  ok   and so is a state setter on the same stale bag afterwards
+  ok   no orphan file survived the collision
+  ok   and no scan resurrects the deleted session
+  ok   the half-born pair looks exactly like the mid-removal state
+  ok   the scan lists none of it
+  ok   and the scan swept the half-born stream
+  ok   an unborn bag takes choices with no file to protect
+  ok   choices made outside the gate survive the birth
+  ok   and every gate cycle landed in the one file
+the orchestrator's table keys the live half by id
+  ok   open is the one way in, and the id answers it
+  ok   re-opening an id keeps the state already there
+  ok   an id no longer in the table answers nothing
+  ok   deleting it again refuses
+a delete vetoes a run in flight
+  ok   the run reaches the transport gate
+  ok   and the file pair exists while it streams
+  ok   the delete of a running session succeeds (the veto wins)
+  ok   the run received the abort
+  ok   the aborted run has settled
+  ok   the table no longer holds the live half
+  ok   the file pair is gone
+  ok   and no file of the session survived on disk
+a pair this build cannot open is deleted, not kept
+  ok   the listing returns none of them
+  ok   the v4 file is gone
+  ok   the unpaired snapshot is gone
+  ok   the wrong-version pair is gone
+  ok   opening an unpaired stream throws
+  ok   and the open deleted it
+shutdown settles everything
+  ok   nothing is left running
+
+sessions ok

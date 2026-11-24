@@ -1,0 +1,29 @@
+booted on http://127.0.0.1:64506 (port 64506)
+health 200 {"ok":true,"workDirAbsPath":"C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\my-agent-boot-pMPvtW"}
+index 200 text/html; charset=utf-8 1531 bytes, has #app: true
+models 200 count=1
+current 200 sessionId=null hub=null
+  ok   startup selects nothing
+  ok   the creation landed
+  ok   the landing stays null after an explicit creation
+  ok   modes saved through the settings patch
+  ok   the snapshot carries the saved mode whole
+  ok   the built-in default's name is reserved
+  ok   a duplicate mode name is refused
+  ok   an empty list is a choice the patch accepts
+  ok   the lane serves the landing session
+  ok   a fresh session opens with its birth exchange
+shutdown with the worst case in residence
+  ok   the prompt was accepted
+  ok   the run is in residence, waiting on a provider that never answers
+  ok   close() returned with the worst case in residence
+  ok   nothing is left running
+  ok   the listener refuses connections after close
+a pinned boot lands on the pinned id
+  ok   the pin is the landing
+a real server process goes down with a connection attached
+  ok   the child answered /api/health
+  ok   a resident connection was opened against the child
+  ok   the child exited with a connection attached
+
+boot ok
