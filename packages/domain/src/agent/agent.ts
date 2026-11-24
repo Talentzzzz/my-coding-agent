@@ -1378,11 +1378,11 @@ export class Agent {
 					// 应答全凭它高兴。在这里结束，与流中途被 abort 的结束相同，只是早到一步。
 					if (signal?.aborted === true) throw signal.reason ?? new Error("The run was aborted");
 
-				// 流式读取 assistant 响应。请求经构造收进的模型端口发出：编排半在这里——每次请求开一条
-				// outer 流、重试泵骑在它上面——而「发什么、发到哪」是端口的契约。
-				const message = await streamAssistantResponse(currentContext, model, signal, emit, (requestModel, requestContext, requestOptions) =>
-					this.requestAssistantStream(agentState, session, requestModel, requestContext, requestOptions),
-				);
+					// 流式读取 assistant 响应。请求经构造收进的模型端口发出：编排半在这里——每次请求开一条
+					// outer 流、重试泵骑在它上面——而「发什么、发到哪」是端口的契约。
+					const message = await streamAssistantResponse(currentContext, model, signal, emit, (requestModel, requestContext, requestOptions) =>
+						this.requestAssistantStream(agentState, session, requestModel, requestContext, requestOptions),
+					);
 					newMessages.push(message);
 
 					if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -2556,8 +2556,8 @@ async function streamAssistantResponse(
 	};
 
 	const assistantMessageEventStream = requestStream(model, requestContext, {
-		// 行的密钥，在这里说出而不是只由模型携带：这是唯一不经引擎的一次调用，而把密钥
-		// 抄进 options 的正是引擎。
+		// 行的密钥，在这里说出而不是只由模型携带：这条请求走引擎路径——经 requestStream 进编排半、
+		// 重试泵（pumpAttempts）骑在流上——密钥从模型行抄进 options 随请求抵达端口。
 		apiKey: model.apiKey,
 		signal,
 	});
