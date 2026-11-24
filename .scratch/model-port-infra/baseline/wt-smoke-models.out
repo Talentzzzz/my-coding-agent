@@ -1,0 +1,112 @@
+a row becomes a runnable model
+  ok   the row is found by the name the user typed
+  ok   whose wire id is what the endpoint is asked for
+  ok   carrying the row's base URL
+  ok   and the row's context window
+  ok   and its name as `name`
+  ok   and its key, so the request carries its own credential
+  ok   and is not the placeholder
+  ok   an unknown name resolves to nothing
+the row behind a model is found by the name it carries
+  ok   the model's row is found by the name it carries
+  ok   and a model with no row behind it has none
+  ok   a renamed row stops answering to the old name
+two rows on one vendor keep their own keys
+  ok   the first row's key is the first row's
+  ok   and the second row's is not it
+with no rows, the answer says what to add
+  ok   the placeholder has no row behind it
+  ok   and is recognised as the placeholder
+  ok   by a name no stored row may claim
+  ok   and it carries no key at all
+  ok   asking it for an answer fails
+  ok   with something the user can act on
+a session reads the rows rather than a copy of them
+  ok   an empty source resolves nothing
+  ok   a row added to the source is resolvable
+  ok   and its key is on the model a request would use
+  ok   a corrected key is read on the next lookup, with nothing rebuilt
+  ok   a removed row stops resolving
+the model's own key is what a caller without one authenticates with
+  ok   a keyed row sends the row's key, with no key passed in
+  ok   a row with no key still fails in setup
+  ok   and a gateway's own credential is what reaches the request instead
+  ok   while a key the caller passes wins over the row's
+rows are validated rather than trusted
+  ok   a row without a model id is refused
+  ok   a row without a base URL is refused
+  ok   a name is kept as it was typed
+  ok   a missing name falls back to the wire id
+  ok   a duplicate name is stored as it was typed, not suffixed
+  ok   the placeholder's name cannot be claimed
+  ok   an older row's label becomes its name
+  ok   and the label does not survive as a field
+  ok   an older row's modelId is read as its id
+  ok   and the old spelling does not survive
+  ok   a stray transport field is ignored
+  ok   and never reaches the stored row
+  ok   a nonsense context window falls back
+  ok   and so does a nonsense token limit
+a row is taken as it is written
+  ok   a row builds with no compat of its own
+  ok   a level the app names is kept
+  ok   a level nobody has falls back to off
+  ok   and asking for nothing is off
+every row is asked the same way
+  ok   a Claude row turns thinking on adaptively
+  ok   asks for its thinking as text
+  ok   and carries its strength as an effort
+  ok   sending no budget at all
+  ok   and nothing added to the conversation
+  ok   a DeepSeek row is asked in the same shape
+  ok   with its effort on the request
+  ok   and no budget either
+  ok   and no interleaved-thinking beta header to reject
+  ok   and max is sent as max
+  ok   a row nothing here knows is asked in the same shape
+  ok   with the level as its own effort
+  ok   no level turns the switch off
+  ok   and sends no effort at all
+  ok   an explicit off reads the same
+the manager round-trips the file
+  ok   a missing file is no models
+  ok   both rows come back
+  ok   with their names
+  ok   their keys
+  ok   and their endpoints
+  ok   the file is where it is documented to be
+the client is never sent a key
+  ok   the key is absent from the wire shape
+  ok   its presence is reported instead
+  ok   a keyless row says so
+  ok   and the row's name is what the client names it by
+  ok   and the transport is the one this build speaks
+a choice is looked up in the catalog, and every build reads it fresh
+  ok   the row is what answers the name
+  ok   the build carries the row's wire id
+  ok   the endpoint
+  ok   the key, for the request path only
+  ok   the window
+  ok   and the choice's level
+  ok   the constants the row never names are the constructor's
+  ok   the choice itself gained nothing: it is a choice, not a copy of the row
+  ok   a corrected key is on the next build, with nothing refreshed
+  ok   and a resized window is too
+  ok   a row without a compat override builds without one
+  ok   and a row with one brings it
+  ok   a level nobody has builds as off
+  ok   no level builds as none
+  ok   a name no row answers finds no row
+  ok   but still builds, keeping the name that was asked for
+  ok   on the placeholder's field table
+  ok   asking it for an answer fails
+  ok   with the sentence that says what to add
+the placeholder is a whole field table, and no row answers it
+  ok   it is recognised as the placeholder
+  ok   and it is a whole field table, not a bare name
+  ok   with no key of its own
+  ok   no row's name answers it
+  ok   asking it for an answer fails
+  ok   with a well-formed model on the failure
+
+models ok

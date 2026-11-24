@@ -140,7 +140,7 @@ export type { Skill } from "./agent/skill/index.ts";
 // RetrySettings 已随 retry 簇迁入 types.ts、所有权归 ModelManager（ADR-0028 修正），
 // `EngineSettings` 随 engine.json 退场，包对外的类型名不变。
 // UI 簇已迁往客户端存储（ADR-0029）：UiSettingsManager、UI 类型与规范化器随簇退场。
-export { ModelManager, type ModelManagerOptions } from "./agent/model-manager.ts";
+export { ModelManager, type ModelManagerOptions } from "./agent/llm/index.ts";
 // 上下文阶梯自 2026-11-22 起住 context 子包（ADR-0037，2026-11-21 曾并入 session、ADR-0031）：
 // 服务 `ContextManager` 跑阶梯并记录每一步（落盘经 AgentRepository 写 entry、摘要经构造收进的
 // ModelPort，spec：模型端口——Summarize 接缝退场），编排层只解析设置值并递入、只发事件出口。
@@ -201,21 +201,25 @@ export { createHooks } from "./agent/hooks/index.ts";
 export { boundToolContent, MAX_TOOL_RESULT_BYTES } from "./agent/agent.ts";
 export type { ToolResultContent } from "./agent/types.ts";
 // 模型行的公开词汇（ModelConfig / ModelOption / ModelInput / ModelSelection）与档位随类型归拢住
-// 根 types.ts；「一行成为的一切」随票 01 的词汇半归根共享内核（model-wire.ts）——包对外的名字
-// 不变。`unconfiguredStream`（占位流）是编排逻辑，随词汇搬家住编排层（agent.ts）。
+// 根 types.ts；wire 半（`Model` 纯记录、`createModel`、`ModelChoice`、档位表）住 model-wire.ts，
+// 行与目录的管理词汇住 llm 子包（ADR-0054）——包对外的名字不变。`unconfiguredStream`（占位流）
+// 是编排逻辑，随词汇搬家住编排层（agent.ts）。
 export {
 	coerceModelConfig,
-	getSupportedThinkingLevels,
+	DEFAULT_MODEL_NAME,
 	isUnconfigured,
 	listModelOptions,
-	createModel,
 	modelFor,
-	rowFor,
-	DEFAULT_MODEL_NAME,
 	NEW_MODEL_DEFAULTS,
+	placeholderModel,
+	rowFor,
+	rowOrPlaceholder,
+} from "./agent/llm/index.ts";
+export {
+	createModel,
+	getSupportedThinkingLevels,
 	normalizeThinkingLevel,
 	type Model,
-	placeholderModel,
 	type ModelChoice,
 } from "./agent/model-wire.ts";
 export { unconfiguredStream } from "./agent/agent.ts";

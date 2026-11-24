@@ -27,7 +27,7 @@ app（组合根，→ 全部）
   └── domain
 ```
 
-**domain** 是无头的：工作目录、导入的模型、工具、会话管理器、系统提示词、审批闸门，对 HTTP 和 DOM 一无所知，也**不知道「真实的 home」**——它对存储只认自己声明的端口（见*分层与端口*），触盘的只有 infra。它是 **ADR-0006 的无属性服务**——账本、模型行、工具三个域平级互不依赖，`Agent` 是编排层、只做跨域编排（持常驻表的一处例外：`ToolManager` 的一张实例表，[ADR-0011](adr/0011-tool-manager-instance-table.md)；第二张常驻表——hold 的文件对簿记——随端口化住 infra 的 session-store，[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）；一个会话在内存里只有**一件东西** `AgentState`：`{ sessionId, live }`——`live` 是两条队列、在飞运行、partial、重试与挂起位，由 `Agent` 按 id 键控持有；会话记录不在里面，它就是那两个文件，每次操作现读（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。账本、工具表与各设置簇的持有者由 `createSessionAgent()` 在构造时按注入的端口造出、只被编排层消费（设置按关注点拆给三个持有者，每簇一份自己的文件，[ADR-0028](adr/0028-settings-ownership-per-manager.md)），公开面在命令与引擎之外另有会话生命周期、纯数据窄读与设置/模型目录三类方法（[ADR-0012](adr/0012-agent-facade.md)）。它发出 `AgentSessionEvent` 值 —— `types.ts` 的 `AgentEvent`，加上它自己的成员：队列深度、压缩、消息落地、配置变更、重试。运行引擎是 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)）：一次运行的引擎、每轮填充与压缩的编排半、重试泵、两个工具闸门都写在编排层里，压缩的**决策半**是 context 包的模块级函数、阶梯与记录动词由同一包的 `ContextManager` 执行（[ADR-0037](adr/0037-context-split-from-session.md)，施加半随账本下沉 infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)，见*分层与端口*），三个运行入口各自把三件值（`RunInput`：`agentState` / `session` / `start`）递给 `Agent.run`，一次运行只走一条链 `Agent.prompt → startPromptedRun → run → runEngine → prepareRequest → emit`（`emit` 是唯一的事件出口：落盘、清队列、投影的组合政策是编排层与窗口契约的另一半，实现 `dispatchEvent` 留在编排层）；运行与命令面读同一批服务；事件与投影走 `Agent` 的私有发布方法（[ADR-0017](adr/0017-fanout-folded-into-agent.md)）。模型那一侧只认自己声明的端口 `ModelPort`（见*分层与端口*）：曾经的 `agent/llm/` 传输机械随网络归 infra 搬走（[ADR-0053](adr/0053-model-port-the-only-road.md)；出身见 [ADR-0010](adr/0010-llm-folded-into-core.md)），domain 对 HTTP 与 DOM 一无所知的陈述重新字面为真。
+**domain** 是无头的：工作目录、导入的模型、工具、会话管理器、系统提示词、审批闸门，对 HTTP 和 DOM 一无所知，也**不知道「真实的 home」**——它对存储只认自己声明的端口（见*分层与端口*），触盘的只有 infra。它是 **ADR-0006 的无属性服务**——账本、模型行、工具三个域平级互不依赖，`Agent` 是编排层、只做跨域编排（持常驻表的一处例外：`ToolManager` 的一张实例表，[ADR-0011](adr/0011-tool-manager-instance-table.md)；第二张常驻表——hold 的文件对簿记——随端口化住 infra 的 session-store，[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）；一个会话在内存里只有**一件东西** `AgentState`：`{ sessionId, live }`——`live` 是两条队列、在飞运行、partial、重试与挂起位，由 `Agent` 按 id 键控持有；会话记录不在里面，它就是那两个文件，每次操作现读（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。账本、工具表与各设置簇的持有者由 `createSessionAgent()` 在构造时按注入的端口造出、只被编排层消费（设置按关注点拆给三个持有者，每簇一份自己的文件，[ADR-0028](adr/0028-settings-ownership-per-manager.md)），公开面在命令与引擎之外另有会话生命周期、纯数据窄读与设置/模型目录三类方法（[ADR-0012](adr/0012-agent-facade.md)）。它发出 `AgentSessionEvent` 值 —— `types.ts` 的 `AgentEvent`，加上它自己的成员：队列深度、压缩、消息落地、配置变更、重试。运行引擎是 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)）：一次运行的引擎、每轮填充与压缩的编排半、重试泵、两个工具闸门都写在编排层里，压缩的**决策半**是 context 包的模块级函数、阶梯与记录动词由同一包的 `ContextManager` 执行（[ADR-0037](adr/0037-context-split-from-session.md)，施加半随账本下沉 infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)，见*分层与端口*），三个运行入口各自把三件值（`RunInput`：`agentState` / `session` / `start`）递给 `Agent.run`，一次运行只走一条链 `Agent.prompt → startPromptedRun → run → runEngine → prepareRequest → emit`（`emit` 是唯一的事件出口：落盘、清队列、投影的组合政策是编排层与窗口契约的另一半，实现 `dispatchEvent` 留在编排层）；运行与命令面读同一批服务；事件与投影走 `Agent` 的私有发布方法（[ADR-0017](adr/0017-fanout-folded-into-agent.md)）。模型那一侧只认自己声明的端口 `ModelPort`（见*分层与端口*）：曾经的 `agent/llm/` 传输机械随网络归 infra 搬走（[ADR-0053](adr/0053-model-port-the-only-road.md)；出身见 [ADR-0010](adr/0010-llm-folded-into-core.md)），`llm/` 子包随 [ADR-0054](adr/0054-llm-subpackage-model-cluster.md) 以「模型簇管理」的身份回归——持有者与行/目录管理词汇住那里，对发请求零知识——domain 对 HTTP 与 DOM 一无所知的陈述重新字面为真。
 
 **trigger** 拥有传输面：REST 路由与控制器、mux / wire / frames、静态文件。会话应用层退场后（[ADR-0046](adr/0046-case-layer-retired.md)），订阅表、baseline 交付与行折算**不在这一层**——它们随 hub 的能力一起住 `Agent`（[ADR-0047](adr/0047-subscriptions-into-agent.md)）；trigger 只有两份自己的簿记：每条连接的观看表（连接 × 会话、已上报的审批、baseline 前的扣帧队列，ADR-0025）与两个服务器默认值。`MuxConnection.open()` 在注册观看的同一拍调 `agent.subscribe(...)`，两处状态因此不可能漂移。侧栏的行**不在内存里**——它与 `SessionSnapshot` 同一个模式：读取时从磁盘现算（`Agent.rows()` 的冷半扫描 + 活半叠加），之后随事件推增量（[ADR-0027](adr/0027-rows-computed-not-stored.md)）。会话状态的那张表也归编排层：每 id 一份 `AgentState` 的 live 半（两条队列、在飞运行、partial、重试与挂起位），进程里唯一的跨栈内存会话态，由运行自己的结束路径与 `Agent.deleteSessionBySessionId` 删除（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。模型是**每次请求**都从 `models.json` 读，而不是缓存成一份目录；会话在每次请求前从它命名的那一行重新推导自己的模型，所以设置面板的一次编辑——密钥、端点、窗口、wire id——能抵达**每一个已经打开的会话**。
 
@@ -42,7 +42,7 @@ app（组合根，→ 全部）
 | 层 | 归属 | 细节 |
 |---|---|---|
 | 认证、流式、wire | infra（`src/llm/`） | `llm/api/anthropic-messages.ts` —— 那份裁剪副本里留下的唯一一个 API 实现，导出为 `anthropicMessages`，经 `model-port.ts` 的 `createModelPort()` 对到 domain 声明的 `ModelPort` 上（[ADR-0053](adr/0053-model-port-the-only-road.md) 自 domain 搬来，[ADR-0010](adr/0010-llm-folded-into-core.md)；它与工具声明的关系见*工具契约*） |
-| 导入的模型 | 我们 | `domain 的 agent/model-manager.ts`（ADR-0028 的模型簇持有者，机械搬家时留在 agent 根）：用户手打的那些行，每行由**手写的一个名字**命名——这个名字既是该行的身份也是它的标签，因为会话记录、配置补丁、选择器三处必须指同一行——每一行都直接变成发请求时用的模型；旧行的 `label` 被读作它的 `name`，这保住了用户选定的名字，代价是一次性的：用旧 slug 构建的引用会失效。上游的 `builtinModels()`、它的每供应商工厂、以及在其中路由的 `Models`/`Provider` 注册表，是被**刻意删除**的 |
+| 导入的模型 | 我们 | `domain 的 agent/llm/model-manager.ts`（ADR-0028 的模型簇持有者，ADR-0054 起住回归的 llm 子包）：用户手打的那些行，每行由**手写的一个名字**命名——这个名字既是该行的身份也是它的标签，因为会话记录、配置补丁、选择器三处必须指同一行——每一行都直接变成发请求时用的模型；旧行的 `label` 被读作它的 `name`，这保住了用户选定的名字，代价是一次性的：用旧 slug 构建的引用会失效。上游的 `builtinModels()`、它的每供应商工厂、以及在其中路由的 `Models`/`Provider` 注册表，是被**刻意删除**的 |
 | 运行引擎、steering、事件 | 我们 | `agent/agent.ts` 的 `Agent.run`、工具调用、流事件——引擎是编排层的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)） |
 | 工具 | 我们 | 基于 `node:fs` / `node:child_process` 的六个文件工具（技能不走工具：清单带路径进 prompt，模型用 `read` 取正文，[ADR-0042](adr/0042-skills-subpackage.md)） |
 | 会话持久化 | 我们 | `SessionManager`：`.json` 快照（会话是什么）+ 同 stem 的只追加 JSONL 日志（说过什么），配对残缺即删（[ADR-0008](adr/0008-session-two-file-format.md)） |
@@ -108,7 +108,7 @@ my-coding-agent/
     │                 #   （`sessionSnapshot` 族，活半 projectionOf 与冷半 readSessionSnapshot 的唯一构造者，
     │                 #   2026-11-22 自原 snapshot.ts 并入）；写边界一节（`boundToolContent` 与 200 KB 上限
     │                 #   ——spill 写不出去时的兜底，ADR-0041 自原 hooks.ts 并入））、
-    │                 #   types.ts（七子包的共享内核 + 引擎与 hook 的契约 + 设置形状与默认值——原 config.ts 并入；
+    │                 #   types.ts（八子包的共享内核 + 引擎与 hook 的契约 + 设置形状与默认值——原 config.ts 并入；
     │                 #   政策常量 ARG_TRIM_TOOLS 一族；agent 根与跨子包的导出类型也集中在这里，ADR-0033）、
     │                 #   hooks/（三个接缝的注册表，ADR-0041：registry.ts（createHooks——注册序即运行序、
     │                 #   apply 逐字段合并）、index.ts；形状半住根 types.ts，本包没有 types.ts）、
@@ -119,13 +119,17 @@ my-coding-agent/
     │                 #   ADR-0036）、
     │                 #   model-port.ts（模型端口 ModelPort 的归一文件——流式 request 契约，ADR-0052 立、
     │                 #   ADR-0053 统一为唯一正路）、model-wire.ts（模型词汇内核：Context、事件协议与
-    │                 #   AssistantMessageEventStream 类型与工厂、Model 纯记录 + createModel + 行 helpers、
+    │                 #   AssistantMessageEventStream 类型与工厂、Model 纯记录 + createModel、
     │                 #   消息词汇构造器 createSystemMessage / getInitialSystemMessage / toToolDeclaration /
-    │                 #   getSystemMessageText、AnthropicMessagesCompat、RetrySettings、端口窄选项族，
-    │                 #   ADR-0053）、
-    │                 #   retry.ts / overflow.ts / validation.ts / model-manager.ts（重试泵的分类退避与
-    │                 #   溢出/校验判别、模型簇持有者——消费者是编排层，机械搬家时按 import 方向留在
+    │                 #   getSystemMessageText、AnthropicMessagesCompat、RetrySettings、ModelChoice、档位表、
+    │                 #   端口窄选项族，ADR-0053）、
+    │                 #   retry.ts / overflow.ts / validation.ts（重试泵的分类退避与
+    │                 #   溢出/校验判别——消费者是编排层，机械搬家时按 import 方向留在
     │                 #   agent 根，ADR-0053）、
+    │                 #   llm/（模型簇子包，ADR-0054：model-manager.ts（ModelManager 持有者，ADR-0028）
+    │                 #   + rows.ts（行与目录管理词汇：coerceModelConfig / rowFor / rowOrPlaceholder /
+    │                 #   modelFor / 占位行 / listModelOptions / NEW_MODEL_DEFAULTS / DEFAULT_MODEL_NAME）
+    │                 #   + index.ts——管理模型列表、模型配置，不管理发请求）、
     │                 #   context/（上下文策略，ADR-0037 自 session 拆出：compaction、
     │                 #   trim、clear 三个决策半 + manager.ts 的
     │                 #   ContextManager（阶梯顺序与记录动词，落盘经 AgentRepository 写 entry）+

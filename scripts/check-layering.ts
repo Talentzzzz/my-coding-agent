@@ -8,8 +8,9 @@
 //   R1b 成员禁令——trigger 不得拼写的成员访问：原 `check-server-facade` 的
 //       bannedMembers 面随 server 包退役迁到这里继续扫（spec §6；ADR-0012/0023 族——会话操作
 //       走 Agent 公开面，hold 簿记对传输层与应用层零感知）。
-//   R2  子包隔离——domain/src/agent/ 的七个子包（context / hooks / instructions / session /
-//       skill / systemprompt / tool；llm 子包随票 02 的机械半搬 infra 消亡）只准 import 根
+//   R2  子包隔离——domain/src/agent/ 的八个子包（context / hooks / instructions / llm /
+//       session / skill / systemprompt / tool；llm 子包随 ADR-0054 回归：模型簇的持有者与行/目录
+//       管理词汇住这里，ADR-0053 起不再管理发请求）只准 import 根
 //       types.ts、根 agent-repository.ts、根 model-port.ts、根 model-wire.ts（票 01 的词汇半）、
 //       自己包内的文件、node 内建与外部依赖；互不
 //       import，哪怕单向（spec §6 R2、§2.2；context 子包 2026-11-22 自
@@ -136,12 +137,13 @@ function normalize(path: string): string {
 // （ADR-0039、ADR-0042），也能 import tool 包的
 // `truncate` 做写边界的兜底（折进 `agent.ts` 的写边界一节，ADR-0041）。
 const domainAgentDir = resolve(packagesRoot, "domain", "src", "agent");
-const subpackageDirs = ["context", "hooks", "instructions", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
+const subpackageDirs = ["context", "hooks", "instructions", "llm", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
 const rootTypesFile = normalize(resolve(domainAgentDir, "types.ts"));
 const rootRepositoryFile = normalize(resolve(domainAgentDir, "agent-repository.ts"));
 const rootModelPortFile = normalize(resolve(domainAgentDir, "model-port.ts"));
 // 票 01（端口统一）的词汇半归根共享内核：参照 wire.ts 先例另立的根文件（`Model` 纯记录、事件协议
-// 与流、`Context`、`RetrySettings`、端口选项族、行 helpers），R2 合法住址清单同步收它。
+// 与流、`Context`、`RetrySettings`、`ModelChoice`、档位表、端口选项族），R2 合法住址清单同步收它。
+// 行与目录的管理词汇不在其列——它们随 ADR-0054 住 llm 子包（rows.ts），经合法住址取 wire 半。
 const rootModelWireFile = normalize(resolve(domainAgentDir, "model-wire.ts"));
 
 // R3 的扫描面（随步 5 激活）：domain 禁 node:fs 一族 import（fs / fs/promises），node:child_process

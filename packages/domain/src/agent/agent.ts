@@ -8,23 +8,21 @@ import { validateToolArguments } from "./validation.ts";
 // 编排的类型之家（2026-11-22 类型归拢）：本文件的导出类型——AgentConfig、运行契约、工具链、
 // 悬空调用、两个装配 options——连同事件面、快照、live 半、设置组合一起住根 types.ts 的编排节；
 // 这里集中取用。单主子包的类型（hooks 契约、会话行、重试策略）从各自的包导入（ADR-0043）。
-// 词汇半（一行成为的一切、事件流与工厂、消息构造器）随票 01 归根共享内核（model-wire.ts，R2
-// 清单收它）；端口契约与窄选项族住根 model-port.ts。llm 包只剩机械（anthropic-messages、重试分类、
-// 校验）与 ModelManager。
+// 词汇半（事件流与工厂、消息构造器、Model 纯记录与档位表）住根共享内核（model-wire.ts，R2
+// 清单收它）；行与目录的管理词汇（行 helpers、占位行）住 llm 子包（ADR-0054）；端口契约与窄选项
+// 族住根 model-port.ts。发请求的机械与实现住 packages/infra/src/llm/（ADR-0053）。
 import {
 	createAssistantMessageEventStream,
 	createModel,
 	createSystemMessage,
-	DEFAULT_MODEL_NAME,
 	type AssistantMessageEventStream,
 	type Context,
 	type Model,
 	type ModelChoice,
 	normalizeThinkingLevel,
-	rowFor,
-	rowOrPlaceholder,
 	toToolDeclaration,
 } from "./model-wire.ts";
+import { DEFAULT_MODEL_NAME, rowFor, rowOrPlaceholder } from "./llm/index.ts";
 import { type ModelPort, type ModelPortRequestOptions } from "./model-port.ts";
 import type {
 	ActiveTools,
@@ -92,7 +90,7 @@ import { truncate } from "./tool/truncate.ts";
 import { buildSystemPrompt } from "./systemprompt/index.ts";
 import { InstructionsManager } from "./instructions/index.ts";
 import { SkillManager } from "./skill/index.ts";
-import { ModelManager } from "./model-manager.ts";
+import { ModelManager } from "./llm/index.ts";
 import { createAgentState, createLive } from "./agent-state.ts";
 import {
 	createSession,

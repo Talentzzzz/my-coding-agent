@@ -1,0 +1,58 @@
+a lane on an idle session holds nothing and ends nothing
+  ok   the lane opened with the snapshot
+  ok   and an idle session says so
+  ok   the lane is still there — nothing ended it
+  ok   and nothing keeps a live half for the session
+  ok   a cold read answers
+  ok   an unknown session is a 404
+  ok   the run's own end swept the state; the cold read leaves it swept
+a run ends, the lane stays, watching outlives everything
+  ok   the prompt was accepted
+  ok   the run's own end reached the lane
+  ok   and the status frame said so too
+  ok   no end arrived after the run — nothing about the run ends a lane
+  ok   the second prompt was accepted
+  ok   and its frames reached the same lane
+  ok   and the lane went nowhere: watching is not holding
+  ok   and the state went with the run's own end
+a lane that opens on a run already in flight
+  ok   the prompt was accepted
+  ok   the run started
+  ok   the mid-run baseline reports the run
+  ok   and nothing ends the lane while the run goes on
+  ok   the run ended on the lane
+  ok   and the lane outlived it
+  ok   and the lane went nowhere afterwards
+a run that fails under a watcher is heard in three places
+  ok   the lane opened on the session about to fail
+  ok   the prompt was accepted
+  ok   the failure was announced on the lane
+  ok   the lane was told the run was over
+  ok   and the server logged what no frame could carry
+  ok   the session is exactly what the failure let survive
+  ok   nothing stays live after the failed run
+a run that fails with nobody watching is heard only in the log
+  ok   the prompt was accepted
+  ok   a run nobody watches still keeps its own live half
+  ok   no lane existed to announce on, and the log line went out anyway
+  ok   and nothing leaked: the failed run's own end swept the state
+a streamed answer crosses the wire as deltas
+  ok   the lane opened on the new session
+  ok   the prompt was accepted
+  FAIL the run started producing 
+  FAIL the mid-run baseline carries the in-flight message 
+  FAIL …and it is the characters that already arrived 0 chars
+  ok   the run ended
+  ok   every update is a delta, with no second copy of the message
+  FAIL the deltas concatenate to the answer 0/2400
+  ok   no update frame is a copy of the answer
+  FAIL the answer itself travels once, whole, at the end 219/492 bytes
+  FAIL baseline plus the rest is the whole answer 0/2400
+  ok   the delta session's state was swept by its own end
+shutdown waits for nothing
+  ok   the prompt was accepted
+  ok   the run started
+  ok   closing with a run in flight and a lane attached returns
+  ok   and no session is left running
+
+6 failure(s)

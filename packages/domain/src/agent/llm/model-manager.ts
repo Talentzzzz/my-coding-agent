@@ -1,15 +1,18 @@
-import type { AgentRepository } from "./agent-repository.ts";
+import type { AgentRepository } from "../agent-repository.ts";
 // 模型行的公开词汇（`ModelConfig` / `ModelOption`）与档位自 2026-11-22 类型归拢起住根 types.ts
 // （被 case/protocol 与 infra 消费）；本文件从内核取用——R2 下子包向上的相对 import 只许指到它。
-import { DEFAULT_GLOBAL_SETTINGS, type ModelConfig } from "./types.ts";
-// 重试策略与「一行成为的一切」随票 01 的词汇半归根共享内核（agent/model-wire.ts，R2 清单收它）。
-import type { RetrySettings } from "./model-wire.ts";
-import { coerceModelConfig } from "./model-wire.ts";
+import { DEFAULT_GLOBAL_SETTINGS, type ModelConfig } from "../types.ts";
+// 重试策略的形状与「一行成为的一切」的 wire 半（Model 纯记录、createModel）住根 model-wire.ts
+// （ADR-0054：llm 子包回归——持有者与行/目录管理词汇住这里，不再管理发请求）；行词汇本身住
+// 本子包的 rows.ts。
+import type { RetrySettings } from "../model-wire.ts";
+import { coerceModelConfig } from "./rows.ts";
 
 /**
- * 模型簇的持有者：目录里的行、默认指向的行、「内置默认已种下」的标记，以及重试策略。一并住着
- * 这些行成为的一切——可存储的形状、发起请求的模型、无行时的占位与自述失败、选择的窄形状与
- * 客户端视图（原 `models.ts`，2026-11-20 并入；档位表更早随 `llm/models.ts` 的删除搬来）。
+ * 模型簇的持有者：目录里的行、默认指向的行、「内置默认已种下」的标记，以及重试策略（ADR-0028）。
+ * 行与选择的词汇——可存储的形状、无行时的占位、选择的窄形状与客户端视图——住本子包的
+ * {@link ./rows.ts}（原 models.ts，2026-11-20 并入；ADR-0054 随持有者回归本子包）；发起请求的
+ * 能力不住这里（ADR-0053：请求走注入的 `ModelPort`，实现半住 infra）。
  *
  * 设置归属重构（ADR-0028）把目录行的种子标记交给模型自己：它原本住在旧 `settings.json`——现在住
  * `models.json` 的可选键 `defaultModelSeeded`，旧文件缺键即「未设置」，天然向后兼容。默认 ref
