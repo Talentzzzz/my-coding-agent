@@ -13,7 +13,11 @@ infra 一个落盘的家 + 一个内存镜像）
 从包级函数 `spillOversizedToolResult` 收进 `ContextManager.spillIfOversized`，`spill.ts` 只剩门槛、
 路径与折视图；搬进 context 子包、与阶梯同属「这一条占多少上下文」的判断全部成立）、
 [0050](0050-context-request-window-and-budget.md)（2026-11-23——`ContextRequest` 不再收 `Model` 与
-`signal`，只收窗口、预算与摘要回调；模型仍由调用方构造，只是不整个递进来）
+`signal`，只收窗口、预算与摘要回调；模型仍由调用方构造，只是不整个递进来）、
+[0052](0052-model-port-and-context-convergence.md)（2026-11-24——公开面收敛为两个作用：三个
+record 动词转私有、三个 fact 内联进 `ContextOutcome`、`Summarize` / `SummarizeRequest` /
+`CompactionPreparation` 消亡、子包 index 收到六个符号；摘要改走模型端口。本文的搬包、两个
+作用与「阈值从窗口现算」不动）
 
 ## 背景
 
@@ -41,7 +45,9 @@ context 处理的结果（截短、清空、摘要）要落成 entry，走 `Agen
 1. **新子包 `agent/context/`，与 `llm` / `prompt` / `session` / `tool` 平级**：`compaction.ts`、
    `trim.ts`、`clear.ts`、`spill.ts` 搬入，连同压缩算法的四件公开类型
    （`CompactionResult` / `CompactionPreparation` / `SummarizeRequest` / `Summarize`，住
-   `context/types.ts`）。R2 的扫描面从四子包升为五子包。
+   `context/types.ts`——这四件的公开面身份由
+   [0052](0052-model-port-and-context-convergence.md) 收敛：前两者降包内、后两者消亡）。R2 的
+   扫描面从四子包升为五子包。
 2. **检查点标签提到根 `types.ts` 共享内核**：`COMPACTION_SUMMARY_PREFIX` / `SUFFIX` 与
    `compactionSummaryOf` 被 infra 的投影（写侧）、context 的切口选择、session 的标题派生、case
    的协议网关与 web 的状态折叠五方消费；R2 不许子包互 import，所以它只能住根——与
@@ -51,8 +57,9 @@ context 处理的结果（截短、清空、摘要）要落成 entry，走 `Agen
      继续判断，交回 `{ messages, view?, trimmed?, cleared?, compaction?, failure? }`。
    - `recordTrimmedArgs` / `recordClearedResults` / `recordCompaction` 是**记录动词**：落盘会话直
      接调端口的 `recordTrimmedArgs` / `recordClearedResults` / `recordCompaction`（写 entry、infra
-     重投影）；`absJsonl` 缺席的不落盘会话就地施加——这是全仓唯一的内存镜像，从 `SessionManager`
-     整体搬来。
+     重投影；这三个动词自 [0052](0052-model-port-and-context-convergence.md) 起转为类私有——
+     没有人能绕过阶梯直接改账本视图）；`absJsonl` 缺席的不落盘会话就地施加——这是全仓唯一的内存
+     镜像，从 `SessionManager` 整体搬来。
    - 服务不碰事件契约：三个 `fact` 与 `failure` 的字段与事件同形，由编排层翻译（ADR-0016 的编排
      半仍然成立）。
 4. **`SessionManager` 收缩回会话账本**：删掉 `appendCompaction` / `appendClearToolResults` /
@@ -61,9 +68,10 @@ context 处理的结果（截短、清空、摘要）要落成 entry，走 `Agen
    `ledgerPathOf(session)`（`onDisk` 的公开读法：persist / fileCreated / 路径三件事实的组合只拼
    一次，context 用它决定写 entry 还是就地施加）。
 5. **编排层 `Agent.compactFor` 只剩两件事**：构造 `Summarize` 回调（会话自己的模型、密钥、端点、
-   `cacheRetention: "none"`），以及把 `prepare` 交回的 fact 翻成 `tool_call_args_trimmed` /
-   `tool_results_cleared` / `compaction` / `compaction_failed`。视图先 `adoptView` 再发事件，
-   监听者读回的数字不变。
+   `cacheRetention: "none"`；这个闭包自 [0052](0052-model-port-and-context-convergence.md) 起
+   消亡——摘要改走构造收进的模型端口，编排层只解析设置值递入），以及把 `prepare` 交回的 fact
+   翻成 `tool_call_args_trimmed` / `tool_results_cleared` / `compaction` / `compaction_failed`。
+   视图先 `adoptView` 再发事件，监听者读回的数字不变。
 6. **`spill.ts` 也搬进 `context`**：它跑在**工具执行完之后、`after_tool` 定稿之后、写进账本之前**
    （`finalizeToolResult`，一次），不在 `prepareRequest` 的阶梯上，但它与阶梯回答同一个问题——
    **这一条结果该占多少上下文**。区别只在时机与输入（单条结果 vs 整个视图），不构成两个包的理由；
@@ -84,7 +92,9 @@ context 处理的结果（截短、清空、摘要）要落成 entry，走 `Agen
   `compaction` / `failure`），而过去 `trimmed` / `cleared` 在摘要请求之前就发出；摘要那次调用
   可能耗时数秒，所以这两个事件的到达时间略晚。事件内容与顺序不变，最终状态不变。
 - smoke 的 drove-the-record-verbs 三处（`smoke-tools` ×3、`smoke-ledger-view` ×3）改为
-  `sessionManager.adoptView(session, contextManager.recordXxx(...))`——记录动词的新家就是新包。
+  `sessionManager.adoptView(session, contextManager.recordXxx(...))`——记录动词的新家就是新包
+  （这三个动词的公开身份后来由 [0052](0052-model-port-and-context-convergence.md) 收回：
+  record 转私有、smoke 改经根门面的「smoke 测试缝」与假端口驱动）。
 
 ## 不可逆性与代价
 

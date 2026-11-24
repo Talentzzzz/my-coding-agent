@@ -73,6 +73,7 @@
 | [0049](0049-spill-decision-into-context-manager.md) | 写边界的归档判定收进 `ContextManager`——`spillIfOversized` 与 `prepare` 同一主语，`spill.ts` 退回门槛/路径/折视图的纯机械 | 已接受，已落地（2026-11-23，`npm run check` 绿、`smoke-tools` 四条 spill 断言全绿；行为零变化，公开面少三个名字）；部分取代 0037 的「判定留作包级函数」那一半，0037 的搬包与 0036 的端口、0041 的写边界兜底全部成立 |
 | [0050](0050-context-request-window-and-budget.md) | 阶梯只收窗口与预算——`Model` 与 `signal` 退出 `ContextRequest`，取消点与 abort/失败的判别回到编排层 | 已接受，已落地（2026-11-23，`npm run check` 绿、`smoke-session` / `smoke-tools` 全绿；触发线、摘要预算与事件语义零变化）；部分取代 0037 的「模型由调用方构造好传入」那半句 |
 | [0051](0051-compaction-measures-whole-request.md) | 压缩的触发线量整个请求——prompt 与工具声明由编排层量好、作为 `overheadTokens` 进 `shouldCompact`，两处拼装提到压缩之前 | 已接受，已落地（2026-11-24，`npm run check` 绿；`smoke-tools` / `smoke-session` 全绿，含新增的「消息还在线下、越线的是整份请求」）；部分取代 0050 的「只借窗口与预算两个数字」那半句，报告出去的数字与盘上格式零变化 |
+| [0052](0052-model-port-and-context-convergence.md) | 模型请求立兄弟端口 `ModelPort`——`Summarize` 接缝退场，context 包收敛为两个作用的公开面；`ContextRequest` 重新收模型值与 signal（对 0050 字面的显式反转，「只收值」精神保留） | 已接受，已落地（2026-11-24，实现归票 01/02、smoke 归票 03、文档归本票，spec 见 `.scratch/model-port-context/`；`npm run check` 绿——R2 合法住址清单收根 `model-port.ts`；四个压缩事件、spill 文案、三段摘要 prompt 与引擎重试面零变化）；部分取代 0050 的「`Model` 与 `signal` 退出 `ContextRequest`」（取代者注记见该篇）与 0036 的「唯一端口」措辞（指存储域，注记见该篇）；一处角落行为变化（占位行的摘要失败文本）如实记录在正文 |
 
 ## 写法
 

@@ -9,6 +9,14 @@ smoke 脚本、web tsc、token 审计、check-layering；smoke 全套按 README�
 [0030](0030-five-module-layering.md)（部分，2026-11-22——端口面的形状半：三份同形的
 home-json 声明并成一对 `read(file)` / `write(file, layer)`，home 唯一）
 
+**注记（2026-11-24，[0052](0052-model-port-and-context-convergence.md)）**：端口归一按**外界**
+分两份——盘一个 `AgentRepository`（本文）、模型一个 `ModelPort`（domain 根 `model-port.ts`，
+兄弟端口，与本文的归一文件并排同级、同样不设 ports 包）。本文「唯一的端口接口」「一个接口说
+全部存储」的措辞**指存储域**：`AgentRepository` 仍是唯一一个仓储任何东西的接口，模型端口不
+仓储——它不叫 `ModelRepository`。注入面纪律不变：消费方按需多收一个端口字段（context 包的
+`ContextManager` 构造两端口同收，与 SessionManager 的构造纪律同形）。正文按落地时的原文
+保留，未改写。
+
 ## 背景
 
 ADR-0034 把六份端口声明归一进 agent 根的一份 `agent-repository.ts`，但接口仍是六个：会话文件

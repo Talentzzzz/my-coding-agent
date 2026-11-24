@@ -43,8 +43,10 @@ case / infra / web）消费的，归定义属主的子包；被两个以上子�
    - 消息与 tool result 词汇（session / context / tool / hooks 五方消费）；
    - `Tool` 与 `ToolRunContext`（llm 读声明半、引擎执行另一半、context 的 spill 消费
      `ToolResultContent`）；
-   - 模型事实族（`ModelConfig` 被 session-manager 消费，`Api` 被 context 的压缩消费，`Model`
-     经根转发给 session / context）；
+   - 模型事实族（`ModelConfig` 被 session-manager 与 context 的压缩消费——后者自
+     [0052](0052-model-port-and-context-convergence.md) 起只收配置行这个**值**、不再经根转发
+     `Model` 对象，模型调用走根 `model-port.ts` 的兄弟端口；`Api` / `Model` 的 context 消费
+     随 Summarize 接缝退场消亡）；
    - `QueueMode`（session 的默认值簇与根的队列、设置三方）、压缩检查点标签（context / session /
      infra 三方）、`ARG_TRIM_*` 政策（context / infra）、`contentText` / `uuidv7` /
      路径语义（多子包）；

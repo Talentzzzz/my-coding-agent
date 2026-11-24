@@ -5,7 +5,8 @@
 smoke-modes / smoke-api 全绿）
 不取代任何 ADR：是 [0038](0038-prompt-split-systemprompt-instructions.md) 子包族的第三个成员，
 与 [0039](0039-request-prompt-inlined.md) 的组合点纪律、[0036](0036-agent-repository-one-interface.md)
-的单端口形状同形。
+的单端口形状（指存储域——端口归一按外界分两份：盘一个、模型一个
+`ModelPort`，[0052](0052-model-port-and-context-convergence.md)）同形。
 
 ## 背景
 

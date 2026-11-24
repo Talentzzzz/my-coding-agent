@@ -15,7 +15,9 @@
 ```
 packages/app       组合根：把 agent home 翻译成 infra 实现注入 domain、装配编排层与 trigger；start(options) 是唯一程序化入口（没有 CLI），scripts/serve.ts 是浏览器 dev 薄脚本
 packages/trigger   传输面：node:http、REST 命令 + 一条常驻 WebSocket mux、静态文件；订阅表、baseline 交付与行折算就在 `Agent` 身上（ADR-0047）；直接对着 domain 说话——域词汇与 wire 信封都从 `@my-agent/domain` 到手（ADR-0046）
-packages/domain    无头 agent：agent.ts（编排：会话表、命令、审批、投影与事件契约，以及一次运行的引擎 + 压缩编排半 + 重试 + 闸门；文件尾依次是设置组合、快照构造、装配三个出口——原 settings.ts / snapshot.ts / session-factory.ts 各自并入，ADR-0040 / notes.md 第九节 / ADR-0039）与同级的 live 半与发布契约（agent-state.ts / queues.ts）、agent-repository.ts（唯一的存储端口 AgentRepository + UnknownSessionError 的归一文件，ADR-0036）、八子包 context/（上下文策略：压缩的决策半 + ContextManager 的记录动词 + 超大结果归档 spill，ADR-0037）、hooks/（三个接缝的注册表——注册序即运行序、`apply` 逐字段合并；形状半住自己的 types.ts，ADR-0041、ADR-0043）、instructions/（项目指示：一只 `InstructionsManager`——构造只收端口，一个对外方法 `instructionsForRun(abs)`（进循环前一次收完、折成 prompt 第四段，32k 预算；段落随每个请求带上）；约定清单 `PROJECT_INSTRUCTION_FILES` 随它出包、没有静态动词 + types.ts（ProjectInstructionFile），ADR-0038、ADR-0048）、llm/（裁剪自 pi-ai 的传输层：api/、model.ts、utils/；@ts-nocheck）、session/（会话服务：SessionManager + Session 值类型（配置 + 消息视图，ADR-0035）；会话行/分支词汇 SessionState / SessionRow / BranchGraph 一族住自己的 types.ts，ADR-0043）、systemprompt/（system prompt 五段拼装——身份 / 环境 / 工具 / 技能清单 / 项目指示，ADR-0038、ADR-0042）、skill/（技能：一只 `SkillManager`——构造只收端口，两个对外方法：`getSkillNameList(abs)`（前端输入 `/` 弹列表的名字清单）与 `skillsForRun(abs, prompt)`（进循环前一次做完：收集、清单段、prompt 点名展开）；没有静态动词（解析/校验住 infra 的 `skill-file.ts`）+ types.ts（Skill），ADR-0042）、tool/（六个内置工具），三个 prompt 子包的组合点是 `prepareRequest` 里的一次顺序调用（无中间文件，ADR-0039）；types.ts 是八子包的共享内核与政策常量，只收**跨子包消费**的词汇（消息与 tool result、`Tool`、模型事实族、`QueueMode`、压缩标签——ADR-0033 的内核规则）；单主子包的类型住该包自己的 types.ts（session 行族、hooks 契约、diff 报告、RetrySettings，ADR-0043），编排层与上层从属主导入。对存储只认自己声明的端口，没有 HTTP 传输层
+packages/domain    无头 agent：agent.ts（编排：会话表、命令、审批、投影与事件契约，以及一次运行的引擎 + 压缩编排半 + 重试 + 闸门；文件尾依次是设置组合、快照构造、装配三个出口——原 settings.ts / snapshot.ts / session-factory.ts 各自并入，ADR-0040 / notes.md 第九节 / ADR-0039）与同级的 live 半与发布契约（agent-state.ts / queues.ts）、agent-repository.ts（唯一的存储端口 AgentRepository + UnknownSessionError 的归一文件，ADR-0036）、八子包 context/（上下文策略：压缩的决策半 + `ContextManager` 的两个作用——请求前的 `prepare`
+与写边界的 `spillIfOversized`，record 动词转私有、摘要走构造收进的 `ModelPort`，ADR-0037、
+ADR-0052）、hooks/（三个接缝的注册表——注册序即运行序、`apply` 逐字段合并；形状半住自己的 types.ts，ADR-0041、ADR-0043）、instructions/（项目指示：一只 `InstructionsManager`——构造只收端口，一个对外方法 `instructionsForRun(abs)`（进循环前一次收完、折成 prompt 第四段，32k 预算；段落随每个请求带上）；约定清单 `PROJECT_INSTRUCTION_FILES` 随它出包、没有静态动词 + types.ts（ProjectInstructionFile），ADR-0038、ADR-0048）、llm/（裁剪自 pi-ai 的传输层：api/、model.ts、utils/；@ts-nocheck）、session/（会话服务：SessionManager + Session 值类型（配置 + 消息视图，ADR-0035）；会话行/分支词汇 SessionState / SessionRow / BranchGraph 一族住自己的 types.ts，ADR-0043）、systemprompt/（system prompt 五段拼装——身份 / 环境 / 工具 / 技能清单 / 项目指示，ADR-0038、ADR-0042）、skill/（技能：一只 `SkillManager`——构造只收端口，两个对外方法：`getSkillNameList(abs)`（前端输入 `/` 弹列表的名字清单）与 `skillsForRun(abs, prompt)`（进循环前一次做完：收集、清单段、prompt 点名展开）；没有静态动词（解析/校验住 infra 的 `skill-file.ts`）+ types.ts（Skill），ADR-0042）、tool/（六个内置工具），三个 prompt 子包的组合点是 `prepareRequest` 里的一次顺序调用（无中间文件，ADR-0039）；types.ts 是八子包的共享内核与政策常量，只收**跨子包消费**的词汇（消息与 tool result、`Tool`、模型事实族、`QueueMode`、压缩标签——ADR-0033 的内核规则）；单主子包的类型住该包自己的 types.ts（session 行族、hooks 契约、diff 报告、RetrySettings，ADR-0043），编排层与上层从属主导入。对存储只认自己声明的端口，没有 HTTP 传输层
 packages/infra     存储实现：实现 domain 声明的全部端口（会话文件对——行、树与投影随 ADR-0035 也住这里、home JSON 文件族、tool-results 归档、项目指示收集、技能的收集与按名加载），组合类 AgentFileStore 把五个存储域装进一只对象满足唯一的 AgentRepository（ADR-0036、ADR-0042），hold 闸住在这里
 packages/desktop  Electron 外壳：进程内启动服务器，让一个窗口指向它
 packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的逻辑流
@@ -46,9 +48,19 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   成员 + 一对 `read` / `write` 的 home JSON 文件族 + `writeIfAbsent` 的只写归档 + `collect` 的项目
   指示收集 + `UnknownSessionError`；曾按消费方各住子包一份 `xxx-repository.ts`，
   [ADR-0034](docs/adr/0034-ports-consolidated.md) 起归一、[ADR-0036](docs/adr/0036-agent-repository-one-interface.md)
-  起六个具名接口并成一个——子包不再自带仓储，仍**没有 ports 包**）；
-  infra 的组合类 `AgentFileStore` 把四个逐存储域实现
-  （`session-store.ts` / `home-json.ts` / `tool-results.ts` / `project-instructions.ts`）装进一只对象，组合根
+  起六个具名接口并成一个——子包不再自带仓储，仍**没有 ports 包**）。
+  模型那一侧另有**兄弟端口** `ModelPort`（domain 根 `model-port.ts`，
+  [ADR-0052](docs/adr/0052-model-port-and-context-convergence.md)）：一个
+  `complete(request): Promise<AssistantMessage>` 的一次性补全——不流式、无工具声明、无重试
+  循环、`cacheRetention: "none"` 固定在实现内；请求只收值（模型配置行 + `thinkingLevel?` +
+  `systemPrompt?` + `prompt` + `maxTokens` + `signal?`），不收 `Model` 对象、不收
+  `ChatTransport`。端口归一按**外界**分两份——盘一个、模型一个，「唯一」的措辞指存储域；
+  两份归一文件都不设 ports 包，check-layering 的 R2 合法住址清单收这两处（子包 import 它与
+  import 根 types.ts 同一性质）。实现与缺省住 llm 包的 `modelPortOf(chatTransport)` 工厂
+  （llm 拆分后随实现半搬 infra，端口面不动）；
+  infra 的组合类 `AgentFileStore` 把五个逐存储域实现
+  （`session-store.ts` / `home-json.ts` / `tool-results.ts` / `project-instructions.ts` /
+  `skill-store.ts`，ADR-0042 加第五域）装进一只对象，组合根
   构造后单字段注入——domain 造不出 infra，端口全必填，home 唯一（home JSON 文件族与会话文件对
   同住一个 agent home）。
   端口面 = 触盘动词；会话半说的是**会话的语言**（ADR-0035）：读一面 `load` 收会话视图
@@ -64,7 +76,9 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   顺序，没有中间文件，
   [ADR-0038](docs/adr/0038-prompt-split-systemprompt-instructions.md)、
   [ADR-0039](docs/adr/0039-request-prompt-inlined.md)；项目指示与技能清单都在进入循环之前经各自的
-  Manager 现收，段落随每个请求带上，ADR-0048）。
+  Manager 现收，段落随每个请求带上，ADR-0048）。压缩摘要的模型调用走 `ContextManager` 构造
+  收进的兄弟端口 `ModelPort`（ADR-0052）：编排层只把 `resolvedSettings` 解析出的模型值递进去，
+  当年的 `Summarize` 回调接缝已退场。
   `RunInput` 只有三件值（`agentState` / `session` / `start`）；那只袋是
   ADR-0013 的「一次运行读一次盘」，开跑时 `getSessionBySessionId(id)` 一次装进、运行全程写它。工具调用经
   `executeTool` 执行（转发 `ToolManager.execute`，
@@ -77,20 +91,27 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   [ADR-0037](docs/adr/0037-context-split-from-session.md)；2026-11-21 曾并入 session，
   [ADR-0031](docs/adr/0031-context-folded-into-session.md)）。决策半是**模块级函数**
   （`compaction.ts` / `trim.ts` / `clear.ts`）：收显式参数
-  （messages / ids / contextWindow / maxTokens / overheadTokens / `Summarize` 回调）——不要
-  ChatTransport、不要 `Model`（只借窗口与预算这两个数字，外加一份量好的非消息开销，密钥与端点在
-  调用方的摘要回调里）、不要
-  settings（阈值从窗口现算）、不要 SessionManager（ADR-0050）。触发线量的是整份请求：消息之外那
+  （messages / ids / contextWindow / maxTokens / overheadTokens / 模型配置行与档位 / signal /
+  模型端口）——不要 ChatTransport、不要 `Model` 对象（「只收值」是
+  [ADR-0050](docs/adr/0050-context-request-window-and-budget.md) 的精神，其字面由
+  [ADR-0052](docs/adr/0052-model-port-and-context-convergence.md) 反转：`Summarize` 接缝退场后
+  模型值与取消点随请求旅行，折叠一步的补全走构造收进的 `ModelPort`；密钥与端点骑在递入的配置行
+  上）、不要
+  settings（阈值从窗口现算；「用哪个模型」是编排层解析成值递入的设置事实，ADR-0013）、不要
+  SessionManager。触发线量的是整份请求：消息之外那
   两处（system prompt 与工具声明）由编排层量好、作为 `overheadTokens` 递进来，包自己不去拼它们
-  （[ADR-0051](docs/adr/0051-compaction-measures-whole-request.md)）。服务 `ContextManager` 持有两个时机与记录动词：
-  请求前的 `prepare` 与
-  `recordTrimmedArgs` / `recordClearedResults` / `recordCompaction`，加上写边界的
-  `spillIfOversized`（过大的结果归档、作答头尾视图，ADR-0049）；构造只收 `AgentRepository`
-  （ADR-0036）：落盘会话经端口写 entry、infra 的重投影把施加带回；`absJsonl` 缺席的不落盘会话
+  （[ADR-0051](docs/adr/0051-compaction-measures-whole-request.md)）。服务 `ContextManager`
+  持有两个作用：请求前的 `prepare` 与写边界的 `spillIfOversized`（过大的结果归档、作答头尾视图，
+  ADR-0049）；三个 record 动词（`recordTrimmedArgs` / `recordClearedResults` /
+  `recordCompaction`）仍在它身上、自 ADR-0052 起**转私有**——没有人能绕过阶梯直接改账本视图；
+  子包 index 只出六个符号（两个作用 + 请求/产物/构造形状 + `estimateTextTokens`），算法层函数
+  不再是子包公开面、经 domain 根门面以「smoke 测试缝」的身份继续可达（ADR-0052 的公开面收敛）。
+  构造收两端口：`AgentRepository`（ADR-0036）+ `ModelPort`（ADR-0052，与 SessionManager 的构造
+  纪律同形）：落盘会话经端口写 entry、infra 的重投影把施加带回；`absJsonl` 缺席的不落盘会话
   就地施加——全仓唯一的内存镜像（住址自
   [ADR-0035](docs/adr/0035-ledger-sinks-below-port.md) 的 SessionManager 搬来）。编排半只剩
-  `Agent.compactFor` 的摘要回调与事件出口（`tool_call_args_trimmed` / `tool_results_cleared` /
-  `compaction` / `compaction_failed`，ADR-0016）。**施加半随账本下沉 infra**（ADR-0035），
+  模型值的解析递入与事件出口（`tool_call_args_trimmed` / `tool_results_cleared` /
+  `compaction` / `compaction_failed`，ADR-0016；`compactFor` 的摘要回调闭包随 ADR-0052 消亡）。**施加半随账本下沉 infra**（ADR-0035），
   检查点标签 `compactionSummaryOf` 住根 `types.ts` 共享内核（infra / context / session / wire
   五方消费）；超大结果归档 `spill.ts` 也住这个包——它跑在工具执行完、`after_tool` 定稿之后、
   落账之前（`finalizeToolResult`，一次），不在阶梯上，但回答的是同一个「这一条占多少上下文」，
