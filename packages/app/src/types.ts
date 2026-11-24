@@ -1,7 +1,7 @@
 // 组合根 @my-agent/app 的自有类型（自 start.ts 搬出）：start(options) 的选项与启动后的句柄。
 // start 实现与 clientDirectory 常量留在 start.ts；类型声明集中在这一份文件，src/index.ts 从
 // 这里转发。
-import type { Agent, ChatTransport } from "@my-agent/domain";
+import type { Agent, ChatTransport, ModelPort } from "@my-agent/domain";
 import type { HttpServerHandle, MuxServer, WireOptions } from "@my-agent/trigger";
 
 export interface StartOptions {
@@ -30,6 +30,12 @@ export interface StartOptions {
 	 * 真实进程里省略，意味着 Anthropic Messages。smoke 传入脚本化的 transport，让一次运行可以被驱动——最关键的是停在一个审批上——而完全不需要 provider key。这个透传正是该选项存在的全部理由：shutdown smoke 需要真实的 boot 路径，包括真实的编排层，直面它的最坏情况。
 	 */
 	chatTransport?: ChatTransport;
+	/**
+	 * 子包调模型的端口（spec：模型端口，Implementation Decision 3）：编排层持有它，需要模型调用的
+	 * 子包功能经它收取。缺席时由 `createSessionAgent` 按缺省推导造出
+	 * （`modelPortOf(chatTransport ?? anthropicMessages)`），与传输层的缺省同一性质。
+	 */
+	modelPort?: ModelPort;
 	/**
 	 * wire 自己的定时器与五个预算，可覆盖以便 smoke 用毫秒驱动它们；mux 只是把这个对象透传给
 	 * 每条连接自己的 wire。

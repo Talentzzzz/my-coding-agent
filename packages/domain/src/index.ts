@@ -110,6 +110,11 @@ export {
 	UnknownSessionError,
 	type AgentRepository,
 } from "./agent/agent-repository.ts";
+// 模型端口的归一文件（spec：模型端口）：domain 对模型的兄弟端口，与存储端口并排、同级。接口
+// 声明住 agent 根的 model-port.ts；实现与缺省住 llm 包的 `modelPortOf(chatTransport)` 工厂——
+// 实现半仍住 domain 的现状延续，llm 拆分落地后随实现半搬 infra，端口面与消费者不动。
+export type { ModelPort, ModelRequest } from "./agent/model-port.ts";
+export { modelPortOf } from "./agent/llm/model-port.ts";
 // ProjectInstructionFile 是 `collect` 的返回形状，与端口一并转出（类型本身住 instructions 子包的
 // types.ts，ADR-0038）；`PROJECT_INSTRUCTION_FILES` 是认哪些文件名的政策，infra 的收集实现按它走
 // ——加一家约定只改这一行。`InstructionsManager` 是这一段文本的唯一生产者：收取（转发端口的
