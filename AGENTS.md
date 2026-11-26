@@ -15,9 +15,9 @@
 ```
 packages/app       组合根：把 agent home 翻译成 infra 实现注入 domain、装配编排层与 trigger；start(options) 是唯一程序化入口（没有 CLI），scripts/serve.ts 是浏览器 dev 薄脚本
 packages/trigger   传输面：node:http、REST 命令 + 一条常驻 WebSocket mux、静态文件；订阅表、baseline 交付与行折算就在 `Agent` 身上（ADR-0047）；直接对着 domain 说话——域词汇与 wire 信封都从 `@my-agent/domain` 到手（ADR-0046）
-packages/domain    无头 agent：agent.ts（编排：会话表、命令、审批、投影与事件契约，以及一次运行的引擎 + 压缩编排半 + 重试 + 闸门；文件尾依次是设置组合、快照构造、装配三个出口——原 settings.ts / snapshot.ts / session-factory.ts 各自并入，ADR-0040 / notes.md 第九节 / ADR-0039）与同级的 live 半与发布契约（agent-state.ts / queues.ts）、agent-repository.ts（唯一的存储端口 AgentRepository + UnknownSessionError 的归一文件，ADR-0036）、model-port.ts（模型端口 ModelPort 的归一文件——流式 request 契约，ADR-0052 立、ADR-0053 统一为唯一正路）、model-wire.ts（模型词汇内核：Context、事件协议与 AssistantMessageEventStream 类型与工厂、Model 纯记录 + createModel、消息词汇构造器 createSystemMessage / getInitialSystemMessage / toToolDeclaration / getSystemMessageText、AnthropicMessagesCompat、RetrySettings、ModelChoice、档位表、端口窄选项族，ADR-0053；retry.ts / overflow.ts / validation.ts 同住 agent 根——消费者是编排层，R1 禁 domain→infra）、八子包 llm/（模型簇：model-manager.ts——`ModelManager` 持有者，ADR-0028；rows.ts——行与目录管理词汇：coerceModelConfig / rowFor / rowOrPlaceholder / modelFor / 占位行 / listModelOptions / NEW_MODEL_DEFAULTS / DEFAULT_MODEL_NAME，ADR-0054——管理模型列表、模型配置，**不管理发请求**：请求走注入的 `ModelPort`，机械与实现住 infra 的 `llm/`）、context/（上下文策略：压缩的决策半 + `ContextManager` 的两个作用——请求前的 `prepare`
+packages/domain    无头 agent：agent.ts（编排：会话表、命令、审批、投影与事件契约，以及一次运行的引擎 + 压缩编排半 + 重试 + 闸门；文件尾依次是设置组合、快照构造、装配三个出口——原 settings.ts / snapshot.ts / session-factory.ts 各自并入，ADR-0040 / notes.md 第九节 / ADR-0039）与同级的 live 半与发布契约（agent-state.ts / queues.ts）、agent-repository.ts（唯一的存储端口 AgentRepository + UnknownSessionError 的归一文件，ADR-0036）、model-port.ts（模型端口 ModelPort 的归一文件——流式 request 契约，ADR-0052 立、ADR-0053 统一为唯一正路）、model-wire.ts（模型词汇内核：Context、事件协议与 AssistantMessageEventStream 类型与工厂、Model 纯记录 + createModel、消息词汇构造器 createSystemMessage / getInitialSystemMessage / toToolDeclaration / getSystemMessageText、AnthropicMessagesCompat、RetrySettings、ModelChoice、档位表、端口窄选项族，ADR-0053；retry.ts / overflow.ts / validation.ts 同住 agent 根——消费者是编排层，R1 禁 domain→infra）、八子包 model/（模型簇：model-manager.ts——`ModelManager` 持有者，ADR-0028；rows.ts——行与目录管理词汇：coerceModelConfig / rowFor / rowOrPlaceholder / modelFor / 占位行 / NEW_MODEL_DEFAULTS / DEFAULT_MODEL_NAME，ADR-0054——管理模型列表、模型配置，**不管理发请求**：请求走注入的 `ModelPort`，机械与实现住 infra 的 `llm/`）、context/（上下文策略：压缩的决策半 + `ContextManager` 的两个作用——请求前的 `prepare`
 与写边界的 `spillIfOversized`，record 动词转私有、摘要走构造收进的 `ModelPort`，ADR-0037、
-ADR-0052）、hooks/（三个接缝的注册表——注册序即运行序、`apply` 逐字段合并；形状半住自己的 types.ts，ADR-0041、ADR-0043）、instructions/（项目指示：一只 `InstructionsManager`——构造只收端口，一个对外方法 `instructionsForRun(abs)`（进循环前一次收完、折成 prompt 第四段，32k 预算；段落随每个请求带上）；约定清单 `PROJECT_INSTRUCTION_FILES` 随它出包、没有静态动词 + types.ts（ProjectInstructionFile），ADR-0038、ADR-0048）、session/（会话服务：SessionManager + Session 值类型（配置 + 消息视图，ADR-0035）；会话行/分支词汇 SessionState / SessionRow / BranchGraph 一族住自己的 types.ts，ADR-0043）、systemprompt/（system prompt 五段拼装——身份 / 环境 / 工具 / 技能清单 / 项目指示，ADR-0038、ADR-0042）、skill/（技能：一只 `SkillManager`——构造只收端口，两个对外方法：`getSkillNameList(abs)`（前端输入 `/` 弹列表的名字清单）与 `skillsForRun(abs, prompt)`（进循环前一次做完：收集、清单段、prompt 点名展开）；没有静态动词（解析/校验住 infra 的 `skill-file.ts`）+ types.ts（Skill），ADR-0042）、tool/（六个内置工具），三个 prompt 子包的组合点是 `prepareRequest` 里的一次顺序调用（无中间文件，ADR-0039）；types.ts 是八子包的共享内核与政策常量，只收**跨子包消费**的词汇（消息与 tool result、`Tool`、模型事实族、`QueueMode`、压缩标签——ADR-0033 的内核规则）；单主子包的类型住该包自己的 types.ts（session 行族、hooks 契约、diff 报告，ADR-0043），编排层与上层从属主导入。对存储与模型只认自己声明的端口，没有 HTTP 传输层
+ADR-0052）、hooks/（三个接缝的注册表——注册序即运行序、`apply` 逐字段合并；形状半住根 types.ts，ADR-0041）、instructions/（项目指示：一只 `InstructionsManager`——构造只收端口，一个对外方法 `instructionsForRun(abs)`（进循环前一次收完、折成 prompt 第四段，32k 预算；段落随每个请求带上）；约定清单 `PROJECT_INSTRUCTION_FILES` 随它出包、没有静态动词；形状住根 types.ts（ProjectInstructionFile），ADR-0038、ADR-0048）、session/（会话服务：SessionManager + Session 值类型（配置 + 消息视图，ADR-0035）；会话行/分支词汇 SessionState / SessionRow / BranchGraph 一族住根 types.ts）、systemprompt/（system prompt 五段拼装——身份 / 环境 / 工具 / 技能清单 / 项目指示，ADR-0038、ADR-0042）、skill/（技能：一只 `SkillManager`——构造只收端口，两个对外方法：`getSkillNameList(abs)`（前端输入 `/` 弹列表的名字清单）与 `skillsForRun(abs, prompt)`（进循环前一次做完：收集、清单段、prompt 点名展开）；没有静态动词（解析/校验住 infra 的 `skill-file.ts`）；形状住根 types.ts（Skill），ADR-0042）、tool/（六个内置工具），三个 prompt 子包的组合点是 `prepareRequest` 里的一次顺序调用（无中间文件，ADR-0039）；types.ts 是 agent 包的**限界上下文**（ADR-0055）——共享内核与政策常量、引擎与 hook 契约、编排层与设置组合，以及八个子包原先各自的 types.ts（context 的服务输入产物、hooks 契约、session 行族与袋、Skill、SystemPromptInput、diff 报告与工具自用类型——2026-11-24 全部并入、那七份文件删除）；子包不再有自己的 types.ts，向上一律 import 根 `types.ts`（R2 的合法住址因此只剩那份文件与三个根归一文件）。对存储与模型只认自己声明的端口，没有 HTTP 传输层
 packages/infra     存储实现与网络机械：实现 domain 声明的全部端口（会话文件对——行、树与投影随 ADR-0035 也住这里、home JSON 文件族、tool-results 归档、项目指示收集、技能的收集与按名加载），组合类 AgentFileStore 把五个存储域装进一只对象满足唯一的 AgentRepository（ADR-0036、ADR-0042），hold 闸住在这里；模型端口实现 createModelPort()（anthropic-messages 一条 wire，与 AgentFileStore 同构）与 llm/ 机械（pi-ai 裁剪副本的网络半：api/、utils/、机械 types.ts——@ts-nocheck 试拆后 5 个 vendor 文件保留，ADR-0053）
 packages/desktop  Electron 外壳：进程内启动服务器，让一个窗口指向它
 packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的逻辑流
@@ -126,8 +126,8 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   [ADR-0035](docs/adr/0035-ledger-sinks-below-port.md) 的 SessionManager 搬来）。编排半只剩
   模型值的解析递入与事件出口（`tool_call_args_trimmed` / `tool_results_cleared` /
   `compaction` / `compaction_failed`，ADR-0016；`compactFor` 的摘要回调闭包随 ADR-0052 消亡）。**施加半随账本下沉 infra**（ADR-0035），
-  检查点标签 `compactionSummaryOf` 住根 `types.ts` 共享内核（infra / context / session / wire
-  五方消费）；超大结果归档 `spill.ts` 也住这个包——它跑在工具执行完、`after_tool` 定稿之后、
+  检查点标签 `compactionSummaryOf` 住根 `types.ts`（agent 包的限界上下文，ADR-0055；infra /
+  context / session / wire 五方消费）；超大结果归档 `spill.ts` 也住这个包——它跑在工具执行完、`after_tool` 定稿之后、
   落账之前（`finalizeToolResult`，一次），不在阶梯上，但回答的是同一个「这一条占多少上下文」，
   所以与阶梯同住（ADR-0037）；**判定**自 2026-11-23 起是 `ContextManager.spillIfOversized`，文件里
   只剩门槛、路径与折视图这些纯机械（ADR-0049）。session 包只剩会话账本本身。
@@ -187,6 +187,12 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   `.json` 是 commit marker），没有第一条消息的会话不存在、不进侧边栏；标题是快照的 `title` 字段，没写过就从分支首条 user 消息派生；配对残缺
   或版本不对的会话直接删、不迁移。**这两个文件就是会话本身**：进程里没有一份副本，每次操作
   现开一只袋、用完就丢（`Agent.getSessionBySessionId(id)`，ADR-0013）。
+- **phase（阶段）** —— `SessionPhase`：会话此刻在哪一步的**闭合联合**（`idle` / `running` /
+  `retrying` / `awaiting_approval`），由活半的三件当前事实经 `phaseOf` 一次算出，随
+  `SessionSnapshot` / `SessionRow` 与 `status` 帧交付；`retrying` 蕴含运行在飞，
+  `awaiting_approval` 蕴含运行已在闸门处结束，`isBusyPhase(phase)` 是「有没有运行在飞」的唯一
+  谓词。冷读只给 `idle` / `awaiting_approval`（文件只记已完成的事与闸门标记，ADR-0015），热行由
+  活半覆盖。它不是账本事实，也不由客户端推导（ADR-0060）。
 - **settings（设置）** —— 设置分两级：**会话级**（改动它只有「选一个模式」这一条路）与**应用级**
   （模型清单、默认模型、bash 超时，以及全局默认的工具集与审批）。应用级的归属按关注点拆成
   三个持有者，每簇一个、且只有一个，各有一份自己的文件（[ADR-0028](docs/adr/0028-settings-ownership-per-manager.md)，
@@ -211,12 +217,12 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   **每次读取现算**的组合（`resolveSettings(session, toolDefaults, modelView, known)`，输入是
   ToolManager 与 ModelManager 各一次现读的窄来源）——活跃工具集、有效审批、模式座位与从目录
   现查的完整模型行，闸门、prompt、请求构建与快照从这同一份作答，产物只活在调用栈上、从不进
-  任何袋。`Agent` 门面只剩路由与组装：`settings()` 从三个持有者现读、组装出 `GlobalSettings`
+  任何袋。`Agent` 门面只剩路由与组装：`getGlobalSettings()` 从三个持有者现读、组装出 `GlobalSettings`
   形状的读模型（不是所有权壳），`applySettings(patch)` 按字段名逐簇分发、每簇独立原子落盘。
 - **model（模型）** —— `models.json` 里的一行**就是**一个 `ModelConfig`：一个端点、一个密钥、以及模型
   自己的事实（`id` 是接口认识的名字，`name` 既是身份也是标签）。`model-wire.ts` 的 `Model` 是一份**纯
   记录**（ADR-0053：config 决定的字段 + `thinkingLevel` + 衍生默认值，不持传输引用、没有 stream 方法；
-  `apiKey` 都骑在记录上；构造时才补上的 `api`、`input`、`cost` 是本构建的**常量**而不是配置项，所以
+  `apiKey` 都骑在记录上；构造时才补上的 `api`、`input` 是本构建的**常量**而不是配置项，所以
   磁盘上的行里没有它们）；发请求的不是它而是端口——`modelPort.request(model, context, options)`
   （ADR-0053）。domain 的
   `coerceModelConfig` 是"什么才允许被存下来"的唯一守门人；`createModel(config, level?)` 是
@@ -244,33 +250,41 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   默认端口 8080。abort 是 REST 命令不帧化、不引入 ack/requestId，mux 上行 `cancel` 只用于取消订阅
   （[ADR-0001](docs/adr/0001-transport-websocket-mux.md)、`.scratch/mux-landing/`）。**两半保证的
   落点各在一侧**：`open` 走 `Agent.subscribe`（注册、活冷分岔与 baseline 交付在编排层
-  内部一体完成），重发走 `snapshotFor`；帧序（baseline 先于本订阅 backlog 的任何帧）与失败的措辞归连接级
-  controller `MuxConnection`（trigger 的 `mux.ts`），帧长什么样归 `frames.ts` 的纯函数
-  （[ADR-0025](docs/adr/0025-mux-is-the-connection-controller.md)，分层表在那一份里）；wire 信封
+  内部一体完成），重发走 `snapshotFor`；帧序（baseline 先于本订阅 pendingFrameList 的任何帧）与失败的措辞归
+  ws 面的 controller `MuxController`（`controllers/mux.ts`），帧长什么样归 `frames.ts` 的纯函数
+  （[ADR-0061](docs/adr/0061-ws-controller-restored.md)：ws 面与 REST 同形——controller 每进程一份、方法收
+  连接与帧里的参数；[ADR-0059](docs/adr/0059-two-object-connection.md) 曾把连接收成两个对象，同日由 0061 恢复
+  0058 的 controller + 连接值）；wire 信封
   住 domain 的 `wire.ts`（ADR-0046；曾住 case 的 `protocol.ts`，ADR-0033），域词汇直接来自
   `@my-agent/domain`——触发面不再经网关，也不再对 domain 盲。
   编排层自己记两个容器：一张按会话的订阅表（`Map<sessionId, Set<SessionSubscription>>`，窗口与侧栏同住一个
   Set）与一个全局通道（`Set<GlobalSubscription>`，这台机器上的列表——行与整表重发都从这里扇出）；原先按 id
-  分的两张表已合成前面那一张。agent 的动词不经任何门面：controller 直接拼 `Agent`（ADR-0046）。**一条常驻连接是一个 `Writable`，所以写侧必须有界**（归 `wire`）：
+  分的两张表已合成前面那一张。agent 的动词不经任何门面：`MuxController` 直接拼 `Agent`（ADR-0046）。**一条常驻连接是一个 `Writable`，所以写侧必须有界**（归 `WebSocketConnection`）：
   `write()` 返回 `false` 之后停写，帧进有界队列（4 MiB / 10 秒），超限用 `1013` 关掉整条连接。
   模型那一侧没有同名物了：曾经同名的 `ChatTransport` 随端口统一消亡（ADR-0053），模型请求走
   `ModelPort`（见**端口**）——模型访问的流式半与它合流，不再有第二个接口。
-- **mux（连接级 controller）** —— 常驻连接这一侧的 controller，与 REST 侧的 `Router → controller
-  → agent` 同形（[ADR-0025](docs/adr/0025-mux-is-the-connection-controller.md)、
-  [ADR-0026](docs/adr/0026-projection-folded-into-hub.md)、[ADR-0027](docs/adr/0027-rows-computed-not-stored.md)）：`MuxServer` 收
-  `{ agent, events }`，只留连接集合、两个定时器与关停；`MuxConnection` 是每条连接自己
-  的那一份——`begin`（心跳 → overview → 全局订阅）/ `handle`（一个上行帧：`open` / `cancel`）/
-  `dispose` 三个动词，外加它自持的观看表 `Map<sessionId, Watcher>`（既是我在订什么，也是断线时
-  唯一的反向索引）、baseline 前的扣帧队列与本连接的审批读者计数。它懂会话、不认识 socket：所有
-  帧经 `wire.send` 写出。帧序的另一半在这里：baseline 先于本观看 backlog 的任何帧。**它认识
+- **mux（连接与服务器）** —— 常驻连接三个对象
+  （[ADR-0061](docs/adr/0061-ws-controller-restored.md)；它恢复 0058 的 controller + 连接值，
+  [ADR-0059](docs/adr/0059-two-object-connection.md) 当日曾把两者并回一个类；
+  [ADR-0026](docs/adr/0026-projection-folded-into-hub.md)、[ADR-0027](docs/adr/0027-rows-computed-not-stored.md)）：
+  `MuxController`（`controllers/mux.ts`，每进程一份）是 ws 面的 controller，构造只收 `agent`，动词
+  `begin(connection)`（心跳 → overview → 全局订阅）、`open(connection, sessionId)` /
+  `cancel(connection, sessionId)`（帧参数由 `MuxServer.handle` 解析后递入，与 `Router` 解释 URL 同一分工）、
+  `dispose(connection)`，外加帧序与失败措辞；每次调用把连接当一级参数收下，自己不留连接级字段。
+  `MuxConnection`（`types.ts`，每连接一份）是纯数据：`socket`、观看表 `Map<sessionId, MuxWatcher>`
+  （既是我在订什么，也是断线时唯一的反向索引）、开场暂存的行 `pendingRowList`、全局退订函数
+  `cancelGlobalSubscription`、死亡栓 `disposed`；每个观看的 `pendingFrameList` 与撤销栈 `undo` 归
+  `MuxWatcher`。`MuxServer` 只留连接集合、两个定时器与关停，构造收 `(controller, options)`：
+  `handle(connection, text)` 就是 ws 侧的 `Router`——解析一帧、把参数交给 controller。**它认识
   `sessionId`，但不认识会话的持久化与引擎**——后者归 domain 的编排层。
-- **frames** —— 会话语义到帧的**纯函数**：帧构造、审批差量（`pendingOf` / `approvalDiff`）、失败
-  措辞（`baselineFailureText`）。只有函数，没有类型、没有状态、没有生命周期；"这条连接已经看到
-  哪儿"一律归 `MuxConnection`（ADR-0025）。
-- **wire** —— 只会发帧的一层：`ServerFrame` 进、socket 出；有界队列（4 MiB / 10 秒）、停滞与
-  `1013`、协议层 ping（2 秒一次，容忍两次未应答）与应用心跳（5 秒）、关停。不认识会话、baseline、
-  审批、目录；`send` 是它对上层的唯一接口，`FrameSink` 的五个成员是它对 socket 的唯一接口。
-  帧序不变量的第一半住在这里：一条连接上的所有帧只经同一个队列写出（ADR-0024）。
+- **frames** —— 会话语义到帧的**纯函数**：帧构造与失败措辞（`baselineFailureText`）。只有函数，
+  没有类型、没有状态、没有生命周期；"这条连接已经看到
+  哪儿"一律归 `MuxConnection` 那份记录自己。
+- **connection（连接）** —— `WebSocketConnection`（`http/websocket.ts`）：协议机械（握手、帧编解码、
+  分片、掩码、UTF-8、Close 握手、Pong）与写侧策略（有界队列 4 MiB / 10 秒、停滞与 `1013`、
+  协议层 ping 2 秒一次容忍两次未应答、应用心跳 5 秒、关停）合成一个类。不认识会话、baseline、
+  审批、目录；`send` 是 controller 往连接上写帧的唯一出口，`SocketLike` 的五个成员是它对 socket 的
+  唯一接口。帧序不变量的第一半住在这里：一条连接上的所有帧只经同一个队列写出（ADR-0024）。
 - **hold（持有）** —— 会话文件对的**文件级**闸，住 infra 的 `session-store.ts`
   （[ADR-0023](docs/adr/0023-holds-into-session-manager-veto-delete.md)；2026-11-21 随端口化自
   SessionManager 下沉）："此刻谁在改变这个会话
@@ -285,8 +299,11 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   （ADR-0001）。计数语义原样：纯计数、宽容释放、归零删条目。
 - **approval（审批）** —— 结束重启（ADR-0005 §5）：`before_tool` 对要问的调用返回 suspend，结束本轮
   运行且不写结果，tool call 在账本里悬空（有 tool_use 无 tool_result，派生态）；答案经
-  `POST /api/sessions/{id}/approvals/{toolCallId}` 到达后启动恢复运行，由引擎的恢复机器按
+  `POST /api/sessions/{id}/approvals` 一整批到达后启动恢复运行，由引擎的恢复机器按
   toolCallId 配对续跑——grant 重跑该调用、deny 合成结果，无答案的孤儿合成错误结果收尾。
+  一次响应可以留下多个悬空调用，所以端点要求**答案覆盖此刻全部待审批**，窗口也把整批作为一张
+  卡片画出来：少答一个，它就会被恢复遍当作孤儿关闭。**名单随 `status` 帧全量到达，空数组也带**
+  ——审批是状态而不是差量事件，窗口整份替换、只对账卡片（ADR-0060）。
   哪些工具会问是**按会话**的，来自模式解析出的审批基线叠上快照的 `approval` 增量。**问题比进程活得久**：重启后悬空 call
   仍可回答，侧边栏的琥珀点由快照的 `pendingApproval` 显示标记点亮（ADR-0015）；标记不参与批/拒/恢复的判断。
 - **tool set（工具集合）** —— 会话的工具配置是**一个指针**：快照的 `mode` 字段指名 settings
@@ -382,7 +399,9 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
 - 相对 import 带 `.ts` 扩展名；只用可擦除语法（没有 `enum`、`namespace`、参数属性），tsconfig 强制。
 - 缩进用 tab，双引号，分号；除非第三方类型所迫，不用 `any`。
 - 每包一个 `src/types.ts` 收纳该包的导出 interface/type（[ADR-0033](docs/adr/0033-per-package-types.md)）：
-  app / trigger / infra / web 各一份，domain 用 `agent/types.ts`（R2 硬编码的共享内核）。
+  app / trigger / infra / web 各一份；domain 用 `agent/types.ts`，而它自 2026-11-24 起是 agent 包
+  **唯一**的类型之家（[ADR-0055](docs/adr/0055-model-subpackage-and-one-types-home.md)）——八个子包
+  不再各有 types.ts（那七份已并入根、文件删除），R2 的合法住址只剩根那份加三个根归一文件。
   class 与非导出类型不搬；存储端口接口（根 `agent-repository.ts` 的 `AgentRepository`，
   ADR-0036）、ADR-0028 的
   `BashSettings` / `ModeSettings` 与 ADR-0031 的 Context 家族是锚点、不搬。

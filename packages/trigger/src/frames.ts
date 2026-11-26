@@ -2,23 +2,19 @@
 import type {
 	AgentSessionEvent,
 	ClientFrame,
-	PendingApproval,
 	ServerFrame,
 	SessionRow,
 	SessionSnapshot,
 } from "@my-agent/domain";
 import { UnknownSessionError } from "@my-agent/domain";
-// 差量的类型声明住 ./types.ts：本文件只留函数，兑现头注「只有函数、没有类型」的承诺（ADR-0025）。
-import type { ApprovalDiff } from "./types.ts";
 
 /**
  * 会话语义 → 帧：**只有函数**，没有类型、没有状态、没有生命周期。
  *
  * 这一层回答的是"同一件事在线上长什么样"——两个方向都是：下行的会话语义怎么翻译成帧，上行的
- * 文本怎么读回一个 `ClientFrame`。它的全部输出都能由输入算出来：一条快照换成一份 baseline、
- * 一次变更换成一份 status、一份待审批集合与上一条比出差量。状态属于持有一条连接的那个对象
- * （`mux.ts` 的 `MuxConnection`），因为它全是*连接 × 会话*的事实——谁在看、看到哪儿、还欠哪
- * 一份 baseline。
+ * 文本怎么读回一个 `ClientFrame`。它的全部输出都能由输入算出来：一条快照换成一份 baseline 或一份
+ * status。状态属于那条连接自己的 `MuxConnection`（`mux.ts`，状态与动词同处，ADR-0059），因为它全是
+ * *连接 × 会话*的事实——谁在看、看到哪儿、还欠哪一份 baseline。
  *
  * 拆出去的理由与"为什么不删掉"是同一个：帧的形状是协议事实，改它要看的是 `core/protocol`；
  * 观看的生命周期是连接事实，改它要看的是 `mux.ts`。两者住在一个文件里时，读任何一个都得同时
@@ -63,32 +59,6 @@ export function parseClientFrame(text: string): ClientFrame | undefined {
 		return { type: record.type, sessionId: record.sessionId };
 	}
 	return undefined;
-}
-
-/** 一次快照的待审批集合，按 `toolCallId`——"一个 id 在一个会话内唯一"由 provider 的 `tool_use` 语义背书。 */
-export function pendingOf(snapshot: SessionSnapshot): Map<string, PendingApproval> {
-	return new Map(snapshot.pendingApprovals.map((approval) => [approval.toolCallId, approval]));
-}
-
-/**
- * 差量。
- *
- * 按集合而不是按帧：一个窗口只该知道"从我上次看到的样子到现在动了什么"，而它的"上次"就是它自己
- * 手里那份表。同一份差量服务两个调用点——baseline 替换时只换表、状态变更时连帧一起发。
- */
-export function approvalDiff(
-	previous: ReadonlyMap<string, PendingApproval>,
-	current: ReadonlyMap<string, PendingApproval>,
-): ApprovalDiff {
-	const appearing: PendingApproval[] = [];
-	for (const [toolCallId, approval] of current) {
-		if (!previous.has(toolCallId)) appearing.push(approval);
-	}
-	const disappearing: string[] = [];
-	for (const toolCallId of previous.keys()) {
-		if (!current.has(toolCallId)) disappearing.push(toolCallId);
-	}
-	return { appearing, disappearing };
 }
 
 /** 连接自己的一帧：不属于任何会话的载荷。 */
@@ -136,27 +106,12 @@ export function status(streamId: string, snapshot: SessionSnapshot): ServerFrame
 		item: {
 			type: "status",
 			usage: snapshot.usage,
-			running: snapshot.running,
+			phase: snapshot.phase,
 			queued: snapshot.queued,
-			isRetrying: snapshot.isRetrying,
 			retryAttempt: snapshot.retryAttempt,
+			pendingApprovals: snapshot.pendingApprovals,
 		},
 	};
-}
-
-/** 一个刚出现的待审批：窗口据此画横幅。 */
-export function approvalRequest(streamId: string, request: PendingApproval): ServerFrame {
-	return { streamId, item: { type: "approval_request", request } };
-}
-
-/**
- * 一个消失了的待审批：它不再等答案了。
- *
- * 这帧只说"定案了"，不说"定成了什么"——结果的措辞由那次关闭的执行事件自己说（grant 是恢复运行
- * 重发调用的执行，deny 是合成结果的结束事件）。settled 帧的职责只是让不再有答案可等的等待收场。
- */
-export function approvalSettled(streamId: string, toolCallId: string): ServerFrame {
-	return { streamId, item: { type: "approval_settled", toolCallId } };
 }
 
 /**

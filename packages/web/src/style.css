@@ -2004,6 +2004,56 @@ body:not([data-pane="branch"]) .branch-view {
 	padding: 10px 14px 12px;
 }
 
+/* 一批审批共用一张卡片：每个调用一段，选择跟着它走，提交是整张卡片唯一的一次往返。 */
+.approval-count {
+	margin-left: auto;
+	font-weight: 500;
+}
+
+.approval-batch {
+	max-height: 50vh;
+	overflow: auto;
+	padding-bottom: 0;
+}
+
+.approval-item {
+	padding: 10px 0;
+	border-top: 1px solid var(--dsw-border-l2);
+}
+
+.approval-item:first-child {
+	padding-top: 0;
+	border-top: 0;
+}
+
+.approval-item:last-child {
+	padding-bottom: 0;
+}
+
+.approval-choice {
+	display: flex;
+	justify-content: flex-end;
+	gap: 6px;
+	margin-top: 8px;
+}
+
+.approval-choice .button {
+	height: 28px;
+	padding: 0 10px;
+}
+
+.approval-choice-allow[aria-pressed="true"] {
+	border-color: transparent;
+	background: var(--dsw-button-primary-fill);
+	color: var(--dsw-button-primary-label);
+}
+
+.approval-choice-deny[aria-pressed="true"] {
+	border-color: var(--dsw-state-error);
+	background: var(--dsw-bg-hover-danger);
+	color: var(--dsw-state-error);
+}
+
 /* ------------------------------------------------------------------ composer */
 
 /*

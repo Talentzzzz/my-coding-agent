@@ -4,7 +4,7 @@
 // 外加一个持久标记，保证被删掉的行不会被种回来。这里不触网——store 就是一对回调——所以无需
 // 服务器和 provider key。服务器*本来会*保留什么，用端点同一个 `coerceModelConfig` 来核对。
 // 运行：node scripts/smoke-default-model.ts
-import { coerceModelConfig, listModelOptions } from "@my-agent/domain";
+import { coerceModelConfig, createModel, getSupportedThinkingLevelList } from "@my-agent/domain";
 import type { ModelInput, ModelOption } from "@my-agent/domain";
 import {
 	DEFAULT_MODEL,
@@ -88,7 +88,17 @@ process.stdout.write("\ndefault-model：内置的那一行逐字是用户要的\
 	check("存下来的输出上限没被改", stored?.maxTokens === 384_000, String(stored?.maxTokens));
 	check("存下来是空密钥", stored?.apiKey === "", JSON.stringify(stored?.apiKey));
 	check("按行名能被找到", (stored === undefined ? [] : [stored]).find((userModel) => userModel.name === "deepseek-flash") !== undefined);
-	const shown = listModelOptions(stored === undefined ? [] : [stored]);
+	// 客户端视图就地摊开（读形状已不在 domain 出口上）：剥密钥、补档位，与 trigger 的 models() 同一形状。
+	const shown = (stored === undefined ? [] : [stored]).map((config) => ({
+		id: config.id,
+		name: config.name,
+		api: createModel(config).api,
+		baseUrl: config.baseUrl,
+		contextWindow: config.contextWindow,
+		maxTokens: config.maxTokens,
+		thinkingLevels: [...getSupportedThinkingLevelList()],
+		hasApiKey: (config.apiKey ?? "").length > 0,
+	}));
 	check("客户端看到的行没有密钥", shown[0]?.hasApiKey === false, String(shown[0]?.hasApiKey));
 	check(
 		"客户端看到的是四档，含 high 与 max",

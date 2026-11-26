@@ -1,11 +1,10 @@
-// Backpressure smoke test：经由一个注入的假 socket 驱动 mux 写侧，在停滞策略所在之处断言它
+// Backpressure smoke test：经由一个注入的假 socket 驱动连接写侧，在停滞策略所在之处断言它
 // ——`write()` 说不的那一刻起，没有任何东西越过队列；队列绝不越过交给它的预算；一个停滞的
 // 连接在截止时间前被关闭，而不是被永远握着；重新开始读取的 peer 按序拿到自己的积压，无洞。
 //
-// 这是整个测试所站的接缝：连接层收的是 `FrameSink`，不是 socket（ticket 04 的写侧），所以
-// "永不读取的 peer"这个情形就是一个 `send` 返回 `false` 的桩——没有真网络、没有 RFC6455
-// 客户端、也没有任何关于 pong 的断言（pong 按设计不可见；见 ticket 15 决定 10）。对真正停滞的
-// peer 的端到端证据住在
+// 这是整个测试所站的接缝：`WebSocketConnection` 的构造收一个 `SocketLike`，不是真 socket，
+// 所以"永不读取的 peer"这个情形就是一个 `write` 返回 `false` 的桩——没有真网络、没有 RFC 6455
+// 客户端、也没有任何关于 pong 的断言（pong 按设计不可见）。对真正停滞的 peer 的端到端证据住在
 // `.scratch/client-server-refactor/prototype/backpressure-stalled-peer.mjs`。
 //
 // 有一项策略行为必须先理解，断言才有意义：没有 `drain` 监听器，所以*下一次写尝试就是 drain*。
@@ -15,7 +14,12 @@
 //
 // 这里不触碰任何 session 或模型，无需 provider key。
 // 运行：node scripts/smoke-backpressure.ts
-import { Wire, resolveWireOptions, type FrameSink, type ResolvedWireOptions } from "@my-agent/trigger";
+import {
+	WebSocketConnection,
+	resolveMuxOptions,
+	type ResolvedMuxOptions,
+	type SocketLike,
+} from "@my-agent/trigger";
 import { until } from "./wire/client.ts";
 import type { ServerFrame } from "@my-agent/domain";
 
@@ -26,62 +30,94 @@ function check(label: string, condition: boolean, detail = ""): void {
 	if (!condition) failures += 1;
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
 /**
- * 由测试逐个行为编排的 sink。
+ * 由测试逐个行为编排的 socket。
  *
  * `mode` 每次调用都会读，所以测试可以在运行中翻转它：`"accept"` 是健康的 peer，`"stall"` 是
  * 停止读取的 peer。两份记录，因为策略给被拒的帧与被收下的帧不同的命运：`handed` 列出每个被
  * 要求写进 socket 的帧（被拒的帧照样递交——它坐在 socket 自己的缓冲里），`accepted` 只有 peer
- * 真正收下的。队列里的内容才是层替以后保留的东西。
+ * 真正收下的。队列里的内容才是连接替以后保留的东西。
  */
-function scriptedSink(): FrameSink & {
-	handed: ServerFrame[];
-	accepted: ServerFrame[];
+function scriptedSocket(): SocketLike & {
+	handed: string[];
+	accepted: string[];
 	closes: { code: number; reason: string }[];
 	terminates: number;
 	mode: "accept" | "stall";
 } {
 	const sink = {
-		handed: [] as ServerFrame[],
-		accepted: [] as ServerFrame[],
+		handed: [] as string[],
+		accepted: [] as string[],
 		closes: [] as { code: number; reason: string }[],
 		terminates: 0,
 		mode: "accept" as "accept" | "stall",
-		send(frame: ServerFrame): boolean {
-			sink.handed.push(frame);
+		write(chunk: Buffer | string): boolean {
+			const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+			const opcode = (buffer[0] ?? 0) & 0x0f;
+			// Close 帧（以及 Ping / Pong）不是应用层帧：前者记下 code 与 reason，其余跳过。
+			if (opcode === 0x8) {
+				const payload = payloadOf(buffer);
+				sink.closes.push({
+					code: payload.length >= 2 ? payload.readUInt16BE(0) : 0,
+					reason: payload.subarray(2).toString("utf8"),
+				});
+				return true;
+			}
+			if (opcode !== 0x1) return true;
+
+			const name = nameOf(decodeFrame(buffer));
+			sink.handed.push(name);
 			if (sink.mode === "stall") return false;
-			sink.accepted.push(frame);
+			sink.accepted.push(name);
 			return true;
 		},
-		ping(): void {},
-		close(code: number, reason: string): void {
-			sink.closes.push({ code, reason });
-		},
-		terminate(): void {
+		on(): void {},
+		end(): void {},
+		destroy(): void {
 			sink.terminates += 1;
 		},
-		get isClosed(): boolean {
-			return sink.closes.length > 0 || sink.terminates > 0;
+		get destroyed(): boolean {
+			return sink.terminates > 0;
 		},
 	};
 	return sink;
+}
+
+/** 取出一个未掩码服务器帧的 payload（头之后就是全部）。 */
+function payloadOf(buffer: Buffer): Buffer {
+	let length = (buffer[1] ?? 0) & 0x7f;
+	let offset = 2;
+	if (length === 126) {
+		length = buffer.readUInt16BE(2);
+		offset = 4;
+	} else if (length === 127) {
+		length = Number(buffer.readBigUInt64BE(2));
+		offset = 10;
+	}
+	return buffer.subarray(offset, offset + length);
+}
+
+/** 假 socket 收到的是已编码的文本帧；断言只关心它原来那个 `ServerFrame`。 */
+function decodeFrame(buffer: Buffer): ServerFrame {
+	return JSON.parse(payloadOf(buffer).toString("utf8")) as ServerFrame;
 }
 
 /** 带着调用方指定尺寸载荷的流帧，字节预算因此可以精确瞄准。 */
 function payloadFrame(text: string): ServerFrame {
 	return {
 		streamId: "s",
-		item: { type: "status", usage: ZERO_USAGE, running: false, queued: [], isRetrying: false, retryAttempt: 0, pad: text },
+		item: { type: "status", usage: ZERO_USAGE, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], pad: text },
 	} as unknown as ServerFrame;
 }
 
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, contextWindow: 0 };
 
-/** 策略向一帧收取的字节尺寸：它的 JSON 长度。 */
+/** 策略向一帧收取的字节尺寸：它编码后的长度（头 + JSON payload）。 */
 function sizeOf(frame: ServerFrame): number {
-	return Buffer.byteLength(JSON.stringify(frame));
+	const payload = Buffer.byteLength(JSON.stringify(frame));
+	if (payload < 126) return payload + 2;
+	if (payload < 65_536) return payload + 4;
+	return payload + 10;
 }
 
 /** 一帧被测试起的名字，失败时用来打印序列。 */
@@ -89,8 +125,8 @@ function nameOf(frame: ServerFrame): string {
 	return (frame as { item?: { pad?: string } }).item?.pad ?? "?";
 }
 
-function options(overrides: Partial<ResolvedWireOptions>): ResolvedWireOptions {
-	return resolveWireOptions({ log: () => {}, ...overrides });
+function options(overrides: Partial<ResolvedMuxOptions>): ResolvedMuxOptions {
+	return resolveMuxOptions({ log: () => {}, ...overrides });
 }
 
 try {
@@ -100,15 +136,15 @@ try {
 	// 1. 一次 `false`，直接路径就关上了。
 	// -------------------------------------------------------------------
 	{
-		const sink = scriptedSink();
+		const sink = scriptedSocket();
 		sink.mode = "stall";
-		const wire = new Wire(sink, options({ stallDeadlineMs: 60_000 }));
+		const wire = new WebSocketConnection(sink, options({ stallDeadlineMs: 60_000 }));
 
 		const first = payloadFrame("first");
 		const second = payloadFrame("second");
 		const third = payloadFrame("third");
 		wire.send(first);
-		check("the refused frame was still handed over — it sits in the socket's buffer", JSON.stringify(sink.handed.map(nameOf)) === JSON.stringify(["first"]), JSON.stringify(sink.handed.map(nameOf)));
+		check("the refused frame was still handed over — it sits in the socket's buffer", JSON.stringify(sink.handed) === JSON.stringify(["first"]), JSON.stringify(sink.handed));
 		check("and it counts as stalled from that moment", wire.queuedByteLength === 0);
 
 		wire.send(second);
@@ -117,8 +153,8 @@ try {
 		// 什么都没被碰——这正是整个策略。
 		check(
 			"the socket saw the refusal and one retry of the head, nothing more",
-			JSON.stringify(sink.handed.map(nameOf)) === JSON.stringify(["first", "second"]),
-			JSON.stringify(sink.handed.map(nameOf)),
+			JSON.stringify(sink.handed) === JSON.stringify(["first", "second"]),
+			JSON.stringify(sink.handed),
 		);
 		const expected = sizeOf(second) + sizeOf(third);
 		check(
@@ -135,10 +171,10 @@ try {
 	// 2. 队列绝不越过交给它的预算。
 	// -------------------------------------------------------------------
 	{
-		const sink = scriptedSink();
+		const sink = scriptedSocket();
 		sink.mode = "stall";
 		const lines: string[] = [];
-		const wire = new Wire(
+		const wire = new WebSocketConnection(
 			sink,
 			options({ stallBudgetBytes: 300, stallDeadlineMs: 60_000, log: (line) => lines.push(line) }),
 		);
@@ -156,11 +192,11 @@ try {
 	// 3. 停滞的连接在截止时间前被关闭，且截止时间是真的。
 	// -------------------------------------------------------------------
 	{
-		const sink = scriptedSink();
+		const sink = scriptedSocket();
 		sink.mode = "stall";
 		const lines: string[] = [];
 		const deadlineMs = 200;
-		const wire = new Wire(
+		const wire = new WebSocketConnection(
 			sink,
 			options({ stallDeadlineMs: deadlineMs, log: (line) => lines.push(line) }),
 		);
@@ -187,17 +223,18 @@ try {
 			`closed after ${closedAt} ms`,
 		);
 		check("the log line names the stall", lines.some((line) => line.includes("停滞")), JSON.stringify(lines));
+		check("and the close code is the one for a peer that stopped reading", sink.closes[0]?.code === 1013, JSON.stringify(sink.closes));
 	}
 
 	// -------------------------------------------------------------------
 	// 4. 重新开始读取的 peer 按序拿到积压，无洞。
 	// -------------------------------------------------------------------
 	{
-		const sink = scriptedSink();
+		const sink = scriptedSocket();
 		// 第一帧落进 socket 自己的缓冲（`false` 的含义就是这个），它身后的一切入队，下一次写
 		// 尝试在写自己的帧之前先排干队列里已有的东西。
 		sink.mode = "stall";
-		const wire = new Wire(sink, options({ stallDeadlineMs: 60_000 }));
+		const wire = new WebSocketConnection(sink, options({ stallDeadlineMs: 60_000 }));
 
 		const first = payloadFrame("first");
 		const second = payloadFrame("second");
@@ -211,8 +248,8 @@ try {
 		wire.send(fourth);
 		check(
 			"the peer took the backlog in order, then the new frame — no holes",
-			JSON.stringify(sink.accepted.map(nameOf)) === JSON.stringify(["second", "third", "fourth"]),
-			JSON.stringify(sink.accepted.map(nameOf)),
+			JSON.stringify(sink.accepted) === JSON.stringify(["second", "third", "fourth"]),
+			JSON.stringify(sink.accepted),
 		);
 		check("and the queue is empty afterwards", wire.queuedByteLength === 0, `queued=${wire.queuedByteLength}`);
 		check("no close followed a recovery", sink.closes.length === 0 && sink.terminates === 0);
@@ -223,9 +260,9 @@ try {
 	// 5. 泵到一半再度停滞的 drain 保住剩余的，按序。
 	// -------------------------------------------------------------------
 	{
-		const sink = scriptedSink();
+		const sink = scriptedSocket();
 		sink.mode = "stall";
-		const wire = new Wire(sink, options({ stallDeadlineMs: 60_000 }));
+		const wire = new WebSocketConnection(sink, options({ stallDeadlineMs: 60_000 }));
 
 		const [first, second, third, fourth, fifth] = ["a", "b", "c", "d", "e"].map(payloadFrame);
 		wire.send(first!); // 落进 socket 缓冲；停滞从这里开始
@@ -237,22 +274,26 @@ try {
 		// 所保住的那些之后的队尾。
 		let acceptedCount = 0;
 		sink.mode = "accept";
-		sink.send = (frame: ServerFrame): boolean => {
-			sink.handed.push(frame);
+		sink.write = (chunk: Buffer | string): boolean => {
+			const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+			// 收尾的 Close 帧不参与这场编排（它不占队列，也不改 `mode`）。
+			if (((buffer[0] ?? 0) & 0x0f) !== 0x1) return true;
+			const name = nameOf(decodeFrame(buffer));
+			sink.handed.push(name);
 			acceptedCount += 1;
 			if (acceptedCount > 1) {
 				sink.mode = "stall";
 				return false;
 			}
-			sink.accepted.push(frame);
+			sink.accepted.push(name);
 			return true;
 		};
 		wire.send(fifth!);
 
 		check(
 			"the pump wrote one frame and stopped at the second refusal",
-			JSON.stringify(sink.accepted.map(nameOf)) === JSON.stringify(["b"]),
-			JSON.stringify(sink.accepted.map(nameOf)),
+			JSON.stringify(sink.accepted) === JSON.stringify(["b"]),
+			JSON.stringify(sink.accepted),
 		);
 		check(
 			"and the queue holds exactly what the refusal left behind, in order",

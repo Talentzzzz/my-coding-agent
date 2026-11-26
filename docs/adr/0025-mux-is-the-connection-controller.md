@@ -4,6 +4,12 @@
 取代：[0024](0024-mux-only-frames.md) 的**决定 4**（「`mux` 只剩接线与存活探测」）与它那张分层
 表的 `mux` 行；0024 的决定 1/2/3 与不变量原样保留
 
+**决定 2 与分层表的 `mux` 行由 [0058](0058-ws-controller-and-connection-record.md) 取代**
+（2026-11-26）：`MuxConnection` 退成值，`begin` / `handle` / `dispose` 搬进每进程一份的
+`MuxController`。**那一天又把动词并回连接**：[0059](0059-two-object-connection.md) 取消 0058 的
+三段拆分，`MuxConnection` 重新同时持有状态与动词，`Wire` 并进 `WebSocketConnection`。本文件其余
+结论与全部不变量仍然有效。
+
 它满足 `docs/adr/README.md` 的三条：改回去要把 `frames.ts` 重新装箱成每连接对象、把三只服务
 从 `MuxServer` 的构造里摘出来、改回 4 个 smoke 的构造点；下一个人读 `mux.ts` 会问「传输层为
 什么认识 `sessionId`」，而这一次答案是**故意的**；放弃的是「一个文件只回答一个层次的问题」

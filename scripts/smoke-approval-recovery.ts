@@ -18,7 +18,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAssistantMessageEventStream, type ModelPort, type Message } from "@my-agent/domain";
+import { createAssistantMessageEventStream, isBusyPhase, type ModelPort, type Message } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import {
 	createToolManager,
@@ -37,6 +37,7 @@ import {
 	type ToolUpdateCallback,
 } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
+import { approvalsOf, internalsOf } from "./agent-internals.ts";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-approval-recovery-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval-recovery--store-"));
@@ -52,7 +53,7 @@ const watchdog = setTimeout(() => {
 	process.exit(1);
 }, 60_000);
 
-const rows: ModelConfig[] = [
+const modelConfigList: ModelConfig[] = [
 	{
 		name: "anthropic",
 		baseUrl: "http://127.0.0.1:1/v1",
@@ -159,7 +160,7 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 	const toolManager = createToolManager({ agentRepository: agentStore });
 	if (overrides.approval !== undefined) toolManager.applyToolDefaults({ approval: overrides.approval });
 	const modelManager = new ModelManager({ agentRepository: agentStore });
-	modelManager.replaceRows(rows);
+	modelManager.replaceRows(modelConfigList);
 	const agent = await openAgent({
 		session,
 		modelPort: overrides.modelPort ?? fake.modelPort,
@@ -167,7 +168,7 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 	});
 	// 会话随第一条消息出生（ADR-0021），而编排层按 id 现开文件：这里直接对袋追加一条 user
 	// 消息让文件落地——不跑引擎、不耗剧本。模型选择随每条 prompt 的 selection 抵达，与生产一致。
-	agent.sessionManager.appendMessage(session, {
+	internalsOf(agent).sessionManager.appendMessage(session, {
 		role: "user",
 		content: [{ type: "text", text: BIRTH_TEXT }],
 		timestamp: 1,
@@ -186,33 +187,33 @@ process.stdout.write("\na grant resumes the run and re-runs the call; a denial c
 	const agent = await openSession({ approval: { read: true } });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("after the grant")]);
 	await agent.prompt(sidOf(agent), "read the notes", { selection });
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	check("the gate ended the run with the call dangling", agent.snapshot(sidOf(agent)).pendingApprovals.length > 0, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
 	const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
 	check("the dangling call has no result yet", toolResultTexts(agent).length === 0, JSON.stringify(toolResultTexts(agent)));
 
 	await agent.respondApproval(sidOf(agent), callId, true);
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	const grantResults = toolResultTexts(agent);
 	check("the recovery pass re-ran the call through the tool", grantResults.some((text) => text.includes("notes.txt")), JSON.stringify(grantResults));
 	check("the granted call is no longer waiting", !agent.hasPendingApproval(sidOf(agent), callId));
-	check("a grant is one-shot: the effective map still follows the baseline", agent.getApprovals(sidOf(agent)).read === true);
+	check("a grant is one-shot: the effective map still follows the baseline", approvalsOf(agent, sidOf(agent)).read === true);
 	check(
 		"and the model carried on in the same run",
 		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "after the grant"),
 	);
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 {
 	const agent = await openSession({ approval: { read: true } });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("after the denial")]);
 	await agent.prompt(sidOf(agent), "read the notes", { selection });
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
 
 	await agent.respondApproval(sidOf(agent), callId, false);
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	const denialResults = toolResultTexts(agent);
 	check("the recovery pass closed the call with the deny's sentence", denialResults.some((text) => text.includes("The user denied permission to run read.")), JSON.stringify(denialResults));
 	check("the denied call is no longer waiting", !agent.hasPendingApproval(sidOf(agent), callId));
@@ -220,7 +221,7 @@ process.stdout.write("\na grant resumes the run and re-runs the call; a denial c
 		"and the model answered the denial",
 		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "after the denial"),
 	);
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -233,7 +234,7 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 	const agent = await openSession();
 	// 崩溃形状：一条回答里两个调用，身后都没有结果——一个死于批次中途的进程就这么留下它们。
 	// 两条连续的无结果 assistant 消息不是可造的夹具：合法请求过不去传输层，视图里长不出那个形状。
-	agent.sessionManager.appendMessage(
+	internalsOf(agent).sessionManager.appendMessage(
 		bagOf(agent),
 		fakeAssistantMessage([
 			fakeToolCall("read", { path: "a.txt" }, { id: "call_a" }),
@@ -250,7 +251,7 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 		},
 	]);
 	await agent.prompt(sidOf(agent), "continue", { selection });
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 
 	const orphanResults = toolResultTexts(agent);
 	check(
@@ -265,7 +266,7 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 		JSON.stringify(prompts[0]?.roles) === JSON.stringify(["system", "user", "assistant", "toolResult", "toolResult", "user"]),
 		JSON.stringify(prompts[0]?.roles),
 	);
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 // 开关：把清扫关掉的 host 自己拥有那些未获应答的调用。在恢复机器自己的面上驱动——每个 run
@@ -301,9 +302,9 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 	const declared = [readTool];
 
 	/** 一次趟发出了什么，让"沉默"是一条断言而不是一个未观察的主张。 */
-	const events: AgentEvent[] = [];
+	const agentEventList: AgentEvent[] = [];
 	const emitted = (event: AgentEvent): void => {
-		events.push(event);
+		agentEventList.push(event);
 	};
 
 	/** 执行经本练习自建的表转发：`Tool.execute` 的生产唯一入口仍是表自己（ADR-0011）。 */
@@ -348,8 +349,8 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 	);
 	check(
 		"toggle off: the call went to the provider unanswered, as the host asked",
-		off.suspended !== true && events.length === 0,
-		JSON.stringify(events.map((event) => event.type)),
+		off.suspended !== true && agentEventList.length === 0,
+		JSON.stringify(agentEventList.map((event) => event.type)),
 	);
 
 	const on = await recoverPendingToolCalls(
@@ -424,7 +425,7 @@ process.stdout.write("\naborting a recovery run leaves the recovered call with i
 	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("after the grant")]);
 	await agent.prompt(sidOf(agent), "read the notes", { selection });
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
 	check("the run parked at the gate", callId.length > 0);
 
@@ -435,8 +436,8 @@ process.stdout.write("\naborting a recovery run leaves the recovered call with i
 	check("the recovery run reached its request", gate.held(2));
 
 	await agent.abort(sidOf(agent));
-	await agent.settle(sidOf(agent));
-	check("the abort settled the recovery run", !agent.snapshot(sidOf(agent)).running);
+	await internalsOf(agent).settle(sidOf(agent));
+	check("the abort settled the recovery run", !isBusyPhase(agent.snapshot(sidOf(agent)).phase));
 	const results = toolResultTexts(agent);
 	check("the recovered call kept its own result", results.some((text) => text.includes("notes.txt")), JSON.stringify(results));
 	check(
@@ -445,7 +446,7 @@ process.stdout.write("\naborting a recovery run leaves the recovered call with i
 		JSON.stringify(results),
 	);
 	check("the aborted session has nothing waiting", agent.snapshot(sidOf(agent)).pendingApprovals.length === 0);
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -461,23 +462,23 @@ process.stdout.write("\na message steered into a recovery run is taken at the ta
 	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("answered both")]);
 	await agent.prompt(sidOf(agent), "read the notes", { selection });
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
 
 	void agent.respondApproval(sidOf(agent), callId, true);
 	const started = Date.now();
 	while (!gate.held(2) && Date.now() - started < 5_000) await new Promise((resolve) => setTimeout(resolve, 10));
 	// steer 在恢复中途被收下——run 正在流式，所以它入队而不是自己开 prompt。
-	await agent.steer(sidOf(agent), "and also this", { selection });
+	await agent.prompt(sidOf(agent), "and also this", { behavior: "steer", selection });
 
 	gate.release(2);
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	check(
 		"the recovery run drained the mailbox and answered it",
 		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "answered both"),
 	);
 	check("and the steered message is in the session once", agent.snapshot(sidOf(agent)).messages.filter((message) => message.role === "user" && textOf(message) === "and also this").length === 1);
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 process.stdout.write(failures === 0 ? "\napproval recovery ok\n" : `\n${failures} FAILED\n`);

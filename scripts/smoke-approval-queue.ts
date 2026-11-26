@@ -27,6 +27,7 @@ import {
 	type Session,
 } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
+import { internalsOf } from "./agent-internals.ts";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-approval-queue-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval-queue--store-"));
@@ -42,7 +43,7 @@ const watchdog = setTimeout(() => {
 	process.exit(1);
 }, 60_000);
 
-const rows: ModelConfig[] = [
+const modelConfigList: ModelConfig[] = [
 	{
 		name: "anthropic",
 		baseUrl: "http://127.0.0.1:1/v1",
@@ -137,7 +138,7 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 	const toolManager = createToolManager({ agentRepository: agentStore });
 	if (overrides.approval !== undefined) toolManager.applyToolDefaults({ approval: overrides.approval });
 	const modelManager = new ModelManager({ agentRepository: agentStore });
-	modelManager.replaceRows(rows);
+	modelManager.replaceRows(modelConfigList);
 	const agent = await openAgent({
 		session,
 		modelPort: overrides.modelPort ?? fake.modelPort,
@@ -145,7 +146,7 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 	});
 	// 会话随第一条消息出生（ADR-0021），而编排层按 id 现开文件：这里直接对袋追加一条 user
 	// 消息让文件落地——不跑引擎、不耗剧本。模型选择随每条 prompt 的 selection 抵达，与生产一致。
-	agent.sessionManager.appendMessage(session, {
+	internalsOf(agent).sessionManager.appendMessage(session, {
 		role: "user",
 		content: [{ type: "text", text: BIRTH_TEXT }],
 		timestamp: 1,
@@ -186,7 +187,7 @@ process.stdout.write("\na message queued before the gate survives the park and i
 
 	// 放行被持住的请求：模型要那个被门住的工具，run 停在那里。
 	gate.release(1);
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 
 	check("the gate ended the run with the call dangling", agent.snapshot(sidOf(agent)).pendingApprovals.length > 0, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
 	check(
@@ -201,7 +202,7 @@ process.stdout.write("\na message queued before the gate survives the park and i
 	);
 
 	await agent.respondApproval(sidOf(agent), agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "", true);
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 
 	check(
 		"the recovery run drained it and the model answered it",
@@ -218,7 +219,7 @@ process.stdout.write("\na message queued before the gate survives the park and i
 		`result=${indexOfText(agent, "toolResult", "notes.txt")} user=${indexOfText(agent, "user", "and also this")}`,
 	);
 	check("the queue is empty once it was taken", agent.snapshot(sidOf(agent)).queued.length === 0);
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -239,13 +240,13 @@ process.stdout.write("\nan abandoned approval drops what was queued, and settle 
 	await untilHeld(gate, 1);
 	await agent.prompt(sidOf(agent), "and also this", { selection });
 	gate.release(1);
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	check("the run parked with a message queued behind it", agent.snapshot(sidOf(agent)).queued.length === 1, String(agent.snapshot(sidOf(agent)).queued.length));
 
 	// 清扫，按一次退出或 reap 执行它的方式。`abort` 是刻意的停止，它进入同一函数的路径正是
 	// 这里钉住的。
 	await agent.abort(sidOf(agent));
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 
 	check("the unanswered call was closed with the sweep's sentence", agent.snapshot(sidOf(agent)).pendingApprovals.length === 0);
 	check("the queued message went with the run nobody resumed", agent.snapshot(sidOf(agent)).queued.length === 0, String(agent.snapshot(sidOf(agent)).queued.length));
@@ -257,13 +258,13 @@ process.stdout.write("\nan abandoned approval drops what was queued, and settle 
 	// session 仍然可用：丢掉队列不得把它楔死。
 	fake.setResponses([fakeAssistantMessage("still works")]);
 	await agent.prompt(sidOf(agent), "carry on", { selection });
-	await agent.settle(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
 	check(
 		"the session still runs after the sweep",
 		indexOfText(agent, "assistant", "still works") !== -1,
 		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 process.stdout.write(failures === 0 ? "\napproval queue ok\n" : `\n${failures} FAILED\n`);

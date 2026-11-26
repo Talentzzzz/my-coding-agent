@@ -56,15 +56,15 @@ async function readBodyText(request: IncomingMessage): Promise<string> {
 		throw httpStatus.badRequest(`Request body is larger than ${MAX_BODY_BYTES} bytes`);
 	}
 
-	const chunks: Buffer[] = [];
+	const bufferList: Buffer[] = [];
 	let total = 0;
 	for await (const chunk of request) {
 		const buffer = chunk as Buffer;
 		total += buffer.length;
 		if (total > MAX_BODY_BYTES) throw httpStatus.badRequest(`Request body is larger than ${MAX_BODY_BYTES} bytes`);
-		chunks.push(buffer);
+		bufferList.push(buffer);
 	}
-	return Buffer.concat(chunks).toString("utf8").trim();
+	return Buffer.concat(bufferList).toString("utf8").trim();
 }
 
 /** 文本作为对象的形式，或格式错误的 body 应得的两个 400。 */

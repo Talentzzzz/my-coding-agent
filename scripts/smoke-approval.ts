@@ -32,7 +32,7 @@ import { createServer as createTcpServer } from "node:net";
 import { spawn } from "node:child_process";
 import { start } from "@my-agent/app";
 import { muxUpgrade, sessionListeners } from "@my-agent/trigger";
-import { createMuxServer, type MuxServer } from "@my-agent/trigger";
+import { createMuxServer, MuxController, type MuxServer } from "@my-agent/trigger";
 import { createSessionAgent } from "@my-agent/domain";
 import { SessionController, SystemController } from "@my-agent/trigger";
 import { createRoutes } from "@my-agent/trigger";
@@ -41,9 +41,10 @@ import { createServer } from "@my-agent/trigger";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import { mountSession } from "./mount-session.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
-import type { PendingApproval, ServerFrame, SessionRow } from "@my-agent/domain";
+import type { PendingApproval, ServerFrame, ServerMessage, SessionPhase, SessionRow } from "@my-agent/domain";
 import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session, type SessionState } from "@my-agent/domain";
 import { AgentFileStore, sessionStatePath } from "@my-agent/infra";
+import { internalsOf } from "./agent-internals.ts";
 
 let failures = 0;
 
@@ -84,11 +85,64 @@ function muxUrl(base: string): string {
 	return `${base.replace("http", "ws")}/mux`;
 }
 
+/** 有运行在飞；`retrying` 是 `running` 的子状态。 */
+function busy(phase: SessionPhase): boolean {
+	return phase === "running" || phase === "retrying";
+}
+
+/** 一条通道上的 status 帧，按到达顺序。 */
+function statusesOf(wire: WireClient, sessionId: string): Extract<ServerMessage, { type: "status" }>[] {
+	return wire.items(sessionId).filter(
+		(message): message is Extract<ServerMessage, { type: "status" }> => message.type === "status",
+	);
+}
+
+/** 等到这条通道的 status 帧把待审批名单说成 `wanted` 个。 */
+async function waitForApprovalCount(
+	wire: WireClient,
+	sessionId: string,
+	wanted: number,
+	ms = 10_000,
+): Promise<Extract<ServerMessage, { type: "status" }> | undefined> {
+	return (await wire.waitFor(
+		sessionId,
+		(message) => message.type === "status" && message.pendingApprovals.length === wanted,
+		ms,
+	)) as Extract<ServerMessage, { type: "status" }> | undefined;
+}
+
+/**
+ * 从此刻起，等到一条**新的** status 帧满足 `wanted`。
+ *
+ * `waitFor` 会读已经收到的帧，所以"等到名单为空"必须锚定在当下——否则它立刻匹配上运行开始前
+ * 那条空闲状态，断言就落在答案到达之前了。
+ */
+async function waitForNewStatus(
+	wire: WireClient,
+	sessionId: string,
+	wanted: (message: Extract<ServerMessage, { type: "status" }>) => boolean,
+	ms = 10_000,
+): Promise<Extract<ServerMessage, { type: "status" }> | undefined> {
+	const from = statusesOf(wire, sessionId).length;
+	const matched = await until(() => statusesOf(wire, sessionId).slice(from).some(wanted), ms);
+	return matched ? statusesOf(wire, sessionId).slice(from).find(wanted) : undefined;
+}
+
+/** 从此刻起，等到一条新的 status 帧把待审批名单说成 `wanted` 个。 */
+function waitForNewApprovalCount(
+	wire: WireClient,
+	sessionId: string,
+	wanted: number,
+	ms = 10_000,
+): Promise<Extract<ServerMessage, { type: "status" }> | undefined> {
+	return waitForNewStatus(wire, sessionId, (message) => message.pendingApprovals.length === wanted, ms);
+}
+
 /** The parts of a snapshot these checks read. */
 interface ReadSession {
 	messages: unknown[];
 	pendingApprovals: PendingApproval[];
-	running: boolean;
+	phase: SessionPhase;
 }
 
 async function readSession(base: string, sessionId: string): Promise<ReadSession | undefined> {
@@ -116,7 +170,7 @@ async function readState(id: string): Promise<SessionState> {
 
 // The row every rig's session runs on. Each hub below is given a scratch agent home of its own and
 // these rows, so nothing here depends on — or writes to — what the person running it has configured.
-const rows: ModelConfig[] = [
+const modelConfigList: ModelConfig[] = [
 	{
 		name: "anthropic",
 		baseUrl: "http://127.0.0.1:1/v1",
@@ -174,7 +228,7 @@ fake.setResponses([
 ]);
 // The hub's one orchestrator sends through the scripted transport, so every session it serves does;
 // its gate is the map `seedApprovalGate` put on the temp home's files.
-const settingsHome = await seedApprovalGate(root, rows);
+const settingsHome = await seedApprovalGate(root, modelConfigList);
 const agent = createSessionAgent({
 	modelPort: fake.modelPort,
 	agentRepository: rigPorts(settingsHome),
@@ -190,16 +244,18 @@ try {
 
 	const baseline = await wire.open(sessionId);
 	check("the lane opened on the session's baseline", baseline.id === sessionId, `baseline=${baseline.id}`);
-	check("and the session starts idle", baseline.running === false, String(baseline.running));
+	check("and the session starts idle", baseline.phase === "idle", baseline.phase);
 
 	check("the prompt was accepted", (await prompt(roundTrip.url, sessionId, "read the notes")) === 202);
 
-	// The run starts and stops at the gate: wait for the frame that shows the banner, and fail if the
-	// lane ends first. Waiting on a frame that never comes is exactly the bug being looked for.
-	const asked = await wire.waitFor(sessionId, (message) => message.type === "approval_request", 10_000);
+	// The run starts and stops at the gate: wait for the frame whose list carries the question, and
+	// fail if the lane ends first. Waiting on a frame that never comes is exactly the bug being
+	// looked for.
+	const asked = await waitForApprovalCount(wire, sessionId, 1);
+	const askedList = asked?.pendingApprovals ?? [];
 	check(
 		"the approval request reached the lane",
-		asked?.type === "approval_request",
+		askedList.length === 1,
 		JSON.stringify(wire.items(sessionId).map((message) => message.type)),
 	);
 	check(
@@ -207,17 +263,21 @@ try {
 		!wire.endOf(sessionId).ended && wire.endOf(sessionId).errors.length === 0,
 		JSON.stringify(wire.endOf(sessionId)),
 	);
-	if (asked?.type !== "approval_request") throw new Error("no approval request, so the rest of this section cannot run");
+	if (askedList.length !== 1) throw new Error("no approval request, so the rest of this section cannot run");
 
-	const request0: PendingApproval = asked.request;
-	check("the request names the tool that needs approval", request0.toolName === "read", JSON.stringify(request0));
-	check("the request carries what the banner shows", (request0.summary ?? "").length > 0, JSON.stringify(request0));
+	check("the list carries one request", askedList.length === 1, JSON.stringify(askedList));
+	const pendingApproval: PendingApproval = askedList[0]!;
+	check("the request names the tool that needs approval", pendingApproval.toolName === "read", JSON.stringify(pendingApproval));
+	check("the request carries what the banner shows", (pendingApproval.summary ?? "").length > 0, JSON.stringify(pendingApproval));
 
 	// The refused answer comes first. An id nothing is waiting on is a conflict, and the refusal must
 	// put no frame on the lane: this is ticket 14's "the failed request does not pollute the
 	// differences", the exact other side of ticket 13's `[true, false, false]` defect. It is also why
 	// the settlement count below is asserted to be one rather than "at least one".
-	const refused = await request(roundTrip.url, "POST", `/api/sessions/${sessionId}/approvals/no-such-call`, { approved: true });
+	const statusCountBeforeRefusal = statusesOf(wire, sessionId).length;
+	const refused = await request(roundTrip.url, "POST", `/api/sessions/${sessionId}/approvals`, {
+		answers: [{ toolCallId: "no-such-call", approved: true }],
+	});
 	check("an unknown toolCallId is a conflict", refused.status === 409, `status ${refused.status} ${JSON.stringify(refused.payload)}`);
 	check(
 		"and the refusal says what was refused",
@@ -225,32 +285,33 @@ try {
 		JSON.stringify(refused.payload),
 	);
 	check(
-		"and the refusal put no settlement on the lane",
-		wire.items(sessionId).every((message) => message.type !== "approval_settled"),
+		"and the refusal put no state frame on the lane",
+		statusesOf(wire, sessionId).length === statusCountBeforeRefusal,
 		JSON.stringify(wire.items(sessionId).map((message) => message.type)),
 	);
 
 	// The ids the browser sends back are opaque and may contain a colon, so this also pins that a path
 	// parameter is percent-decoded before the controller sees it.
-	const answered = await request(
-		roundTrip.url,
-		"POST",
-		`/api/sessions/${sessionId}/approvals/${encodeURIComponent(request0.toolCallId)}`,
-		{ approved: true },
-	);
+	const answered = await request(roundTrip.url, "POST", `/api/sessions/${sessionId}/approvals`, {
+		answers: [{ toolCallId: pendingApproval.toolCallId, approved: true }],
+	});
 	check("the real answer was accepted", answered.status === 200, `status ${answered.status}`);
 
-	const settled = await wire.waitFor(sessionId, (message) => message.type === "approval_settled", 10_000);
+	// 答案之后的每一句都从这个下标之后算：名单清空与运行结束可以是同一帧。
+	const answeredFrom = statusesOf(wire, sessionId).length;
+
+	const settled = await waitForNewApprovalCount(wire, sessionId, 0);
 	check(
 		"the lane was told the approval was settled",
-		settled?.type === "approval_settled",
+		settled !== undefined,
 		JSON.stringify(wire.items(sessionId).map((message) => message.type)),
 	);
-	const settlements = wire.items(sessionId).filter((message) => message.type === "approval_settled");
+	const statusList = statusesOf(wire, sessionId);
+	const settledIndex = settled === undefined ? -1 : statusList.indexOf(settled);
 	check(
-		"and exactly one settlement reached it: the frame no longer carries the verdict — the run's own events do",
-		settlements.length === 1 && settlements[0]?.type === "approval_settled",
-		JSON.stringify(settlements),
+		"and the waiting list never gets it back: the frame carries no verdict — the run's own events do",
+		settledIndex >= 0 && statusList.slice(settledIndex).every((message) => message.pendingApprovals.length === 0),
+		JSON.stringify(statusList.map((message) => message.pendingApprovals.length)),
 	);
 	// The verdict is not a flag on the frame or the event — it is the result's own text: a grant lets
 	// the tool run (whatever its outcome, it is the tool's own result), a denial says so in words.
@@ -260,7 +321,7 @@ try {
 			(message) =>
 				message.type === "event" &&
 				message.event.type === "tool_execution_end" &&
-				message.event.toolCallId === request0.toolCallId &&
+				message.event.toolCallId === pendingApproval.toolCallId &&
 				!resultTextOf(message).includes("denied permission"),
 		),
 		JSON.stringify(wire.items(sessionId).filter((message) => message.type === "event").map((message) => (message as { event: { type: string } }).event.type)),
@@ -269,7 +330,7 @@ try {
 	// The run continues, so the answer really did reach the waiting tool call.
 	check(
 		"the run finished after the answer",
-		(await wire.waitFor(sessionId, (message) => message.type === "status" && message.running === false, 10_000)) !== undefined,
+		await until(() => statusesOf(wire, sessionId).slice(answeredFrom).some((message) => !busy(message.phase)), 10_000),
 		JSON.stringify(wire.items(sessionId).map((message) => message.type)),
 	);
 	const sessionView = await readSession(roundTrip.url, sessionId);
@@ -302,58 +363,57 @@ const shared = await openRig();
 try {
 	// Every window is attached before anything runs, so the request is a difference frame on each of
 	// them rather than part of a baseline — which is the path under test.
-	const windows: WireClient[] = [];
+	const wireClientList: WireClient[] = [];
 	for (let index = 0; index < 3; index += 1) {
 		const window = await connect(muxUrl(shared.url));
 		await window.open(shared.sessionId);
-		windows.push(window);
+		wireClientList.push(window);
 	}
-	check("three connections are open on the one session", windows.length === 3);
+	check("three connections are open on the one session", wireClientList.length === 3);
 
 	check("the prompt was accepted", (await prompt(shared.url, shared.sessionId, "read the notes")) === 202);
 
 	const shown = await Promise.all(
-		windows.map((window) => window.waitFor(shared.sessionId, (message) => message.type === "approval_request", 10_000)),
+		wireClientList.map((window) => waitForApprovalCount(window, shared.sessionId, 1)),
 	);
+	const shownLists = shown.map((frame) => frame?.pendingApprovals);
 	check(
 		"every window was shown the approval",
-		shown.every((frame) => frame?.type === "approval_request"),
-		JSON.stringify(shown.map((frame) => frame?.type ?? "none")),
+		shownLists.every((list) => (list?.length ?? 0) === 1),
+		JSON.stringify(shownLists.map((list) => list?.length ?? "none")),
 	);
-	if (shown.some((frame) => frame?.type !== "approval_request")) {
+	if (shownLists.some((list) => (list?.length ?? 0) !== 1)) {
 		throw new Error("the approval request never reached one of the windows");
 	}
-	const toolCallId = (shown[0] as { request: PendingApproval }).request.toolCallId;
+	const toolCallId = shownLists[0]?.[0]?.toolCallId ?? "";
+	if (toolCallId.length === 0) throw new Error("the approval frame named no call");
 
-	const answered = await request(
-		shared.url,
-		"POST",
-		`/api/sessions/${shared.sessionId}/approvals/${encodeURIComponent(toolCallId)}`,
-		{ approved: true },
-	);
+	const answered = await request(shared.url, "POST", `/api/sessions/${shared.sessionId}/approvals`, {
+		answers: [{ toolCallId, approved: true }],
+	});
 	check("the answer was accepted", answered.status === 200, `status ${answered.status}`);
 
-	// The settled frame is what the answer produced, and waiting for it is what puts it in hand: the
+	// The empty list is what the answer produced, and waiting for it is what puts it in hand: the
 	// run's own last status is older than it (the gate's run already ended), so the status alone
 	// cannot tell this wait when the answer has landed.
 	await Promise.all(
-		windows.map((window) => window.waitFor(shared.sessionId, (message) => message.type === "approval_settled", 10_000)),
+		wireClientList.map((window) => waitForNewApprovalCount(window, shared.sessionId, 0)),
 	);
 
-	const reported = windows.map((window) =>
-		window.items(shared.sessionId).find((message) => message.type === "approval_settled"),
+	const reported = wireClientList.map((window) =>
+		statusesOf(window, shared.sessionId).find((message) => message.pendingApprovals.length === 0),
 	);
 	check(
 		"every window was told the approval was settled",
 		reported.every((frame) => frame !== undefined),
-		JSON.stringify(reported.map((frame) => frame?.type ?? "none")),
+		JSON.stringify(reported.map((frame) => (frame === undefined ? "none" : "settled"))),
 	);
 	// The verdict is not on the settled frame; it rides the run's own execution events, which every
 	// subscriber hears. That is the replacement for the old per-connection answer tables: one fact,
 	// one announcer, every reader.
 	check(
 		"and every window saw the granted call run to its own execution end — not a denial",
-		windows.every((window) =>
+		wireClientList.every((window) =>
 			window.items(shared.sessionId).some(
 				(message) =>
 					message.type === "event" &&
@@ -362,10 +422,10 @@ try {
 					!resultTextOf(message).includes("denied permission"),
 			),
 		),
-		JSON.stringify(windows.map((window) => window.items(shared.sessionId).filter((message) => message.type === "event").map((message) => (message as { event: { type: string } }).event.type))),
+		JSON.stringify(wireClientList.map((window) => window.items(shared.sessionId).filter((message) => message.type === "event").map((message) => (message as { event: { type: string } }).event.type))),
 	);
 
-	await Promise.all(windows.map((window) => window.close().catch(() => {})));
+	await Promise.all(wireClientList.map((window) => window.close().catch(() => {})));
 } finally {
 	clearTimeout(sharedWatchdog);
 	await shared.close();
@@ -401,7 +461,7 @@ try {
 		"two sessions on one hub are both watchable",
 		firstBaseline.id === first.id && secondBaseline.id === second.id,
 	);
-	check("and both started idle", !firstBaseline.running && !secondBaseline.running);
+	check("and both started idle", firstBaseline.phase === "idle" && secondBaseline.phase === "idle");
 
 	for (const parked of cross.sessions) {
 		const accepted = await prompt(cross.url, parked.id, "read the notes");
@@ -409,11 +469,11 @@ try {
 	}
 
 	const [firstAsked, secondAsked] = await Promise.all([
-		firstWire.waitFor(first.id, (message) => message.type === "approval_request", 10_000),
-		secondWire.waitFor(second.id, (message) => message.type === "approval_request", 10_000),
+		waitForApprovalCount(firstWire, first.id, 1),
+		waitForApprovalCount(secondWire, second.id, 1),
 	]);
-	const firstId = firstAsked?.type === "approval_request" ? firstAsked.request.toolCallId : "";
-	const secondId = secondAsked?.type === "approval_request" ? secondAsked.request.toolCallId : "";
+	const firstId = firstAsked?.pendingApprovals[0]?.toolCallId ?? "";
+	const secondId = secondAsked?.pendingApprovals[0]?.toolCallId ?? "";
 	check("and both approvals carry the same toolCallId", firstId.length > 0 && firstId === secondId, `${firstId} vs ${secondId}`);
 	if (firstId.length === 0 || firstId !== secondId) {
 		throw new Error("the two sessions did not park on the same id, so the rest of this section cannot run");
@@ -423,20 +483,17 @@ try {
 	// road — an abort denies it — and each lane tells its own ending: the grant's tool execution on
 	// one, the abandonment sweep's denial on the other. The banner-taking-down frame is identical on
 	// both; the outcomes are what must not cross.
-	const granted = await request(
-		cross.url,
-		"POST",
-		`/api/sessions/${first.id}/approvals/${encodeURIComponent(firstId)}`,
-		{ approved: true },
-	);
+	const granted = await request(cross.url, "POST", `/api/sessions/${first.id}/approvals`, {
+		answers: [{ toolCallId: firstId, approved: true }],
+	});
 	check("the first session's answer was accepted", granted.status === 200, `status ${granted.status}`);
 
 	const stopped = await request(cross.url, "POST", `/api/sessions/${second.id}/abort`);
 	check("the second session was aborted", stopped.status === 200, `status ${stopped.status}`);
 
 	await Promise.all([
-		firstWire.waitFor(first.id, (message) => message.type === "approval_settled", 10_000),
-		secondWire.waitFor(second.id, (message) => message.type === "approval_settled", 10_000),
+		waitForNewApprovalCount(firstWire, first.id, 0),
+		waitForNewApprovalCount(secondWire, second.id, 0),
 	]);
 
 	// The verdict is not on the settled frame — each session's lane tells its own story through the
@@ -495,7 +552,7 @@ try {
 		// The viewer switches away. Nothing marks the session as "in use" any more — the parked state
 		// stays on its own, and the question stays.
 		wire.cancel(patient.sessionId);
-		check("and the state stayed: the parked bag refuses removal", patient.agent.hasLiveHalf(parked), String(patient.agent.hasLiveHalf(parked)));
+		check("and the state stayed: the parked bag refuses removal", internalsOf(patient.agent).hasLiveHalf(parked), String(internalsOf(patient.agent).hasLiveHalf(parked)));
 		// The sidebar's own road: a fresh connection's overview is the hub's current truth.
 		// The question outlives the host, so the row must still carry it — a hard zero at the reap
 		// is the dot going out while the question stands. The connection stays open to hear the row
@@ -505,14 +562,14 @@ try {
 		const parkedRow = ((overview?.item?.sessions ?? []) as SessionRow[]).find((row) => row.id === parked);
 		check(
 			"the sidebar row still reports the question with nobody watching",
-			parkedRow?.pending === true && parkedRow?.running === false,
+			parkedRow?.phase === "awaiting_approval",
 			JSON.stringify(parkedRow),
 		);
 		check("the approval is still pending, undenied", patient.agent.snapshot(parked).pendingApprovals.length > 0, "it was denied");
 		check(
 			"and no denial reached the lane",
-			wire.items(patient.sessionId).every((message) => message.type !== "approval_settled"),
-			JSON.stringify(wire.items(patient.sessionId).map((message) => message.type)),
+			(statusesOf(wire, patient.sessionId).at(-1)?.pendingApprovals.length ?? 0) > 0,
+			JSON.stringify(statusesOf(wire, patient.sessionId).map((message) => message.pendingApprovals.length)),
 		);
 
 		// The person came back, and the state is the one the parked run left: the queues, the
@@ -522,7 +579,7 @@ try {
 		const entryOf = (): { live: unknown; session?: unknown } | undefined =>
 			(patient.agent as unknown as { agentStateMap: Map<string, { live: unknown; session?: unknown }> }).agentStateMap.get(parked);
 		const liveHalf = entryOf()?.live;
-		check("the state is still in the table for the returning window", entryOf() !== undefined && patient.agent.hasLiveHalf(parked), String(patient.agent.hasLiveHalf(parked)));
+		check("the state is still in the table for the returning window", entryOf() !== undefined && internalsOf(patient.agent).hasLiveHalf(parked), String(internalsOf(patient.agent).hasLiveHalf(parked)));
 		check("whose live half is the same object the parked run left", liveHalf !== undefined && entryOf()?.live === liveHalf);
 
 		const returned = await wire.open(patient.sessionId);
@@ -533,18 +590,19 @@ try {
 		);
 
 		const toolCallId = pendingId(wire, patient.sessionId);
-		const answered = await request(
-			patient.url,
-			"POST",
-			`/api/sessions/${parked}/approvals/${encodeURIComponent(toolCallId)}`,
-			{ approved: true },
-		);
+		const answered = await request(patient.url, "POST", `/api/sessions/${parked}/approvals`, {
+			answers: [{ toolCallId, approved: true }],
+		});
 		check("the answer was accepted", answered.status === 200, `status ${answered.status}`);
 
+		const settledFrom = statusesOf(wire, patient.sessionId).length;
 		check(
 			"the approval was settled",
-			await until(() => wire.items(patient.sessionId).some((message) => message.type === "approval_settled"), 8_000),
-			JSON.stringify(wire.items(patient.sessionId).filter((message) => message.type === "approval_settled")),
+			await until(
+				() => statusesOf(wire, patient.sessionId).slice(settledFrom).some((message) => message.pendingApprovals.length === 0),
+				8_000,
+			),
+			JSON.stringify(statusesOf(wire, patient.sessionId).map((message) => message.pendingApprovals.length)),
 		);
 		check(
 			"and the grant reached the lane as the call's own execution end — the tool's result, not a denial",
@@ -562,7 +620,10 @@ try {
 		);
 		check(
 			"and the recovery run it started finished",
-			await until(async () => ((await readSession(patient.url, parked))?.running ?? true) === false, 8_000),
+			await until(async () => {
+				const read = await readSession(patient.url, parked);
+				return read !== undefined && !busy(read.phase);
+			}, 8_000),
 		);
 		const recoveredMeta = await readState(parked);
 		check(
@@ -575,7 +636,7 @@ try {
 			(await sidebar.waitForConnection((envelope) => {
 				if (envelope.item?.type !== "session_row") return false;
 				const row = envelope.item.session as SessionRow;
-				return row.id === parked && row.pending === false;
+				return row.id === parked && row.phase === "idle";
 			}, 8_000)) !== undefined,
 			JSON.stringify(sidebar.connection().map((envelope) => envelope.item?.type)),
 		);
@@ -584,8 +645,8 @@ try {
 		await wire.close().catch(() => {});
 		check(
 			"the state dispersed once the recovery run finished",
-			await until(() => !patient.agent.hasLiveHalf(parked), 8_000),
-			String(patient.agent.hasLiveHalf(parked)),
+			await until(() => !internalsOf(patient.agent).hasLiveHalf(parked), 8_000),
+			String(internalsOf(patient.agent).hasLiveHalf(parked)),
 		);
 	} finally {
 		await patient.close();
@@ -601,7 +662,7 @@ try {
 		check("the run parked at the approval", abandoned.agent.snapshot(parked).pendingApprovals.length > 0);
 
 		wire.cancel(abandoned.sessionId);
-		check("and the state stayed parked", abandoned.agent.hasLiveHalf(parked), String(abandoned.agent.hasLiveHalf(parked)));
+		check("and the state stayed parked", internalsOf(abandoned.agent).hasLiveHalf(parked), String(internalsOf(abandoned.agent).hasLiveHalf(parked)));
 		// Read the way a returning window would — over REST, through the same snapshot the lane's
 		// baseline is built from: the question is derived from the ledger, so this is also what the
 		// next process would be shown.
@@ -615,7 +676,7 @@ try {
 		const parkedRow = ((overview?.item?.sessions ?? []) as SessionRow[]).find((row) => row.id === parked);
 		check(
 			"and the row keeps reporting a question nobody came back to",
-			parkedRow?.pending === true,
+			parkedRow?.phase === "awaiting_approval",
 			JSON.stringify(parkedRow),
 		);
 		await sidebar.close().catch(() => {});
@@ -641,7 +702,7 @@ try {
 			sweptMeta.pendingApproval === undefined,
 			JSON.stringify(sweptMeta),
 		);
-		check("and it swept the state with it", await until(() => !aborted.agent.hasLiveHalf(parked), 8_000), String(aborted.agent.hasLiveHalf(parked)));
+		check("and it swept the state with it", await until(() => !internalsOf(aborted.agent).hasLiveHalf(parked), 8_000), String(internalsOf(aborted.agent).hasLiveHalf(parked)));
 		await wire.close().catch(() => {});
 	} finally {
 		await aborted.close();
@@ -673,7 +734,7 @@ try {
 		const forkRow = forkRowFrame?.item?.session as SessionRow | undefined;
 		check(
 			"the fork's row lights up untouched",
-			forkRow?.pending === true && forkRow?.running === false,
+			forkRow?.phase === "awaiting_approval",
 			JSON.stringify(forkRow),
 		);
 		await sidebar.close().catch(() => {});
@@ -713,13 +774,13 @@ const restartHome = await mkdtemp(join(tmpdir(), "my-agent-approval-restart-home
 // One home for both processes: the rows the parent's prompt resolves are the rows the child reads.
 // 单端口注入（ADR-0036）：本站点没有会话文件对，storeDir 落到 restartHome/sessions——正是子进程
 // 经 MY_AGENT_HOME 读到的同一布局。
-new ModelManager({ agentRepository: new AgentFileStore({ home: restartHome, storeDir: join(restartHome, "sessions") }) }).replaceRows(rows);
+new ModelManager({ agentRepository: new AgentFileStore({ home: restartHome, storeDir: join(restartHome, "sessions") }) }).replaceRows(modelConfigList);
 const restartFake = createFakeTransport();
 const first = await start({ workDirAbsPath: restartRoot, port: 0, modelPort: restartFake.modelPort, settingsHome: restartHome });
 let restartSessionId = "";
 try {
-	// Startup selects nothing now, so the session this half drives is the one an explicit creation
-	// returned — the landing answer is the pin's business, not this smoke's.
+	// Startup selects nothing — there is no landing question at all — so the session this half drives
+	// is the one an explicit creation returned.
 	// Birth 即第一条消息（ADR-0021），这次 birth run 自己落定（剧本队列为空 → 一条瞬时错误消息，
 	// 不耗剧本）；工具调用的剧本因此在 birth 之后、prompt 之前才上队。
 	const created = await request(first.url, "POST", "/api/sessions", { text: "the restart conversation" });
@@ -784,12 +845,12 @@ try {
 		const coldRow = ((overview?.item?.sessions ?? []) as SessionRow[]).find((row) => row.id === restartSessionId);
 		check(
 			"the cold overview lights the parked session's row",
-			coldRow?.pending === true,
+			coldRow?.phase === "awaiting_approval",
 			JSON.stringify(coldRow),
 		);
 		check(
-			"and the row is not running: no run survived the restart",
-			coldRow?.running === false,
+			"and the row says the question, not a run: no run survived the restart",
+			coldRow?.phase === "awaiting_approval",
 			JSON.stringify(coldRow),
 		);
 		await sidebar.close().catch(() => {});
@@ -819,6 +880,69 @@ try {
 	await rm(restartHome, { recursive: true, force: true });
 }
 
+// ---------------------------------------------------------------------------------------------------
+// 6. Three questions from one response are one frame down and one request up.
+//
+// The property this pins: a response that parks on three gated calls must reach the window as one
+// approval frame, and its three answers must leave as one request. Anything less either makes the
+// window stitch the same batch out of three frames or lets the recovery pass orphan two of the calls.
+// ---------------------------------------------------------------------------------------------------
+
+process.stdout.write("\nthree gated calls travel as one batch\n");
+
+const batchWatchdog = deadline("the batch approval checks", 60_000);
+const batchRig = await openBatchRig();
+try {
+	const wire = await connect(muxUrl(batchRig.url));
+	await wire.open(batchRig.sessionId);
+	check("the prompt was accepted", (await prompt(batchRig.url, batchRig.sessionId, "read three notes")) === 202);
+
+	const asked = await waitForApprovalCount(wire, batchRig.sessionId, 3);
+	const askedList = asked?.pendingApprovals ?? [];
+	check(
+		"one frame carried the whole batch",
+		askedList.length === 3,
+		JSON.stringify(asked),
+	);
+	if (askedList.length !== 3) {
+		throw new Error("the three calls did not arrive as one frame, so the rest of this section cannot run");
+	}
+	const ids = askedList.map((request) => request.toolCallId);
+	check("the frame names three distinct calls", new Set(ids).size === 3, JSON.stringify(ids));
+	check(
+		"and the batch was announced once, as one list",
+		statusesOf(wire, batchRig.sessionId).filter((message) => message.pendingApprovals.length === 3).length === 1,
+		JSON.stringify(wire.items(batchRig.sessionId).map((message) => message.type)),
+	);
+
+	const answered = await request(batchRig.url, "POST", `/api/sessions/${batchRig.sessionId}/approvals`, {
+		answers: askedList.map((request) => ({ toolCallId: request.toolCallId, approved: true })),
+	});
+	check("one request answered all three", answered.status === 200, `status ${answered.status}`);
+
+	const settled = await waitForNewApprovalCount(wire, batchRig.sessionId, 0);
+	check(
+		"one state frame took all three out of the list",
+		settled !== undefined && settled.pendingApprovals.length === 0,
+		JSON.stringify(settled),
+	);
+
+	const batchEnd = Date.now() + 10_000;
+	let messages = "";
+	for (;;) {
+		messages = JSON.stringify(batchRig.agent.snapshot(batchRig.sessionId).messages);
+		if (messages.includes("all three closed") || Date.now() > batchEnd) break;
+		await sleep(50);
+	}
+	check("all three tools ran", ["one.txt", "two.txt", "three.txt"].every((path) => messages.includes(path)), messages);
+	check("none was closed as an unanswered orphan", !messages.includes("left unanswered"), messages);
+	check("and the model answered after the three results", messages.includes("all three closed"), "");
+	await wire.close();
+} finally {
+	clearTimeout(batchWatchdog);
+	await batchRig.close();
+}
+
 process.stdout.write(failures === 0 ? "\napproval ok\n" : `\n${failures} FAILED\n`);
 process.exitCode = failures === 0 ? 0 : 1;
 
@@ -835,13 +959,12 @@ interface Graph {
 }
 
 async function serve(agent: Agent, workDirAbsPath: string): Promise<Graph> {
-	const muxServer = createMuxServer({ agent }, { heartbeatIntervalMs: 150 });
-	const listeners = sessionListeners({ agent });
-	const deps = { agent, workDirAbsPath };
+	const muxServer = createMuxServer(new MuxController(agent), { heartbeatIntervalMs: 150 });
+	const listeners = sessionListeners(agent);
 	const router = new Router(
 		createRoutes({
-			systemController: new SystemController(deps, listeners),
-			sessionController: new SessionController(deps, listeners),
+			systemController: new SystemController(agent, workDirAbsPath),
+			sessionController: new SessionController(agent, workDirAbsPath, listeners),
 		}),
 	);
 	const httpServerHandle = await createServer({ router, clientDir: "packages/web/dist", onUpgrade: muxUpgrade(muxServer) });
@@ -888,7 +1011,7 @@ async function openRig(): Promise<Rig> {
 	// serve is answered by it. The gate is a settings read the orchestrator makes per request, so the
 	// approval map and the rows are seeded onto temp-home files first — the machine's own settings
 	// stay out of it.
-	const settingsHome = await seedApprovalGate(root, rows);
+	const settingsHome = await seedApprovalGate(root, modelConfigList);
 	const agent = createSessionAgent({
 		modelPort: transport.modelPort,
 		agentRepository: rigPorts(settingsHome),
@@ -896,6 +1019,49 @@ async function openRig(): Promise<Rig> {
 	// The graph first, the mount second: the row learns the mounted session the way the real
 	// process learns a birth — through the refresh the controller's listener would drive. A mount
 	// nobody hears about is a row never followed, and the row would never wear the live fields.
+	const graph = await serve(agent, root);
+	const { id: sessionId, session } = await mountSession(agent, {
+		root,
+	});
+	await agent.refreshRow(sessionId);
+
+	return {
+		root,
+		agent,
+		sessionId,
+		session,
+		url: graph.url,
+		close: async () => {
+			await graph.close();
+			await rm(settingsHome, { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+			await rm(storeRoot, { recursive: true, force: true }).catch(() => {});
+		},
+	};
+}
+
+/**
+ * One isolated server whose first scripted response is three gated calls in the same assistant
+ * message. The second step is the text the recovery run answers with.
+ *
+ * This is the shape the batch frames exist for: one response, three questions, one answer.
+ */
+async function openBatchRig(): Promise<Rig> {
+	const root = await mkdtemp(join(tmpdir(), "my-agent-approval-batch-"));
+	const transport = createFakeTransport();
+	transport.setResponses([
+		fakeAssistantMessage([
+			fakeToolCall("read", { path: "one.txt" }),
+			fakeToolCall("read", { path: "two.txt" }),
+			fakeToolCall("read", { path: "three.txt" }),
+		]),
+		fakeAssistantMessage("all three closed"),
+	]);
+	const settingsHome = await seedApprovalGate(root, modelConfigList);
+	const agent = createSessionAgent({
+		modelPort: transport.modelPort,
+		agentRepository: rigPorts(settingsHome),
+	});
 	const graph = await serve(agent, root);
 	const { id: sessionId, session } = await mountSession(agent, {
 		root,
@@ -953,23 +1119,23 @@ async function openCrossRig(): Promise<CrossRig> {
 	]);
 	// The gate both sessions park on is a settings read the orchestrator makes per request, so the
 	// approval map and the rows are seeded onto temp-home files first, the same way openRig's are.
-	const settingsHome = await seedApprovalGate(root, rows);
+	const settingsHome = await seedApprovalGate(root, modelConfigList);
 	const agent = createSessionAgent({
 		modelPort: transport.modelPort,
 		agentRepository: rigPorts(settingsHome),
 	});
-	const sessions: Mounted[] = [];
+	const mountedList: Mounted[] = [];
 	for (let index = 0; index < 2; index += 1) {
 		const { id } = await mountSession(agent, {
 			root,
 			});
-		sessions.push({ id, agent });
+		mountedList.push({ id, agent });
 	}
 
 	const graph = await serve(agent, root);
 	return {
 		agent,
-		sessions,
+		sessions: mountedList,
 		url: graph.url,
 		close: async () => {
 			await graph.close();
@@ -991,15 +1157,15 @@ async function driveToApproval(rig: Rig): Promise<{ wire: WireClient }> {
 	if ((await prompt(rig.url, rig.sessionId, "read the notes")) !== 202) {
 		throw new Error("the prompt was not accepted");
 	}
-	const asked = await wire.waitFor(rig.sessionId, (message) => message.type === "approval_request", 10_000);
-	if (asked?.type !== "approval_request") throw new Error("the run never asked for approval");
+	const asked = await waitForApprovalCount(wire, rig.sessionId, 1);
+	if (asked === undefined) throw new Error("the run never asked for approval");
 	return { wire };
 }
 
 /** The id of the approval one lane is showing. */
 function pendingId(wire: WireClient, sessionId: string): string {
-	const asked = wire.items(sessionId).find((message) => message.type === "approval_request");
-	return asked?.type === "approval_request" ? asked.request.toolCallId : "";
+	const list = statusesOf(wire, sessionId).find((message) => message.pendingApprovals.length > 0)?.pendingApprovals;
+	return list?.[0]?.toolCallId ?? "";
 }
 
 /**

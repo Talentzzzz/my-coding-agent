@@ -2,10 +2,10 @@
 // 随包并入 domain 成子包，ADR-0032；同日拆出独立的 systemprompt 子包，ADR-0038）：身份、环境、
 // 工具、技能与项目说明五段（技能一段自 ADR-0042 起）。纯函数——项目指示与技能清单那两段文本由
 // 调用方递进来（编排层 `agent.ts` 的 `prepareRequest` 经端口收集 + instructions / skill 包格式化），
-// 本文件零触盘、也不认识「项目指示文件」与 `SKILL.md` 这两个概念。输入的
-// 形状（`SystemPromptInput`）自 2026-11-22 类型归拢起住 ./types.ts。
+// 本文件零触盘、也不认识「项目指示文件」与 `SKILL.md` 这两个概念。输入的形状
+// （`SystemPromptInput`）住 agent 根的 types.ts（2026-11-24 自本包的 types.ts 并入）。
 import { platform } from "node:os";
-import type { SystemPromptInput } from "./types.ts";
+import type { SystemPromptInput } from "../types.ts";
 
 const IDENTITY = `You are a coding agent working directly on the user's machine.
 You read and change files through tools, run commands, and report what you actually did.
@@ -43,7 +43,7 @@ export function buildSystemPrompt(input: SystemPromptInput): string {
 			? `\nThese tools ask the user for approval before running: ${input.approvalTools.join(", ")}. A denial comes back as a tool error; do not retry the same call, adjust your approach.`
 			: "";
 	// session 可以不带任何激活工具打开，那是一段对话，不是一个坏掉的 prompt。
-	const available = input.toolNames.length === 0 ? "none" : input.toolNames.join(", ");
+	const available = input.getToolNameList.length === 0 ? "none" : input.getToolNameList.join(", ");
 	sections.push(`## Tools\nAvailable: ${available}.${approval}`);
 
 	// 技能清单先于项目指示：它是「能做什么」的一部分（可复用的流程），项目指示是「这个仓库怎么

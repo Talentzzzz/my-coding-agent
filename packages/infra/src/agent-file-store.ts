@@ -8,6 +8,7 @@ import type {
 	BranchGraph,
 	Message,
 	SessionAppendResult,
+	SessionHistoryPage,
 	SessionLedgerView,
 	SessionState,
 	Skill,
@@ -67,8 +68,8 @@ export class AgentFileStore implements AgentRepository {
 		return this.sessions.remove(id);
 	}
 
-	scanPairs(): Promise<{ absJsonl: string; state: SessionState }[]> {
-		return this.sessions.scanPairs();
+	getSessionPairList(): Promise<{ absJsonl: string; state: SessionState }[]> {
+		return this.sessions.getSessionPairList();
 	}
 
 	appendMessage(
@@ -104,6 +105,10 @@ export class AgentFileStore implements AgentRepository {
 
 	branchGraph(absJsonl: string): BranchGraph {
 		return this.sessions.branchGraph(absJsonl);
+	}
+
+	loadHistoryPage(absJsonl: string, options: { before: string; limit: number }): SessionHistoryPage {
+		return this.sessions.loadHistoryPage(absJsonl, options);
 	}
 
 	forkLedger(source: string, target: string, atId: string | null, state: SessionState): void {

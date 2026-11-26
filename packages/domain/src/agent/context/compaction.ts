@@ -83,7 +83,7 @@ export function compactionThresholdFor(contextWindow: number): number {
  *
  * `overheadTokens` 是消息之外那部分的估算：开头的 system prompt 与工具声明。provider 把它们和消息
  * 一起计费，所以触发线不能只量对话。缺省 0 是「只量消息」——不装配请求的调用方（演练阶梯的 smoke
- * 走 `Agent.maybeCompact`）走的就是那条路。
+ * 走 `scripts/agent-internals.ts` 的 `maybeCompact`）走的就是那条路。
  */
 export function shouldCompact(messages: readonly Message[], threshold: number, overheadTokens = 0): boolean {
 	if (threshold <= 0) return false;

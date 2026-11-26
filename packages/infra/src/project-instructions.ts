@@ -13,7 +13,7 @@ const MAX_FILE_BYTES = 64 * 1024;
 /** 项目指示收集实现：无状态，一个实例服务所有会话。 */
 export class ProjectInstructionsStore {
 	async collect(workDirAbsPath: string): Promise<ProjectInstructionFile[]> {
-		const files: ProjectInstructionFile[] = [];
+		const projectInstructionFileList: ProjectInstructionFile[] = [];
 		for (const absDirectory of ancestors(workDirAbsPath)) {
 			for (const relativePath of PROJECT_INSTRUCTION_FILES) {
 				const absPath = join(absDirectory, relativePath);
@@ -21,10 +21,10 @@ export class ProjectInstructionsStore {
 				if (!info?.isFile() || info.size > MAX_FILE_BYTES) continue;
 				const content = await readFile(absPath, "utf8").catch(() => undefined);
 				if (content === undefined || content.trim().length === 0) continue;
-				files.push({ absPath, content: content.trim() });
+				projectInstructionFileList.push({ absPath, content: content.trim() });
 			}
 		}
-		return files;
+		return projectInstructionFileList;
 	}
 }
 

@@ -27,9 +27,10 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { createServer as createTcpServer } from "node:net";
 import { spawn } from "node:child_process";
-import { createAssistantMessageEventStream, type ModelPort } from "@my-agent/domain";
+import { createAssistantMessageEventStream, isBusyPhase, type ModelPort } from "@my-agent/domain";
 import type { BootedServer } from "@my-agent/app";
 import type { WireClient } from "./wire/client.ts";
+import { internalsOf } from "./agent-internals.ts";
 
 // 先是临时 home，然后是它承载的环境变量，再——且仅在那之后——是 app 模块。这一行不需要 key：
 // 下面的 fake transport 从不拨打任何一行指名的端点。
@@ -135,20 +136,16 @@ try {
 	const body = (await models.json()) as { models?: unknown[] };
 	console.log(`models ${models.status} count=${body.models?.length ?? 0}`);
 
-	// 落地是服务器的决定，不是客户端的：启动时不选任何东西，所以未 pin 的启动答 `null`、窗口
-	// 停在欢迎态，而 `--session`（与 MY_AGENT_SESSION）是通向非 null 回答的唯一道路——在下面
-	// pin 的那节。本节驱动的 session 是显式创建返回的那个。
+	// 落地这件事不存在：窗口永远停在欢迎态，第一次导航是人的手势。`GET /api/sessions/current` 随
+	// `--session` 钉住一起退场，所以那个路径如今只是另一个不存在的会话 id —— 404 是它唯一的回答，
+	// 也不再有任何东西替窗口记住"该开哪一个"。本节驱动的 session 是显式创建返回的那个。
 	const landing = await fetch(`${server.url}/api/sessions/current`);
-	const landingBody = (await landing.json()) as { sessionId: string | null };
-	const hubId = server.sessionId;
-	console.log(`current ${landing.status} sessionId=${landingBody.sessionId} hub=${hubId}`);
-	check("startup selects nothing", landingBody.sessionId === null && hubId === null, `sessionId=${landingBody.sessionId}`);
+	console.log(`current ${landing.status} (no landing endpoint)`);
+	check("there is no landing question", landing.status === 404, String(landing.status));
 
 	const created = await request(server.url, "POST", "/api/sessions", { text: "the boot conversation" });
 	check("the creation landed", created.status === 201, String(created.status));
 	const sessionId = ((created.payload ?? {}) as { sessionId?: string }).sessionId ?? "";
-	// 创建改变不了落点：未指名的连接永远不落在任何会话上，显式创建只把 id 交还给请求者自己。
-	check("the landing stays null after an explicit creation", server.sessionId === null);
 
 	// modes 面（ADR-0004）：patch 整表替换列表，snapshot 整份带回，与内置默认名——或与另一行
 	// ——撞名的请求被拒绝而不是被改得唯一。这里的一切都骑在临时 home 上，不会泄进机器的设置。
@@ -175,7 +172,7 @@ try {
 
 	const wire: WireClient = await connect(`${server.url.replace("http", "ws")}/mux`);
 	const baseline = await wire.open(sessionId);
-	check("the lane serves the landing session", baseline.id === sessionId, `baseline=${baseline.id} landing=${sessionId}`);
+	check("the lane serves the created session", baseline.id === sessionId, `baseline=${baseline.id} opened=${sessionId}`);
 	// birth 即第一条消息（ADR-0021）：快照不再为空，它带着出生那次往返写下的一切——
 	// 出生消息、模型的回答、以及这个剧本下工具调用与其结果。
 	check("a fresh session opens with its birth exchange", baseline.messages.length > 0, String(baseline.messages.length));
@@ -193,7 +190,7 @@ try {
 	check(
 		"the run is in residence, waiting on a provider that never answers",
 		await until(
-			() => wire.items(sessionId).some((message) => message.type === "status" && (message as { running?: boolean }).running === true),
+			() => wire.items(sessionId).some((message) => message.type === "status" && isBusyPhase(message.phase)),
 			10_000,
 		),
 		JSON.stringify(wire.items(sessionId).map((message) => message.type)),
@@ -203,7 +200,7 @@ try {
 	await server.close();
 	check("close() returned with the worst case in residence", Date.now() - started < 5_000, `${Date.now() - started} ms`);
 	// 那个无人能应答的 run 在下落途中被 abort：没有东西留在等待里。
-	check("nothing is left running", !server.agent.hasLiveHalf(sessionId), String(server.agent.hasLiveHalf(sessionId)));
+	check("nothing is left running", !internalsOf(server.agent).hasLiveHalf(sessionId), String(internalsOf(server.agent).hasLiveHalf(sessionId)));
 
 	// 关闭的 listener 必须拒绝连接，否则外壳每次重启都会泄漏一台服务器。
 	try {
@@ -213,21 +210,6 @@ try {
 		check("the listener refuses connections after close", true);
 	}
 	await wire.close().catch(() => {});
-
-	// ---------------------------------------------------------------------------------------------
-	// pin 是通向非 null 落地的唯一道路：带 `--session` 的启动逐字回答那个 id——那里有没有活着的
-	// 东西是 open 的问题，不是落地的问题。
-	// ---------------------------------------------------------------------------------------------
-	process.stdout.write("a pinned boot lands on the pinned id\n");
-	const pinnedWorkDir = await mkdtemp(join(tmpdir(), "my-agent-boot-pin-"));
-	const pinned = await start({ workDirAbsPath: pinnedWorkDir, port: 0, modelPort: fake.modelPort, sessionId: "pinned-session" });
-	try {
-		const answer = (await (await fetch(`${pinned.url}/api/sessions/current`)).json()) as { sessionId: string | null };
-		check("the pin is the landing", answer.sessionId === "pinned-session", String(answer.sessionId));
-	} finally {
-		await pinned.close();
-		await removeQuiet(pinnedWorkDir);
-	}
 
 	// ---------------------------------------------------------------------------------------------
 	// 子进程那一半：真的 `serve.ts`、一条对它开着的常驻连接、一次必须到达的终止。这一半证明什么、

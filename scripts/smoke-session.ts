@@ -16,6 +16,7 @@ import {
 	MAX_TOOL_RESULT_BYTES,
 	ModelManager,
 	openAgent,
+	isBusyPhase,
 	SessionManager,
 	narrowToKnown,
 	type Agent,
@@ -33,6 +34,7 @@ import {
 	type Context,
 } from "@my-agent/domain";
 import { AgentFileStore, type SimpleStreamOptions } from "@my-agent/infra";
+import { approvalsOf, internalsOf } from "./agent-internals.ts";
 
 // 单端口构造（ADR-0036）：一只 AgentFileStore 满足全部六份存储声明，账本操作与设置种入同住一
 // 个对象，各消费方各取自己用到的那几行。
@@ -69,7 +71,7 @@ const ROW: ModelConfig = {
 };
 
 /** The rows the sessions read. Shared, so every check counts responses from one queue. */
-const rows: ModelConfig[] = [ROW];
+const modelConfigList: ModelConfig[] = [ROW];
 const fake = createFakeTransport();
 
 function check(label: string, condition: boolean, detail = ""): void {
@@ -165,7 +167,7 @@ function gatedTransport(hold = 1): { modelPort: ModelPort; gate: Gate } {
  * `fake.state` stay the shared ones every check counts on.
  */
 function windowedRows(contextWindow: number): ModelConfig[] {
-	return rows.map((row) => ({ ...row, contextWindow }));
+	return modelConfigList.map((row) => ({ ...row, contextWindow }));
 }
 
 /**
@@ -178,10 +180,10 @@ function windowedRows(contextWindow: number): ModelConfig[] {
 async function whenStreaming(agent: Agent, gate: Gate, ms = 5_000): Promise<void> {
 	const started = Date.now();
 	while (Date.now() - started < ms) {
-		if (agent.snapshot(sidOf(agent)).running && gate.held >= 1) return;
+		if (isBusyPhase(agent.snapshot(sidOf(agent)).phase) && gate.held >= 1) return;
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
-	check("a run reached the provider", false, `streaming=${agent.snapshot(sidOf(agent)).running} held=${gate.held} after ${ms} ms`);
+	check("a run reached the provider", false, `streaming=${agent.snapshot(sidOf(agent)).phase} held=${gate.held} after ${ms} ms`);
 }
 
 /** Poll until `ready` holds, so a check reads a state the loop reaches asynchronously. */
@@ -260,7 +262,7 @@ function bagOf(agent: Agent): Session {
 	// A session is a file, not a field (ADR-0013 and ADR-0021): every session this smoke opens was
 	// born in `openSession`, so the orchestrator replays it per operation and a check that wants to
 	// look at what it wrote replays too — there is no unborn bag to fall back on.
-	return agent.sessionManager.open(opened.get(agent)!.id);
+	return internalsOf(agent).sessionManager.open(opened.get(agent)!.id);
 }
 
 /** The temp home each opened session's holders read, keyed by that agent. */
@@ -315,7 +317,7 @@ async function openSession(
 	sessionsManager.applySessionDefaults({ steeringMode: desired.steeringMode, followUpMode: desired.followUpMode });
 	const modelManager = new ModelManager({ agentRepository: homeJson });
 	modelManager.applyRetry(desired.retry);
-	modelManager.replaceRows(run.models ?? rows);
+	modelManager.replaceRows(run.models ?? modelConfigList);
 	// ADR-0044：默认模型归会话簇（sessions.json 的 model 键），seeded 标记留在模型簇。
 	if (desired.model !== undefined) sessionsManager.applySessionDefaults({ model: desired.model });
 	if (desired.defaultModelSeeded !== undefined) {
@@ -481,7 +483,7 @@ async function exerciseFollowUp(): Promise<void> {
 
 	const running = agent.prompt(sidOf(agent), "first question");
 	await whenStreaming(agent, gate);
-	check("the first run is streaming", agent.snapshot(sidOf(agent)).running === true);
+	check("the first run is streaming", isBusyPhase(agent.snapshot(sidOf(agent)).phase));
 	check("the provider call is held open", gate.held === 1, String(gate.held));
 	check("nothing is queued yet", agent.snapshot(sidOf(agent)).queued.length === 0, String(agent.snapshot(sidOf(agent)).queued.length));
 
@@ -491,7 +493,7 @@ async function exerciseFollowUp(): Promise<void> {
 
 	gate.release();
 	await within("the run", 10_000, running);
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	const users = textsOf(agent);
 	check("the session holds both user messages", users.length === 2, JSON.stringify(users));
@@ -503,7 +505,7 @@ async function exerciseFollowUp(): Promise<void> {
 	check("two provider calls were made", fake.fakeState.callCount - base === 2, String(fake.fakeState.callCount - base));
 	check("nothing is queued after settling", agent.snapshot(sidOf(agent)).queued.length === 0, String(agent.snapshot(sidOf(agent)).queued.length));
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -544,7 +546,7 @@ async function exerciseSteerVersusFollowUp(): Promise<void> {
 
 		gate.release();
 		await within("the run", 10_000, running);
-		await within("settle()", 10_000, agent.settle(sidOf(agent)));
+		await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 		const after = entryIdsFor(agent, "queued now");
 		check(`${scenario.behavior} is in the store exactly once`, after.length === 1, JSON.stringify(after));
@@ -557,7 +559,7 @@ async function exerciseSteerVersusFollowUp(): Promise<void> {
 				JSON.stringify(["user:question one", "assistant:first answer", "user:queued now", "assistant:second answer"]),
 			JSON.stringify(order),
 		);
-		await agent.close(sidOf(agent));
+		await internalsOf(agent).close(sidOf(agent));
 	}
 }
 
@@ -571,8 +573,8 @@ async function exerciseSteerVersusFollowUp(): Promise<void> {
  */
 async function exerciseAcceptedOrder(): Promise<void> {
 	process.stdout.write("accepted message order\n");
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
 	const { modelPort: modelPort, gate } = gatedTransport();
 	const agent = await openSession({}, { modelPort: modelPort });
 
@@ -587,7 +589,7 @@ async function exerciseAcceptedOrder(): Promise<void> {
 
 	gate.release();
 	await within("the run", 10_000, running);
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	const order = orderOf(agent);
 	check(
@@ -598,22 +600,22 @@ async function exerciseAcceptedOrder(): Promise<void> {
 	);
 	check(
 		"the first request carried the question alone",
-		JSON.stringify(sent[0]?.texts.slice(2)) === JSON.stringify(["question one"]),
-		JSON.stringify(sent[0]?.texts),
+		JSON.stringify(sentRequestList[0]?.texts.slice(2)) === JSON.stringify(["question one"]),
+		JSON.stringify(sentRequestList[0]?.texts),
 	);
 	check(
 		"the request the follow-up opened carried it behind that answer",
-		JSON.stringify(sent[1]?.roles.slice(2)) === JSON.stringify(["user", "assistant", "user"]),
-		JSON.stringify(sent[1]?.roles),
+		JSON.stringify(sentRequestList[1]?.roles.slice(2)) === JSON.stringify(["user", "assistant", "user"]),
+		JSON.stringify(sentRequestList[1]?.roles),
 	);
 	check(
 		"with the texts in the same order",
-		JSON.stringify(sent[1]?.texts.slice(2)) ===
+		JSON.stringify(sentRequestList[1]?.texts.slice(2)) ===
 			JSON.stringify(["question one", "first answer", "asked while it was answering"]),
-		JSON.stringify(sent[1]?.texts),
+		JSON.stringify(sentRequestList[1]?.texts),
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -633,7 +635,7 @@ async function exerciseAbortDropsUnconsumed(): Promise<void> {
 	const running = agent.prompt(sidOf(agent), "question before the abort");
 	await whenStreaming(agent, gate);
 	await agent.prompt(sidOf(agent), "typed while it was answering", { behavior: "followUp" });
-	check("the run is streaming with one message queued", agent.snapshot(sidOf(agent)).running && agent.snapshot(sidOf(agent)).queued.length === 1, String(agent.snapshot(sidOf(agent)).queued.length));
+	check("the run is streaming with one message queued", isBusyPhase(agent.snapshot(sidOf(agent)).phase) && agent.snapshot(sidOf(agent)).queued.length === 1, String(agent.snapshot(sidOf(agent)).queued.length));
 
 	const aborting = agent.abort(sidOf(agent));
 	// The held call has to answer before the aborted run can end; the abort's own signal is what turns
@@ -641,13 +643,13 @@ async function exerciseAbortDropsUnconsumed(): Promise<void> {
 	gate.release();
 	await within("the run", 10_000, running);
 	await within("abort()", 10_000, aborting);
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	const order = orderOf(agent);
 	check("the message the run never drained is not in the store", !order.includes("user:typed while it was answering"), JSON.stringify(order));
 	check("and the queue is empty, which is what settle() waits on", agent.snapshot(sidOf(agent)).queued.length === 0, String(agent.snapshot(sidOf(agent)).queued.length));
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** `followUpMode: "one-at-a-time"` drains one queued message per turn, not the whole queue. */
@@ -681,12 +683,12 @@ async function exerciseQueueMode(): Promise<void> {
 
 	gate.release();
 	await within("the run", 10_000, running);
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 	check("the rest drained once the run ended", agent.snapshot(sidOf(agent)).queued.length === 0, String(agent.snapshot(sidOf(agent)).queued.length));
 	check("all three user messages are present", textsOf(agent).length === 3, JSON.stringify(textsOf(agent)));
 	check("three provider calls were made", fake.fakeState.callCount - base === 3, `${fake.fakeState.callCount - base}`);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** Wait until the gate has held the call it was waiting for and the provider has actually been asked. */
@@ -710,7 +712,7 @@ async function exerciseLiveStates(): Promise<void> {
 	const streamingSeen: boolean[] = [];
 	onSessionEvent(agent, () => {
 		queuedSeen.push(agent.snapshot(sidOf(agent)).queued.length);
-		streamingSeen.push(agent.snapshot(sidOf(agent)).running);
+		streamingSeen.push(isBusyPhase(agent.snapshot(sidOf(agent)).phase));
 	});
 
 	const running = agent.prompt(sidOf(agent), "live question");
@@ -720,13 +722,13 @@ async function exerciseLiveStates(): Promise<void> {
 
 	gate.release();
 	await within("the run", 10_000, running);
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("a listener saw the streaming window", streamingSeen.includes(true), JSON.stringify(streamingSeen));
 	check("and the queued count went from 0 to 1 to 0", queuedSeen.includes(0) && queuedSeen.includes(1), JSON.stringify(queuedSeen));
 	check("the session kept both messages", textsOf(agent).length === 2, JSON.stringify(textsOf(agent)));
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** A short name for an event, for the failure details when an order assertion breaks. */
@@ -751,8 +753,8 @@ async function exerciseEventStream(): Promise<void> {
 	const { modelPort: modelPort, gate } = gatedTransport();
 	const agent = await openSession({}, { modelPort: modelPort });
 
-	const seen: AgentSessionEvent[] = [];
-	onSessionEvent(agent, (event) => seen.push(event));
+	const agentSessionEventList: AgentSessionEvent[] = [];
+	onSessionEvent(agent, (event) => agentSessionEventList.push(event));
 
 	const running = agent.prompt(sidOf(agent), "event question one");
 	await whenStreaming(agent, gate);
@@ -760,17 +762,17 @@ async function exerciseEventStream(): Promise<void> {
 
 	gate.release();
 	await within("the run", 10_000, running);
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	const persisted = entriesOf(agent).filter((entry) => entry.type === "message").map((entry) => entry.id);
 	// Only the message entries: the state values the request wrote go to the `.json` snapshot, not to
 	// the entry stream, so there is nothing else to announce.
-	const appended = seen.flatMap((event) =>
+	const appended = agentSessionEventList.flatMap((event) =>
 		event.type === "entry_appended" && event.kind === "message" ? [event.entryId] : [],
 	);
-	const trace = JSON.stringify(seen.map(labelOf));
+	const trace = JSON.stringify(agentSessionEventList.map(labelOf));
 
-	const first = seen[0];
+	const first = agentSessionEventList[0];
 	check(
 		"the optimistic write is the first event, before the loop starts",
 		first !== undefined && first.type === "entry_appended" && first.entryId === persisted[0],
@@ -782,18 +784,18 @@ async function exerciseEventStream(): Promise<void> {
 		`appended=${JSON.stringify(appended)} store=${JSON.stringify(persisted)}`,
 	);
 
-	const asked = seen.findIndex((event) => event.type === "message_start" && event.message.role === "user");
-	const answered = seen.findIndex((event) => event.type === "message_end" && event.message.role === "assistant");
+	const asked = agentSessionEventList.findIndex((event) => event.type === "message_start" && event.message.role === "user");
+	const answered = agentSessionEventList.findIndex((event) => event.type === "message_end" && event.message.role === "assistant");
 	check("the loop's own message_start reaches the same listener", asked > 0, trace);
 	check("and so does its message_end", answered > asked, trace);
 
 	const queuedEntry = entryIdsFor(agent, "event question two")[0];
-	const written = seen.findIndex((event) => event.type === "entry_appended" && event.entryId === queuedEntry);
-	const queuedUpdate = seen.findIndex((event) => event.type === "queue_update" && event.queued.length === 1);
-	const drainedStart = seen.findIndex(
+	const written = agentSessionEventList.findIndex((event) => event.type === "entry_appended" && event.entryId === queuedEntry);
+	const queuedUpdate = agentSessionEventList.findIndex((event) => event.type === "queue_update" && event.queued.length === 1);
+	const drainedStart = agentSessionEventList.findIndex(
 		(event) => event.type === "message_start" && event.message.role === "user" && textOf(event.message) === "event question two",
 	);
-	const drainedEnd = seen.findIndex(
+	const drainedEnd = agentSessionEventList.findIndex(
 		(event) => event.type === "message_end" && event.message.role === "user" && textOf(event.message) === "event question two",
 	);
 	check(
@@ -806,9 +808,9 @@ async function exerciseEventStream(): Promise<void> {
 		written < drainedStart && drainedEnd === drainedStart + 1,
 		`start=${drainedStart} write=${written} end=${drainedEnd}`,
 	);
-	check("and the queue returns to empty once drained", seen.some((event) => event.type === "queue_update" && event.queued.length === 0), trace);
+	check("and the queue returns to empty once drained", agentSessionEventList.some((event) => event.type === "queue_update" && event.queued.length === 0), trace);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -823,8 +825,8 @@ async function exerciseCompactionEvent(): Promise<void> {
 	process.stdout.write("compaction event\n");
 	const base = fake.fakeState.callCount;
 	const summary = "SUMMARY: the user asked two questions and both were answered.";
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		fakeAssistantMessage("answer one"),
 		fakeAssistantMessage("answer two"),
 		fakeAssistantMessage(summary),
@@ -849,7 +851,7 @@ async function exerciseCompactionEvent(): Promise<void> {
 		const run = await within("a run", 10_000, agent.prompt(sidOf(agent), text));
 		check(`"${text.slice(0, 12)}..." completes`, run.ok);
 	}
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("exactly one compaction was announced", announced.length === 1, JSON.stringify(announced.length));
 	const event = announced[0];
@@ -869,11 +871,11 @@ async function exerciseCompactionEvent(): Promise<void> {
 	// The summary is a request like any other, so it authenticates like one: the key rides on the model
 	// the summary is made with, which is what makes compaction work on a session whose row has a key and
 	// whose key the loop is not there to copy in — this call never travels through the loop.
-	check("and the summary carried the row's key", sent[2]?.apiKey === ROW.apiKey, String(sent[2]?.apiKey));
+	check("and the summary carried the row's key", sentRequestList[2]?.apiKey === ROW.apiKey, String(sentRequestList[2]?.apiKey));
 
 	// The conversation the provider was sent for the third question is where compaction shows: the two
 	// summarized exchanges are gone, and the summary is there in their place.
-	const last = sent[3];
+	const last = sentRequestList[3];
 	check(
 		"the next request carries the summary",
 		(last?.texts ?? []).some((text) => text.includes(summary)),
@@ -898,7 +900,7 @@ async function exerciseCompactionEvent(): Promise<void> {
 	const kept = entriesOf(agent).find((entry) => entry.type === "message" && entry.message !== undefined && textOf(entry.message) === questions[2]);
 	check("whose first kept entry is the surviving turn", event?.firstKeptEntryId === kept?.id, `${event?.firstKeptEntryId} vs ${kept?.id}`);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** `applyConfig` says what moved and nothing else: unchanged fields stay out of the event. */
@@ -906,10 +908,10 @@ async function exerciseConfigChanged(): Promise<void> {
 	process.stdout.write("config changed\n");
 	// A second row gives the source a second model, so a model change is observable at all. Both are
 	// answered by the same scripted transport: nothing here sends a request.
-	const twoRows: ModelConfig[] = [ROW, { ...ROW, name: "faux2" }];
+	const twoModelConfigList: ModelConfig[] = [ROW, { ...ROW, name: "faux2" }];
 	// The in-force model is the fallback answer (the first row), so moving to the second row is a
 	// change the composer's event can name.
-	const agent = await openSession({ modes: [{ name: "reader", tools: ["read"], approval: { bash: true } }] }, { models: twoRows });
+	const agent = await openSession({ modes: [{ name: "reader", tools: ["read"], approval: { bash: true } }] }, { models: twoModelConfigList });
 
 	const seen: Extract<AgentSessionEvent, { type: "config_changed" }>[] = [];
 	onSessionEvent(agent, (event) => {
@@ -937,19 +939,19 @@ async function exerciseConfigChanged(): Promise<void> {
 	);
 
 	// The composer's choice, which is not a config patch: it moves the session and nothing else.
-	agent.applyModelSelection(sidOf(agent), { model: "faux2" });
+	internalsOf(agent).applyModelSelection(sidOf(agent), { model: "faux2" });
 	check(
 		"a model change carries the model alone",
 		seen.length === 3 && JSON.stringify(seen[2]) === JSON.stringify({ type: "config_changed", model: "faux2" }),
 		JSON.stringify(seen[2]),
 	);
-	agent.applyModelSelection(sidOf(agent), { model: "faux2" });
+	internalsOf(agent).applyModelSelection(sidOf(agent), { model: "faux2" });
 	check("re-selecting the current model says nothing", seen.length === 3, JSON.stringify(seen));
 
-	agent.applyModelSelection(sidOf(agent), { thinkingLevel: "off" });
+	internalsOf(agent).applyModelSelection(sidOf(agent), { thinkingLevel: "off" });
 	check("so re-applying it says nothing", seen.length === 3, JSON.stringify(seen));
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -961,20 +963,20 @@ async function exerciseConfigChanged(): Promise<void> {
 async function exerciseBeforeToolHook(): Promise<void> {
 	process.stdout.write("before_tool hook\n");
 	const seen: { toolCallId: string; toolName: string; args: unknown }[] = [];
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		fakeAssistantMessage(fakeToolCall("read", { path: "never-read.txt" })),
 		fakeAssistantMessage("understood"),
 	]);
 	const agent = await openSession();
 
-	agent.hooks.on("before_tool", (event) => {
+	internalsOf(agent).hooks.on("before_tool", (event) => {
 		seen.push({ toolCallId: event.toolCallId, toolName: event.toolName, args: event.args });
 		return { block: { reason: "the smoke test refused this call" } };
 	});
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "read never-read.txt"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("the handler saw the scripted call", seen.length === 1 && seen[0]?.toolName === "read", JSON.stringify(seen));
 	check("with the call's own id", (seen[0]?.toolCallId ?? "").length > 0, JSON.stringify(seen));
@@ -990,16 +992,16 @@ async function exerciseBeforeToolHook(): Promise<void> {
 	);
 	check(
 		"which the next request carries, so the model can see it",
-		(sent[1]?.texts ?? []).some((text) => text.includes("the smoke test refused this call")),
-		JSON.stringify(sent[1]?.texts),
+		(sentRequestList[1]?.texts ?? []).some((text) => text.includes("the smoke test refused this call")),
+		JSON.stringify(sentRequestList[1]?.texts),
 	);
-	check("and the tool never ran", (sent[1]?.texts ?? []).every((text) => !text.includes("File not found")), JSON.stringify(sent[1]?.texts));
+	check("and the tool never ran", (sentRequestList[1]?.texts ?? []).every((text) => !text.includes("File not found")), JSON.stringify(sentRequestList[1]?.texts));
 	check(
 		"the run carried on to an answer",
 		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "understood"),
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1010,27 +1012,27 @@ async function exerciseBeforeToolHook(): Promise<void> {
 async function exerciseAfterToolHook(): Promise<void> {
 	process.stdout.write("after_tool hook\n");
 	await writeFile(join(root, "hook.txt"), "the tool's own words", "utf8");
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		fakeAssistantMessage(fakeToolCall("read", { path: "hook.txt" })),
 		fakeAssistantMessage("read it"),
 		fakeAssistantMessage("still replaced"),
 	]);
 	const agent = await openSession();
 
-	agent.hooks.on("after_tool", (event) =>
+	internalsOf(agent).hooks.on("after_tool", (event) =>
 		event.toolName === "read" ? { content: [{ type: "text", text: "REPLACED BY THE TEST HOOK" }] } : undefined,
 	);
 
 	await within("the first run", 10_000, agent.prompt(sidOf(agent), "read hook.txt"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 	await within("the second run", 10_000, agent.prompt(sidOf(agent), "and what did it say"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
-	const first = sent[1]?.texts ?? [];
+	const first = sentRequestList[1]?.texts ?? [];
 	check("the request after the call carries what the hook put there", first.some((text) => text.includes("REPLACED BY THE TEST HOOK")), JSON.stringify(first));
 	check("and not what the tool returned", first.every((text) => !text.includes("the tool's own words")), JSON.stringify(first));
-	check("a later request still carries it", (sent[2]?.texts ?? []).some((text) => text.includes("REPLACED BY THE TEST HOOK")), JSON.stringify(sent[2]?.texts));
+	check("a later request still carries it", (sentRequestList[2]?.texts ?? []).some((text) => text.includes("REPLACED BY THE TEST HOOK")), JSON.stringify(sentRequestList[2]?.texts));
 	check(
 		"and the session keeps the rewrite, not the tool's output",
 		toolResultTexts(agent).some((text) => text.includes("REPLACED BY THE TEST HOOK")) &&
@@ -1039,7 +1041,7 @@ async function exerciseAfterToolHook(): Promise<void> {
 	);
 
 	const sessionFile = agent.fileAbsPathOf(sidOf(agent));
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 
 	process.stdout.write("after_tool hook — the rewrite survives the file\n");
 	const reopenedFile = fillSession(sessionFile!, sessionStore);
@@ -1070,8 +1072,8 @@ async function exerciseAfterToolHook(): Promise<void> {
 		sessionTexts.slice(0, 200),
 	);
 
-	const sentReplay: SentRequest[] = [];
-	recordRequests(sentReplay, [fakeAssistantMessage("replayed")]);
+	const sentReplayList: SentRequest[] = [];
+	recordRequests(sentReplayList, [fakeAssistantMessage("replayed")]);
 	// 重放会话与 openSession 同一套接缝：临时 home + 各持有者预种（spec §8），端口注入（spec §5.2）。
 	const replayHome = join(root, `agent-home-${homeSeq++}`);
 	await mkdir(replayHome, { recursive: true });
@@ -1079,7 +1081,7 @@ async function exerciseAfterToolHook(): Promise<void> {
 	const replayToolManager = createToolManager({ agentRepository: replayHomeJson });
 	replayToolManager.applyToolDefaults({ approval: settings().approval });
 	new ModelManager({ agentRepository: replayHomeJson }).applyRetry(settings().retry);
-	new ModelManager({ agentRepository: replayHomeJson }).replaceRows(rows);
+	new ModelManager({ agentRepository: replayHomeJson }).replaceRows(modelConfigList);
 	const replayed = await openAgent({
 		session: reopenedFile,
 		modelPort: fake.modelPort,
@@ -1090,19 +1092,19 @@ async function exerciseAfterToolHook(): Promise<void> {
 	opened.set(replayed, { id: reopenedFile.sessionId, session: reopenedFile, home: replayHome, birthEntryId: "" });
 	try {
 		await within("the reopened run", 10_000, replayed.prompt(sidOf(replayed), "one more time"));
-		await within("settle()", 10_000, replayed.settle(sidOf(replayed)));
+		await within("settle()", 10_000, internalsOf(replayed).settle(sidOf(replayed)));
 		check(
 			"a request after reopen still carries the rewrite",
-			(sentReplay[0]?.texts ?? []).some((text) => text.includes("REPLACED BY THE TEST HOOK")),
-			JSON.stringify(sentReplay[0]?.texts),
+			(sentReplayList[0]?.texts ?? []).some((text) => text.includes("REPLACED BY THE TEST HOOK")),
+			JSON.stringify(sentReplayList[0]?.texts),
 		);
 		check(
 			"and still not what the tool returned",
-			(sentReplay[0]?.texts ?? []).every((text) => !text.includes("the tool's own words")),
-			JSON.stringify(sentReplay[0]?.texts),
+			(sentReplayList[0]?.texts ?? []).every((text) => !text.includes("the tool's own words")),
+			JSON.stringify(sentReplayList[0]?.texts),
 		);
 	} finally {
-		await replayed.close(sidOf(replayed));
+		await internalsOf(replayed).close(sidOf(replayed));
 	}
 }
 
@@ -1127,8 +1129,8 @@ async function exerciseOutputBackstop(): Promise<void> {
 		execute: async () => ({ content: [{ type: "text", text: huge }], details: undefined }),
 	});
 
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		fakeAssistantMessage(fakeToolCall("unbounded", {})),
 		fakeAssistantMessage("clipped"),
 		fakeAssistantMessage("again"),
@@ -1136,9 +1138,9 @@ async function exerciseOutputBackstop(): Promise<void> {
 	const agent = await openSession({}, {}, toolManager);
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "run the unbounded tool"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
-	const shown = (sent[1]?.texts ?? []).find((text) => text.includes("HEAD-")) ?? "";
+	const shown = (sentRequestList[1]?.texts ?? []).find((text) => text.includes("HEAD-")) ?? "";
 	check("so the request the model received is inside the budget", Buffer.byteLength(shown) <= MAX_TOOL_RESULT_BYTES, `${Buffer.byteLength(shown)} bytes`);
 	check("with a notice that it was clipped", shown.includes("characters omitted"), shown.slice(0, 80));
 	check("and it is shorter than what the tool returned", shown.length < huge.length, `${shown.length} of ${huge.length}`);
@@ -1165,7 +1167,7 @@ async function exerciseOutputBackstop(): Promise<void> {
 		`${archivedText.length} of ${huge.length}`,
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1176,31 +1178,31 @@ async function exerciseOutputBackstop(): Promise<void> {
  */
 async function exerciseApprovalPrompt(): Promise<void> {
 	process.stdout.write("approval prompt\n");
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
 	const agent = await openSession();
 
 	await within("the first run", 10_000, agent.prompt(sidOf(agent), "what needs approval"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
-	check("no tool asks for approval yet", approvalTools(sent[0]?.prompt ?? "") === "", JSON.stringify(approvalTools(sent[0]?.prompt ?? "")));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
+	check("no tool asks for approval yet", approvalTools(sentRequestList[0]?.prompt ?? "") === "", JSON.stringify(approvalTools(sentRequestList[0]?.prompt ?? "")));
 
 	agent.applySettings({ approval: { bash: true } });
 	await within("the second run", 10_000, agent.prompt(sidOf(agent), "and now"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check(
 		"the next request's leading system message names bash",
-		approvalTools(sent[1]?.prompt ?? "") === "bash",
-		JSON.stringify(approvalTools(sent[1]?.prompt ?? "")),
+		approvalTools(sentRequestList[1]?.prompt ?? "") === "bash",
+		JSON.stringify(approvalTools(sentRequestList[1]?.prompt ?? "")),
 	);
-	check("and that message still leads the request", sent[1]?.roles[0] === "system", JSON.stringify(sent[1]?.roles));
+	check("and that message still leads the request", sentRequestList[1]?.roles[0] === "system", JSON.stringify(sentRequestList[1]?.roles));
 	check(
 		"carrying the tool declarations as well",
-		JSON.stringify(sent[1]?.tools) === JSON.stringify(["read", "write", "edit", "glob", "grep", "bash"]),
-		JSON.stringify(sent[1]?.tools),
+		JSON.stringify(sentRequestList[1]?.tools) === JSON.stringify(["read", "write", "edit", "glob", "grep", "bash"]),
+		JSON.stringify(sentRequestList[1]?.tools),
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1225,7 +1227,7 @@ async function exerciseApprovalDenial(): Promise<void> {
 	check("the run ended at the gate rather than parking", ended.ok);
 	check("and the waiting call is derived from the ledger", gated.snapshot(sidOf(gated)).pendingApprovals.length > 0);
 	check("the snapshot names exactly the call the gate stopped on", gated.snapshot(sidOf(gated)).pendingApprovals.length === 1, JSON.stringify(gated.snapshot(sidOf(gated)).pendingApprovals));
-	await within("settle()", 10_000, gated.settle(sidOf(gated)));
+	await within("settle()", 10_000, internalsOf(gated).settle(sidOf(gated)));
 
 	const gatedResults = toolResultTexts(gated);
 	check(
@@ -1242,7 +1244,7 @@ async function exerciseApprovalDenial(): Promise<void> {
 	const callId = gated.snapshot(sidOf(gated)).pendingApprovals[0]?.toolCallId ?? "";
 	check("the suspended call is the one the predicate answers", gated.hasPendingApproval(sidOf(gated), callId), callId);
 	await within("the deny's recovery run", 10_000, gated.respondApproval(sidOf(gated), callId, false));
-	await within("settle() after the deny", 10_000, gated.settle(sidOf(gated)));
+	await within("settle() after the deny", 10_000, internalsOf(gated).settle(sidOf(gated)));
 
 	const deniedResults = toolResultTexts(gated);
 	check(
@@ -1253,35 +1255,35 @@ async function exerciseApprovalDenial(): Promise<void> {
 	check("the answered call is no longer waiting", !gated.hasPendingApproval(sidOf(gated), callId));
 	check("and the model answered the denial", gated.snapshot(sidOf(gated)).messages.some((message) => message.role === "assistant" && textOf(message) === "done"));
 
-	await gated.close(sidOf(gated));
+	await internalsOf(gated).close(sidOf(gated));
 
 	// Granted: the recovery run re-runs the call through the gate and the tool itself — the gate
 	// lets it through because the grant recorded the session's own approval choice.
 	const granted = await openSession({ approval: { read: true } });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("done")]);
 	await within("the grant's run to the gate", 10_000, granted.prompt(sidOf(granted), "read the notes"));
-	check("the grant starts from a tool the map gates", granted.getApprovals(sidOf(granted)).read === true);
+	check("the grant starts from a tool the map gates", approvalsOf(granted, sidOf(granted)).read === true);
 	const grantedId = granted.snapshot(sidOf(granted)).pendingApprovals[0]?.toolCallId ?? "";
 	await within("the grant's recovery run", 10_000, granted.respondApproval(sidOf(granted), grantedId, true));
-	await within("settle() after the grant", 10_000, granted.settle(sidOf(granted)));
+	await within("settle() after the grant", 10_000, internalsOf(granted).settle(sidOf(granted)));
 
-	check("a grant is one-shot: the effective map still follows the baseline", granted.getApprovals(sidOf(granted)).read === true);
+	check("a grant is one-shot: the effective map still follows the baseline", approvalsOf(granted, sidOf(granted)).read === true);
 	check("the granted call ran and its result is in the session", toolResultTexts(granted).some((text) => text.includes("notes.txt")), JSON.stringify(toolResultTexts(granted)));
 	check("the answered call is no longer waiting", !granted.hasPendingApproval(sidOf(granted), grantedId));
 	check("and the model carried on after the granted call", granted.snapshot(sidOf(granted)).messages.some((message) => message.role === "assistant" && textOf(message) === "done"));
 
-	await granted.close(sidOf(granted));
+	await internalsOf(granted).close(sidOf(granted));
 
 	// A call that dangles the way a crash leaves one: the tool_use is in the session, the result is
 	// not, and the ledger is where the waiting shows. An abandonment keeps its own reason.
 	const abandoned = await openSession();
-	abandoned.sessionManager.appendMessage(bagOf(abandoned), fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })));
+	internalsOf(abandoned).sessionManager.appendMessage(bagOf(abandoned), fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })));
 	check("the dangling call is derived from the ledger", abandoned.snapshot(sidOf(abandoned)).pendingApprovals.length > 0);
 	const waiting = abandoned.snapshot(sidOf(abandoned)).pendingApprovals[0]?.toolCallId ?? "";
 	check("the predicate names the waiting call", abandoned.hasPendingApproval(sidOf(abandoned), waiting), waiting);
 	check("an id nothing waits on is not pending", !abandoned.hasPendingApproval(sidOf(abandoned), "no-such-call"));
 
-	abandoned.denyAllApprovals(sidOf(abandoned), "No window answered this approval.");
+	internalsOf(abandoned).denyAllApprovals(sidOf(abandoned), "No window answered this approval.");
 	check("the predicate cleared once the answer arrived", !abandoned.hasPendingApproval(sidOf(abandoned), waiting));
 
 	const denialResults = toolResultTexts(abandoned);
@@ -1296,7 +1298,7 @@ async function exerciseApprovalDenial(): Promise<void> {
 		JSON.stringify(denialResults),
 	);
 
-	await abandoned.close(sidOf(abandoned));
+	await internalsOf(abandoned).close(sidOf(abandoned));
 }
 
 /**
@@ -1308,29 +1310,29 @@ async function exerciseApprovalDenial(): Promise<void> {
  */
 async function exerciseToolChangeResend(): Promise<void> {
 	process.stdout.write("tool change resend\n");
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
 	const narrowed = ["read", "edit", "glob", "grep", "bash"];
 	const agent = await openSession({ modes: [{ name: "narrow", tools: narrowed, approval: NO_GATES }] });
 
 	await within("the first run", 10_000, agent.prompt(sidOf(agent), "which tools do you have"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	const dropped = "bash";
 	agent.applyConfig(sidOf(agent), { mode: "narrow" });
 	await within("the second run", 10_000, agent.prompt(sidOf(agent), "and now"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
-	check("the first request declared the tool", sent[0]?.tools.includes(dropped) === true, JSON.stringify(sent[0]?.tools));
+	check("the first request declared the tool", sentRequestList[0]?.tools.includes(dropped) === true, JSON.stringify(sentRequestList[0]?.tools));
 	check(
 		"the change was resent as the complete list on the next request",
-		JSON.stringify(sent[1]?.tools) === JSON.stringify(narrowed),
-		JSON.stringify(sent[1]?.tools),
+		JSON.stringify(sentRequestList[1]?.tools) === JSON.stringify(narrowed),
+		JSON.stringify(sentRequestList[1]?.tools),
 	);
 	check(
 		"the request still opens with one system message",
-		sent[1]?.roles.filter((role) => role === "system").length === 1,
-		JSON.stringify(sent[1]?.roles),
+		sentRequestList[1]?.roles.filter((role) => role === "system").length === 1,
+		JSON.stringify(sentRequestList[1]?.roles),
 	);
 	check(
 		"and no system message was recorded for the change",
@@ -1338,7 +1340,7 @@ async function exerciseToolChangeResend(): Promise<void> {
 		JSON.stringify(agent.snapshot(sidOf(agent)).messages.map((message) => message.role)),
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1358,13 +1360,13 @@ async function exerciseToolManager(): Promise<void> {
 	const toolManager = createToolManager({ agentRepository: new AgentFileStore({ home: tableHome, storeDir: join(tableHome, "sessions") }) });
 	const builtIns = ["read", "write", "edit", "glob", "grep", "bash"];
 
-	check("names() holds the six built-ins in registration order", JSON.stringify(toolManager.names()) === JSON.stringify(builtIns), JSON.stringify(toolManager.names()));
+	check("getToolNameList() holds the six built-ins in registration order", JSON.stringify(toolManager.getToolNameList()) === JSON.stringify(builtIns), JSON.stringify(toolManager.getToolNameList()));
 	check("get() returns the named tool", toolManager.get("bash")?.name === "bash");
 	check("get() returns undefined for a name nobody knows", toolManager.get("nope") === undefined);
 	check("executionMode is a field on the instance", toolManager.get("bash")?.executionMode === "sequential", String(toolManager.get("bash")?.executionMode));
 	check("get() answers the same instance every time", toolManager.get("bash") === toolManager.get("bash"));
-	check("while names() keeps every tool", toolManager.names().length === 6, String(toolManager.names().length));
-	check("and a name this build does not know is dropped by the read, not thrown at", JSON.stringify(narrowToKnown(["read", "nope"], toolManager.names())) === JSON.stringify(["read"]), JSON.stringify(narrowToKnown(["read", "nope"], toolManager.names())));
+	check("while getToolNameList() keeps every tool", toolManager.getToolNameList().length === 6, String(toolManager.getToolNameList().length));
+	check("and a name this build does not know is dropped by the read, not thrown at", JSON.stringify(narrowToKnown(["read", "nope"], toolManager.getToolNameList())) === JSON.stringify(["read"]), JSON.stringify(narrowToKnown(["read", "nope"], toolManager.getToolNameList())));
 
 	const noop: Tool<any> = {
 		name: "noop",
@@ -1374,7 +1376,7 @@ async function exerciseToolManager(): Promise<void> {
 		execute: async () => ({ content: [{ type: "text", text: "noop" }], details: undefined }),
 	};
 	toolManager.register(noop);
-	check("register() adds the tool to the table", toolManager.get("noop") === noop && toolManager.names().includes("noop"), JSON.stringify(toolManager.names()));
+	check("register() adds the tool to the table", toolManager.get("noop") === noop && toolManager.getToolNameList().includes("noop"), JSON.stringify(toolManager.getToolNameList()));
 	let duplicate = "";
 	try {
 		toolManager.register(noop);
@@ -1409,8 +1411,8 @@ async function exerciseToolManager(): Promise<void> {
 	};
 	toolManager.register(probe);
 
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		fakeAssistantMessage(fakeToolCall("probe", {})),
 		fakeAssistantMessage("first done"),
 		fakeAssistantMessage(fakeToolCall("probe", {})),
@@ -1418,30 +1420,30 @@ async function exerciseToolManager(): Promise<void> {
 	]);
 	const agent = await openSession({ modes: [{ name: "probe-only", tools: ["read", "probe"], approval: NO_GATES }] }, {}, toolManager);
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "probe once"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 	// A narrowing between the two requests: `read` and `probe` stay, `noop` and the rest go.
 	agent.applyConfig(sidOf(agent), { mode: "probe-only" });
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "probe once more"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("the request ran the table's own instance", ran[0] === toolManager.get("probe"));
 	check("and the next request ran that same one", ran[0] === ran[1]);
-	check("while the request's tool list itself is new per request", sent[0]?.instances !== sent[1]?.instances);
+	check("while the request's tool list itself is new per request", sentRequestList[0]?.instances !== sentRequestList[1]?.instances);
 	check(
 		"the choice, not the table, decides what a request declares",
-		JSON.stringify(sent[2]?.tools) === JSON.stringify(["read", "probe"]) && sent[2]?.tools.includes("noop") === false,
-		JSON.stringify(sent[2]?.tools),
+		JSON.stringify(sentRequestList[2]?.tools) === JSON.stringify(["read", "probe"]) && sentRequestList[2]?.tools.includes("noop") === false,
+		JSON.stringify(sentRequestList[2]?.tools),
 	);
 
-	const other: SentRequest[] = [];
-	recordRequests(other, [fakeAssistantMessage(fakeToolCall("probe", {})), fakeAssistantMessage("third done")]);
+	const otherSentRequestList: SentRequest[] = [];
+	recordRequests(otherSentRequestList, [fakeAssistantMessage(fakeToolCall("probe", {})), fakeAssistantMessage("third done")]);
 	const secondSession = await openSession({}, {}, toolManager);
 	await within("the run", 10_000, secondSession.prompt(sidOf(secondSession), "probe from elsewhere"));
-	await within("settle()", 10_000, secondSession.settle(sidOf(secondSession)));
+	await within("settle()", 10_000, internalsOf(secondSession).settle(sidOf(secondSession)));
 	check("another session ran that same instance too", ran[2] === toolManager.get("probe"));
 
-	await agent.close(sidOf(agent));
-	await secondSession.close(sidOf(secondSession));
+	await internalsOf(agent).close(sidOf(agent));
+	await internalsOf(secondSession).close(sidOf(secondSession));
 }
 
 /**
@@ -1453,8 +1455,8 @@ async function exerciseToolManager(): Promise<void> {
  */
 async function exerciseActiveTools(): Promise<void> {
 	process.stdout.write("active tools\n");
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")]);
 	const narrowed = ["read", "edit", "glob", "grep", "bash"];
 	const agent = await openSession({ modes: [{ name: "narrow", tools: narrowed, approval: NO_GATES }] });
 
@@ -1464,24 +1466,24 @@ async function exerciseActiveTools(): Promise<void> {
 	});
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "what can you do"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
-	check("the registry reports the built-ins", JSON.stringify(agent.toolNames()) === JSON.stringify(["read", "write", "edit", "glob", "grep", "bash"]), JSON.stringify(agent.toolNames()));
-	check("and the model was offered write", availableTools(sent[0]?.prompt ?? "").includes("write"), JSON.stringify(availableTools(sent[0]?.prompt ?? "")));
-	check("which the request also declared", sent[0]?.tools.includes("write") === true, JSON.stringify(sent[0]?.tools));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
+	check("the registry reports the built-ins", JSON.stringify(agent.getToolNameList()) === JSON.stringify(["read", "write", "edit", "glob", "grep", "bash"]), JSON.stringify(agent.getToolNameList()));
+	check("and the model was offered write", availableTools(sentRequestList[0]?.prompt ?? "").includes("write"), JSON.stringify(availableTools(sentRequestList[0]?.prompt ?? "")));
+	check("which the request also declared", sentRequestList[0]?.tools.includes("write") === true, JSON.stringify(sentRequestList[0]?.tools));
 
 	agent.applyConfig(sidOf(agent), { mode: "narrow" });
 	check("snapshot.mode names the applied mode", agent.snapshot(sidOf(agent)).mode === "narrow", agent.snapshot(sidOf(agent)).mode);
-	check("toolNames still reports every registered tool", agent.toolNames().length === 6, JSON.stringify(agent.toolNames()));
+	check("getToolNameList still reports every registered tool", agent.getToolNameList().length === 6, JSON.stringify(agent.getToolNameList()));
 	check("the change is announced, so a client needs no new snapshot", JSON.stringify(seats) === JSON.stringify(["narrow"]), JSON.stringify(seats));
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "and now"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
-	check("the next prompt no longer offers write", availableTools(sent[1]?.prompt ?? "").includes("write") === false, JSON.stringify(availableTools(sent[1]?.prompt ?? "")));
-	check("while keeping the other tools", availableTools(sent[1]?.prompt ?? "").includes("read") && availableTools(sent[1]?.prompt ?? "").includes("bash"), JSON.stringify(availableTools(sent[1]?.prompt ?? "")));
-	check("and the request declares the narrower set", JSON.stringify(sent[1]?.tools) === JSON.stringify(narrowed), JSON.stringify(sent[1]?.tools));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
+	check("the next prompt no longer offers write", availableTools(sentRequestList[1]?.prompt ?? "").includes("write") === false, JSON.stringify(availableTools(sentRequestList[1]?.prompt ?? "")));
+	check("while keeping the other tools", availableTools(sentRequestList[1]?.prompt ?? "").includes("read") && availableTools(sentRequestList[1]?.prompt ?? "").includes("bash"), JSON.stringify(availableTools(sentRequestList[1]?.prompt ?? "")));
+	check("and the request declares the narrower set", JSON.stringify(sentRequestList[1]?.tools) === JSON.stringify(narrowed), JSON.stringify(sentRequestList[1]?.tools));
 	check("both asks are in the session", textsOf(agent).length === 2, JSON.stringify(textsOf(agent)));
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1507,7 +1509,7 @@ async function exerciseDeactivatedToolCall(): Promise<void> {
 
 	recordRequests([], [fakeAssistantMessage(fakeToolCall("write", { path: "blocked.txt", content: "nope" })), fakeAssistantMessage("done")]);
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "write blocked.txt"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("the deactivated call ran and failed", ends.length === 1 && ends[0]?.toolName === "write" && ends[0]?.isError === true, JSON.stringify(ends));
 	check("with a not-found error rather than a result", ends[0]?.text.includes("not found") === true, JSON.stringify(ends[0]?.text));
@@ -1525,11 +1527,11 @@ async function exerciseDeactivatedToolCall(): Promise<void> {
 	agent.applyConfig(sidOf(agent), { mode: null });
 	recordRequests([], [fakeAssistantMessage(fakeToolCall("write", { path: "allowed.txt", content: "yes" })), fakeAssistantMessage("written")]);
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "write allowed.txt"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 	check("switched back on, the same call runs", ends[1]?.toolName === "write" && ends[1]?.isError === false, JSON.stringify(ends[1]));
 	check("and reaches the directory", (await access(join(root, "allowed.txt")).then(() => true, () => false)) === true);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1567,7 +1569,7 @@ async function exerciseDeactivatedToolCall(): Promise<void> {
 		fakeAssistantMessage("done"),
 	]);
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "read the file and run echo"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check(
 		"both calls were announced before either result landed",
@@ -1580,17 +1582,17 @@ async function exerciseDeactivatedToolCall(): Promise<void> {
 		JSON.stringify(bashEnd),
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** An unknown mode name is refused before anything moves, so the session keeps the pointer it had. */
 async function exerciseUnknownTool(): Promise<void> {
 	process.stdout.write("unknown tool\n");
 	const agent = await openSession({ modes: [{ name: "reader", tools: ["read"], approval: NO_GATES }] });
-	const before = JSON.stringify(agent.sessionManager.getRecordedToolConfig(bagOf(agent)));
+	const before = JSON.stringify(internalsOf(agent).sessionManager.getRecordedToolConfig(bagOf(agent)));
 
-	const seen: AgentSessionEvent[] = [];
-	onSessionEvent(agent, (event) => seen.push(event));
+	const agentSessionEventList: AgentSessionEvent[] = [];
+	onSessionEvent(agent, (event) => agentSessionEventList.push(event));
 
 	let threw = false;
 	try {
@@ -1599,39 +1601,39 @@ async function exerciseUnknownTool(): Promise<void> {
 		threw = true;
 	}
 	check("applyConfig throws on an unknown mode name", threw);
-	check("the session keeps its previous pointer", JSON.stringify(agent.sessionManager.getRecordedToolConfig(bagOf(agent))) === before, `${before} -> ${JSON.stringify(agent.sessionManager.getRecordedToolConfig(bagOf(agent)))}`);
-	check("and no change was announced", seen.every((event) => event.type !== "config_changed"), JSON.stringify(seen.map(labelOf)));
+	check("the session keeps its previous pointer", JSON.stringify(internalsOf(agent).sessionManager.getRecordedToolConfig(bagOf(agent))) === before, `${before} -> ${JSON.stringify(internalsOf(agent).sessionManager.getRecordedToolConfig(bagOf(agent)))}`);
+	check("and no change was announced", agentSessionEventList.every((event) => event.type !== "config_changed"), JSON.stringify(agentSessionEventList.map(labelOf)));
 
 	fake.setResponses([fakeAssistantMessage("still here")]);
 	const run = await within("the run", 10_000, agent.prompt(sidOf(agent), "still working?"));
 	check("the session still runs after the refusal", run.ok);
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 	check("and answers", agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "still here"));
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** A mode whose list is empty is a conversation without tools, not a broken session. */
 async function exerciseEmptyToolSet(): Promise<void> {
 	process.stdout.write("empty tool set\n");
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [fakeAssistantMessage("a conversation it is")]);
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [fakeAssistantMessage("a conversation it is")]);
 	const agent = await openSession({ modes: [{ name: "silent", tools: [], approval: NO_GATES }] });
 
 	agent.applyConfig(sidOf(agent), { mode: "silent" });
 	check("an empty active set is allowed", agent.snapshot(sidOf(agent)).mode === "silent", agent.snapshot(sidOf(agent)).mode);
-	check("with nothing active and everything still registered", agent.toolNames().length === 6, JSON.stringify(agent.toolNames()));
+	check("with nothing active and everything still registered", agent.getToolNameList().length === 6, JSON.stringify(agent.getToolNameList()));
 
 	const run = await within("the run", 10_000, agent.prompt(sidOf(agent), "hello without tools"));
 	check("a session with no tools still holds a conversation", run.ok);
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
-	check("the model was told there are none", availableTools(sent[0]?.prompt ?? "") === "none.", JSON.stringify(availableTools(sent[0]?.prompt ?? "")));
-	check("and was offered no declarations at all", JSON.stringify(sent[0]?.tools) === "[]", JSON.stringify(sent[0]?.tools));
+	check("the model was told there are none", availableTools(sentRequestList[0]?.prompt ?? "") === "none.", JSON.stringify(availableTools(sentRequestList[0]?.prompt ?? "")));
+	check("and was offered no declarations at all", JSON.stringify(sentRequestList[0]?.tools) === "[]", JSON.stringify(sentRequestList[0]?.tools));
 	check("the question is in the session", textsOf(agent).includes("hello without tools"), JSON.stringify(textsOf(agent)));
 	check("and so is the answer", agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "a conversation it is"));
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** One failed provider call, in the shape the scripted transport streams: an error with no content. */
@@ -1660,8 +1662,8 @@ interface RetryTrace {
 async function exerciseRetry(): Promise<void> {
 	process.stdout.write("retry\n");
 	const base = fake.fakeState.callCount;
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		failedAttempt("503 service unavailable"),
 		failedAttempt("overloaded"),
 		fakeAssistantMessage("recovered"),
@@ -1669,49 +1671,49 @@ async function exerciseRetry(): Promise<void> {
 	]);
 	const agent = await openSession();
 
-	const trace: RetryTrace[] = [];
+	const retryTraceList: RetryTrace[] = [];
 	const live: { retrying: boolean; attempt: number }[] = [];
 	onSessionEvent(agent, (event) => {
 		if (event.type === "retry_scheduled") {
-			trace.push({
+			retryTraceList.push({
 				type: event.type,
 				attempt: event.attempt,
 				maxAttempts: event.maxAttempts,
 				delayMs: event.delayMs,
 				errorMessage: event.errorMessage,
 			});
-			live.push({ retrying: agent.snapshot(sidOf(agent)).isRetrying, attempt: agent.snapshot(sidOf(agent)).retryAttempt });
+			live.push({ retrying: agent.snapshot(sidOf(agent)).phase === "retrying", attempt: agent.snapshot(sidOf(agent)).retryAttempt });
 			return;
 		}
 		if (event.type === "retry_start") {
-			trace.push({ type: event.type, attempt: event.attempt, maxAttempts: event.maxAttempts });
+			retryTraceList.push({ type: event.type, attempt: event.attempt, maxAttempts: event.maxAttempts });
 			return;
 		}
 		if (event.type === "retry_end") {
-			trace.push({ type: event.type, attempt: event.attempt, success: event.success, finalError: event.finalError });
+			retryTraceList.push({ type: event.type, attempt: event.attempt, success: event.success, finalError: event.finalError });
 		}
 	});
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "retry question"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check(
 		"each failure is announced, waited out, and closed once",
-		JSON.stringify(trace.map((event) => event.type)) ===
+		JSON.stringify(retryTraceList.map((event) => event.type)) ===
 			JSON.stringify(["retry_scheduled", "retry_start", "retry_scheduled", "retry_start", "retry_end"]),
-		JSON.stringify(trace),
+		JSON.stringify(retryTraceList),
 	);
 	check(
 		"the first retry carries its attempt, budget, backoff and error",
-		JSON.stringify(trace[0]) ===
+		JSON.stringify(retryTraceList[0]) ===
 			JSON.stringify({ type: "retry_scheduled", attempt: 1, maxAttempts: 3, delayMs: 10, errorMessage: "503 service unavailable" }),
-		JSON.stringify(trace[0]),
+		JSON.stringify(retryTraceList[0]),
 	);
-	check("the backoff doubles per attempt", trace[2]?.delayMs === 20, JSON.stringify(trace[2]));
+	check("the backoff doubles per attempt", retryTraceList[2]?.delayMs === 20, JSON.stringify(retryTraceList[2]));
 	check(
 		"and the loop ends on the successful retry",
-		JSON.stringify(trace[4]) === JSON.stringify({ type: "retry_end", attempt: 2, success: true }),
-		JSON.stringify(trace[4]),
+		JSON.stringify(retryTraceList[4]) === JSON.stringify({ type: "retry_end", attempt: 2, success: true }),
+		JSON.stringify(retryTraceList[4]),
 	);
 	check(
 		"the snapshot reports the attempt while it waits",
@@ -1740,14 +1742,14 @@ async function exerciseRetry(): Promise<void> {
 	);
 	check(
 		"and nothing is retrying once it answered",
-		agent.snapshot(sidOf(agent)).isRetrying === false && agent.snapshot(sidOf(agent)).retryAttempt === 0 && agent.snapshot(sidOf(agent)).isRetrying === false,
-		`retrying=${agent.snapshot(sidOf(agent)).isRetrying} attempt=${agent.snapshot(sidOf(agent)).retryAttempt}`,
+		agent.snapshot(sidOf(agent)).phase !== "retrying" && agent.snapshot(sidOf(agent)).retryAttempt === 0 && agent.snapshot(sidOf(agent)).phase !== "retrying",
+		`phase=${agent.snapshot(sidOf(agent)).phase} attempt=${agent.snapshot(sidOf(agent)).retryAttempt}`,
 	);
 
 	await within("the second run", 10_000, agent.prompt(sidOf(agent), "second question"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
-	const next = sent[3];
+	const next = sentRequestList[3];
 	check(
 		"the next request carries the question exactly once",
 		(next?.texts ?? []).filter((text) => text === "retry question").length === 1,
@@ -1764,7 +1766,7 @@ async function exerciseRetry(): Promise<void> {
 		JSON.stringify(next?.roles),
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1785,7 +1787,7 @@ async function exerciseNonRetryableError(): Promise<void> {
 	});
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "quota question"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("the provider was asked once", fake.fakeState.callCount - base === 1, String(fake.fakeState.callCount - base));
 	check("nothing was retried", trace.length === 0, JSON.stringify(trace));
@@ -1800,11 +1802,11 @@ async function exerciseNonRetryableError(): Promise<void> {
 	);
 	check(
 		"and nothing claims to be retrying",
-		agent.snapshot(sidOf(agent)).isRetrying === false && agent.snapshot(sidOf(agent)).retryAttempt === 0,
-		`retrying=${agent.snapshot(sidOf(agent)).isRetrying} attempt=${agent.snapshot(sidOf(agent)).retryAttempt}`,
+		agent.snapshot(sidOf(agent)).phase !== "retrying" && agent.snapshot(sidOf(agent)).retryAttempt === 0,
+		`phase=${agent.snapshot(sidOf(agent)).phase} attempt=${agent.snapshot(sidOf(agent)).retryAttempt}`,
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** The budget runs out: the last error is the session record's, and the session stops retrying. */
@@ -1819,29 +1821,29 @@ async function exerciseRetryExhaustion(): Promise<void> {
 	]);
 	const agent = await openSession({ retry: retryPolicy({ maxRetries: 2 }) });
 
-	const trace: RetryTrace[] = [];
+	const retryTraceList: RetryTrace[] = [];
 	onSessionEvent(agent, (event) => {
 		if (event.type === "retry_scheduled") {
-			trace.push({ type: event.type, attempt: event.attempt, maxAttempts: event.maxAttempts });
+			retryTraceList.push({ type: event.type, attempt: event.attempt, maxAttempts: event.maxAttempts });
 		}
 		if (event.type === "retry_end") {
-			trace.push({ type: event.type, attempt: event.attempt, success: event.success, finalError: event.finalError });
+			retryTraceList.push({ type: event.type, attempt: event.attempt, success: event.success, finalError: event.finalError });
 		}
 	});
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "doomed question"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("the budget is the first call plus maxRetries", fake.fakeState.callCount - base === 3, String(fake.fakeState.callCount - base));
 	check(
 		"two retries were scheduled and closed",
-		JSON.stringify(trace) ===
+		JSON.stringify(retryTraceList) ===
 			JSON.stringify([
 				{ type: "retry_scheduled", attempt: 1, maxAttempts: 2 },
 				{ type: "retry_scheduled", attempt: 2, maxAttempts: 2 },
 				{ type: "retry_end", attempt: 2, success: false, finalError: "503 third" },
 			]),
-		JSON.stringify(trace),
+		JSON.stringify(retryTraceList),
 	);
 	check(
 		"the last error is the one the session shows",
@@ -1852,14 +1854,14 @@ async function exerciseRetryExhaustion(): Promise<void> {
 	);
 	check(
 		"and the session stopped retrying",
-		agent.snapshot(sidOf(agent)).isRetrying === false &&
+		agent.snapshot(sidOf(agent)).phase !== "retrying" &&
 			agent.snapshot(sidOf(agent)).retryAttempt === 0 &&
-			agent.snapshot(sidOf(agent)).isRetrying === false &&
+			agent.snapshot(sidOf(agent)).phase !== "retrying" &&
 			agent.snapshot(sidOf(agent)).retryAttempt === 0,
-		`retrying=${agent.snapshot(sidOf(agent)).isRetrying} attempt=${agent.snapshot(sidOf(agent)).retryAttempt}`,
+		`phase=${agent.snapshot(sidOf(agent)).phase} attempt=${agent.snapshot(sidOf(agent)).retryAttempt}`,
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1886,15 +1888,15 @@ async function exerciseRetryAbort(): Promise<void> {
 	await within("the backoff", 5_000, scheduled);
 	check(
 		"the retry is pending, not the provider",
-		agent.snapshot(sidOf(agent)).isRetrying === true && agent.snapshot(sidOf(agent)).retryAttempt === 1,
+		agent.snapshot(sidOf(agent)).phase === "retrying" && agent.snapshot(sidOf(agent)).retryAttempt === 1,
 		String(agent.snapshot(sidOf(agent)).retryAttempt),
 	);
 
 	const aborted = await within("abort()", 5_000, agent.abort(sidOf(agent)));
 	check("abort() returns", aborted.ok);
-	const settled = await within("settle()", 2_000, agent.settle(sidOf(agent)));
+	const settled = await within("settle()", 2_000, internalsOf(agent).settle(sidOf(agent)));
 	check("settle() resolves instead of waiting out the backoff", settled.ok);
-	check("the retry is over", agent.snapshot(sidOf(agent)).isRetrying === false && agent.snapshot(sidOf(agent)).retryAttempt === 0, `retrying=${agent.snapshot(sidOf(agent)).isRetrying}`);
+	check("the retry is over", agent.snapshot(sidOf(agent)).phase !== "retrying" && agent.snapshot(sidOf(agent)).retryAttempt === 0, `phase=${agent.snapshot(sidOf(agent)).phase}`);
 	check("the provider was asked once", fake.fakeState.callCount - base === 1, String(fake.fakeState.callCount - base));
 	check(
 		"the partial turn is on disk",
@@ -1903,7 +1905,7 @@ async function exerciseRetryAbort(): Promise<void> {
 	);
 
 	await within("the run", 5_000, running);
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** `retry.enabled: false` is the behaviour before retries existed, failure for failure. */
@@ -1919,7 +1921,7 @@ async function exerciseRetryDisabled(): Promise<void> {
 	});
 
 	await within("the failed run", 10_000, agent.prompt(sidOf(agent), "no retry question"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("one call, as before", fake.fakeState.callCount - base === 1, String(fake.fakeState.callCount - base));
 	check("no retry was announced", trace.length === 0, JSON.stringify(trace));
@@ -1935,7 +1937,7 @@ async function exerciseRetryDisabled(): Promise<void> {
 
 	fake.setResponses([fakeAssistantMessage("plain answer")]);
 	await within("the healthy run", 10_000, agent.prompt(sidOf(agent), "and now normally"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check(
 		"a healthy call still streams through untouched",
@@ -1944,11 +1946,11 @@ async function exerciseRetryDisabled(): Promise<void> {
 	);
 	check(
 		"and the snapshot never claims to be retrying",
-		agent.snapshot(sidOf(agent)).isRetrying === false && agent.snapshot(sidOf(agent)).retryAttempt === 0,
-		`retrying=${agent.snapshot(sidOf(agent)).isRetrying}`,
+		agent.snapshot(sidOf(agent)).phase !== "retrying" && agent.snapshot(sidOf(agent)).retryAttempt === 0,
+		`phase=${agent.snapshot(sidOf(agent)).phase}`,
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -1974,7 +1976,7 @@ async function exerciseContextOverflow(): Promise<void> {
 	});
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "overflow question"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("an overflow is asked once", fake.fakeState.callCount - base === 1, String(fake.fakeState.callCount - base));
 	check("no retry was scheduled for it", trace.length === 0, JSON.stringify(trace));
@@ -1989,11 +1991,11 @@ async function exerciseContextOverflow(): Promise<void> {
 	);
 	check(
 		"with nothing left retrying",
-		agent.snapshot(sidOf(agent)).isRetrying === false && agent.snapshot(sidOf(agent)).retryAttempt === 0,
-		`retrying=${agent.snapshot(sidOf(agent)).isRetrying}`,
+		agent.snapshot(sidOf(agent)).phase !== "retrying" && agent.snapshot(sidOf(agent)).retryAttempt === 0,
+		`phase=${agent.snapshot(sidOf(agent)).phase}`,
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -2005,8 +2007,8 @@ async function exerciseContextOverflow(): Promise<void> {
  */
 async function exerciseCompactionFailure(): Promise<void> {
 	process.stdout.write("compaction failure\n");
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		fakeAssistantMessage("answer one"),
 		fakeAssistantMessage("answer two"),
 		failedAttempt("summarization blew up"),
@@ -2028,7 +2030,7 @@ async function exerciseCompactionFailure(): Promise<void> {
 		const run = await within("a run", 10_000, agent.prompt(sidOf(agent), text));
 		check(`"${text.slice(0, 12)}..." completes`, run.ok);
 	}
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	check("the failure is announced and no compaction is", JSON.stringify(announced) === JSON.stringify(["compaction_failed"]), JSON.stringify(announced));
 	check(
@@ -2038,13 +2040,13 @@ async function exerciseCompactionFailure(): Promise<void> {
 	);
 	check(
 		"so the next request still carries what it would have replaced",
-		(sent[3]?.texts ?? []).some((text) => text.includes("question one")) &&
-			(sent[3]?.texts ?? []).some((text) => text.includes("answer one")),
-		JSON.stringify(sent[3]?.texts),
+		(sentRequestList[3]?.texts ?? []).some((text) => text.includes("question one")) &&
+			(sentRequestList[3]?.texts ?? []).some((text) => text.includes("answer one")),
+		JSON.stringify(sentRequestList[3]?.texts),
 	);
 	check("and the run carried on to an answer", agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "answer three"));
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -2072,9 +2074,9 @@ async function exerciseModelFromRow(): Promise<void> {
 		},
 	};
 
-	const keyedRows: ModelConfig[] = [{ ...ROW, name: "keyed", apiKey: "first-key", baseUrl: "http://127.0.0.1:1/v1" }];
+	const keyedModelConfigList: ModelConfig[] = [{ ...ROW, name: "keyed", apiKey: "first-key", baseUrl: "http://127.0.0.1:1/v1" }];
 	fake.setResponses([fakeAssistantMessage("answered")]);
-	const agent = await openSession({}, { models: keyedRows, modelPort: modelPort });
+	const agent = await openSession({}, { models: keyedModelConfigList, modelPort: modelPort });
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "hello"));
 	check("the model carries the row's key", sent[0]?.key === "first-key", String(sent[0]?.key));
 	check(
@@ -2086,13 +2088,13 @@ async function exerciseModelFromRow(): Promise<void> {
 
 	// No catalog is rebuilt and no session reopened: the row is read again before the next request, so
 	// every field of it is as fresh as the file was — not just the key.
-	const recordedOf = (): string => JSON.stringify(agent.sessionManager.getRecordedSettings(bagOf(agent)).model);
+	const recordedOf = (): string => JSON.stringify(internalsOf(agent).sessionManager.getRecordedSettings(bagOf(agent)).model);
 	const recordedBefore = recordedOf();
-	keyedRows[0]!.apiKey = "corrected-key";
-	keyedRows[0]!.baseUrl = "http://127.0.0.1:2/v1";
+	keyedModelConfigList[0]!.apiKey = "corrected-key";
+	keyedModelConfigList[0]!.baseUrl = "http://127.0.0.1:2/v1";
 	// 行编辑落盘（设置归属重构 §5）：目录是 ModelManager 每次现读的文件，内存数组的改动不再被隔着
 	// 持有者看见——把改好的行整表写回，下一请求才读得到。
-	new ModelManager({ agentRepository: new AgentFileStore({ home: homeOf(agent), storeDir: join(homeOf(agent), "sessions") }) }).replaceRows(keyedRows);
+	new ModelManager({ agentRepository: new AgentFileStore({ home: homeOf(agent), storeDir: join(homeOf(agent), "sessions") }) }).replaceRows(keyedModelConfigList);
 	fake.setResponses([fakeAssistantMessage("answered again")]);
 	await within("the second run", 10_000, agent.prompt(sidOf(agent), "again"));
 	check("a corrected key is used by the next message", sent[1]?.key === "corrected-key", String(sent[1]?.key));
@@ -2102,8 +2104,8 @@ async function exerciseModelFromRow(): Promise<void> {
 	check("and neither rewrites the recorded model", recordedOf() === recordedBefore, `${recordedOf()} vs ${recordedBefore}`);
 
 	// A wire id that moves is a different model answering, and the session says so.
-	keyedRows[0]!.id = "faux-2";
-	new ModelManager({ agentRepository: new AgentFileStore({ home: homeOf(agent), storeDir: join(homeOf(agent), "sessions") }) }).replaceRows(keyedRows);
+	keyedModelConfigList[0]!.id = "faux-2";
+	new ModelManager({ agentRepository: new AgentFileStore({ home: homeOf(agent), storeDir: join(homeOf(agent), "sessions") }) }).replaceRows(keyedModelConfigList);
 	fake.setResponses([fakeAssistantMessage("answered a third time")]);
 	await within("the third run", 10_000, agent.prompt(sidOf(agent), "and again"));
 	check("a renamed wire id reaches the request", sent[2]?.id === "faux-2", String(sent[2]?.id));
@@ -2113,7 +2115,7 @@ async function exerciseModelFromRow(): Promise<void> {
 	await within("the fourth run", 10_000, agent.prompt(sidOf(agent), "once more"));
 	check("while a request on the same id records nothing new", recordedOf() === JSON.stringify({ name: "keyed", modelId: "faux-2" }), recordedOf());
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -2129,15 +2131,15 @@ async function exerciseModelSelection(): Promise<void> {
 
 	// A row no longer carries a default level or a claim about whether it reasons: the strength is the
 	// composer's, so a session nobody has spoken to opens at "off" — the request that asks for nothing.
-	const thinkerRows: ModelConfig[] = [{ ...ROW, name: "thinker", id: "claude-sonnet-4-5" }];
+	const thinkerModelConfigList: ModelConfig[] = [{ ...ROW, name: "thinker", id: "claude-sonnet-4-5" }];
 	const scripted = createFakeTransport();
 	scripted.setResponses([fakeAssistantMessage("first")]);
-	const agent = await openSession({}, { models: thinkerRows, modelPort: scripted.modelPort });
+	const agent = await openSession({}, { models: thinkerModelConfigList, modelPort: scripted.modelPort });
 
 	check("a session opens at off, because nothing has been asked for", agent.snapshot(sidOf(agent)).thinkingLevel === "off", agent.snapshot(sidOf(agent)).thinkingLevel);
 
-	const levelsOf = (): string | undefined => agent.sessionManager.getRecordedSettings(bagOf(agent)).thinkingLevel;
-	agent.applyModelSelection(sidOf(agent), { thinkingLevel: "high" });
+	const levelsOf = (): string | undefined => internalsOf(agent).sessionManager.getRecordedSettings(bagOf(agent)).thinkingLevel;
+	internalsOf(agent).applyModelSelection(sidOf(agent), { thinkingLevel: "high" });
 	check("choosing a level moves the session", agent.snapshot(sidOf(agent)).thinkingLevel === "high", agent.snapshot(sidOf(agent)).thinkingLevel);
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "hello", { selection: { thinkingLevel: "high" } }));
@@ -2151,13 +2153,13 @@ async function exerciseModelSelection(): Promise<void> {
 
 	// Every row takes the same four, so there is nothing left for the session to refuse: `max` is a
 	// level like the rest, and the only string that is not one is a name the app has never had.
-	agent.applyModelSelection(sidOf(agent), { thinkingLevel: "max" });
+	internalsOf(agent).applyModelSelection(sidOf(agent), { thinkingLevel: "max" });
 	check("a level the row used to lack is accepted now", agent.snapshot(sidOf(agent)).thinkingLevel === "max", agent.snapshot(sidOf(agent)).thinkingLevel);
 
-	agent.applyModelSelection(sidOf(agent), { thinkingLevel: "turbo" });
+	internalsOf(agent).applyModelSelection(sidOf(agent), { thinkingLevel: "turbo" });
 	check("a level nobody has lands on off", agent.snapshot(sidOf(agent)).thinkingLevel === "off", agent.snapshot(sidOf(agent)).thinkingLevel);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 try {
@@ -2211,7 +2213,7 @@ async function exerciseFileDiffReport(): Promise<void> {
 	});
 
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "write report.txt and then edit it"));
-	await within("settle()", 10_000, agent.settle(sidOf(agent)));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
 	const written = reports.find((report) => report.toolName === "write")?.diff;
 	check("a new file's report arrives with the tool result", written?.created === true && written.added === 2, JSON.stringify(written));
@@ -2236,7 +2238,7 @@ async function exerciseFileDiffReport(): Promise<void> {
 		JSON.stringify(toolResultTexts(agent)),
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /**
@@ -2250,8 +2252,8 @@ async function exerciseFileDiffReport(): Promise<void> {
 async function exerciseBranching(): Promise<void> {
 	process.stdout.write("branching inside a session\n");
 	const agent = await openSession();
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		fakeAssistantMessage("answer one"),
 		fakeAssistantMessage("second answer"),
 		fakeAssistantMessage("third answer"),
@@ -2267,8 +2269,8 @@ async function exerciseBranching(): Promise<void> {
 		JSON.stringify(agent.snapshot(sidOf(agent)).branchGraph),
 	);
 
-	const events: AgentSessionEvent[] = [];
-	onSessionEvent(agent, (event) => events.push(event));
+	const agentSessionEventList: AgentSessionEvent[] = [];
+	onSessionEvent(agent, (event) => agentSessionEventList.push(event));
 
 	// --- Rewinding to a message and asking again is what makes a second alternative ---------------
 	const landed = agent.branchTo(sidOf(agent), firstId, false);
@@ -2277,18 +2279,18 @@ async function exerciseBranching(): Promise<void> {
 	check("while the abandoned turn stays in the store", allMessages(agent).some((message) => textOf(message) === "question two"));
 	check(
 		"the move is announced with the leaf it landed on",
-		events.some((event) => event.type === "branch_changed" && event.leafId === firstId),
-		JSON.stringify(events.map((event) => event.type)),
+		agentSessionEventList.some((event) => event.type === "branch_changed" && event.leafId === firstId),
+		JSON.stringify(agentSessionEventList.map((event) => event.type)),
 	);
 
 	await within("the third turn", 15_000, agent.prompt(sidOf(agent), "question three"));
-	const asked = (sent[2]?.texts ?? []).join("|");
-	check("the next request carries the rewound branch", asked.includes("question three") && asked.includes("question one"), JSON.stringify(sent[2]?.texts));
-	check("and none of the tail that was left behind", asked.includes("question two") === false && asked.includes("second answer") === false, JSON.stringify(sent[2]?.texts));
+	const asked = (sentRequestList[2]?.texts ?? []).join("|");
+	check("the next request carries the rewound branch", asked.includes("question three") && asked.includes("question one"), JSON.stringify(sentRequestList[2]?.texts));
+	check("and none of the tail that was left behind", asked.includes("question two") === false && asked.includes("second answer") === false, JSON.stringify(sentRequestList[2]?.texts));
 	check(
 		"the append behind a message that was carried on from is announced as a change to the tree",
-		events.filter((event) => event.type === "branch_changed").length === 2,
-		JSON.stringify(events.filter((event) => event.type === "branch_changed")),
+		agentSessionEventList.filter((event) => event.type === "branch_changed").length === 2,
+		JSON.stringify(agentSessionEventList.filter((event) => event.type === "branch_changed")),
 	);
 
 	const graph = agent.snapshot(sidOf(agent)).branchGraph;
@@ -2315,9 +2317,9 @@ async function exerciseBranching(): Promise<void> {
 		textsOf(agent).join(","),
 	);
 	await within("the fourth turn", 15_000, agent.prompt(sidOf(agent), "question four"));
-	const resumed = (sent[3]?.texts ?? []).join("|");
-	check("and the request continues on that branch", resumed.includes("question four") && resumed.includes("second answer"), JSON.stringify(sent[3]?.texts));
-	check("without the alternative that was left", resumed.includes("question three") === false && resumed.includes("third answer") === false, JSON.stringify(sent[3]?.texts));
+	const resumed = (sentRequestList[3]?.texts ?? []).join("|");
+	check("and the request continues on that branch", resumed.includes("question four") && resumed.includes("second answer"), JSON.stringify(sentRequestList[3]?.texts));
+	check("without the alternative that was left", resumed.includes("question three") === false && resumed.includes("third answer") === false, JSON.stringify(sentRequestList[3]?.texts));
 	check(
 		"both alternatives are still one fork",
 		agent.snapshot(sidOf(agent)).branchGraph.branches.length === 1 &&
@@ -2332,7 +2334,7 @@ async function exerciseBranching(): Promise<void> {
 		JSON.stringify(allMessages(agent).map(textOf)),
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 
 	// --- A move while a run is in flight would file the turn under the wrong branch ---------------
 	const { modelPort: modelPort, gate } = gatedTransport(1);
@@ -2353,9 +2355,9 @@ async function exerciseBranching(): Promise<void> {
 	check("and says the run is what refuses it", refused instanceof Error && refused.message.includes("in flight"), String(refused));
 	gate.release();
 	await within("the held turn", 15_000, running);
-	await within("settle()", 10_000, busy.settle(sidOf(busy)));
+	await within("settle()", 10_000, internalsOf(busy).settle(sidOf(busy)));
 	check("the refused move left the leaf where the turn put it", busy.snapshot(sidOf(busy)).branchGraph.branches.length === 0, JSON.stringify(busy.snapshot(sidOf(busy)).branchGraph));
-	await busy.close(sidOf(busy));
+	await internalsOf(busy).close(sidOf(busy));
 }
 
 /**
@@ -2370,8 +2372,8 @@ async function exerciseBranching(): Promise<void> {
 async function exerciseBranchToolConfig(): Promise<void> {
 	process.stdout.write("tool config is the session's, not a branch's\n");
 	const agent = await openSession({ modes: [{ name: "narrow", tools: ["read", "edit", "glob", "grep"], approval: { ...NO_GATES, bash: true } }] });
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [
 		fakeAssistantMessage("first answer"),
 		fakeAssistantMessage("second answer"),
 		fakeAssistantMessage("third answer"),
@@ -2381,14 +2383,14 @@ async function exerciseBranchToolConfig(): Promise<void> {
 	const firstId = entryIdsFor(agent, "config branch question one")[0] ?? "";
 	await within("the second turn", 15_000, agent.prompt(sidOf(agent), "config branch question two"));
 
-	const events: AgentSessionEvent[] = [];
-	onSessionEvent(agent, (event) => events.push(event));
+	const agentSessionEventList: AgentSessionEvent[] = [];
+	onSessionEvent(agent, (event) => agentSessionEventList.push(event));
 
 	// --- The session narrows and gates `bash` ---------------------------------------------------
 	agent.applyConfig(sidOf(agent), { mode: "narrow" });
 	check("the narrow mode is in force", agent.snapshot(sidOf(agent)).mode === "narrow", agent.snapshot(sidOf(agent)).mode);
-	check("with the approval the preset chose", agent.getApprovals(sidOf(agent)).bash === true, JSON.stringify(agent.getApprovals(sidOf(agent))));
-	check("which is the map the gate reads", agent.getApprovals(sidOf(agent)).bash === true, JSON.stringify(agent.getApprovals(sidOf(agent))));
+	check("with the approval the preset chose", approvalsOf(agent, sidOf(agent)).bash === true, JSON.stringify(approvalsOf(agent, sidOf(agent))));
+	check("which is the map the gate reads", approvalsOf(agent, sidOf(agent)).bash === true, JSON.stringify(approvalsOf(agent, sidOf(agent))));
 	check(
 		"leaving the settings file alone",
 		createToolManager({ agentRepository: new AgentFileStore({ home: homeOf(agent), storeDir: join(homeOf(agent), "sessions") }) }).toolDefaults().approval.bash === false,
@@ -2396,19 +2398,19 @@ async function exerciseBranchToolConfig(): Promise<void> {
 	);
 
 	// --- Moving the leaf changes the branch, not the choices ------------------------------------
-	const before = events.length;
+	const before = agentSessionEventList.length;
 	agent.branchTo(sidOf(agent), firstId, false);
 	check("the move lands before both turns", textsOf(agent).join(",") === "config branch question one", textsOf(agent).join(","));
-	check("and the choices stay what the session chose", agent.snapshot(sidOf(agent)).mode === "narrow" && agent.getApprovals(sidOf(agent)).bash === true, agent.snapshot(sidOf(agent)).mode ?? "");	check("the gate reads the same map on the new branch", agent.getApprovals(sidOf(agent)).bash === true, JSON.stringify(agent.getApprovals(sidOf(agent))));
+	check("and the choices stay what the session chose", agent.snapshot(sidOf(agent)).mode === "narrow" && approvalsOf(agent, sidOf(agent)).bash === true, agent.snapshot(sidOf(agent)).mode ?? "");	check("the gate reads the same map on the new branch", approvalsOf(agent, sidOf(agent)).bash === true, JSON.stringify(approvalsOf(agent, sidOf(agent))));
 	check(
 		"and no config_changed rides the move",
-		events.slice(before).every((event) => event.type !== "config_changed"),
-		JSON.stringify(events.slice(before).map((event) => event.type)),
+		agentSessionEventList.slice(before).every((event) => event.type !== "config_changed"),
+		JSON.stringify(agentSessionEventList.slice(before).map((event) => event.type)),
 	);
 
 	// The request on the rewound branch is narrowed with the same session-level choice.
 	await within("the third turn", 15_000, agent.prompt(sidOf(agent), "config branch question three"));
-	const asked = sent[2];
+	const asked = sentRequestList[2];
 	check(
 		"the next request is narrowed with it",
 		(asked?.tools ?? []).includes("bash") === false && (asked?.tools ?? []).length > 0,
@@ -2423,7 +2425,7 @@ async function exerciseBranchToolConfig(): Promise<void> {
 		asked?.prompt,
 	);
 
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 
 	// --- The choice is on the snapshot, so the reopen answers with it ----------------------------
 	const reopened = fillSession(bagOf(agent).sessionFileAbsPath ?? "", sessionStore);
@@ -2442,8 +2444,8 @@ async function exerciseBranchToolConfig(): Promise<void> {
 async function exerciseLeafDurability(): Promise<void> {
 	process.stdout.write("leaf durability\n");
 	const agent = await openSession();
-	const sent: SentRequest[] = [];
-	recordRequests(sent, [fakeAssistantMessage("answer one"), fakeAssistantMessage("answer two")]);
+	const sentRequestList: SentRequest[] = [];
+	recordRequests(sentRequestList, [fakeAssistantMessage("answer one"), fakeAssistantMessage("answer two")]);
 
 	await within("the first turn", 15_000, agent.prompt(sidOf(agent), "durable question one"));
 	await within("the second turn", 15_000, agent.prompt(sidOf(agent), "durable question two"));
@@ -2458,7 +2460,7 @@ async function exerciseLeafDurability(): Promise<void> {
 	check("moving to the position already held writes nothing", entriesOf(agent).length === entriesBefore + 1, String(entriesOf(agent).length - entriesBefore));
 
 	const file = bagOf(agent).sessionFileAbsPath ?? "";
-	await agent.close(sidOf(agent));
+	await internalsOf(agent).close(sidOf(agent));
 
 	// --- The move is where the file says it is, not where the file ends --------------------------
 	const reopened = fillSession(file, sessionStore);

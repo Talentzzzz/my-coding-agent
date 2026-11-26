@@ -12,8 +12,8 @@ import { AgentFileStore, anthropicMessages, type SimpleStreamOptions } from "@my
 import {
 	coerceModelConfig,
 	isUnconfigured,
-	listModelOptions,
 	createModel,
+	getSupportedThinkingLevelList,
 	modelFor,
 	normalizeThinkingLevel,
 	placeholderModel,
@@ -113,19 +113,19 @@ try {
 	{
 		// "编辑模型在下一个请求生效"的全部内容：没有要重建的 catalog，因为 manager 每次都重读它
 		// 身后的行，模型从找到的那一行重新推导。
-		const rows: ModelConfig[] = [];
-		check("an empty source resolves nothing", rows.find((userModel) => userModel.name === "added") === undefined);
+		const modelConfigList: ModelConfig[] = [];
+		check("an empty source resolves nothing", modelConfigList.find((userModel) => userModel.name === "added") === undefined);
 
-		rows.push(row({ name: "added", apiKey: "first" }));
-		check("a row added to the source is resolvable", rows.find((userModel) => userModel.name === "added") !== undefined);
-		check("and its key is on the model a request would use", createModel(rows[0]!).apiKey === "first");
+		modelConfigList.push(row({ name: "added", apiKey: "first" }));
+		check("a row added to the source is resolvable", modelConfigList.find((userModel) => userModel.name === "added") !== undefined);
+		check("and its key is on the model a request would use", createModel(modelConfigList[0]!).apiKey === "first");
 
-		rows[0]!.apiKey = "corrected";
-		const model = createModel(rows.find((userModel) => userModel.name === "added")!);
+		modelConfigList[0]!.apiKey = "corrected";
+		const model = createModel(modelConfigList.find((userModel) => userModel.name === "added")!);
 		check("a corrected key is read on the next lookup, with nothing rebuilt", model.apiKey === "corrected");
 
-		rows.length = 0;
-		check("a removed row stops resolving", rows.find((userModel) => userModel.name === "added") === undefined);
+		modelConfigList.length = 0;
+		check("a removed row stops resolving", modelConfigList.find((userModel) => userModel.name === "added") === undefined);
 	}
 
 	heading("the model's own key is what a caller without one authenticates with");
@@ -311,10 +311,10 @@ try {
 	heading("the manager round-trips the file");
 	{
 		const manager = new ModelManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) });
-		check("a missing file is no models", manager.catalog().length === 0);
+		check("a missing file is no models", manager.getModelConfigList().length === 0);
 
 		manager.replaceRows([row({ name: "one" }), row({ name: "two", id: "claude-opus-5" })]);
-		const reloaded = new ModelManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) }).catalog();
+		const reloaded = new ModelManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) }).getModelConfigList();
 		check("both rows come back", reloaded.length === 2, String(reloaded.length));
 		check("with their names", reloaded[0]?.name === "one" && reloaded[1]?.name === "two");
 		check("their keys", reloaded[0]?.apiKey === "secret", String(reloaded[0]?.apiKey));
@@ -325,10 +325,21 @@ try {
 
 	heading("the client is never sent a key");
 	{
-		const options = listModelOptions([row({ apiKey: "secret" })]);
+		// 客户端视图就地摊开（读形状已不在 domain 出口上）：剥密钥、补档位，与 trigger 的 models() 同一形状。
+	const toOption = (config: ModelConfig) => ({
+		id: config.id,
+		name: config.name,
+		api: createModel(config).api,
+		baseUrl: config.baseUrl,
+		contextWindow: config.contextWindow,
+		maxTokens: config.maxTokens,
+		thinkingLevels: [...getSupportedThinkingLevelList()],
+		hasApiKey: (config.apiKey ?? "").length > 0,
+	});
+	const options = [row({ apiKey: "secret" })].map(toOption);
 		check("the key is absent from the wire shape", !Object.hasOwn(options[0] ?? {}, "apiKey"));
 		check("its presence is reported instead", options[0]?.hasApiKey === true);
-		check("a keyless row says so", listModelOptions([row({ apiKey: "" })])[0]?.hasApiKey === false);
+		check("a keyless row says so", [row({ apiKey: "" })].map(toOption)[0]?.hasApiKey === false);
 		check("and the row's name is what the client names it by", options[0]?.name === "mine", String(options[0]?.name));
 		// transport 是构建的一个事实，所以它是被报告的，不是被选择的。
 		check("and the transport is the one this build speaks", options[0]?.api === "anthropic-messages", String(options[0]?.api));
@@ -340,22 +351,22 @@ try {
 	heading("a choice is looked up in the catalog, and every build reads it fresh");
 	{
 		const rows = [row()];
-		const choice: ModelChoice = { name: "mine", thinkingLevel: "high" };
-		const model = modelFor(choice, rows);
-		check("the row is what answers the name", rowFor(choice, rows)?.id === "wire-model", String(rowFor(choice, rows)?.id));
+		const modelChoice: ModelChoice = { name: "mine", thinkingLevel: "high" };
+		const model = modelFor(modelChoice, rows);
+		check("the row is what answers the name", rowFor(modelChoice, rows)?.id === "wire-model", String(rowFor(modelChoice, rows)?.id));
 		check("the build carries the row's wire id", model.id === "wire-model", String(model.id));
 		check("the endpoint", model.baseUrl === "http://127.0.0.1:1/v1", String(model.baseUrl));
 		check("the key, for the request path only", model.apiKey === "secret", String(model.apiKey));
 		check("the window", model.contextWindow === 64_000, String(model.contextWindow));
 		check("and the choice's level", model.thinkingLevel === "high", String(model.thinkingLevel));
 		check("the constants the row never names are the constructor's", model.api === "anthropic-messages" && JSON.stringify(model.input) === JSON.stringify(["text"]), `${model.api} / ${JSON.stringify(model.input)}`);
-		check("the choice itself gained nothing: it is a choice, not a copy of the row", JSON.stringify(choice) === '{"name":"mine","thinkingLevel":"high"}', JSON.stringify(choice));
+		check("the choice itself gained nothing: it is a choice, not a copy of the row", JSON.stringify(modelChoice) === '{"name":"mine","thinkingLevel":"high"}', JSON.stringify(modelChoice));
 
 		// "编辑模型在下一个请求生效"的全部内容如今就是这个：没有缓存可失效，下一次构建直接读
 		// 文件说的。
 		rows[0]!.apiKey = "corrected";
 		rows[0]!.contextWindow = 32_000;
-		const reread = modelFor(choice, rows);
+		const reread = modelFor(modelChoice, rows);
 		check("a corrected key is on the next build, with nothing refreshed", reread.apiKey === "corrected", String(reread.apiKey));
 		check("and a resized window is too", reread.contextWindow === 32_000, String(reread.contextWindow));
 

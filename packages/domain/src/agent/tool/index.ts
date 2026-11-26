@@ -10,9 +10,9 @@ export {
 	narrowToKnown,
 	ToolManager,
 } from "./manager.ts";
-// 工具自用的形状（ToolState / ToolFillContext / ToolManagerOptions）自 2026-11-22 类型归拢起住
-// ./types.ts；包对外的名字不变。
-export type { ToolFillContext, ToolManagerOptions, ToolState } from "./types.ts";
+// 工具自用的形状（ToolState / ToolFillContext / ToolManagerOptions）住 agent 根的 types.ts
+// （2026-11-24 自 tool 子包的 types.ts 并入）；包对外的名字不变。
+export type { ToolFillContext, ToolManagerOptions, ToolState } from "../types.ts";
 
 // `describeToolCall` 自分层重构步 4 起住 agent 根 types.ts 共享内核（§2.3）：agent.ts 的悬空
 // 派生消费它，R2 下 session 不得 import 本包。经根模块取：import { describeToolCall } from "../types.ts"。

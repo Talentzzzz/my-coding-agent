@@ -86,12 +86,12 @@ function fakeApp(): FakeApp {
  */
 function fakeWindow(): FakeWindow {
 	let finishLoad: (() => void) | null = null;
-	const window: FakeWindow = {
+	const fakeWindow: FakeWindow = {
 		urls: [],
 		shown: 0,
 		destroyed: false,
-		isDestroyed: () => window.destroyed === true,
-		show: () => void (window.shown += 1),
+		isDestroyed: () => fakeWindow.destroyed === true,
+		show: () => void (fakeWindow.shown += 1),
 		webContents: {
 			once: (event, listener) => {
 				if (event === "did-finish-load") finishLoad = listener;
@@ -99,21 +99,21 @@ function fakeWindow(): FakeWindow {
 		},
 		finishLoad: () => finishLoad?.(),
 		loadURL(url) {
-			window.urls.push(url);
+			fakeWindow.urls.push(url);
 			return Promise.resolve();
 		},
 	};
-	return window;
+	return fakeWindow;
 }
 
 /** 一次运行打开的每个窗口，报告窗口因此可以与普通窗口区分开。 */
 function windows(): { made: FakeWindow[]; create: () => FakeWindow } {
-	const made: FakeWindow[] = [];
+	const fakeWindowList: FakeWindow[] = [];
 	return {
-		made,
+		made: fakeWindowList,
 		create: () => {
 			const window = fakeWindow();
-			made.push(window);
+			fakeWindowList.push(window);
 			return window;
 		},
 	};

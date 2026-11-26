@@ -10,6 +10,7 @@
 // （ADR-0036 的唯一存储端口）背后的文件里，它挂载的每个 session 都会经由那里读取。模型行同理：
 // 会话打开在哪一行是「记录的选择 → 设置默认行 → 第一行」的现算答案，这里的出生消息不点名任何一行。
 import { type Agent, type Session, createSession } from "@my-agent/domain";
+import { internalsOf } from "./agent-internals.ts";
 
 export interface MountOptions {
 	/** session 的工具在其中解析的工作目录，也是其头部声明它所在的位置。 */
@@ -31,10 +32,10 @@ export interface MountedSession {
 export async function mountSession(agent: Agent, options: MountOptions): Promise<MountedSession> {
 	// store 目录是 agent 背后那份 agentRepository 自己的（分层重构 §4.1 的布局契约半）——挂载落进
 	// 与它的其他会话同一个 store，袋的诞生命名从那里拼出。
-	const session = createSession(options.root, agent.sessionManager.storeDir);
+	const session = createSession(options.root, internalsOf(agent).sessionManager.storeDir);
 	// 出生（ADR-0021）：一条 user 消息落盘，`.json` 与 `.jsonl` 同时诞生——编排层按 id 现开
 	// 文件，不经此步，挂载后的第一次 prompt / snapshot 都会被拒绝。
-	agent.sessionManager.appendMessage(session, {
+	internalsOf(agent).sessionManager.appendMessage(session, {
 		role: "user",
 		content: [{ type: "text", text: "the mounted session's birth message" }],
 		timestamp: 1,

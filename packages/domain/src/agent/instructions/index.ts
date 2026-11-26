@@ -7,4 +7,4 @@
 // 段落拼进 prompt 的那一次调用住编排层（`agent.ts` 的 `prepareRequest`），本包不认识 system prompt
 // 的形状。
 export { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./manager.ts";
-export type { ProjectInstructionFile } from "./types.ts";
+export type { ProjectInstructionFile } from "../types.ts";

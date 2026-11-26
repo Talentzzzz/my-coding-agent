@@ -6,6 +6,10 @@ smoke-tools / smoke-sessions / smoke-api / smoke-mux / smoke-models 全绿；零
 不取代任何 ADR——是 [0030](0030-five-module-layering.md) 类型布局条款的**延伸**：共享内核的规则
 （被多个子包消费的定义独占根 `types.ts`）原样成立，本篇把它补全到「每个包的类型都有单一住址」。
 
+被 [0055](0055-model-subpackage-and-one-types-home.md) **部分收窄**（2026-11-24）：包级规则不变（每个
+包的导出类型仍集中在一份 `src/types.ts`），但 domain 的 `agent/types.ts` 不再只是「共享内核」——
+它是 agent 包唯一的类型住址，八个子包不再各有 types.ts。
+
 取代者：[0034](0034-ports-consolidated.md)（部分，2026-11-22——决定 3 锚点清单里端口接口的
 住址：六个 `xxx-repository.ts` 并成 agent 根的一份 agent-repository.ts；`BashSettings` /
 `ModeSettings` 与 Context 家族两族锚点不动）

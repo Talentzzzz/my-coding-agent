@@ -167,13 +167,13 @@ export interface AnthropicOptions extends StreamOptions {
 }
 
 function mergeHeaders(...headerSources: (ProviderHeaders | undefined)[]): ProviderHeaders {
-	const merged: ProviderHeaders = {};
+	const providerHeaders: ProviderHeaders = {};
 	for (const headers of headerSources) {
 		if (headers) {
-			Object.assign(merged, headers);
+			Object.assign(providerHeaders, headers);
 		}
 	}
-	return merged;
+	return providerHeaders;
 }
 
 function mergeClientHeaders(...headerSources: (ProviderHeaders | undefined)[]): ProviderHeaders {
@@ -252,7 +252,7 @@ function flushSseEvent(state: SseDecoderState): ServerSentEvent | null {
 		return null;
 	}
 
-	const event: ServerSentEvent = {
+	const serverSentEvent: ServerSentEvent = {
 		event: state.event,
 		data: state.data.join("\n"),
 		raw: [...state.raw],
@@ -260,7 +260,7 @@ function flushSseEvent(state: SseDecoderState): ServerSentEvent | null {
 	state.event = null;
 	state.data = [];
 	state.raw = [];
-	return event;
+	return serverSentEvent;
 }
 
 function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | null {
@@ -324,7 +324,7 @@ async function* iterateSseMessages(
 ): AsyncGenerator<ServerSentEvent> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
-	const state: SseDecoderState = { event: null, data: [], raw: [] };
+	const sseDecoderState: SseDecoderState = { event: null, data: [], raw: [] };
 	let buffer = "";
 
 	try {
@@ -342,7 +342,7 @@ async function* iterateSseMessages(
 			let consumed = consumeLine(buffer);
 			while (consumed) {
 				buffer = consumed.rest;
-				const event = decodeSseLine(consumed.line, state);
+				const event = decodeSseLine(consumed.line, sseDecoderState);
 				if (event) {
 					yield event;
 				}
@@ -354,7 +354,7 @@ async function* iterateSseMessages(
 		let consumed = consumeLine(buffer);
 		while (consumed) {
 			buffer = consumed.rest;
-			const event = decodeSseLine(consumed.line, state);
+			const event = decodeSseLine(consumed.line, sseDecoderState);
 			if (event) {
 				yield event;
 			}
@@ -362,13 +362,13 @@ async function* iterateSseMessages(
 		}
 
 		if (buffer.length > 0) {
-			const event = decodeSseLine(buffer, state);
+			const event = decodeSseLine(buffer, sseDecoderState);
 			if (event) {
 				yield event;
 			}
 		}
 
-		const trailingEvent = flushSseEvent(state);
+		const trailingEvent = flushSseEvent(sseDecoderState);
 		if (trailingEvent) {
 			yield trailingEvent;
 		}
@@ -433,14 +433,14 @@ export const stream = (
 	assertRequestAuth(model, apiKey, options?.headers);
 	// 这里不再做任何翻译。thinking level 搭在模型上，effort 就在端点所在的地方读取：一个对象同时
 	// 说明哪个端点回答、它多用力地想。
-	const request: AnthropicOptions = {
+	const anthropicOptions: AnthropicOptions = {
 		...buildBaseOptions(model, context, options, apiKey),
 		toolChoice: options?.toolChoice,
 	};
 	const assistantMessageEventStream = new AssistantMessageEventStream();
 
 	(async () => {
-		const output: AssistantMessage = {
+		const assistantMessage: AssistantMessage = {
 			role: "assistant",
 			content: [],
 			api: model.api as Api,
@@ -458,47 +458,47 @@ export const stream = (
 		};
 
 		try {
-			const anthropic = createClient(model, apiKey, request.headers, request.fetch);
-			let params = buildParams(model, context, request);
-			const nextParams = await request.onPayload?.(params, model);
+			const anthropic = createClient(model, apiKey, anthropicOptions.headers, anthropicOptions.fetch);
+			let params = buildParams(model, context, anthropicOptions);
+			const nextParams = await anthropicOptions.onPayload?.(params, model);
 			if (nextParams !== undefined) {
 				params = { ...(nextParams as MessageCreateParamsStreaming), stream: true };
 			}
 			const requestOptions = {
-				...(request.signal ? { signal: request.signal } : {}),
-				...(request.timeoutMs !== undefined ? { timeout: request.timeoutMs } : {}),
+				...(anthropicOptions.signal ? { signal: anthropicOptions.signal } : {}),
+				...(anthropicOptions.timeoutMs !== undefined ? { timeout: anthropicOptions.timeoutMs } : {}),
 				maxRetries: 0,
 			};
 			const response = await retryProviderRequest(
 				() => anthropic.beta.messages.create(params, requestOptions).asResponse(),
 				{
-					maxRetries: request.maxRetries,
-					maxRetryDelayMs: request.maxRetryDelayMs,
-					signal: request.signal,
+					maxRetries: anthropicOptions.maxRetries,
+					maxRetryDelayMs: anthropicOptions.maxRetryDelayMs,
+					signal: anthropicOptions.signal,
 				},
 			);
-			await request.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
-			assistantMessageEventStream.push({ type: "start", partial: output });
+			await anthropicOptions.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+			assistantMessageEventStream.push({ type: "start", partial: assistantMessage });
 
 			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
-			const blocks = output.content as Block[];
+			const blocks = assistantMessage.content as Block[];
 
-			for await (const event of iterateAnthropicEvents(response, request.signal)) {
-				await request.onProviderStreamEvent?.(event, model);
+			for await (const event of iterateAnthropicEvents(response, anthropicOptions.signal)) {
+				await anthropicOptions.onProviderStreamEvent?.(event, model);
 				if (event.type === "message_start") {
-					output.responseId = event.message.id;
+					assistantMessage.responseId = event.message.id;
 					const responseModel = event.message.model;
-					if (responseModel !== model.id) output.responseModel = responseModel;
+					if (responseModel !== model.id) assistantMessage.responseModel = responseModel;
 					// 从 message_start 事件捕获初始 token usage：这样即使流被提前 abort，输入 token
 					// 计数也已经到手。
-					output.usage.input = event.message.usage.input_tokens || 0;
-					output.usage.output = event.message.usage.output_tokens || 0;
-					output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
-					output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
-					output.usage.cacheWrite1h = event.message.usage.cache_creation?.ephemeral_1h_input_tokens || 0;
+					assistantMessage.usage.input = event.message.usage.input_tokens || 0;
+					assistantMessage.usage.output = event.message.usage.output_tokens || 0;
+					assistantMessage.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
+					assistantMessage.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
+					assistantMessage.usage.cacheWrite1h = event.message.usage.cache_creation?.ephemeral_1h_input_tokens || 0;
 					// Anthropic 不提供 total_tokens，从各分量计算。
-					output.usage.totalTokens =
-						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+					assistantMessage.usage.totalTokens =
+						assistantMessage.usage.input + assistantMessage.usage.output + assistantMessage.usage.cacheRead + assistantMessage.usage.cacheWrite;
 				} else if (event.type === "content_block_start") {
 					if (event.content_block.type === "text") {
 						const block: Block = {
@@ -506,8 +506,8 @@ export const stream = (
 							text: event.content_block.text ?? "",
 							index: event.index,
 						};
-						output.content.push(block);
-						assistantMessageEventStream.push({ type: "text_start", contentIndex: output.content.length - 1, partial: output });
+						assistantMessage.content.push(block);
+						assistantMessageEventStream.push({ type: "text_start", contentIndex: assistantMessage.content.length - 1, partial: assistantMessage });
 					} else if (event.content_block.type === "thinking") {
 						const block: Block = {
 							type: "thinking",
@@ -515,8 +515,8 @@ export const stream = (
 							thinkingSignature: event.content_block.signature ?? "",
 							index: event.index,
 						};
-						output.content.push(block);
-						assistantMessageEventStream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
+						assistantMessage.content.push(block);
+						assistantMessageEventStream.push({ type: "thinking_start", contentIndex: assistantMessage.content.length - 1, partial: assistantMessage });
 					} else if (event.content_block.type === "redacted_thinking") {
 						const block: Block = {
 							type: "thinking",
@@ -525,8 +525,8 @@ export const stream = (
 							redacted: true,
 							index: event.index,
 						};
-						output.content.push(block);
-						assistantMessageEventStream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
+						assistantMessage.content.push(block);
+						assistantMessageEventStream.push({ type: "thinking_start", contentIndex: assistantMessage.content.length - 1, partial: assistantMessage });
 					} else if (event.content_block.type === "tool_use") {
 						const block: Block = {
 							type: "toolCall",
@@ -536,8 +536,8 @@ export const stream = (
 							partialJson: "",
 							index: event.index,
 						};
-						output.content.push(block);
-						assistantMessageEventStream.push({ type: "toolcall_start", contentIndex: output.content.length - 1, partial: output });
+						assistantMessage.content.push(block);
+						assistantMessageEventStream.push({ type: "toolcall_start", contentIndex: assistantMessage.content.length - 1, partial: assistantMessage });
 					}
 				} else if (event.type === "content_block_delta") {
 					if (event.delta.type === "text_delta") {
@@ -549,7 +549,7 @@ export const stream = (
 								type: "text_delta",
 								contentIndex: index,
 								delta: event.delta.text,
-								partial: output,
+								partial: assistantMessage,
 							});
 						}
 					} else if (event.delta.type === "thinking_delta") {
@@ -561,7 +561,7 @@ export const stream = (
 								type: "thinking_delta",
 								contentIndex: index,
 								delta: event.delta.thinking,
-								partial: output,
+								partial: assistantMessage,
 							});
 						}
 					} else if (event.delta.type === "input_json_delta") {
@@ -574,7 +574,7 @@ export const stream = (
 								type: "toolcall_delta",
 								contentIndex: index,
 								delta: event.delta.partial_json,
-								partial: output,
+								partial: assistantMessage,
 							});
 						}
 					} else if (event.delta.type === "signature_delta") {
@@ -595,14 +595,14 @@ export const stream = (
 								type: "text_end",
 								contentIndex: index,
 								content: block.text,
-								partial: output,
+								partial: assistantMessage,
 							});
 						} else if (block.type === "thinking") {
 							assistantMessageEventStream.push({
 								type: "thinking_end",
 								contentIndex: index,
 								content: block.thinking,
-								partial: output,
+								partial: assistantMessage,
 							});
 						} else if (block.type === "toolCall") {
 							block.arguments = parseStreamingJson(block.partialJson);
@@ -612,33 +612,33 @@ export const stream = (
 								type: "toolcall_end",
 								contentIndex: index,
 								toolCall: block,
-								partial: output,
+								partial: assistantMessage,
 							});
 						}
 					}
 				} else if (event.type === "message_delta") {
 					if (event.delta.stop_reason) {
-						output.rawStopReason = event.delta.stop_reason;
+						assistantMessage.rawStopReason = event.delta.stop_reason;
 						const stopReasonResult = mapStopReason(event.delta.stop_reason, event.delta.stop_details);
-						output.stopReason = stopReasonResult.stopReason;
+						assistantMessage.stopReason = stopReasonResult.stopReason;
 						if (stopReasonResult.errorMessage) {
-							output.errorMessage = stopReasonResult.errorMessage;
+							assistantMessage.errorMessage = stopReasonResult.errorMessage;
 						}
 					}
 					// 只在字段存在（非 null）时更新 usage：代理在 message_delta 里省略 input_tokens
 					// 时，保住 message_start 报的那份。
 					if (event.usage) {
 						if (event.usage.input_tokens != null) {
-							output.usage.input = event.usage.input_tokens;
+							assistantMessage.usage.input = event.usage.input_tokens;
 						}
 						if (event.usage.output_tokens != null) {
-							output.usage.output = event.usage.output_tokens;
+							assistantMessage.usage.output = event.usage.output_tokens;
 						}
 						if (event.usage.cache_read_input_tokens != null) {
-							output.usage.cacheRead = event.usage.cache_read_input_tokens;
+							assistantMessage.usage.cacheRead = event.usage.cache_read_input_tokens;
 						}
 						if (event.usage.cache_creation_input_tokens != null) {
-							output.usage.cacheWrite = event.usage.cache_creation_input_tokens;
+							assistantMessage.usage.cacheWrite = event.usage.cache_creation_input_tokens;
 						}
 						// Vercel AI Gateway 会在 delta 里带 TTL 拆分，虽然 SDK 只在 message_start 上
 						// 类型化了它。
@@ -646,42 +646,42 @@ export const stream = (
 							event.usage as typeof event.usage & { cache_creation?: { ephemeral_1h_input_tokens?: number } }
 						).cache_creation;
 						if (cacheCreation?.ephemeral_1h_input_tokens != null) {
-							output.usage.cacheWrite1h = cacheCreation.ephemeral_1h_input_tokens;
+							assistantMessage.usage.cacheWrite1h = cacheCreation.ephemeral_1h_input_tokens;
 						}
 						// Anthropic 把推理 token 报告为 output token 的子集。
 						const thinkingTokens = event.usage.output_tokens_details?.thinking_tokens;
 						if (thinkingTokens != null) {
-							output.usage.reasoning = thinkingTokens;
+							assistantMessage.usage.reasoning = thinkingTokens;
 						}
 					}
 					// Anthropic 不提供 total_tokens，从各分量计算。
-					output.usage.totalTokens =
-						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+					assistantMessage.usage.totalTokens =
+						assistantMessage.usage.input + assistantMessage.usage.output + assistantMessage.usage.cacheRead + assistantMessage.usage.cacheWrite;
 				}
 			}
 
-			if (request.signal?.aborted) {
+			if (anthropicOptions.signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
 
-			if (output.stopReason === "pending") {
+			if (assistantMessage.stopReason === "pending") {
 				throw new Error("Anthropic stream ended without a stop reason");
 			}
-			if (output.stopReason === "aborted" || output.stopReason === "error") {
-				throw new Error(output.errorMessage || "An unknown error occurred");
+			if (assistantMessage.stopReason === "aborted" || assistantMessage.stopReason === "error") {
+				throw new Error(assistantMessage.errorMessage || "An unknown error occurred");
 			}
 
-			assistantMessageEventStream.push({ type: "done", reason: output.stopReason, message: output });
+			assistantMessageEventStream.push({ type: "done", reason: assistantMessage.stopReason, message: assistantMessage });
 			assistantMessageEventStream.end();
 		} catch (error) {
-			for (const block of output.content) {
+			for (const block of assistantMessage.content) {
 				delete (block as { index?: number }).index;
 				// partialJson 只是流式期间的暂存缓冲；绝不持久化它。
 				delete (block as { partialJson?: string }).partialJson;
 			}
-			output.stopReason = request.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
-			assistantMessageEventStream.push({ type: "error", reason: output.stopReason, error: output });
+			assistantMessage.stopReason = anthropicOptions.signal?.aborted ? "aborted" : "error";
+			assistantMessage.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+			assistantMessageEventStream.push({ type: "error", reason: assistantMessage.stopReason, error: assistantMessage });
 			assistantMessageEventStream.end();
 		}
 	})();
@@ -756,7 +756,7 @@ function buildParams(
 	const conversationMessages = initialSystemMessage ? transformedMessages.slice(1) : transformedMessages;
 	const messages = convertMessages(conversationMessages, cacheControl, compat.allowEmptySignature);
 	const betaFeatures = getBetaFeatures(model, context, options);
-	const params: MessageCreateParamsStreaming = {
+	const messageCreateParamsStreaming: MessageCreateParamsStreaming = {
 		model: model.id,
 		messages,
 		max_tokens: options?.maxTokens ?? model.maxTokens,
@@ -765,7 +765,7 @@ function buildParams(
 	};
 
 	if (initialSystemText) {
-		params.system = [
+		messageCreateParamsStreaming.system = [
 			{
 				type: "text",
 				text: sanitizeSurrogates(initialSystemText),
@@ -775,11 +775,11 @@ function buildParams(
 	}
 
 	// 模型被请求的 level。缺席与 "off" 是同一个请求：没有要求任何东西。
-	const level: ThinkingLevel = model.thinkingLevel ?? "off";
+	const thinkingLevel: ThinkingLevel = model.thinkingLevel ?? "off";
 
 	// temperature 与 extended thinking 不兼容。
-	if (options?.temperature !== undefined && level === "off") {
-		params.temperature = options.temperature;
+	if (options?.temperature !== undefined && thinkingLevel === "off") {
+		messageCreateParamsStreaming.temperature = options.temperature;
 	}
 
 	const toolCacheControl = compat.supportsCacheControlOnTools ? cacheControl : undefined;
@@ -787,7 +787,7 @@ function buildParams(
 	// 不需要在会话记录里记录任何东西。
 	const tools = context.tools;
 	if (tools.length > 0) {
-		params.tools = convertTools(
+		messageCreateParamsStreaming.tools = convertTools(
 			tools,
 			compat.supportsEagerToolInputStreaming,
 			compat.supportsStrictTools,
@@ -799,31 +799,31 @@ function buildParams(
 	// 不可能对「模型被要求多用力想」说两件事。effort 是请求携带的唯一强度：没有任何模型会被递一个
 	// `budget_tokens`。完全没有 level 的模型与 "off" 在同一个位置，而 "off" 是一个要求关闭开关的
 	// 请求，不是一个什么都不说的请求。
-	if (level === "off") {
-		params.thinking = { type: "disabled" };
+	if (thinkingLevel === "off") {
+		messageCreateParamsStreaming.thinking = { type: "disabled" };
 	} else {
 		// 默认 "summarized"，让自身默认 "omitted" 的模型也返回会话记录能展示的思考。
-		const display: AnthropicThinkingDisplay = options?.thinkingDisplay ?? "summarized";
-		params.thinking = { type: "adaptive", display };
-		params.output_config = { effort: level };
+		const anthropicThinkingDisplay: AnthropicThinkingDisplay = options?.thinkingDisplay ?? "summarized";
+		messageCreateParamsStreaming.thinking = { type: "adaptive", display: anthropicThinkingDisplay };
+		messageCreateParamsStreaming.output_config = { effort: thinkingLevel };
 	}
 
 	if (options?.metadata) {
 		const userId = options.metadata.user_id;
 		if (typeof userId === "string") {
-			params.metadata = { user_id: userId };
+			messageCreateParamsStreaming.metadata = { user_id: userId };
 		}
 	}
 
 	if (options?.toolChoice) {
 		if (typeof options.toolChoice === "string") {
-			params.tool_choice = { type: options.toolChoice };
+			messageCreateParamsStreaming.tool_choice = { type: options.toolChoice };
 		} else {
-			params.tool_choice = options.toolChoice;
+			messageCreateParamsStreaming.tool_choice = options.toolChoice;
 		}
 	}
 
-	return params;
+	return messageCreateParamsStreaming;
 }
 
 // 把 tool call id 归一化到 Anthropic 要求的模式和长度（`^[a-zA-Z0-9_-]{1,64}$`）。
@@ -846,7 +846,7 @@ function convertMessages(
 	cacheControl?: CacheControlEphemeral,
 	allowEmptySignature = false,
 ): MessageParam[] {
-	const params: MessageParam[] = [];
+	const messageParamList: MessageParam[] = [];
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
@@ -859,13 +859,13 @@ function convertMessages(
 		if (msg.role === "user") {
 			if (typeof msg.content === "string") {
 				if (msg.content.trim().length > 0) {
-					params.push({
+					messageParamList.push({
 						role: "user",
 						content: sanitizeSurrogates(msg.content),
 					});
 				}
 			} else {
-				const blocks: ContentBlockParam[] = msg.content.map((item) => {
+				const contentBlockParamList: ContentBlockParam[] = msg.content.map((item) => {
 					if (item.type === "text") {
 						return {
 							type: "text",
@@ -882,32 +882,32 @@ function convertMessages(
 						};
 					}
 				});
-				const filteredBlocks = blocks.filter((b) => {
+				const filteredBlocks = contentBlockParamList.filter((b) => {
 					if (b.type === "text") {
 						return b.text.trim().length > 0;
 					}
 					return true;
 				});
 				if (filteredBlocks.length === 0) continue;
-				params.push({
+				messageParamList.push({
 					role: "user",
 					content: filteredBlocks,
 				});
 			}
 		} else if (msg.role === "assistant") {
-			const blocks: ContentBlockParam[] = [];
+			const contentBlockParamList: ContentBlockParam[] = [];
 
 			for (const block of msg.content) {
 				if (block.type === "text") {
 					if (block.text.trim().length === 0) continue;
-					blocks.push({
+					contentBlockParamList.push({
 						type: "text",
 						text: sanitizeSurrogates(block.text),
 					});
 				} else if (block.type === "thinking") {
 					// 被涂黑的思考：把不透明 payload 按.redacted_thinking 原样传回。
 					if (block.redacted) {
-						blocks.push({
+						contentBlockParamList.push({
 							type: "redacted_thinking",
 							data: block.thinkingSignature!,
 						});
@@ -919,7 +919,7 @@ function convertMessages(
 					// thinking 签名缺失或为空时（例如来自被 abort 的流），转成纯文本发给 Anthropic。
 					// 一些兼容 provider 会发出并接受空签名，所以被标记的模型保留该 block。
 					if (!hasThinkingSignature) {
-						blocks.push(
+						contentBlockParamList.push(
 							allowEmptySignature
 								? {
 										type: "thinking",
@@ -932,14 +932,14 @@ function convertMessages(
 									},
 						);
 					} else {
-						blocks.push({
+						contentBlockParamList.push({
 							type: "thinking",
 							thinking: sanitizeSurrogates(block.thinking),
 							signature: thinkingSignature,
 						});
 					}
 				} else if (block.type === "toolCall") {
-					blocks.push({
+					contentBlockParamList.push({
 						type: "tool_use",
 						id: block.id,
 						name: block.name,
@@ -947,25 +947,25 @@ function convertMessages(
 					});
 				}
 			}
-			if (blocks.length === 0) continue;
-			params.push({
+			if (contentBlockParamList.length === 0) continue;
+			messageParamList.push({
 				role: "assistant",
-				content: blocks,
+				content: contentBlockParamList,
 			});
 		} else if (msg.role === "toolResult") {
 			// 收集所有连续的 toolResult 消息，z.ai 的 Anthropic 端点需要。
-			const toolResults: ContentBlockParam[] = [];
+			const contentBlockParamList: ContentBlockParam[] = [];
 			let j = i;
 			while (j < transformedMessages.length && transformedMessages[j].role === "toolResult") {
-				toolResults.push(convertToolResult(transformedMessages[j] as ToolResultMessage));
+				contentBlockParamList.push(convertToolResult(transformedMessages[j] as ToolResultMessage));
 				j++;
 			}
 
 			i = j - 1;
 
-			params.push({
+			messageParamList.push({
 				role: "user",
-				content: toolResults,
+				content: contentBlockParamList,
 			});
 		}
 	}
@@ -974,7 +974,7 @@ function convertMessages(
 	// 一个取走点排空的多条 steering 消息，或一个 tool-result turn 后面跟着 steering 文本。把每一段
 	// 连续的 user 消息折成一条——content block 数组直接拼接，这正是带多个 block 的一个 user turn
 	// 的样子。会话记录存储保持消息各自独立；这个折叠只存在于 wire 格式上。
-	const mergedParams = mergeAdjacentUserMessages(params);
+	const mergedParams = mergeAdjacentUserMessages(messageParamList);
 
 	// 给最后一条 user 消息加 cache_control，缓存对话历史。
 	if (cacheControl && mergedParams.length > 0) {
@@ -1009,9 +1009,9 @@ function convertMessages(
  * 不同的 turn 糊成一团。
  */
 function mergeAdjacentUserMessages(params: MessageParam[]): MessageParam[] {
-	const merged: MessageParam[] = [];
+	const messageParamList: MessageParam[] = [];
 	for (const param of params) {
-		const last = merged[merged.length - 1];
+		const last = messageParamList[messageParamList.length - 1];
 		if (last?.role === "user" && param.role === "user") {
 			const lastBlocks = Array.isArray(last.content) ? last.content : [{ type: "text", text: last.content }];
 			const paramBlocks = Array.isArray(param.content)
@@ -1020,9 +1020,9 @@ function mergeAdjacentUserMessages(params: MessageParam[]): MessageParam[] {
 			last.content = [...lastBlocks, ...paramBlocks];
 			continue;
 		}
-		merged.push(param);
+		messageParamList.push(param);
 	}
-	return merged;
+	return messageParamList;
 }
 
 function shouldUseFineGrainedToolStreamingBeta(

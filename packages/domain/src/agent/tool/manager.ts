@@ -9,9 +9,9 @@ import type { Tool, ToolResult, ToolRunContext, ToolUpdateCallback } from "../ty
 // 类型方向：types.ts 从这里 import BashSettings/ModeSettings 的类型名（设置归属重构 §5 随簇搬迁），
 // 但那一条是 type import，编译期即抹掉——运行期 types.ts 是不依赖业务模块的叶子，无加载环。
 import { DEFAULT_BASH_SETTINGS, DEFAULT_GLOBAL_SETTINGS, DEFAULT_MODE_NAME } from "../types.ts";
-// 工具侧的自用形状（ToolState / ToolFillContext / ToolManagerOptions）自 2026-11-22 类型归拢起住
-// ./types.ts；本文件从那里取用（type-only，无运行期边）。
-import type { ToolFillContext, ToolManagerOptions, ToolState } from "./types.ts";
+// 工具侧的自用形状（ToolState / ToolFillContext / ToolManagerOptions）住 agent 根的 types.ts
+// （2026-11-24 自 tool 子包的 types.ts 并入）；本文件从那里取用（type-only，无运行期边）。
+import type { ToolFillContext, ToolManagerOptions, ToolState } from "../types.ts";
 import type { AgentRepository } from "../agent-repository.ts";
 import { createBashTool } from "./bash.ts";
 import { createEditTool } from "./edit.ts";
@@ -153,12 +153,12 @@ export function bashOr(value: unknown): BashSettings {
  */
 export function modesOr(value: unknown): ModeSettings[] | undefined {
 	if (!Array.isArray(value)) return undefined;
-	const out: ModeSettings[] = [];
+	const modeSettingsList: ModeSettings[] = [];
 	for (const entry of value) {
 		if (!isRecord(entry)) continue;
 		const name = stringOrUndefined(entry.name);
 		if (name === undefined) continue;
-		if (out.some((mode) => mode.name === name)) continue;
+		if (modeSettingsList.some((mode) => mode.name === name)) continue;
 		const tools = stringListOrUndefined(entry.tools);
 		if (tools === undefined) continue;
 		const approvalRecord = isRecord(entry.approval) ? entry.approval : {};
@@ -166,15 +166,15 @@ export function modesOr(value: unknown): ModeSettings[] | undefined {
 		for (const [key, value] of Object.entries(approvalRecord)) {
 			if (typeof value === "boolean") approval[key] = value;
 		}
-		out.push({ name, tools, approval });
+		modeSettingsList.push({ name, tools, approval });
 	}
-	return out;
+	return modeSettingsList;
 }
 
 // ---------------------------------------------------------------------------- 状态
 //
-// 工具选择的形状半（`ToolState` / `ToolFillContext`）自 2026-11-22 类型归拢起住 ./types.ts；
-// 本文件只留 fill 的运行期值。
+// 工具选择的形状半（`ToolState` / `ToolFillContext`）住 agent 根的 types.ts（2026-11-24 自 tool
+// 子包的 types.ts 并入）；本文件只留 fill 的运行期值。
 
 /** 内置默认模式的名字，由设置配置持有（ADR-0004）。 */
 export { DEFAULT_MODE_NAME };
@@ -256,7 +256,7 @@ export class ToolManager {
 	 * 是读出来的，不是记住的——key 就是表自己的，所以之后注册的名字在下一次读取就会出现，不需要
 	 * 失效任何东西。
 	 */
-	names(): string[] {
+	getToolNameList(): string[] {
 		this.ensureFilled();
 		return [...this.all.keys()];
 	}
@@ -348,15 +348,15 @@ export class ToolManager {
 		if (fields.length === 0) return;
 
 		const { layer } = this.toolState();
-		const changes: ToolsLayer = {};
+		const toolsLayer: ToolsLayer = {};
 		for (const field of fields) {
 			const value = (patch as Record<string, unknown>)[field];
 			const inherited = layer[field];
 			layer[field] = isRecord(inherited) && isRecord(value) ? mergeLayers(inherited, value) : value;
-			changes[field] = layer[field];
+			toolsLayer[field] = layer[field];
 		}
 		// 写前重读：一次审批的变更不得弄丢用户在进程运行期间敲进文件的键。
-		this.agentRepository.write("tools.json", mergeLayers(this.agentRepository.read("tools.json") ?? {}, changes));
+		this.agentRepository.write("tools.json", mergeLayers(this.agentRepository.read("tools.json") ?? {}, toolsLayer));
 	}
 
 	/**
@@ -381,18 +381,18 @@ export class ToolManager {
 		const legacy = this.agentRepository.read("settings.json");
 		if (legacy === undefined) return { layer: {}, view: viewOf({}) };
 
-		const layer: ToolsLayer = {
+		const toolsLayer: ToolsLayer = {
 			approval: approvalOr(legacy.approval),
 			bash: bashOr(legacy.bash),
 		};
 		const tools = stringListOrUndefined(legacy.tools);
-		if (tools !== undefined) layer.tools = tools;
+		if (tools !== undefined) toolsLayer.tools = tools;
 		const modes = modesOr(legacy.modes);
-		if (modes !== undefined) layer.modes = modes;
+		if (modes !== undefined) toolsLayer.modes = modes;
 
-		const view = viewOf(layer);
-		this.agentRepository.write("tools.json", layer);
-		return { layer, view };
+		const view = viewOf(toolsLayer);
+		this.agentRepository.write("tools.json", toolsLayer);
+		return { layer: toolsLayer, view };
 	}
 }
 
@@ -408,13 +408,13 @@ type ToolsLayer = Record<string, unknown>;
 
 /** 补丁的嵌套对象逐键合并进已有的值，其余字段整体替换。 */
 function mergeLayers(base: ToolsLayer, overrides: ToolsLayer): ToolsLayer {
-	const merged: ToolsLayer = { ...base };
+	const toolsLayer: ToolsLayer = { ...base };
 	for (const [key, value] of Object.entries(overrides)) {
 		if (value === undefined) continue;
-		const inherited = merged[key];
-		merged[key] = isRecord(inherited) && isRecord(value) ? mergeLayers(inherited, value) : value;
+		const inherited = toolsLayer[key];
+		toolsLayer[key] = isRecord(inherited) && isRecord(value) ? mergeLayers(inherited, value) : value;
 	}
-	return merged;
+	return toolsLayer;
 }
 
 /** 审批表：标准默认值之上保留文件里的布尔条目。 */
@@ -429,13 +429,13 @@ function approvalOr(value: unknown): Record<string, boolean> {
 
 /** 工具簇一层补默认后的视图：approval 与 bash 永远整份，tools 与 modes 只在文件真的写了时给出。 */
 function viewOf(layer: ToolsLayer): ToolDefaults {
-	const view: ToolDefaults = {
+	const toolDefaults: ToolDefaults = {
 		approval: approvalOr(layer.approval),
 		bash: bashOr(layer.bash),
 	};
 	const tools = stringListOrUndefined(layer.tools);
-	if (tools !== undefined) view.tools = tools;
+	if (tools !== undefined) toolDefaults.tools = tools;
 	const modes = modesOr(layer.modes);
-	if (modes !== undefined) view.modes = modes;
-	return view;
+	if (modes !== undefined) toolDefaults.modes = modes;
+	return toolDefaults;
 }

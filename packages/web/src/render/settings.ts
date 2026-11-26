@@ -78,7 +78,7 @@ export class SettingsPanel {
 	private readonly navItems: { id: Tab; button: HTMLButtonElement }[] = [];
 	private readonly note: HTMLElement;
 
-	private settingsState: SettingsState = { models: [], toolNames: [] };
+	private settingsState: SettingsState = { models: [], getToolNameList: [] };
 	private tab: Tab = "appearance";
 	/**
 	 * 打开交互开始时的行，面板显示服务端持有的东西时为 undefined。
@@ -209,7 +209,7 @@ export class SettingsPanel {
 					].join("/")
 				: "",
 			settingsState.models.map((model) => `${model.name}:${model.id}:${model.hasApiKey}`).join(","),
-			settingsState.toolNames.join(","),
+			settingsState.getToolNameList.join(","),
 		].join("|");
 
 		const stable =
@@ -638,7 +638,7 @@ export class SettingsPanel {
 	 * 更多的集合上。
 	 */
 	private modeToolList(mode: ModeDraft): string[] {
-		const all = this.settingsState.toolNames;
+		const all = this.settingsState.getToolNameList;
 		const base = all.length > 0 ? [...all] : [...APPROVAL_TOOLS];
 		for (const name of mode.tools) if (!base.includes(name)) base.push(name);
 		return base;
@@ -653,7 +653,7 @@ export class SettingsPanel {
 	 */
 	private defaultModeCard(): HTMLElement {
 		const settings = this.settingsState.settings;
-		const allTools = this.settingsState.toolNames;
+		const allTools = this.settingsState.getToolNameList;
 		const storedTools = settings?.tools ?? allTools;
 		// 摘要指名与 composer 默认行相同的工具：构建清单在手上时，升级删掉的存储名不是本构建
 		// 有的工具，这里也不计入。清单还没取到的一瞬，文件里是什么就是唯一真实的答案。
@@ -856,7 +856,7 @@ export class SettingsPanel {
 	private beginDefaultEdit(): void {
 		if (this.defaultEditing) return;
 		const settings = this.settingsState.settings;
-		const allTools = this.settingsState.toolNames;
+		const allTools = this.settingsState.getToolNameList;
 		this.dropModeInteraction();
 		this.defaultEditing = true;
 		this.defaultForm = {
@@ -885,7 +885,7 @@ export class SettingsPanel {
 	 */
 	private async commitDefault(): Promise<void> {
 		const draft = this.defaultForm;
-		const grounded = this.settingsState.toolNames;
+		const grounded = this.settingsState.getToolNameList;
 		if (draft === undefined || grounded.length === 0) return;
 
 		const nextTools = grounded.filter((name) => draft.tools.includes(name));

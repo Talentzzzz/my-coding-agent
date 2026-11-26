@@ -220,6 +220,6 @@ manager。
   类型，这条正交性不受 0017 影响。
 - **`OpenAgentOptions` 与 `openAgent()`。** 形状不动（本就是测试缝集合），唯一变化是
   `OpenAgentOptions.sessionManager` 字段成为死缝——工厂不再收 ledger，字段文档已注明它只服务于
-  冷读；`Agent.sessionManager` 公开字段是另一回事，保持公开为冒烟的缝（口径见决定 6）。
+  冷读；~~`Agent.sessionManager` 公开字段是另一回事，保持公开为冒烟的缝（口径见决定 6）~~（2026-11-24 公开面第三次收窄：`Agent` 只为生产留门——`sessionManager` / `hooks` 两个字段与`settle` / `close` / `hasLiveHalf` / `isRunning` / `applyModelSelection` / `denyAllApprovals` / `titleOf` 一并收成 private，冒烟改经 `scripts/agent-internals.ts` 的一处 cast 观测它们）。
   `openAgent() == create + open` 的组合照旧——只是其中那步 open 如今经类 private 的门走
   （见决定 2 的后续收口），组合本身没有拼出任何新动词。

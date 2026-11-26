@@ -11,7 +11,7 @@
 // 本包零触盘（R3）：收集经构造注入的端口，domain 不知道「真实的工作目录之外」还有什么。
 import { isAbsolute, relative } from "node:path";
 import type { AgentRepository } from "../agent-repository.ts";
-import type { ProjectInstructionFile } from "./types.ts";
+import type { ProjectInstructionFile } from "../types.ts";
 
 /**
  * 项目指示（project instructions）的文件约定清单：各家的 agent 各认各的固定文件名，我们全认、一家

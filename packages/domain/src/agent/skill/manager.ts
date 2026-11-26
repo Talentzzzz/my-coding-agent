@@ -9,7 +9,7 @@
 import { isAbsolute, relative } from "node:path";
 import type { AgentRepository } from "../agent-repository.ts";
 import type { Message } from "../types.ts";
-import type { Skill } from "./types.ts";
+import type { Skill } from "../types.ts";
 
 /** 全局技能根相对 agent home 的位置（home 是构造事实，domain 不认识真实 home）。 */
 export const GLOBAL_SKILLS_DIR = "skills";

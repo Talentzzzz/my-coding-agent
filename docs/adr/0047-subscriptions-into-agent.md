@@ -1,6 +1,8 @@
 # 0047：订阅与行并入 `Agent`——`SessionEvents` 退场，hub 的能力落在编排层自己身上
 
-日期：2026-11-23 · 状态：已接受，**已落地**
+日期：2026-11-23 · 状态：已接受，**已落地**（决定 2 的公开面清单由
+[0056](0056-failure-reported-by-orchestrator.md) **部分调整**：`publishFailure` 已私有化，订阅表与
+`subscribe` / `snapshotFor` / `subscribeGlobal` 不动）
 取代：[0046](0046-case-layer-retired.md) 的决定 2、3（订阅表与行折算住 trigger 的 `SessionEvents`；组合根调 `bind`）；
 [0015](0015-snapshot-suspended-marker.md) 族「per-session 的分发表归宿主」那一半，
 [0017](0017-fanout-folded-into-agent.md) 只把 fanout 收进编排层、订阅者表仍留宿主的边界

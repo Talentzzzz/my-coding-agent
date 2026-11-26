@@ -485,12 +485,12 @@ export class MuxClient {
 	 * 一次而重新获得三秒。
 	 */
 	private armWait(sessionId: string): PendingOpen {
-		const pending: PendingOpen = {
+		const pendingOpen: PendingOpen = {
 			waiters: [],
 			timer: this.timers.setTimeout(() => this.timeoutOpen(sessionId), this.options.openTimeoutMs),
 		};
-		this.pendingOpens.set(sessionId, pending);
-		return pending;
+		this.pendingOpens.set(sessionId, pendingOpen);
+		return pendingOpen;
 	}
 
 	/**

@@ -3,7 +3,7 @@ import type { AgentRepository } from "../agent-repository.ts";
 // （被 case/protocol 与 infra 消费）；本文件从内核取用——R2 下子包向上的相对 import 只许指到它。
 import { DEFAULT_GLOBAL_SETTINGS, type ModelConfig } from "../types.ts";
 // 重试策略的形状与「一行成为的一切」的 wire 半（Model 纯记录、createModel）住根 model-wire.ts
-// （ADR-0054：llm 子包回归——持有者与行/目录管理词汇住这里，不再管理发请求）；行词汇本身住
+// （ADR-0054：model 子包回归——持有者与行/目录管理词汇住这里，不再管理发请求）；行词汇本身住
 // 本子包的 rows.ts。
 import type { RetrySettings } from "../model-wire.ts";
 import { coerceModelConfig } from "./rows.ts";
@@ -43,15 +43,15 @@ export class ModelManager {
 	 * 行走 {@link coerceModelConfig} 规范化——来自文件或文本编辑器的条目还不是本应用愿意发送的
 	 * config，读不回来的行被丢。缺文件 = 空目录。
 	 */
-	catalog(): readonly ModelConfig[] {
+	getModelConfigList(): readonly ModelConfig[] {
 		const disk = this.load();
 		const entries = Array.isArray(disk.models) ? disk.models : [];
-		const rows: ModelConfig[] = [];
+		const modelConfigList: ModelConfig[] = [];
 		for (const entry of entries) {
 			const config = coerceModelConfig(entry);
-			if (config !== undefined) rows.push(config);
+			if (config !== undefined) modelConfigList.push(config);
 		}
-		return rows;
+		return modelConfigList;
 	}
 
 	/**
@@ -68,7 +68,7 @@ export class ModelManager {
 	/**
 	 * 默认模型侧补默认后的窄读视图：种下标记。
 	 *
-	 * 门面的读模型（`Agent.settings()` 组装 `GlobalSettings` 形状的视图）从这里取——与
+	 * 门面的读模型（`Agent.getGlobalSettings()` 组装 `GlobalSettings` 形状的视图）从这里取——与
 	 * {@link applyModelSettings} 的补丁字段同形，磁盘键（`defaultModelSeeded`）不外露。可选字段按
 	 * 「未设置」保持 undefined，与文件各自的缺席规则一致。
 	 *

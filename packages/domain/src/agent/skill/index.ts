@@ -10,4 +10,4 @@
 // 同级、互不 import（R2）：清单拼进 prompt 的那一次调用住编排层（`agent.ts` 的
 // `prepareRequest`），本包不认识 system prompt 的形状。
 export { GLOBAL_SKILLS_DIR, PROJECT_SKILLS_DIR, SKILL_FILE_NAME, SkillManager } from "./manager.ts";
-export type { Skill } from "./types.ts";
+export type { Skill } from "../types.ts";

@@ -47,6 +47,7 @@ import {
 } from "@my-agent/domain";
 import { AgentFileStore, sessionStatePath, sessionPath } from "@my-agent/infra";
 import { createFakeModelPort, type FakeModelPort } from "./fake-model-port.ts";
+import { approvalsOf, internalsOf, maybeCompact } from "./agent-internals.ts";
 
 // 不发请求的编排层调用点（设置与生命周期测试）用的占位端口：端口必填（票 01）后，意外的请求以
 // 一条错误消息完成，而不是向真实端点出发。
@@ -387,9 +388,9 @@ async function exerciseSessionManager(): Promise<void> {
 	);
 	check("reads the same leaf back", reopened.leafId === session.leafId, String(reopened.leafId));
 	check("reads the title back", sessionManager.getTitle(reopened) === "first question", sessionManager.getTitle(reopened));
-	check("finds the file by id", sessionManager.findSessionFilePathById(session.sessionId) === sessionFileAbsPath);
+	check("finds the file by id", sessionManager.getSessionFilePathById(session.sessionId) === sessionFileAbsPath);
 
-	const listed = (await sessionManager.list(root)).find((entry) => entry.id === session.sessionId);
+	const listed = (await sessionManager.getSessionRowList(root)).find((entry) => entry.id === session.sessionId);
 	check("lists the session for the directory", listed !== undefined);
 	check("the list shows the derived title", listed?.title === "first question", listed?.title);
 
@@ -630,40 +631,40 @@ async function exerciseSettings(): Promise<void> {
 	const id = state.sessionId;
 
 	// 读模型：五个持有者的现读组装（spec §6）。迁移捡走的簇各就各位，文件没点名的字段保持缺席。
-	check("migration hands the model cluster to the read model", agent.settings().model === "faux/faux-1", String(agent.settings().model));
-	check("a field the file names keeps its value", agent.settings().approval.bash === false, JSON.stringify(agent.settings().approval));
-	check("while an unnamed field keeps its default", agent.settings().approval.edit === true, JSON.stringify(agent.settings().approval));
-	check("and no cluster invents a field the file never named", agent.settings().tools === undefined && agent.settings().modes === undefined, JSON.stringify(agent.settings()));
+	check("migration hands the model cluster to the read model", agent.getGlobalSettings().model === "faux/faux-1", String(agent.getGlobalSettings().model));
+	check("a field the file names keeps its value", agent.getGlobalSettings().approval.bash === false, JSON.stringify(agent.getGlobalSettings().approval));
+	check("while an unnamed field keeps its default", agent.getGlobalSettings().approval.edit === true, JSON.stringify(agent.getGlobalSettings().approval));
+	check("and no cluster invents a field the file never named", agent.getGlobalSettings().tools === undefined && agent.getGlobalSettings().modes === undefined, JSON.stringify(agent.getGlobalSettings()));
 
 	// 写路径按字段名路由（spec §6）：一个簇的补丁落在那个簇自己的文件上，别无他处。
 	agent.applySettings({ approval: { read: true } });
 	const toolsOnDisk = JSON.parse(await readFile(join(agentDir, "tools.json"), "utf8")) as Record<string, unknown>;
 	check("the approval patch lands in tools.json", (toolsOnDisk.approval as Record<string, boolean>)?.read === true && (toolsOnDisk.approval as Record<string, boolean>)?.bash === false, JSON.stringify(toolsOnDisk));
-	check("and the read model answers it", agent.settings().approval.read === true);
+	check("and the read model answers it", agent.getGlobalSettings().approval.read === true);
 
 	agent.applySettings({ steeringMode: "all" });
 	const sessionsOnDisk = JSON.parse(await readFile(join(agentDir, "sessions.json"), "utf8")) as Record<string, unknown>;
 	check("the queue patch lands in sessions.json", sessionsOnDisk.steeringMode === "all", JSON.stringify(sessionsOnDisk));
-	check("and the read model answers it", agent.settings().steeringMode === "all");
+	check("and the read model answers it", agent.getGlobalSettings().steeringMode === "all");
 
 	agent.applySettings({ model: "hand/edited" });
 	// ADR-0044：新会话默认的模型自 models.json 出走，归会话簇——落 sessions.json 的 `model` 键。
 	const sessionsOnDiskModel = JSON.parse(await readFile(join(agentDir, "sessions.json"), "utf8")) as Record<string, unknown>;
 	check("the default-model patch lands in sessions.json under its own key", sessionsOnDiskModel.model === "hand/edited", JSON.stringify(sessionsOnDiskModel));
-	check("and the read model answers it", agent.settings().model === "hand/edited");
+	check("and the read model answers it", agent.getGlobalSettings().model === "hand/edited");
 
 	// UI 簇已迁往客户端存储（ADR-0029）：appearance 的补丁不再是编排层的事，没有文件接它。
 	agent.applySettings({ retry: { maxRetries: 5 } });
 	const modelsOnDiskRetry = JSON.parse(await readFile(join(agentDir, "models.json"), "utf8")) as Record<string, unknown>;
 	check("the retry patch lands in models.json under its own key", (modelsOnDiskRetry.retry as Record<string, unknown>)?.maxRetries === 5, JSON.stringify(modelsOnDiskRetry));
-	check("and the read model answers it", agent.settings().retry.maxRetries === 5);
+	check("and the read model answers it", agent.getGlobalSettings().retry.maxRetries === 5);
 	check("while tools.json never sees another cluster's field", toolsOnDisk.steeringMode === undefined && toolsOnDisk.model === undefined, JSON.stringify(toolsOnDisk));
 
 	// 跨簇补丁：一次补丁跨簇时逐簇分发（spec §6），每一簇自己的写入原子落地。
 	agent.applySettings({ followUpMode: "all", bash: { maxTimeoutMs: 1_800_000 } });
 	const toolsAgain = JSON.parse(await readFile(join(agentDir, "tools.json"), "utf8")) as Record<string, unknown>;
 	check("a cross-cluster patch routes each field to its owner", (toolsAgain.bash as Record<string, number>)?.maxTimeoutMs === 1_800_000 && (JSON.parse(await readFile(join(agentDir, "sessions.json"), "utf8")) as Record<string, unknown>).followUpMode === "all", JSON.stringify(toolsAgain));
-	check("and the read model answers both", agent.settings().bash.maxTimeoutMs === 1_800_000 && agent.settings().followUpMode === "all", JSON.stringify(agent.settings().bash));
+	check("and the read model answers both", agent.getGlobalSettings().bash.maxTimeoutMs === 1_800_000 && agent.getGlobalSettings().followUpMode === "all", JSON.stringify(agent.getGlobalSettings().bash));
 
 	// 旧文件本身永不删除、永不写入：写路径只落各簇自己的文件。
 	const legacyAfter = JSON.parse(await readFile(legacyFile, "utf8")) as Record<string, unknown>;
@@ -680,7 +681,7 @@ async function exerciseSettings(): Promise<void> {
 	await writeFile(join(agentDir, "tools.json"), "{ not json", "utf8");
 	let failure = "";
 	try {
-		agent.settings();
+		agent.getGlobalSettings();
 	} catch (error) {
 		failure = (error as Error).message;
 	}
@@ -696,15 +697,15 @@ async function exerciseSettings(): Promise<void> {
  */
 async function exerciseSessionLifecycle(): Promise<void> {
 	const state = createSession(root, storeRoot);
-	const question: Message = { role: "user", content: [{ type: "text", text: "lifecycle question" }], timestamp: 1 };
-	sessionManager.appendMessage(state, question);
+	const message: Message = { role: "user", content: [{ type: "text", text: "lifecycle question" }], timestamp: 1 };
+	sessionManager.appendMessage(state, message);
 
 	// In memory no more: the settings seam is homes now (settings redistribution spec §8). A config
 	// change must land where the session reads it back, and never in the developer's
 	// `~/.my-agent/` files. The approval map and the row are seeded into a throwaway home first.
 	// A model has to be imported for assembly to have one to record: the catalog is the user's now, and
 	// an empty one yields the placeholder, which is deliberately never written to a session.
-	const configured: ModelConfig = {
+	const modelConfig: ModelConfig = {
 		name: "smoke",
 		baseUrl: "http://127.0.0.1:1/v1",
 		apiKey: "unused",
@@ -716,7 +717,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	await mkdir(lifecycleHome, { recursive: true });
 	const lifecycleTools = createToolManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: join(lifecycleHome, "sessions") }) });
 	lifecycleTools.applyToolDefaults({ approval: { read: false, write: false, edit: false, glob: false, grep: false, bash: false } });
-	new ModelManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: join(lifecycleHome, "sessions") }) }).replaceRows([configured]);
+	new ModelManager({ agentRepository: new AgentFileStore({ home: lifecycleHome, storeDir: join(lifecycleHome, "sessions") }) }).replaceRows([modelConfig]);
 	const agent = await openAgent({
 		session: state,
 		modelPort: spareModelPort,
@@ -725,7 +726,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	const id = state.sessionId;
 
 	check("opens with the stored session record", agent.snapshot(id).messages.length === 1, String(agent.snapshot(id).messages.length));
-	check("is idle before any prompt", agent.snapshot(id).running === false);
+	check("is idle before any prompt", agent.snapshot(id).phase === "idle");
 
 	// The session reads and writes the homes it was given — through the files behind them, not a copy:
 	// a config patch is routed to the holders and read back by the next call, which is what the
@@ -744,7 +745,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	// Both calls must resolve without an active run, and must not disturb the session record.
 	const aborted = await within("abort()", 5_000, agent.abort(id));
 	check("abort() settles when idle", aborted.ok);
-	const closed = await within("close()", 5_000, agent.close(id));
+	const closed = await within("close()", 5_000, internalsOf(agent).close(id));
 	check("close() settles", closed.ok);
 	check("lifecycle calls keep the session record", agent.snapshot(id).messages.length === 1, String(agent.snapshot(id).messages.length));
 
@@ -770,7 +771,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
 		modelPort: spareModelPort,
 		...portsOf(lifecycleHome),
 	});
-	check("reopening opens on the settings defaults", reopened.getApprovals(reloaded.sessionId).bash === false, JSON.stringify(reopened.getApprovals(reloaded.sessionId)));
+	check("reopening opens on the settings defaults", approvalsOf(reopened, reloaded.sessionId).bash === false, JSON.stringify(approvalsOf(reopened, reloaded.sessionId)));
 	const otherState = createSession(root, storeRoot);
 	// ADR-0021：会话随第一条消息出生，编排层的读取按 id 现开文件——先落一条首消息再打开。
 	sessionManager.appendMessage(otherState, { role: "user", content: [{ type: "text", text: "another session's first words" }], timestamp: 1 });
@@ -781,8 +782,8 @@ async function exerciseSessionLifecycle(): Promise<void> {
 	});
 	check(
 		"and another session over the directory keeps the defaults",
-		other.getApprovals(otherState.sessionId).bash === false,
-		JSON.stringify(other.getApprovals(otherState.sessionId)),
+		approvalsOf(other, otherState.sessionId).bash === false,
+		JSON.stringify(approvalsOf(other, otherState.sessionId)),
 	);
 }
 
@@ -795,7 +796,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
  * session asked to run in a mode nobody defined has no configuration to fall back on.
  */
 function exerciseFillTools(): void {
-	const known = toolManager.names();
+	const known = toolManager.getToolNameList();
 	const modes = [
 		{
 			name: "reader",
@@ -1026,7 +1027,7 @@ async function exercisePruning(): Promise<void> {
 	);
 
 	// The whole point of clearing first: when it is enough on its own, no summary is paid for.
-	const configured: ModelConfig = {
+	const modelConfig: ModelConfig = {
 		name: "smoke",
 		baseUrl: "http://127.0.0.1:1/v1",
 		apiKey: "unused",
@@ -1042,7 +1043,7 @@ async function exercisePruning(): Promise<void> {
 	await mkdir(compactionHome, { recursive: true });
 	const compactionTools = createToolManager({ agentRepository: new AgentFileStore({ home: compactionHome, storeDir: join(compactionHome, "sessions") }) });
 	compactionTools.applyToolDefaults({ approval: { read: false, write: false, edit: false, glob: false, grep: false, bash: false } });
-	new ModelManager({ agentRepository: new AgentFileStore({ home: compactionHome, storeDir: join(compactionHome, "sessions") }) }).replaceRows([configured]);
+	new ModelManager({ agentRepository: new AgentFileStore({ home: compactionHome, storeDir: join(compactionHome, "sessions") }) }).replaceRows([modelConfig]);
 	const agent = await openAgent({
 		session: store2,
 		modelPort: spareModelPort,
@@ -1061,7 +1062,7 @@ async function exercisePruning(): Promise<void> {
 	// nobody keeps (ADR-0013). The trigger below is measured off that row's window, so a placeholder
 	// here would silently disable compaction.
 	check("a session that never chose a model reads the settings' default", agent.snapshot(store2.sessionId).model === "smoke", agent.snapshot(store2.sessionId).model);
-	const kept = await agent.maybeCompact(store2.sessionId, now);
+	const kept = await maybeCompact(agent, store2.sessionId, now);
 	const keptText = text(kept);
 	check("the clear alone left it under the trigger", estimateTokens(kept) <= 500, String(estimateTokens(kept)));
 	check("so the request carries the cleared view", keptText.includes(clearedToolResultText("read")) && !keptText.includes("body 0 "));
@@ -1097,12 +1098,12 @@ async function exercisePruning(): Promise<void> {
 	// It is handed the file's own view, the one the next request is built from: a record the first pass
 	// wrote is only visible to a replay, so the copy this exercise opened would look un-cleared and buy
 	// a second record for work already done.
-	await agent.maybeCompact(store2.sessionId, now);
+	await maybeCompact(agent, store2.sessionId, now);
 	check(
 		"a second pass writes no second record",
 		ledgerLines(fixture).filter((line) => line.type === "clear_tool_result").length === 1,
 	);
-	await agent.close(store2.sessionId);
+	await internalsOf(agent).close(store2.sessionId);
 
 	// The point of recording it: a process that reads the file again sees the cleared view without
 	// re-deciding anything, and the file still holds every result the view dropped.
@@ -1169,9 +1170,9 @@ async function exerciseCannedCompaction(): Promise<void> {
 		// 票 01 的注入点按它的文档注释服役：「smoke 要注入假端口时递它」。既有调用点零改形，
 		// 这一處是 canned 断言的新调用点。
 		const agent = createSessionAgent({ agentRepository: store, modelPort: fake.port });
-		const announced: AgentSessionEvent[] = [];
-		agent.subscribe(session.sessionId, { event: (event) => announced.push(event) });
-		return { agent, session, id: session.sessionId, fixture: session.sessionFileAbsPath ?? "", announced };
+		const agentSessionEventList: AgentSessionEvent[] = [];
+		agent.subscribe(session.sessionId, { event: (event) => agentSessionEventList.push(event) });
+		return { agent, session, id: session.sessionId, fixture: session.sessionFileAbsPath ?? "", announced: agentSessionEventList };
 	}
 	let cannedHomes = 0;
 
@@ -1183,7 +1184,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 	]);
 	const a = await cannedAgent(fakeA, 8_192);
 	const { secondQuestionId } = seedOverThreshold(a.session);
-	await a.agent.maybeCompact(a.id, now);
+	await maybeCompact(a.agent, a.id, now);
 
 	check("the summary request carries the shipped system prompt", fakeA.requests[0]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT, JSON.stringify(fakeA.requests[0]?.systemPrompt?.slice(0, 60)));
 	check("the summary request's prompt is the serialized conversation and the shipped prompt, byte for byte", fakeA.requests[0]?.prompt === expectedFirstPrompt, fakeA.requests[0]?.prompt.slice(-120));
@@ -1194,7 +1195,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 
 	// 精修：压缩后再长出一轮、重新过线——上一次的摘要以 <previous-summary> 旅行，prompt 换第三段。
 	sessionManager.appendMessage(fillSession(a.fixture, sessionStore), question(u3, 4));
-	await a.agent.maybeCompact(a.id, now);
+	await maybeCompact(a.agent, a.id, now);
 	check("the refinement request updates the previous summary", fakeA.requests[1]?.prompt === `<conversation>\n[User]: ${u2}\n</conversation>\n\n<previous-summary>\n第一版摘要\n</previous-summary>\n\n${UPDATE_SUMMARIZATION_PROMPT}`, fakeA.requests[1]?.prompt.slice(0, 120));
 	check("the refinement prompt is the recorded golden, byte for byte", fakeA.requests[1]?.prompt === goldenRefinementPrompt, String(fakeA.requests[1]?.prompt.length));
 	check("with the same system prompt and budget", fakeA.requests[1]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT && fakeA.requests[1]?.maxTokens === 8_192, String(fakeA.requests[1]?.maxTokens));
@@ -1209,7 +1210,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 	fakeB.program([{ stopReason: "stop", text: "预算摘要" }]);
 	const b = await cannedAgent(fakeB, 200_000);
 	seedOverThreshold(b.session);
-	await b.agent.maybeCompact(b.id, now);
+	await maybeCompact(b.agent, b.id, now);
 	check("the budget is 80% of the 16384 reserve when the row allows it", fakeB.requests[0]?.maxTokens === 13_107, String(fakeB.requests[0]?.maxTokens));
 
 	// 失败出口：五个分支各写一条 compaction_failed、一个 entry 都不写、袋子原样；同一个 aborted
@@ -1226,14 +1227,14 @@ async function exerciseCannedCompaction(): Promise<void> {
 	const c = await cannedAgent(fakeC, 8_192);
 	seedOverThreshold(c.session);
 	const viewBefore = JSON.stringify(fillSession(c.fixture, sessionStore).messages);
-	await c.agent.maybeCompact(c.id, now); // length
-	await c.agent.maybeCompact(c.id, now); // error
-	await c.agent.maybeCompact(c.id, now); // aborted，signal 未中止
-	await c.agent.maybeCompact(c.id, now); // toolCall 妄图
-	await c.agent.maybeCompact(c.id, now); // 空摘要
+	await maybeCompact(c.agent, c.id, now); // length
+	await maybeCompact(c.agent, c.id, now); // error
+	await maybeCompact(c.agent, c.id, now); // aborted，signal 未中止
+	await maybeCompact(c.agent, c.id, now); // toolCall 妄图
+	await maybeCompact(c.agent, c.id, now); // 空摘要
 	const controller = new AbortController();
 	controller.abort();
-	await c.agent.maybeCompact(c.id, now, controller.signal); // 同一 aborted 剧本，signal 已中止
+	await maybeCompact(c.agent, c.id, now, controller.signal); // 同一 aborted 剧本，signal 已中止
 	const failures = c.announced.flatMap((event) => (event.type === "compaction_failed" ? [event.message] : []));
 	check(
 		"each failed summary reports itself and nothing is announced for an aborted run",

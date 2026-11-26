@@ -21,13 +21,13 @@ function check(label: string, condition: boolean, detail = ""): void {
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 function all(root: FakeNode, className: string): FakeNode[] {
-	const found: FakeNode[] = [];
+	const fakeNodeList: FakeNode[] = [];
 	const walk = (node: FakeNode): void => {
-		if (node.classList.contains(className)) found.push(node);
+		if (node.classList.contains(className)) fakeNodeList.push(node);
 		for (const child of node.children) walk(child);
 	};
 	walk(root);
-	return found;
+	return fakeNodeList;
 }
 
 function byTitle(root: FakeNode, title: string): FakeNode | undefined {
@@ -85,7 +85,7 @@ process.stdout.write("\nmodes：模式页画出内置默认卡与用户模式\n"
 		// 而 bash 正是列表携带的那个。
 		settings: settingsOf([{ name: "只读", tools: ["read", "glob", "grep"], approval: { bash: false, write: false, edit: false, read: false, glob: false, grep: false } }], ["read", "glob", "bash"]),
 		models: [],
-		toolNames: ALL_TOOLS,
+		getToolNameList: ALL_TOOLS,
 	});
 	settingsPanel.show("modes");
 
@@ -122,7 +122,7 @@ process.stdout.write("\nmodes：默认卡展开同一套表单并写全局默认
 			},
 		}),
 	);
-	panel.render({ settings: settingsOf(undefined), models: [], toolNames: ALL_TOOLS });
+	panel.render({ settings: settingsOf(undefined), models: [], getToolNameList: ALL_TOOLS });
 	panel.show("modes");
 
 	const rows = all(panel.element as unknown as FakeNode, "model-row");
@@ -173,7 +173,7 @@ process.stdout.write("\nmodes：默认卡展开同一套表单并写全局默认
 			},
 		}),
 	);
-	bare.render({ settings: settingsOf(undefined), models: [], toolNames: [] });
+	bare.render({ settings: settingsOf(undefined), models: [], getToolNameList: [] });
 	bare.show("modes");
 	const bareRows = all(bare.element as unknown as FakeNode, "model-row");
 	const bareHead = bareRows[0]!.children.find((fakeNode) => fakeNode.classList.contains("model-row-head"))!;
@@ -195,7 +195,7 @@ process.stdout.write("\nmodes：用户模式整表保存\n");
 	installDom();
 	const saves: ModeSettings[][] = [];
 	const settingsPanel = new SettingsPanel(handlers({ onSaveModes: async (modes) => saves.push(modes) }));
-	settingsPanel.render({ settings: settingsOf([{ name: "只读", tools: ["read"], approval: { bash: false, write: false, edit: false, read: false, glob: false, grep: false } }]), models: [], toolNames: ALL_TOOLS });
+	settingsPanel.render({ settings: settingsOf([{ name: "只读", tools: ["read"], approval: { bash: false, write: false, edit: false, read: false, glob: false, grep: false } }]), models: [], getToolNameList: ALL_TOOLS });
 	settingsPanel.show("modes");
 
 	const rows = all(settingsPanel.element as unknown as FakeNode, "model-row");
@@ -239,7 +239,7 @@ process.stdout.write("\nmodes：名字冲突就地拒绝\n");
 	settingsPanel.render({
 		settings: settingsOf([{ name: "只读", tools: ["read"], approval: { bash: false, write: false, edit: false, read: false, glob: false, grep: false } }]),
 		models: [],
-		toolNames: ALL_TOOLS,
+		getToolNameList: ALL_TOOLS,
 	});
 	settingsPanel.show("modes");
 
@@ -284,7 +284,7 @@ process.stdout.write("\nmodes：删除先问一次\n");
 	installDom();
 	const saves: ModeSettings[][] = [];
 	const settingsPanel = new SettingsPanel(handlers({ onSaveModes: async (modes) => saves.push(modes) }));
-	settingsPanel.render({ settings: settingsOf([{ name: "只读", tools: ["read"], approval: { bash: false, write: false, edit: false, read: false, glob: false, grep: false } }]), models: [], toolNames: ALL_TOOLS });
+	settingsPanel.render({ settings: settingsOf([{ name: "只读", tools: ["read"], approval: { bash: false, write: false, edit: false, read: false, glob: false, grep: false } }]), models: [], getToolNameList: ALL_TOOLS });
 	settingsPanel.show("modes");
 
 	const rows = all(settingsPanel.element as unknown as FakeNode, "model-row");

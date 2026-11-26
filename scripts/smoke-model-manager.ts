@@ -73,8 +73,8 @@ process.stdout.write("\nmodels：首读把旧 settings.json 的 seeded 键捡进
 		seedLegacySettings(home, { model: "deepseek-flash", defaultModelSeeded: false, tools: ["read"] });
 		const manager = modelsOf(home);
 
-		// 缺文件 = 空目录，与今天的 list() 现行为一致——但迁移照做。
-		check("缺文件时目录为空", manager.catalog().length === 0, JSON.stringify(manager.catalog()));
+		// 缺文件 = 空目录，与今天的 getSessionRowList() 现行为一致——但迁移照做。
+		check("缺文件时目录为空", manager.getModelConfigList().length === 0, JSON.stringify(manager.getModelConfigList()));
 		check("seeded 标记从旧文件捡来", manager.modelSettings().defaultModelSeeded === false, JSON.stringify(manager.modelSettings()));
 
 		// 迁移是磁盘事实：models.json 现在带着 seeded 键，false 原样保留（它是「要求重新种回」
@@ -116,7 +116,7 @@ process.stdout.write("\nmodels：models.json 已带的键压住旧文件；盘�
 		check("缺的 defaultModelSeeded 被捡走", disk.defaultModelSeeded === true, JSON.stringify(disk.defaultModelSeeded));
 		// 未知键不读不写：迁移只补自己认识的键，defaultModel 原样躺着。
 		check("残留的 defaultModel 原样保留", disk.defaultModel === "mine", JSON.stringify(disk));
-		check("行原样还在", manager.catalog().length === 1, JSON.stringify(manager.catalog()));
+		check("行原样还在", manager.getModelConfigList().length === 1, JSON.stringify(manager.getModelConfigList()));
 		check("视图里没有默认 ref", manager.modelSettings().defaultModelSeeded === true && !("defaultModel" in manager.modelSettings()), JSON.stringify(manager.modelSettings()));
 
 		// 另一半：seeded 已在——旧文件被完全忽略，一个字节都不写。
@@ -127,7 +127,7 @@ process.stdout.write("\nmodels：models.json 已带的键压住旧文件；盘�
 			const other = modelsOf(home2);
 			check("false 压住旧文件的 true", modelsDisk(home2).defaultModelSeeded === false, JSON.stringify(modelsDisk(home2)));
 			check("seeded 已在时 defaultModel 不被动", modelsDisk(home2).defaultModel === "已有主", JSON.stringify(modelsDisk(home2)));
-			check("目录照常可读", other.catalog().length === 0, JSON.stringify(other.catalog()));
+			check("目录照常可读", other.getModelConfigList().length === 0, JSON.stringify(other.getModelConfigList()));
 		} finally {
 			rmSync(home2, { recursive: true, force: true });
 		}
@@ -157,7 +157,7 @@ process.stdout.write("\nmodels：applyModelSettings 只动点名键，未知键�
 		check("点名的 seeded 落盘", disk.defaultModelSeeded === false, JSON.stringify(disk.defaultModelSeeded));
 		check("没点名的 defaultModel 不动", disk.defaultModel === "mine", JSON.stringify(disk));
 		check("未知键原样保留", JSON.stringify(disk["手编的未知键"]) === JSON.stringify({ nested: "别动我" }), JSON.stringify(disk["手编的未知键"]));
-		check("行不动", manager.catalog().length === 1, JSON.stringify(manager.catalog()));
+		check("行不动", manager.getModelConfigList().length === 1, JSON.stringify(manager.getModelConfigList()));
 
 		// 空补丁什么都不写：没有 models.json 的 home 上不得凭空造出文件。
 		const fresh = mkdtempSync(join(tmpdir(), "my-agent-model-manager-"));
@@ -196,7 +196,7 @@ process.stdout.write("\nmodels：replaceRows 整表替换行，defaultModel / se
 
 		const next = [row({ name: "第二台", id: "wire-2" }), row({ name: "第三台", id: "wire-3" })];
 		manager.replaceRows(next);
-		check("整表替换当场可读", manager.catalog().length === 2 && manager.catalog()[1]!.name === "第三台", JSON.stringify(manager.catalog()));
+		check("整表替换当场可读", manager.getModelConfigList().length === 2 && manager.getModelConfigList()[1]!.name === "第三台", JSON.stringify(manager.getModelConfigList()));
 		const disk = modelsDisk(home);
 		check("defaultModel 活过整表替换", disk.defaultModel === "mine", JSON.stringify(disk));
 		check("defaultModelSeeded 活过整表替换", disk.defaultModelSeeded === false, JSON.stringify(disk.defaultModelSeeded));
@@ -204,7 +204,7 @@ process.stdout.write("\nmodels：replaceRows 整表替换行，defaultModel / se
 
 		// 规范化的行走 coerceModelConfig：缺 baseUrl 的行读不回来——写坏的数据不抵达调用方。
 		seedModelsFile(home, { models: [row(), { id: "x", name: "没端点" }] });
-		const coerced = modelsOf(home).catalog();
+		const coerced = modelsOf(home).getModelConfigList();
 		check("读不回来的行被丢", coerced.length === 1 && coerced[0]!.name === "mine", JSON.stringify(coerced));
 
 		// 无行目录读出占位行的事实由 rowOrPlaceholder 保证，这里只查目录本身不造假。
@@ -230,7 +230,7 @@ process.stdout.write("\nmodels：写前重读——进程运行期间的手编�
 		// 一次与手编无关的写入不得把它滚回去：写入基于此刻的文件，不是构造时的快照。
 		manager.applyModelSettings({ defaultModelSeeded: true });
 		const disk = modelsDisk(home);
-		check("手编的行活过补丁", manager.catalog().length === 2 && manager.catalog()[1]!.name === "手编的", JSON.stringify(manager.catalog()));
+		check("手编的行活过补丁", manager.getModelConfigList().length === 2 && manager.getModelConfigList()[1]!.name === "手编的", JSON.stringify(manager.getModelConfigList()));
 		check("手编的 defaultModel 活过补丁", disk.defaultModel === "手编的", JSON.stringify(disk));
 		check("点名的 seeded 照常落盘", disk.defaultModelSeeded === true, JSON.stringify(disk));
 

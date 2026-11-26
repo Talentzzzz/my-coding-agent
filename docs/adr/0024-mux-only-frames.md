@@ -7,7 +7,9 @@
 `AGENTS.md` 里「hub 以一张分发表应答订阅」的说法整体退场
 取代者：[0025](0025-mux-is-the-connection-controller.md)（部分——**决定 4**「mux 只剩接线与存活
 探测」与分层表的 `mux` 行；`session stream` 并入 `mux`，帧形状独立成 `frames.ts`。决定 1/2/3、
-不变量与「没有被取代的」全部仍然成立）
+不变量与「没有被取代的」全部仍然成立）；[0059](0059-two-object-connection.md)（部分——分层表里的
+`wire` 行：写侧策略并进 `WebSocketConnection`，`wire` 不再是一个独立对象。决定 1 的「只发帧、
+不认识会话」仍成立）
 
 它同时满足 `docs/adr/README.md` 的三条：改回去要动 server 的 `wire` / `stream` / `mux` / `hub` /
 `projection` / `boot` 与四个 smoke（mux / stream / subscribe / approval）；下一个人读

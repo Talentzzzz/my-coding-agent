@@ -116,7 +116,7 @@ function root(sidebar: Sidebar): FakeNode {
 
 /** One row as the channel would send it. */
 function row(id: string, modified: number, extra: Partial<SessionRow> = {}): SessionRow {
-	return { id, workDirAbsPath: "/w", createTime: 1, title: `会话 ${id}`, modifyTime: modified, running: false, pending: false, ...extra };
+	return { id, workDirAbsPath: "/w", createTime: 1, title: `会话 ${id}`, modifyTime: modified, phase: "idle", ...extra };
 }
 
 function state(rows: SessionRow[], over: Partial<SidebarState> = {}): SidebarState {
@@ -222,7 +222,7 @@ process.stdout.write("\nsidebar：行是原地改的\n");
 
 	// The property that matters: a re-render with a changed field must not rebuild the row. A rebuilt
 	// row is a new node, and a click that started on the old one never reaches the new one.
-	sidebar.render(state([row("a", 300, { running: true }), row("b", 200), row("c", 100)], { activeSessionId: "b" }));
+	sidebar.render(state([row("a", 300, { phase: "running" }), row("b", 200), row("c", 100)], { activeSessionId: "b" }));
 	const after = titlesOf(sidebar);
 	check("改字段不重建行", after.every((t) => t.created === 1), JSON.stringify(after));
 	check("重建后还是同一批节点", after.map((t) => t.title).join(",") === before.map((t) => t.title).join(","));
@@ -268,8 +268,8 @@ process.stdout.write("\nsidebar：状态收进左边的槽\n");
 	// Each row's own state, looked up by session rather than by position: rows are ordered by
 	// `modifyTime`, so a positional assertion here would be testing the sort instead of the state.
 	const rows = [
-		row("busy", 400, { running: true }),
-		row("waiting", 300, { running: true, pending: true }),
+		row("busy", 400, { phase: "running" }),
+		row("waiting", 300, { phase: "awaiting_approval" }),
 		row("quiet", 200),
 		row("open", 100),
 	];
@@ -586,12 +586,12 @@ process.stdout.write("\nsidebar：目录按最近活跃在前\n");
 	const sessionRows = new SessionRows();
 	sessionRows.put(row("a", 100, { workDirAbsPath: "/old" }));
 	sessionRows.put(row("c", 300, { workDirAbsPath: "/new" }));
-	check("初始：最近活跃的在前", sessionRows.groups().map((group) => group.workDirAbsPath).join(",") === "/new,/old", JSON.stringify(sessionRows.groups().map((group) => group.workDirAbsPath)));
+	check("初始：最近活跃的在前", sessionRows.getSessionGroupList().map((group) => group.workDirAbsPath).join(",") === "/new,/old", JSON.stringify(sessionRows.getSessionGroupList().map((group) => group.workDirAbsPath)));
 
 	// A message lands in the older directory: its row's `modifyTime` moves forward and the group order
 	// follows — the one frame the hub sends for every appended message.
 	sessionRows.put(row("a", 400, { workDirAbsPath: "/old" }));
-	check("活跃后：老的反超到第一", sessionRows.groups().map((group) => group.workDirAbsPath).join(",") === "/old,/new", JSON.stringify(sessionRows.groups().map((group) => group.workDirAbsPath)));
+	check("活跃后：老的反超到第一", sessionRows.getSessionGroupList().map((group) => group.workDirAbsPath).join(",") === "/old,/new", JSON.stringify(sessionRows.getSessionGroupList().map((group) => group.workDirAbsPath)));
 }
 
 // -------- 13. paging: one more page per press, one back per collapse, side by side

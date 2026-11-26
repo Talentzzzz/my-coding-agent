@@ -2,7 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import type { Tool, ToolResult } from "../types.ts";
 import { Type, type Static } from "typebox";
 import { displayToolPath, resolveToolPath } from "./workdir.ts";
-import { textResult, throwIfAborted } from "./types.ts";
+import { textResult, throwIfAborted } from "../types.ts";
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_LINES = 2_000;

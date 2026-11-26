@@ -39,13 +39,13 @@ const STEP = 300;
 
 /** Every node of a class below `root`, in document order. */
 function nodesOfClass(root: FakeNode, className: string): FakeNode[] {
-	const found: FakeNode[] = [];
+	const fakeNodeList: FakeNode[] = [];
 	const walk = (node: FakeNode): void => {
-		if (node.className.split(/\s+/).includes(className)) found.push(node);
+		if (node.className.split(/\s+/).includes(className)) fakeNodeList.push(node);
 		for (const child of node.children) walk(child);
 	};
 	walk(root);
-	return found;
+	return fakeNodeList;
 }
 
 /** The card's own lines, as text — what a screenshot of the card would read. */

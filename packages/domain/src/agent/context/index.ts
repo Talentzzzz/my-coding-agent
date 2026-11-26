@@ -9,7 +9,7 @@ export type {
 	ContextOutcome,
 	ContextRequest,
 	SpillRequest,
-} from "./types.ts";
+} from "../types.ts";
 export { ContextManager } from "./manager.ts";
 // 编排层量 overhead 用（ADR-0051 维持）。
 export { estimateTextTokens } from "./compaction.ts";

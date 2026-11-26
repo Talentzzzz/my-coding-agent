@@ -8,8 +8,8 @@
 //   R1b 成员禁令——trigger 不得拼写的成员访问：原 `check-server-facade` 的
 //       bannedMembers 面随 server 包退役迁到这里继续扫（spec §6；ADR-0012/0023 族——会话操作
 //       走 Agent 公开面，hold 簿记对传输层与应用层零感知）。
-//   R2  子包隔离——domain/src/agent/ 的八个子包（context / hooks / instructions / llm /
-//       session / skill / systemprompt / tool；llm 子包随 ADR-0054 回归：模型簇的持有者与行/目录
+//   R2  子包隔离——domain/src/agent/ 的八个子包（context / hooks / instructions / model /
+//       session / skill / systemprompt / tool；model 子包随 ADR-0054 回归：模型簇的持有者与行/目录
 //       管理词汇住这里，ADR-0053 起不再管理发请求）只准 import 根
 //       types.ts、根 agent-repository.ts、根 model-port.ts、根 model-wire.ts（票 01 的词汇半）、
 //       自己包内的文件、node 内建与外部依赖；互不
@@ -24,7 +24,8 @@
 //       消费的定义独占在根——
 //       types.ts（共享内核）与 agent-repository.ts（六份端口声明的归一文件，ADR-0034）与
 //       model-port.ts（模型端口的归一文件，spec：模型端口）——所以
-//       子包向上的相对 import 只许指到这四处（票 01 起词汇半归根 model-wire.ts）。
+//       子包向上的相对 import 只许指到这四处（票 01 起词汇半归根 model-wire.ts）。子包自己的
+//       types.ts 已全部并入根 types.ts：agent 包的限界上下文只有那一份，子包只认它。
 //
 // R3  domain 禁 fs（随步 5 激活）——domain/src/agent/ 不 import node:fs / node:fs/promises，
 //      node:child_process 同题；例外 tool/ 包（用户工作目录事实，spec §4.5）。存储走注入的端口：
@@ -68,12 +69,13 @@ function moduleOfSpecifier(name: string): Module | undefined {
 	return MODULES.find((m) => name === packageNames[m] || name.startsWith(`${packageNames[m]}/`));
 }
 
-// R1b：成员访问禁令，形状与 facade 守卫逐字相同（迁移不改语义）。`.settings` 被禁，但方法调用
-// 形式 `.settings(` 例外——那是 controller 方法自己的名字；hold / release / holds 通道全数被禁。
+// R1b：成员访问禁令，形状与 facade 守卫逐字相同（迁移不改语义）。`.settings` 整体被禁——曾经的
+// 方法调用豁免（controller 方法自己的名字）随改名 `getGlobalSettings` 消亡，如今该成员零合法出现；
+// hold / release / holds 通道全数被禁。
 const bannedMembers: [RegExp, string][] = [
 	[/\.agentState\s*\(/, ".agentState("],
 	[/\.sessionManager\b/, ".sessionManager"],
-	[/\.settings\b(?!\s*\()/, ".settings"],
+	[/\.settings\b/, ".settings"],
 	[/\.hold\s*\(/, ".hold("],
 	[/\.release\s*\(/, ".release("],
 	[/\.holdsOf\s*\(/, ".holdsOf("],
@@ -84,7 +86,7 @@ const bannedMembers: [RegExp, string][] = [
 ];
 
 /** R1b 扫描的模块：成员禁令只住触发面（spec §6；domain 的边界由 R2/R3 另管）。 */
-const memberScannedModules: readonly Module[] = ["trigger"];
+const memberScannedModuleList: readonly Module[] = ["trigger"];
 
 async function sources(dir: string): Promise<string[]> {
 	const out: string[] = [];
@@ -137,13 +139,13 @@ function normalize(path: string): string {
 // （ADR-0039、ADR-0042），也能 import tool 包的
 // `truncate` 做写边界的兜底（折进 `agent.ts` 的写边界一节，ADR-0041）。
 const domainAgentDir = resolve(packagesRoot, "domain", "src", "agent");
-const subpackageDirs = ["context", "hooks", "instructions", "llm", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
+const subpackageDirs = ["context", "hooks", "instructions", "model", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
 const rootTypesFile = normalize(resolve(domainAgentDir, "types.ts"));
 const rootRepositoryFile = normalize(resolve(domainAgentDir, "agent-repository.ts"));
 const rootModelPortFile = normalize(resolve(domainAgentDir, "model-port.ts"));
 // 票 01（端口统一）的词汇半归根共享内核：参照 wire.ts 先例另立的根文件（`Model` 纯记录、事件协议
 // 与流、`Context`、`RetrySettings`、`ModelChoice`、档位表、端口选项族），R2 合法住址清单同步收它。
-// 行与目录的管理词汇不在其列——它们随 ADR-0054 住 llm 子包（rows.ts），经合法住址取 wire 半。
+// 行与目录的管理词汇不在其列——它们随 ADR-0054 住 model 子包（rows.ts），经合法住址取 wire 半。
 const rootModelWireFile = normalize(resolve(domainAgentDir, "model-wire.ts"));
 
 // R3 的扫描面（随步 5 激活）：domain 禁 node:fs 一族 import（fs / fs/promises），node:child_process
@@ -211,7 +213,7 @@ for (const module of MODULES) {
 				findings.push(`${where}:${lineOf(text, offset)} ${specifier} ——${module} 不许 import ${target}`);
 			}
 		}
-		if (memberScannedModules.includes(module)) {
+		if (memberScannedModuleList.includes(module)) {
 			for (const [pattern, label] of bannedMembers) {
 				for (const match of text.matchAll(new RegExp(pattern, "g"))) {
 					findings.push(`${where}:${lineOf(text, match.index ?? 0)} \`${label}\` ——会话操作走 Agent 公开面`);

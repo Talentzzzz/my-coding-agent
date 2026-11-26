@@ -1,62 +1,49 @@
 // 会话面的域词汇直接来自 domain（ADR-0046：会话应用层退场后不再有网关）+ 传输面自己的行与路径辅助。
 import {
 	type Agent,
+	type ApprovalAnswer,
 	coerceModelConfig,
+	createModel,
 	type ConfigPatch,
 	DEFAULT_MODE_NAME,
-	getSupportedThinkingLevels,
-	listModelOptions,
+	getSupportedThinkingLevelList,
 	type ModeSettings,
 	shortenTitle,
 	type ModelOption,
 	type ModelSelection,
 	type SessionRow,
 	type SessionSnapshot,
-	type GlobalSettings,
 	type SettingsPatch,
 	type GlobalSettingsSnapshot,
 	type ModelConfig,
-	type DirectoryGroup,
+	type SessionGroup,
+	type SessionHistoryPage,
 	UnknownSessionError,
 } from "@my-agent/domain";
 import { resolve } from "node:path";
+import type { IncomingMessage } from "node:http";
 import { httpStatus } from "../http/errors.ts";
 import { workDirAbsPathForCreate } from "../paths.ts";
-// listener 词汇与两个 controller 的依赖形状的声明半住 ../types.ts：接口集中一份。
-import type { SessionDeps, SessionListener } from "../types.ts";
-
-/** 一个目录下存储的会话，按最近活动排序。唯一的列表端点：脚本与诊断从这里拿行。 */
-export async function listSessions(agent: Agent, workDirAbsPath: string): Promise<SessionRow[]> {
-	return agent.listSessions(workDirAbsPath);
-}
-
-/** 设置面板读取的东西：它可以编辑的值，和它只读展示的值。 */
-function settingsOf(settings: GlobalSettings): GlobalSettingsSnapshot {
-	return {
-		approval: settings.approval,
-		bash: settings.bash,
-		...(settings.tools === undefined ? {} : { tools: settings.tools }),
-		...(settings.modes === undefined ? {} : { modes: settings.modes }),
-		...(settings.model === undefined ? {} : { model: settings.model }),
-		...(settings.thinkingLevel === undefined ? {} : { thinkingLevel: settings.thinkingLevel }),
-		...(settings.mode === undefined ? {} : { mode: settings.mode }),
-		...(settings.defaultModelSeeded === undefined ? {} : { defaultModelSeeded: settings.defaultModelSeeded }),
-	};
-}
+// listener 词汇的声明半住 ../types.ts：接口集中一份。
+import type { SessionListener } from "../types.ts";
 
 /**
  * 会话 controller 向 transport 报告的事项，为每个服务会话的服务器接线一次。
  *
- * 这段 wiring 不是 boot 期的秘密，理由与 {@link muxUpgrade} 相同：自建对象图的 smoke 恰恰需要它。微妙的半截是那行日志——一次运行的失败会在观看该会话的连接上宣布，而空的订阅表意味着这个 frame 根本没有读者，所以日志是"没有人在看的失败"仍然可闻的唯一地方。复制这些日志行的 smoke 是在断言自己的拷贝；经由这里接线，它能证明的事情是：删掉这个 `console.error` 它就会变红。
+ * 这段 wiring 不是 boot 期的秘密，理由与 {@link muxUpgrade} 相同：自建对象图的 smoke 恰恰需要它。
  *
- * `agent` 是收件人：run 失败的措辞经它的订阅扇出，而 rename 和 delete 首先是*行*事实，其次才是 frame 事实——行先更新（`refreshRow` 现读现发），各自发出的 frame 走的是普通的发布之路。
+ * 这里只剩日志。一次运行没能收场时，那句话由编排层自己推到观看中的流上——它比这里更靠近现场，
+ * 走的是一条不落盘的路（`Agent` 内部）。本回调拿到的是同一件事的第二个人：空订阅表意味着帧根本
+ * 没有读者，日志才是它仍然可闻的唯一地方。复制这些日志行的 smoke 是在断言自己的拷贝；经由这里
+ * 接线，它能证明的事情是：删掉这个 `console.error` 它就会变红。
+ *
+ * `agent` 是行事实的收件人：rename 与 delete 首先是*行*事实，其次才是 frame 事实——行先更新
+ * （`refreshRow` 现读现发），各自发出的 frame 走的是普通的发布之路。
  */
-export function sessionListeners(deps: Pick<SessionDeps, "agent">): SessionListener {
-	const { agent } = deps;
+export function sessionListeners(agent: Agent): SessionListener {
 	return {
 		onRunFailure: (sessionId, message) => {
 			console.error(`会话 ${sessionId} 的运行失败：${message}`);
-			agent.publishFailure(sessionId, message);
 		},
 		onCreated: (sessionId) => {
 			void agent.refreshRow(sessionId);
@@ -71,33 +58,45 @@ export function sessionListeners(deps: Pick<SessionDeps, "agent">): SessionListe
 }
 
 /**
- * 模型、目录组和存储的设置。
+ * 目录组、工具名和存储的设置。
  *
  * 三者都是 orchestrator 拥有之物的只读视图——controller 直接读它、自己不拥有任何一项（ADR-0012）——而且三者都曾是 socket 推送的帧。改走 HTTP 后由客户端来要，这才让一个没有会话的页面刷新仍然能填满侧栏、设置面板和模型列表。
  */
 export class SystemController {
-	private readonly deps: SessionDeps;
-	/**
-	 * 命令的后果在其应答之外的去处。
-	 */
-	private readonly listeners: SessionListener;
+	private readonly agent: Agent;
+	/** 服务器自己的 root：健康检查与列表端点的范围。 */
+	private readonly workDirAbsPath: string;
 
-	constructor(deps: SessionDeps, listeners: SessionListener = {}) {
-		this.deps = deps;
-		this.listeners = listeners;
+	constructor(agent: Agent, workDirAbsPath: string) {
+		this.agent = agent;
+		this.workDirAbsPath = workDirAbsPath;
 	}
 
 	health(): { ok: boolean; workDirAbsPath: string } {
-		return { ok: true, workDirAbsPath: this.deps.workDirAbsPath };
+		return { ok: true, workDirAbsPath: this.workDirAbsPath };
 	}
 
-	models(): ModelOption[] {
-		return listModelOptions(this.deps.agent.modelCatalog());
+	/**
+	 * 模型目录的客户端视图：密钥本身永不离开服务器——`apiKey` 被剥掉，由 `hasApiKey` 顶替它的位置，
+	 * 让"存了"与"没存"可区分；档位随行一起走，让要挪模型的输入框在挪动抵达服务器之前就拿到列表。
+	 */
+	getModelOptionList(): ModelOption[] {
+		const thinkingLevels = [...getSupportedThinkingLevelList()];
+		return this.agent.getModelConfigList().map((config) => ({
+			id: config.id,
+			name: config.name,
+			api: createModel(config).api,
+			baseUrl: config.baseUrl,
+			contextWindow: config.contextWindow,
+			maxTokens: config.maxTokens,
+			thinkingLevels,
+			hasApiKey: (config.apiKey ?? "").length > 0,
+		}));
 	}
 
 	/** 本构建注册的每个工具名（ADR-0020）：编排层上的窄读，进程活着就不过期。 */
-	toolNames(): string[] {
-		return this.deps.agent.toolNames();
+	getToolNameList(): string[] {
+		return this.agent.getToolNameList();
 	}
 
 	/**
@@ -113,8 +112,8 @@ export class SystemController {
 		const input = body.models;
 		if (!Array.isArray(input)) throw httpStatus.badRequest("`models` must be an array");
 
-		const stored = new Map(this.deps.agent.modelCatalog().map((model) => [model.name, model.apiKey]));
-		const rows: ModelConfig[] = [];
+		const stored = new Map(this.agent.getModelConfigList().map((model) => [model.name, model.apiKey]));
+		const modelConfigList: ModelConfig[] = [];
 		for (const entry of input) {
 			if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
 				throw httpStatus.badRequest("Every model must be a JSON object");
@@ -128,23 +127,38 @@ export class SystemController {
 			if (model === undefined) {
 				throw httpStatus.badRequest("Every model needs a `id` and a `baseUrl`, and a name of its own");
 			}
-			if (rows.some((row) => row.name === model.name)) {
+			if (modelConfigList.some((row) => row.name === model.name)) {
 				throw httpStatus.badRequest(`The name "${model.name}" is already in use`);
 			}
-			rows.push(model);
+			modelConfigList.push(model);
 		}
 
-		this.deps.agent.replaceModels(rows);
-		return { models: listModelOptions(rows) };
+		this.agent.replaceModels(modelConfigList);
+		// 应答读的是替换后的目录，而不是提交的那份行：客户端看到的永远与下一次请求将要查到的
+		// 目录同一个形状。
+		return { models: this.getModelOptionList() };
 	}
 
 	/** 本机器有会话的每个目录，各带自己的列表，最近在前。行现算（含活字段），不经任何内存。 */
-	async directories(): Promise<{ directories: DirectoryGroup[] }> {
-		return { directories: await this.deps.agent.groups() };
+	async getSessionGroupList(): Promise<{ directories: SessionGroup[] }> {
+		return { directories: await this.agent.getSessionGroupList() };
 	}
 
-	settings(): { settings: GlobalSettingsSnapshot } {
-		return { settings: settingsOf(this.deps.agent.settings()) };
+	getGlobalSettings(): { settings: GlobalSettingsSnapshot } {
+		// 设置面板读取的东西：它可以编辑的值，和它只读展示的值。可选字段只在存在时带上。
+		const globalSettings = this.agent.getGlobalSettings();
+		return {
+			settings: {
+				approval: globalSettings.approval,
+				bash: globalSettings.bash,
+				...(globalSettings.tools === undefined ? {} : { tools: globalSettings.tools }),
+				...(globalSettings.modes === undefined ? {} : { modes: globalSettings.modes }),
+				...(globalSettings.model === undefined ? {} : { model: globalSettings.model }),
+				...(globalSettings.thinkingLevel === undefined ? {} : { thinkingLevel: globalSettings.thinkingLevel }),
+				...(globalSettings.mode === undefined ? {} : { mode: globalSettings.mode }),
+				...(globalSettings.defaultModelSeeded === undefined ? {} : { defaultModelSeeded: globalSettings.defaultModelSeeded }),
+			},
+		};
 	}
 
 	/**
@@ -159,19 +173,19 @@ export class SystemController {
 		}
 		const fields = patch as Record<string, unknown>;
 
-		const next: SettingsPatch = {};
+		const settingsPatch: SettingsPatch = {};
 
 		if (fields.tools !== undefined) {
 			if (!Array.isArray(fields.tools) || fields.tools.some((name) => typeof name !== "string")) {
 				throw httpStatus.badRequest("`tools` must be an array of tool names");
 			}
-			next.tools = fields.tools as string[];
+			settingsPatch.tools = fields.tools as string[];
 		}
 
 		if (fields.modes !== undefined) {
 			// 列表整份发送——与导入模型相同的契约，理由也相同：面板编辑的是一份列表，半应用的列表是唯一谁都无法推理的状态。名字是一个模式的身份（ADR-0004），所以空名和撞名——与内置默认或其他行——都被拒绝而不是变得唯一。
 			if (!Array.isArray(fields.modes)) throw httpStatus.badRequest("`modes` 必须是模式对象数组");
-			const modes: ModeSettings[] = [];
+			const modeSettingsList: ModeSettings[] = [];
 			for (const entry of fields.modes) {
 				if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
 					throw httpStatus.badRequest("每个模式必须是一个 JSON 对象");
@@ -182,7 +196,7 @@ export class SystemController {
 				if (name === DEFAULT_MODE_NAME) {
 					throw httpStatus.badRequest(`「${DEFAULT_MODE_NAME}」是内置默认模式的名字，不能另用`);
 				}
-				if (modes.some((mode) => mode.name === name)) {
+				if (modeSettingsList.some((mode) => mode.name === name)) {
 					throw httpStatus.badRequest(`模式名「${name}」已经在用`);
 				}
 				if (!Array.isArray(record.tools) || record.tools.some((tool) => typeof tool !== "string")) {
@@ -198,28 +212,28 @@ export class SystemController {
 					}
 					approval[tool] = value;
 				}
-				modes.push({ name, tools: record.tools as string[], approval: approval as ModeSettings["approval"] });
+				modeSettingsList.push({ name, tools: record.tools as string[], approval: approval as ModeSettings["approval"] });
 			}
-			next.modes = modes;
+			settingsPatch.modes = modeSettingsList;
 		}
 
 		if (fields.model !== undefined) {
 			if (typeof fields.model !== "string") throw httpStatus.badRequest("`model` must be a string");
 			// 不指名任何行的默认值被拒绝而不是存储：`selectModel` 会回退到第一行，这里的拼写错误会表现为一个悄悄不起作用的偏好。行是 orchestrator 的、经 facade 新鲜读取，所以面板加载之后被删掉的行也会被抓到。
-			if (this.deps.agent.modelCatalog().find((userModel) => userModel.name === fields.model) === undefined) {
+			if (this.agent.getModelConfigList().find((userModel) => userModel.name === fields.model) === undefined) {
 				throw httpStatus.conflict(`Unknown model: ${fields.model}`);
 			}
-			next.model = fields.model;
+			settingsPatch.model = fields.model;
 		}
 
 		if (fields.thinkingLevel !== undefined) {
 			// 空串是「收回为未设置」的写法（读半把它读成缺席）；其余必须指名一个本构建认识的档位——
 			// 拼写错误被拒绝而不是悄悄读成 `off`。
 			if (typeof fields.thinkingLevel !== "string") throw httpStatus.badRequest("`thinkingLevel` must be a string");
-			if (fields.thinkingLevel.length > 0 && !(getSupportedThinkingLevels() as string[]).includes(fields.thinkingLevel)) {
+			if (fields.thinkingLevel.length > 0 && !(getSupportedThinkingLevelList() as string[]).includes(fields.thinkingLevel)) {
 				throw httpStatus.conflict(`Unknown thinking level: ${fields.thinkingLevel}`);
 			}
-			next.thinkingLevel = fields.thinkingLevel;
+			settingsPatch.thinkingLevel = fields.thinkingLevel;
 		}
 
 		if (fields.mode !== undefined) {
@@ -227,10 +241,10 @@ export class SystemController {
 			// 指针同一条规则：指向不存在的预设被拒绝，而不是按默认悄悄跑。
 			if (typeof fields.mode !== "string") throw httpStatus.badRequest("`mode` must be a string");
 			if (fields.mode.length > 0 && fields.mode !== DEFAULT_MODE_NAME) {
-				const named = (this.deps.agent.settings().modes ?? []).some((mode) => mode.name === fields.mode);
+				const named = (this.agent.getGlobalSettings().modes ?? []).some((mode) => mode.name === fields.mode);
 				if (!named) throw httpStatus.conflict(`Unknown mode: ${fields.mode}`);
 			}
-			next.mode = fields.mode;
+			settingsPatch.mode = fields.mode;
 		}
 
 		if (fields.defaultModelSeeded !== undefined) {
@@ -238,7 +252,7 @@ export class SystemController {
 			if (typeof fields.defaultModelSeeded !== "boolean") {
 				throw httpStatus.badRequest("`defaultModelSeeded` must be a boolean");
 			}
-			next.defaultModelSeeded = fields.defaultModelSeeded;
+			settingsPatch.defaultModelSeeded = fields.defaultModelSeeded;
 		}
 
 		if (fields.approval !== undefined) {
@@ -250,7 +264,7 @@ export class SystemController {
 				if (typeof value !== "boolean") throw httpStatus.badRequest(`\`approval.${tool}\` must be a boolean`);
 				approval[tool] = value;
 			}
-			next.approval = approval as SettingsPatch["approval"];
+			settingsPatch.approval = approval as SettingsPatch["approval"];
 		}
 
 		if (fields.bash !== undefined) {
@@ -266,27 +280,32 @@ export class SystemController {
 				}
 				bash[key] = value;
 			}
-			next.bash = bash;
+			settingsPatch.bash = bash;
 		}
 
-		this.deps.agent.applySettings(next);
-		return { settings: settingsOf(this.deps.agent.settings()) };
-	}
-
-	async sessions(): Promise<{ sessions: SessionRow[] }> {
-		return { sessions: await listSessions(this.deps.agent, this.deps.workDirAbsPath) };
+		this.agent.applySettings(settingsPatch);
+		const globalSettings = this.agent.getGlobalSettings();
+		return {
+			settings: {
+				approval: globalSettings.approval,
+				bash: globalSettings.bash,
+				...(globalSettings.tools === undefined ? {} : { tools: globalSettings.tools }),
+				...(globalSettings.modes === undefined ? {} : { modes: globalSettings.modes }),
+				...(globalSettings.model === undefined ? {} : { model: globalSettings.model }),
+				...(globalSettings.thinkingLevel === undefined ? {} : { thinkingLevel: globalSettings.thinkingLevel }),
+				...(globalSettings.mode === undefined ? {} : { mode: globalSettings.mode }),
+				...(globalSettings.defaultModelSeeded === undefined ? {} : { defaultModelSeeded: globalSettings.defaultModelSeeded }),
+			},
+		};
 	}
 
 	/**
-	 * 没有自己的 id 的客户端应当打开的会话——`null` 表示"没有，停在欢迎态"。
+	 * 一个目录下存储的会话，按最近活动排序。唯一的列表端点：脚本与诊断从这里拿行。
 	 *
-	 * 向服务器要 id 正是让 `--session` 在 UI 中可观察的东西：客户端跟随服务器的应答，而不是从存储文件里猜。答案只有两种：钉住的那个，或 `null`——未指名的连接永远不落在任何会话上，启动不选中任何东西，这里也没有任何东西创建会话以供选择。
-	 *
-	 * 应答只指名 id，不带列表：侧栏的行有唯一的写入者——通道可用时是通道，不可用时是 `GET /api/directories`（ADR-0027）。会话列表曾经随这个端点一起走，但唯一的窗口客户端刻意不读它（两个写入者会让一行说一个正在工作的会话空闲）；脚本要列表走 `GET /api/sessions`。
+	 * 有条件的get——按服务器自己的 root 目录过滤——名字带 By；无条件的列表查询不带（`getSessionRowList`）。
 	 */
-	async current(): Promise<{ sessionId: string | null }> {
-		// 规则只有一条：`--session` 显式钉住一个，否则永远是 `null`——窗口停在欢迎态、什么都不选。
-		return { sessionId: this.deps.sessionId ?? null };
+	async getSessionRowListByDirectory(): Promise<{ sessions: SessionRow[] }> {
+		return { sessions: await this.agent.getSessionRowList(this.workDirAbsPath) };
 	}
 }
 
@@ -295,12 +314,25 @@ export class SystemController {
  *
  * 每个方法都是对 orchestrator 的一次薄调用。只有两个决定住在这里：一个失败作为什么 status，以及命令在会话接受后立即返回——运行本身在事件流上报告，永远不在这个响应上。
  */
+/** 历史翻页的缺省条数：客户端不指名 `limit` 时的一页。上限 500、下限 1 由端点自行校验。 */
+const HISTORY_PAGE_DEFAULT_LIMIT = 50;
+
 export class SessionController {
-	private readonly deps: SessionDeps;
+	private readonly agent: Agent;
+	/** 服务器自己的 root：出生请求未指名落点时的默认目录。 */
+	private readonly workDirAbsPath: string;
+	/**
+	 * 命令的后果在其应答之外的去处。
+	 *
+	 * 四个回调没有一个能靠返回值兑现：出生与 fork 的新行、改名的过期行、删除要丢掉的行，都得在
+	 * transport 的行发布口上落地；一次 202 之后才浮出的失败则连响应都没有。本 controller 只说"这个
+	 * 会话身上发生了什么"，发帧与写日志是接线方的事（{@link sessionListeners}）。
+	 */
 	private readonly listeners: SessionListener;
 
-	constructor(deps: SessionDeps, listeners: SessionListener = {}) {
-		this.deps = deps;
+	constructor(agent: Agent, workDirAbsPath: string, listeners: SessionListener = {}) {
+		this.agent = agent;
+		this.workDirAbsPath = workDirAbsPath;
 		this.listeners = listeners;
 	}
 
@@ -310,7 +342,39 @@ export class SessionController {
 	 * 本 controller 上唯一*不*改变会话的读取：读会话记录不得拼装会话或淘汰它，所以向编排层要快照而不是活对象。存在性也不在这里检查：读取指名会话，orchestrator 在无人应答时以 {@link UnknownSessionError} 拒绝——transport 把它变成与命令路径相同的 404。
 	 */
 	async read(sessionId: string): Promise<{ session: SessionSnapshot }> {
-		return { session: await this.deps.agent.snapshotOf(sessionId) };
+		return { session: await this.agent.snapshotOf(sessionId) };
+	}
+
+	/**
+	 * 会话历史的一页：往上游翻（用户滚动到顶时）。
+	 *
+	 * `before` 是客户端已持有的最早一条消息背后的 entry id——上一页的游标，或打开时 baseline
+	 * `history` 字段给的那一个。页沿游标所在的链往链根方向走，按文件里写下的原样交付（原始链读法：
+	 * 压缩切口之前的历史照常到达）；分支由游标自己携带，请求不需要指名分支。`limit` 缺省 50。
+	 *
+	 * query 是过滤器不是路由（routing.ts 的纪律），所以游标与页大小住 query 而不是 path：这是一次
+	 * 带参数的读取，不是对一个资源的点名。
+	 */
+	async history(sessionId: string, request: IncomingMessage): Promise<SessionHistoryPage> {
+		const query = new URL(request.url ?? "/", "http://localhost").searchParams;
+		const before = query.get("before")?.trim() ?? "";
+		if (before.length === 0) {
+			throw httpStatus.badRequest("`before` is required: the oldest entry id of the page you already have");
+		}
+		const limitRaw = query.get("limit");
+		const limit = limitRaw === null ? HISTORY_PAGE_DEFAULT_LIMIT : Number(limitRaw);
+		if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+			throw httpStatus.badRequest("`limit` must be an integer between 1 and 500");
+		}
+		try {
+			return this.agent.sessionHistoryPage(sessionId, before, limit);
+		} catch (error) {
+			// 未知会话沿命令自己的路径 404；未知游标是客户端拿着一个本会话不持有的 entry id——
+			// 坏请求而不是服务器错误。其余原样上抛。
+			if (error instanceof UnknownSessionError) throw error;
+			if (error instanceof Error && error.message.startsWith("Entry ")) throw httpStatus.badRequest(error.message);
+			throw error;
+		}
 	}
 
 	/**
@@ -360,7 +424,7 @@ export class SessionController {
 		if (absRoot !== undefined) {
 			try {
 				// 本机器已经存有会话的目录在消失时被放回来：用户在我们背后重命名了文件夹，而他们看到的组仍是那个路径。
-				await workDirAbsPathForCreate(this.deps.agent, absRoot);
+				await workDirAbsPathForCreate(this.agent, absRoot);
 			} catch (error) {
 				throw httpStatus.badRequest(messageOf(error));
 			}
@@ -377,8 +441,8 @@ export class SessionController {
 		let sessionId: string;
 		try {
 			// 未指名落点的请求用服务器自己的 root——它从这里读，与健康检查读的是同一个值。
-			const target = absRoot ?? this.deps.workDirAbsPath;
-			sessionId = await this.deps.agent.createAndPrompt(target, text, {
+			const target = absRoot ?? this.workDirAbsPath;
+			sessionId = await this.agent.createAndPrompt(target, text, {
 				...(behavior === undefined ? {} : { behavior }),
 				...(mode === undefined ? {} : { mode }),
 				...(selection === undefined ? {} : { selection }),
@@ -402,7 +466,7 @@ export class SessionController {
 		if (entryId !== undefined && entryId !== null && typeof entryId !== "string") {
 			throw httpStatus.badRequest("`entryId` must be a string or null");
 		}
-		const sessionId = this.deps.agent.forkFrom(sourceId, typeof entryId === "string" ? entryId : null);
+		const sessionId = this.agent.forkFrom(sourceId, typeof entryId === "string" ? entryId : null);
 		this.listeners.onCreated?.(sessionId);
 		return { sessionId };
 	}
@@ -419,7 +483,7 @@ export class SessionController {
 		if (typeof title !== "string") throw httpStatus.badRequest("`title` must be a string");
 		const stored = shortenTitle(title);
 		if (stored.length === 0) throw httpStatus.badRequest("`title` must be a non-empty string");
-		this.deps.agent.setTitle(sessionId, stored);
+		this.agent.setTitle(sessionId, stored);
 		this.listeners.onRenamed?.(sessionId);
 		return { sessionId, title: stored };
 	}
@@ -438,13 +502,13 @@ export class SessionController {
 		// 存在性检查问两个事实：盘上没有（`fileAbsPathOf`），或删除正跨着闸（`isDeletingSession`
 		// ——state 可能还在盘上而 unlink 尚未落地）。两者任一都是「没有这个会话」：第二次删除是
 		// 404，靠判定而不是靠赌 unlink 的时机。
-		if (this.deps.agent.fileAbsPathOf(sessionId) === undefined || this.deps.agent.isDeletingSession(sessionId)) {
+		if (this.agent.fileAbsPathOf(sessionId) === undefined || this.agent.isDeletingSession(sessionId)) {
 			throw new UnknownSessionError(sessionId);
 		}
-		this.deps.agent.endSession(sessionId);
+		this.agent.endSession(sessionId);
 		// 不 await：否决序分离在后台跑完，202 应答先到。分离的 promise 上挂错误日志——删除的失败
 		// 只剩真正的病态（文件已损、id 非法）。
-		void this.deps.agent.deleteSessionBySessionId(sessionId).catch((error: unknown) => {
+		void this.agent.deleteSessionBySessionId(sessionId).catch((error: unknown) => {
 			console.error(`会话 ${sessionId} 的删除失败：${messageOf(error)}`);
 		});
 		this.listeners.onRemoved?.(sessionId);
@@ -468,7 +532,7 @@ export class SessionController {
 			throw httpStatus.badRequest("`descend` must be a boolean");
 		}
 
-		const agent = this.deps.agent;
+		const agent = this.agent;
 		try {
 			agent.branchTo(sessionId, entryId, descend ?? true);
 		} catch (error) {
@@ -507,7 +571,7 @@ export class SessionController {
 			throw httpStatus.badRequest("`thinkingLevel` must be a string");
 		}
 
-		const agent = this.deps.agent;
+		const agent = this.agent;
 		const selection: ModelSelection = {
 			...(model === undefined ? {} : { model }),
 			...(thinkingLevel === undefined ? {} : { thinkingLevel }),
@@ -518,8 +582,8 @@ export class SessionController {
 		// 要让本应答以 404 出去：拒绝的到达隔着一跳内部的 await，一个宏任务轮（setImmediate，让出
 		// 全部微任务）足以让它浮出。宏任务轮之后才到的存在性拒绝——与删除撞车时，拒绝可能晚于这一
 		// 拍才浮出——已没有应答可浮入，沿失败运行的同一通道上报（onRunFailure），不能存进
-		// `startFailure` 就无声丢失。其余一切——排队、运行本身的失败——走流（onRunFailure），
-		// 因为 202 早已应答，这是 202 语义的另一半。
+		// `startFailure` 就无声丢失。其余一切——排队、运行本身的失败——由编排层自己推到流上（它比
+		// 这里更靠近现场），这里留一行日志：202 早已应答，这是 202 语义的另一半。
 		let startFailure: unknown;
 		// 宏任务轮过去（404 已应答或应答已成功返回）之后，存在性拒绝不再有浮出的路，改走上报通道。
 		let floated = false;
@@ -547,7 +611,7 @@ export class SessionController {
 	 * 停止一个不存在的东西是一个 404，不再是一次静默的 no-op。
 	 */
 	async abort(sessionId: string): Promise<{ stopped: true }> {
-		await this.deps.agent.abort(sessionId);
+		await this.agent.abort(sessionId);
 		return { stopped: true };
 	}
 
@@ -565,7 +629,7 @@ export class SessionController {
 		}
 		const fields = patch as ConfigPatch;
 
-		const agent = this.deps.agent;
+		const agent = this.agent;
 		try {
 			agent.applyConfig(sessionId, fields);
 		} catch (error) {
@@ -578,39 +642,98 @@ export class SessionController {
 	}
 
 	/**
-	 * 回答一个审批提示。
+	 * 一起回答一批审批提示。
 	 *
-	 * 不再 pending 的提示——已应答、被 abort 拒绝、或服务器重启而消失——是冲突而不是 no-op：请求被理解并被拒绝，这正是 409 所说的。客户端会看到那个错误，这正是要点——一个什么都不回答、也什么都不说的按钮，正是本实现所替代的失败。客户端需要的关于调用*实际*遭遇了什么的答案，来自 baseline 和工具结果，而不是这个 status code，后者只声称"现在没有人在等这个答案"。
+	 * 批是端点的单位：一次模型响应可以留下多个悬空调用，而恢复遍只认这次答案点名的那些——没被点名
+	 * 的会被当作孤儿关闭。所以请求必须覆盖此刻全部 pending：少一个，用户按下的「允许」就只兑现了
+	 * 一部分——端点宁可 400 说清漏了谁，也不让客户端静默制造这种结果。
 	 *
-	 * `respondApproval` 启动的运行不被 await，与 prompt 的运行不被 await 完全一致：202 语义——答案被接受，它启动的运行在流上报告自己。
+	 * 不再 pending 的提示——已应答、被 abort 拒绝、或服务器重启而消失——是冲突而不是 no-op：请求
+	 * 被理解并被拒绝，这正是 409 所说的。未知 id 在任何东西启动之前就拒绝，会话听不到这次尝试。
+	 * 缺项或重复则是 400：请求的形状说得清，客户端可以原样重发正确的那一版。
+	 *
+	 * `respondApprovals` 启动的运行不被 await，与 prompt 的运行不被 await 完全一致：202 语义——答案
+	 * 被接受，它启动的运行在流上报告自己。
 	 */
-	async approve(
-		sessionId: string,
-		toolCallId: string,
-		body: Record<string, unknown>,
-	): Promise<{ toolCallId: string; approved: boolean }> {
-		const approved = body.approved;
-		if (typeof approved !== "boolean") throw httpStatus.badRequest("`approved` must be a boolean");
+	async approve(sessionId: string, body: Record<string, unknown>): Promise<{ answers: ApprovalAnswer[] }> {
+		const answers = readApprovalAnswers(body);
 
-		const agent = this.deps.agent;
-		// 在任何东西被启动之前拒绝：本会话没有在等的一个 id 得到 409，会话听不到这次尝试。
-		// 无所指的 id 沿 hasPendingApproval 自己的路径（getSessionBySessionId → open）抛
+		const agent = this.agent;
+		// 一次现读拿全表：核对覆盖、找未知 id 与重复都对着同一份派生，不在循环里反复开文件。
+		// 会话不存在沿 `pendingApprovals` 自己的路径（getSessionBySessionId → open）抛
 		// {@link UnknownSessionError}，transport 把它变成 404。
-		if (!agent.hasPendingApproval(sessionId, toolCallId)) {
-			throw httpStatus.conflict(`${toolCallId} is not a pending approval`);
+		const pending = agent.pendingApprovals(sessionId);
+		const pendingIds = new Set(pending.map((approval) => approval.toolCallId));
+		const answeredIds = new Set<string>();
+		for (const answer of answers) {
+			if (!pendingIds.has(answer.toolCallId)) {
+				throw httpStatus.conflict(`${answer.toolCallId} is not a pending approval`);
+			}
+			if (answeredIds.has(answer.toolCallId)) {
+				throw httpStatus.badRequest(`duplicate answer for ${answer.toolCallId}`);
+			}
+			answeredIds.add(answer.toolCallId);
 		}
-		void agent.respondApproval(sessionId, toolCallId, approved).catch((error: unknown) => {
+		const missing = [...pendingIds].filter((toolCallId) => !answeredIds.has(toolCallId));
+		if (missing.length > 0) {
+			throw httpStatus.badRequest(`every pending approval must be answered at once (missing: ${missing.join(", ")})`);
+		}
+
+		const answerMap: Record<string, { approved: boolean; reason?: string }> = {};
+		for (const answer of answers) {
+			answerMap[answer.toolCallId] = {
+				approved: answer.approved,
+				...(answer.reason === undefined ? {} : { reason: answer.reason }),
+			};
+		}
+		void agent.respondApprovals(sessionId, answerMap).catch((error: unknown) => {
 			this.onRunFailure(sessionId, messageOf(error));
 		});
-		return { toolCallId, approved };
+		return { answers: answers.map(({ toolCallId, approved }) => ({ toolCallId, approved })) };
 	}
 
 	/**
-	 * 一次连启动都失败的运行，在流上说出，因为它的请求早已应答完毕。
+	 * 一次连启动都失败的运行：流上那一句由编排层自己说，这里只把它报给 transport 留一行日志——
+	 * 请求早已应答完毕，没有别的出口。
 	 */
 	private onRunFailure(sessionId: string, message: string): void {
 		this.listeners.onRunFailure?.(sessionId, message);
 	}
+}
+
+/**
+ * 读一批审批答案。
+ *
+ * 信任边界只在这里：`body.answers` 是数组，每一项带一个非空 `toolCallId` 与布尔 `approved`；
+ * `reason` 可有可无，但在场时必须是字符串。未知字段忽略而不是拒绝——与 mux 的上行帧同一条策略。
+ */
+function readApprovalAnswers(body: Record<string, unknown>): ApprovalAnswer[] {
+	const value = body.answers;
+	if (!Array.isArray(value) || value.length === 0) {
+		throw httpStatus.badRequest("`answers` must be a non-empty array");
+	}
+	const answers: ApprovalAnswer[] = [];
+	for (const item of value) {
+		if (typeof item !== "object" || item === null || Array.isArray(item)) {
+			throw httpStatus.badRequest("every answer must be an object");
+		}
+		const record = item as Record<string, unknown>;
+		if (typeof record.toolCallId !== "string" || record.toolCallId.length === 0) {
+			throw httpStatus.badRequest("every answer needs a non-empty `toolCallId`");
+		}
+		if (typeof record.approved !== "boolean") {
+			throw httpStatus.badRequest("every answer needs an `approved` boolean");
+		}
+		if (record.reason !== undefined && typeof record.reason !== "string") {
+			throw httpStatus.badRequest("`reason` must be a string");
+		}
+		answers.push({
+			toolCallId: record.toolCallId,
+			approved: record.approved,
+			...(record.reason === undefined ? {} : { reason: record.reason }),
+		});
+	}
+	return answers;
 }
 
 function messageOf(error: unknown): string {

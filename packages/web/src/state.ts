@@ -1,6 +1,7 @@
 import {
 	addUsage,
 	EMPTY_USAGE,
+	isBusyPhase,
 	type AgentSessionEvent,
 	type BranchGraph,
 	type BranchNode,
@@ -8,7 +9,9 @@ import {
 	type FileDiff,
 	type Message,
 	type MessageDelta,
+	type PendingApproval,
 	type ServerMessage,
+	type SessionHistoryPage,
 	type SessionSnapshot,
 } from "@my-agent/domain";
 import type {
@@ -38,16 +41,55 @@ export function growBranchGraph(graph: BranchGraph | undefined, items: Item[]): 
 	for (const list of graph.branches) {
 		for (const node of list.nodes) known.add(node.entryId);
 	}
-	const additions: BranchNode[] = [];
+	const branchNodeList: BranchNode[] = [];
 	for (const item of items) {
 		if (item.kind !== "message" || item.role !== "user") continue;
 		const entryId = item.forkEntryId;
 		if (entryId === undefined || entryId === null || known.has(entryId)) continue;
 		known.add(entryId);
-		additions.push({ entryId, preview: firstLine(item.text) });
+		branchNodeList.push({ entryId, preview: firstLine(item.text) });
 	}
-	if (additions.length === 0) return graph;
-	return { main: [...graph.main, ...additions], branches: graph.branches };
+	if (branchNodeList.length === 0) return graph;
+	return { main: [...graph.main, ...branchNodeList], branches: graph.branches };
+}
+
+/**
+ * 把工具卡片对齐到新的待审批名单。
+ *
+ * 名单每次整份到达，所以这里只做两件对账：新出现的建卡并标等待；从名单里消失的只摘等待标志——
+ * 定案了，但定成了什么由随后那次关闭自己的执行事件说（grant 是恢复运行重发的执行，deny 是
+ * 合成结果）。没有变化时返回原数组，让渲染层的同一性判断照常省掉一次重绘。
+ */
+function syncApprovals(items: Item[], previous: readonly PendingApproval[], next: readonly PendingApproval[]): Item[] {
+	const before = new Set(previous.map((approval) => approval.toolCallId));
+	const current = new Set(next.map((approval) => approval.toolCallId));
+	let itemList = items;
+	for (const approval of next) {
+		if (before.has(approval.toolCallId)) continue;
+		itemList = upsertTool(itemList, approval.toolCallId, {
+			toolCallId: approval.toolCallId,
+			toolName: approval.toolName,
+			args: approval.args,
+			output: "",
+			isError: false,
+			running: false,
+			waiting: true,
+		});
+	}
+	let touched = false;
+	const patched = itemList.map((item) => {
+		if (item.kind !== "tools") return item;
+		let itemChanged = false;
+		const cards = item.cards.map((card) => {
+			if (!card.waiting || current.has(card.toolCallId)) return card;
+			itemChanged = true;
+			return { ...card, waiting: false };
+		});
+		if (!itemChanged) return item;
+		touched = true;
+		return { ...item, cards };
+	});
+	return touched ? patched : itemList;
 }
 
 /** 消息的第一行，一张卡片只有这么多空间。 */
@@ -109,9 +151,13 @@ export function reduce(viewState: ViewState, message: ServerMessage): ViewState 
 				items: itemsFromSnapshot(message.session),
 				// 分支图随同一帧走：快照是唯一携带完整图的帧。
 				branchGraph: message.session.branchGraph,
+				// 打开的 baseline 按链尾截页：历史分页的游标随同一帧走。全量交付（REST 读取、
+				// fork/branch 应答不经这里）没有这个字段——历史就在 items 里，无可再翻。
+				history: message.session.history,
+				historyLoading: undefined,
 				// 快照携带它所显示的一切的 id，所以没有东西留在外面。
 				pendingEntries: [],
-				streaming: message.session.running,
+				streaming: isBusyPhase(message.session.phase),
 				usage: message.session.usage,
 				approvals: message.session.pendingApprovals,
 				queued: message.session.queued,
@@ -132,52 +178,29 @@ export function reduce(viewState: ViewState, message: ServerMessage): ViewState 
 				pendingEntries: [...viewState.pendingEntries, ...drained.pending].slice(-PENDING_ENTRIES),
 			};
 		}
-		case "status":
+		case "status": {
+			// 审批名单是状态，不是事件：这一帧整份到达，窗口整份替换。空数组就是"没人在等"。
+			const approvals = message.pendingApprovals;
 			return {
 				...viewState,
 				usage: message.usage,
-				streaming: message.running,
+				streaming: isBusyPhase(message.phase),
 				queued: message.queued,
+				approvals,
+				items: syncApprovals(viewState.items, viewState.approvals, approvals),
 				snapshot: viewState.snapshot
 					? {
 							...viewState.snapshot,
-							running: message.running,
+							phase: message.phase,
 							queued: message.queued,
-							isRetrying: message.isRetrying,
 							retryAttempt: message.retryAttempt,
+							pendingApprovals: approvals,
 						}
 					: undefined,
 			};
+		}
 		case "error":
 			return { ...viewState, error: message.message };
-		case "approval_request": {
-			// 等待中的调用在这里拿到自己的卡片，而不是来自 `tool_execution_start`：循环从不宣告一个
-			// 挂起的调用，所以这个帧是窗口对它的首次知晓 —— 在 end-restart 语义下（ADR-0005 §5），
-			// 这也是会话记录唯一的线索，说明运行结束*在*这个调用处而不是它周围。
-			return {
-				...viewState,
-				approvals: [
-					...viewState.approvals.filter((approval) => approval.toolCallId !== message.request.toolCallId),
-					message.request,
-				],
-				items: upsertTool(viewState.items, message.request.toolCallId, {
-					toolCallId: message.request.toolCallId,
-					toolName: message.request.toolName,
-					args: message.request.args,
-					output: "",
-					isError: false,
-					running: false,
-					waiting: true,
-				}),
-			};
-		}
-		case "approval_settled": {
-			// 审批离开台账，横幅随之摘除。这帧只说"定案了"，不说定成了什么——卡片的命运由结果
-			// 自己讲：允许由恢复运行的 `tool_execution_start` 翻回运行中；拒绝由那次关闭自己的
-			// `tool_execution_end` 定论（恢复遍的合成结果，或批量拒绝写下的结束事件——两者都
-			// 以事件说出自己的文本）。settled 帧本身只是"不再有答案可等"的通告。
-			return { ...viewState, approvals: viewState.approvals.filter((approval) => approval.toolCallId !== message.toolCallId) };
-		}
 		case "event":
 			return applySessionEvent(viewState, message.event);
 		default:
@@ -193,10 +216,10 @@ export function reduce(viewState: ViewState, message: ServerMessage): ViewState 
  *
  * 两样东西变化，一样刻意不变。
  *
- * `approvals` 被清空。基线播种它，逐审批的帧维护它，而 `end` 之后这条流不会再有基线来重新播种
+ * `approvals` 被清空。基线播种它，`status` 帧整份替换它，而 `end` 之后这条流不会再有基线来重新播种
  * —— 留下的横幅是一张它的答案永远无法经这条流上报回去的卡片。在 end-restart 语义下
  * （ADR-0005 §5）等待中的答案住在台账而不是这个状态里，所以清空没有丢掉任何真实的东西：每条
- * 终结被观看流的路径都已经送达了它的结算帧（被收割的会话在关闭前拒绝；被删除的会话不可能还
+ * 终结被观看流的路径都已经送达了它最后的状态帧（被收割的会话在关闭前拒绝；被删除的会话不可能还
  * 持有审批），而回来的页面会重新订阅并从它的基线读出仍未回答的问题。这是唯一清空列表的地方，
  * 它在这里而不是基线分支，因为基线分支对仍然打开的流已经是正确的答案。
  *
@@ -334,7 +357,7 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 				),
 				retry: { attempt: event.attempt, maxAttempts: event.maxAttempts, delayMs: event.delayMs },
 				snapshot: viewState.snapshot
-					? { ...viewState.snapshot, isRetrying: true, retryAttempt: event.attempt }
+					? { ...viewState.snapshot, phase: "retrying", retryAttempt: event.attempt }
 					: undefined,
 			};
 		case "retry_start":
@@ -347,7 +370,7 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 			return {
 				...viewState,
 				retry: undefined,
-				snapshot: viewState.snapshot ? { ...viewState.snapshot, isRetrying: false, retryAttempt: 0 } : undefined,
+				snapshot: viewState.snapshot ? { ...viewState.snapshot, phase: "running", retryAttempt: 0 } : undefined,
 			};
 		case "config_changed": {
 			// 配置变更不会随发新的快照，所以头部的副本就地修补。
@@ -364,6 +387,34 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 		default:
 			return viewState;
 	}
+}
+
+/**
+ * 把往前翻到的一页历史插到 transcript 头部。
+ *
+ * 页里的消息照 baseline 重放的同一批构造器折叠（{@link replayMessage}），页内调用与结果的配对
+ * 因此与整段重放一致——页界恰好切在一条调用与它的结果之间的情形，结果已在上一页画成孤儿卡片，
+ * 这一页补上调用，两者各画一半，诚实但不完美。页是落定的历史，重放创建的运行中卡片按 baseline
+ * 的扫尾同一条规则定论。
+ *
+ * 游标随页更新：新页最早一条的 entry id 是下一次往前翻的 `before`；服务端的 `hasMore` 是链根
+ * 方向还有没有更多的唯一答案。
+ */
+export function prependHistoryPage(viewState: ViewState, page: SessionHistoryPage): ViewState {
+	let pageItemList: Item[] = [];
+	for (let index = 0; index < page.messageList.length; index += 1) {
+		pageItemList = replayMessage(pageItemList, page.messageList[index]!, page.entryIdList[index]!);
+	}
+	if (!viewState.streaming) pageItemList = settleCards(pageItemList);
+	return {
+		...viewState,
+		items: [...pageItemList, ...viewState.items],
+		history: {
+			hasMore: page.hasMore,
+			oldestEntryId: page.entryIdList[0] ?? null,
+		},
+		historyLoading: undefined,
+	};
 }
 
 /** 追加一条 transcript 注释 —— 会话做的一件事，渲染在消息所在的位置。 */
@@ -389,9 +440,9 @@ function dropStreamingAssistant(items: Item[]): Item[] {
 }
 
 function itemsFromSnapshot(snapshot: SessionSnapshot): Item[] {
-	let items: Item[] = [];
+	let itemList: Item[] = [];
 	snapshot.messages.forEach((message, index) => {
-		items = replayMessage(items, message, snapshot.messageEntryIds?.[index] ?? undefined);
+		itemList = replayMessage(itemList, message, snapshot.messageEntryIds?.[index] ?? undefined);
 	});
 	// 进行中的会话会以它此刻正在写的消息作答，存储还没有它；冷读取从不携带。画出它是让一个在运行
 	// 中途接入的窗口，能显示后续 delta 将要续写的那句话的开头。
@@ -399,7 +450,7 @@ function itemsFromSnapshot(snapshot: SessionSnapshot): Item[] {
 		const reasoning = thinkingOf((snapshot.partial as { content?: unknown }).content);
 		// 有推理还没有答案时，这一行按定义仍在运行；第一个文本 delta 清除它。
 		const phase = reasoning !== undefined ? "thinking_delta" : undefined;
-		items = upsertMessage(items, snapshot.partial, false, undefined, phase);
+		itemList = upsertMessage(itemList, snapshot.partial, false, undefined, phase);
 	}
 	// 不在提交中的快照不可能有调用正在执行，所以它留下的未答卡片是一份被截断的记录 —— 结果写入
 	// 之前就分出的分支 —— 而不是一条活的。定论它们让重新打开的会话记录不在历史上空转；提交中
@@ -408,11 +459,11 @@ function itemsFromSnapshot(snapshot: SessionSnapshot): Item[] {
 	// 快照指名为等待审批的调用（ADR-0005 §5）是例外：end-restart 语义下悬空的调用不是被截断的
 	// 记录，而是一个仍然站着的问题 —— 运行在门处结束，答案尚未到达。这些卡片在扫尾之后被标记为
 	// 等待，所以重新打开的会话记录显示的是暂停，而不是一张没有输出的已完成卡片。
-	if (!snapshot.running) items = settleCards(items);
+	if (!isBusyPhase(snapshot.phase)) itemList = settleCards(itemList);
 	for (const approval of snapshot.pendingApprovals) {
-		items = patchCard(items, approval.toolCallId, { running: false, waiting: true });
+		itemList = patchCard(itemList, approval.toolCallId, { running: false, waiting: true });
 	}
-	return items;
+	return itemList;
 }
 
 /**
@@ -602,9 +653,9 @@ function withDelta(item: Extract<Item, { kind: "message" }>, delta: MessageDelta
 	if (delta.kind === "thinking") {
 		const previous = item.thinking?.text ?? "";
 		const separator = previous.length > 0 && !joining ? "\n\n" : "";
-		const thinking: MessageThinking = { text: previous + separator + delta.text, running: true };
-		if (item.thinking?.redacted === true) thinking.redacted = true;
-		return { ...item, thinking, streamBlock: { kind: "thinking", index: delta.contentIndex } };
+		const messageThinking: MessageThinking = { text: previous + separator + delta.text, running: true };
+		if (item.thinking?.redacted === true) messageThinking.redacted = true;
+		return { ...item, thinking: messageThinking, streamBlock: { kind: "thinking", index: delta.contentIndex } };
 	}
 	const text = item.text + delta.text;
 	const next: Extract<Item, { kind: "message" }> = {
@@ -701,21 +752,21 @@ function withoutToolCalls(content: unknown): unknown {
 function drainEntries(items: Item[], pending: PendingEntry[]): { items: Item[]; pending: PendingEntry[] } {
 	if (pending.length === 0) return { items, pending };
 
-	const rest: PendingEntry[] = [];
+	const pendingEntryList: PendingEntry[] = [];
 	let next = items;
 	for (const entry of pending) {
 		const index = next.findIndex(
 			(item) => item.kind === "message" && !item.forkEntryId && item.id.endsWith(`:${String(entry.messageTimestamp)}`),
 		);
 		if (index === -1) {
-			rest.push(entry);
+			pendingEntryList.push(entry);
 			continue;
 		}
 		const copy = [...next];
 		copy[index] = { ...(next[index] as Extract<Item, { kind: "message" }>), forkEntryId: entry.entryId };
 		next = copy;
 	}
-	return { items: next, pending: rest };
+	return { items: next, pending: pendingEntryList };
 }
 
 /** 最多持有多少个已指名但未匹配的条目；一个回合的量远少于这个。 */
@@ -753,7 +804,7 @@ function upsertTool(items: Item[], toolCallId: string, patch: Partial<ToolCard> 
 	const patched = patchCard(items, toolCallId, patch);
 	if (patched !== items) return patched;
 
-	const card: ToolCard = {
+	const toolCard: ToolCard = {
 		toolCallId,
 		args: undefined,
 		output: "",
@@ -766,10 +817,10 @@ function upsertTool(items: Item[], toolCallId: string, patch: Partial<ToolCard> 
 	const last = items.at(-1);
 	if (last?.kind === "tools" && last.cards.every((candidate) => candidate.running)) {
 		const updated = [...items];
-		updated[updated.length - 1] = { ...last, cards: [...last.cards, card] };
+		updated[updated.length - 1] = { ...last, cards: [...last.cards, toolCard] };
 		return updated;
 	}
-	return [...items, { kind: "tools", id: `tools:${toolCallId}`, cards: [card] }];
+	return [...items, { kind: "tools", id: `tools:${toolCallId}`, cards: [toolCard] }];
 }
 
 /**
@@ -867,11 +918,11 @@ function messageUsageOf(usage: unknown): MessageUsage | undefined {
 	if (typeof usage !== "object" || usage === null) return undefined;
 	const record = usage as Record<string, unknown>;
 	const field = (key: string): number => (typeof record[key] === "number" ? record[key] : 0);
-	const read: MessageUsage = {
+	const messageUsage: MessageUsage = {
 		input: field("input"),
 		output: field("output"),
 		cacheRead: field("cacheRead"),
 		cacheWrite: field("cacheWrite"),
 	};
-	return usageTotal(read) === undefined ? undefined : read;
+	return usageTotal(messageUsage) === undefined ? undefined : messageUsage;
 }

@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { Type, type Static } from "typebox";
 import { displayToolPath, resolveToolPath } from "./workdir.ts";
 import { DIFF_MAX_ROWS, fileDiff } from "./diff.ts";
-import { textResult, throwIfAborted } from "./types.ts";
+import { textResult, throwIfAborted } from "../types.ts";
 
 const parameters = Type.Object({
 	path: Type.String({ description: "File path. Relative paths resolve against the working directory; absolute paths are taken as they are." }),

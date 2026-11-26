@@ -17,23 +17,23 @@ const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not suppor
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
 
 function replaceImagesWithPlaceholder(content: (TextContent | ImageContent)[], placeholder: string): TextContent[] {
-	const result: TextContent[] = [];
+	const textContentList: TextContent[] = [];
 	let previousWasPlaceholder = false;
 
 	for (const block of content) {
 		if (block.type === "image") {
 			if (!previousWasPlaceholder) {
-				result.push({ type: "text", text: placeholder });
+				textContentList.push({ type: "text", text: placeholder });
 			}
 			previousWasPlaceholder = true;
 			continue;
 		}
 
-		result.push(block);
+		textContentList.push(block);
 		previousWasPlaceholder = block.text === placeholder;
 	}
 
-	return result;
+	return textContentList;
 }
 
 function downgradeUnsupportedImages<TApi extends Api>(messages: Message[], model: Model<TApi>): Message[] {
@@ -89,16 +89,16 @@ export function transformMessages<TApi extends Api>(
 	const normalizedMessages = messages.map((msg) => (msg.content == null ? { ...msg, content: [] } : msg));
 	const transformed = downgradeUnsupportedImages(normalizedMessages, model);
 
-	const result: Message[] = [];
-	let pendingToolCalls: ToolCall[] = [];
+	const messageList: Message[] = [];
+	let pendingToolCallList: ToolCall[] = [];
 	let existingToolResultIds = new Set<string>();
 
 	/** 回答每一个仍在等待的 call。 */
 	const closePendingToolCalls = () => {
-		if (pendingToolCalls.length === 0) return;
-		for (const tc of pendingToolCalls) {
+		if (pendingToolCallList.length === 0) return;
+		for (const tc of pendingToolCallList) {
 			if (existingToolResultIds.has(tc.id)) continue;
-			result.push({
+			messageList.push({
 				role: "toolResult",
 				toolCallId: tc.id,
 				toolName: tc.name,
@@ -107,7 +107,7 @@ export function transformMessages<TApi extends Api>(
 				timestamp: Date.now(),
 			} as ToolResultMessage);
 		}
-		pendingToolCalls = [];
+		pendingToolCallList = [];
 		existingToolResultIds = new Set();
 	};
 
@@ -123,27 +123,27 @@ export function transformMessages<TApi extends Api>(
 
 			const toolCalls = assistantMsg.content.filter((b) => b.type === "toolCall") as ToolCall[];
 			if (toolCalls.length > 0) {
-				pendingToolCalls = toolCalls;
+				pendingToolCallList = toolCalls;
 				existingToolResultIds = new Set();
 			}
 
-			result.push(msg);
+			messageList.push(msg);
 		} else if (msg.role === "toolResult") {
 			existingToolResultIds.add(msg.toolCallId);
-			result.push(msg);
+			messageList.push(msg);
 		} else if (msg.role === "user") {
 			// 新的 user turn 打断 tool 流。
 			closePendingToolCalls();
-			result.push(msg);
+			messageList.push(msg);
 		} else {
 			// 开头的 system 消息就是 system prompt，保持第一：调用方用 `getInitialSystemMessage`
 			// 读它、用 `slice(1)` 丢掉它。
-			result.push(msg);
+			messageList.push(msg);
 		}
 	}
 
 	// 以未决 tool call 结尾的对话在此刻得到它们的 result。
 	closePendingToolCalls();
 
-	return result;
+	return messageList;
 }

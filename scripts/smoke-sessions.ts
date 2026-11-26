@@ -29,6 +29,7 @@ import {
 	type Session,
 } from "@my-agent/domain";
 import { AgentFileStore, setRemoveGate } from "@my-agent/infra";
+import { internalsOf } from "./agent-internals.ts";
 // removeGate 测试缝随 hold 闸迁 infra（ADR-0023 修订），从 @my-agent/infra 取——同一句包名 import
 // 在 Windows 上解析出大小写不同的盘符 URL 也不会造出第二个模块实例（infra 的缝挂实现自己的表上）。
 
@@ -126,7 +127,7 @@ function ledgerLines(jsonlPath: string): { id: string; parentId: string | null; 
 
 /** Replay the stored file for a session id, the way a later process would. */
 function openFile(id: string): Session {
-	const path = store.findSessionFilePathById(id);
+	const path = store.getSessionFilePathById(id);
 	if (path === undefined) throw new Error(`no session file for ${id}`);
 	return fillSession(path, settingsDefaults);
 }
@@ -142,7 +143,7 @@ function snapshotPathOf(jsonlPath: string): string {
  * `Agent` no longer exposes.
  */
 function sessionsOf(agent: Agent): SessionManager {
-	return agent.sessionManager;
+	return internalsOf(agent).sessionManager;
 }
 
 /**
@@ -188,7 +189,7 @@ async function until(ready: () => boolean, ms = 5_000): Promise<boolean> {
 }
 
 /** 供模型解析用的最小行：脚本化 transport 作答， baseUrl 永不被打到。 */
-const vetoRows: ModelConfig[] = [
+const vetoModelConfigList: ModelConfig[] = [
 	{
 		name: "anthropic",
 		baseUrl: "http://127.0.0.1:1/v1",
@@ -256,19 +257,17 @@ const agent = createSessionAgent({ agentRepository: settingsDefaults, modelPort:
 try {
 	process.stdout.write("one session per id\n");
 	// The id is asked for first and then held by name, which is the only shape production has: a
-	// request never omits the id, so "which session is current" is `GET /api/sessions/current`'s
-	// question and not the hold's. Startup selects nothing — and the landing answer stays `null`
-	// no matter what gets created, since an unnamed connection never lands on any session.
-	// 「连接未指名时落在哪个会话」是服务器自己的选项（`start` 的 `sessionId`），不是会话事实；
-	// 端到端的那一条在 smoke-boot 里对着 `GET /api/sessions/current` 断言。
+	// request never omits the id. There is no "which session is current" question and no landing at
+	// all — startup selects nothing, and the session this half drives is the one an explicit
+	// creation returned (smoke-boot asserts the endpoint is gone).
 	const landing = await agent.createAndPrompt(root, "出生的第一条消息");
 	// hold 簿记已迁入 SessionManager（票 03）：表面之外不再有计数表可断言，外部行为是出生自己留下
 	// 的状态——失败的出生运行散了自己的袋，文件已在盘上，没有多出来的活半。
-	check("the birth leaves the session idle", !agent.hasLiveHalf(landing), String(agent.hasLiveHalf(landing)));
+	check("the birth leaves the session idle", !internalsOf(agent).hasLiveHalf(landing), String(internalsOf(agent).hasLiveHalf(landing)));
 
 	process.stdout.write("the file is the whole session\n");
 	sessionsOf(agent).appendMessage(bagOf(agent, landing), userMessage("survives the reap"));
-	check("and nothing was ever assembled for it", !agent.hasLiveHalf(landing), String(agent.hasLiveHalf(landing)));
+	check("and nothing was ever assembled for it", !internalsOf(agent).hasLiveHalf(landing), String(internalsOf(agent).hasLiveHalf(landing)));
 
 	process.stdout.write("the JSONL file is what survives\n");
 	check(
@@ -277,8 +276,8 @@ try {
 	);
 	await agent.closeAll();
 
-	process.stdout.write("creation never moves the landing spot\n");
-	const created = await agent.createAndPrompt(root, "出生不改落点");
+	// 出生就是出生：没有"落点"可供它移动，这条 id 只在下一次 prompt 里被用一次。
+	const created = await agent.createAndPrompt(root, "another birth");
 
 	process.stdout.write("a fork is the branch up to one entry\n");
 	// Birth is the first message (ADR-0021), so the parent is born with its fork point on the ledger:
@@ -331,7 +330,7 @@ try {
 	const secondFork = openFile(agent.forkFrom(parentId, entryOne));
 	check("the source keeps its own leaf", bagOf(agent, parentId).leafId === leafBefore);
 	check("its file is byte-identical afterwards", (await readFile(parentFile, "utf8")) === before);
-	check("nothing was assembled by any of the forks", !agent.hasLiveHalf(parentId), String(agent.hasLiveHalf(parentId)));
+	check("nothing was assembled by any of the forks", !internalsOf(agent).hasLiveHalf(parentId), String(internalsOf(agent).hasLiveHalf(parentId)));
 
 	process.stdout.write("a fork and its parent run side by side\n");
 	const forkBefore = JSON.stringify(messagesOf(bagOf(agent, forkedId)));
@@ -362,14 +361,14 @@ try {
 	const onDisk = openFile(forkedId);
 	const cold = agent.forkFrom(forkedId, onDisk.leafId);
 	check("an on-disk session forks too", cold !== forkedId && cold !== parentId, cold);
-	check("it is not running until someone holds it", !agent.hasLiveHalf(cold), String(agent.hasLiveHalf(cold)));
+	check("it is not running until someone holds it", !internalsOf(agent).hasLiveHalf(cold), String(internalsOf(agent).hasLiveHalf(cold)));
 	const coldFile = openFile(cold);
 	check("its branch ends where it was told to", coldFile.leafId === onDisk.leafId);
 	check("the other fork is a session of its own", secondFork.sessionId !== forkedId && secondFork.sessionId !== cold);
 
 	process.stdout.write("a listing treats a fork like any session\n");
 	// forked sessions are ordinary rows: no parent link exists anywhere, so the listing is flat.
-	const list = await store.list(root);
+	const list = await store.getSessionRowList(root);
 	const listed = new Map(list.map((info) => [info.id, info]));
 	check("the fork is listed", listed.has(forkedId), String(listed.get(forkedId)?.id));
 	check("and a fork of a fork is listed too", listed.has(cold), String(listed.get(cold)?.id));
@@ -377,7 +376,7 @@ try {
 
 	// The sidebar reads the directory groups rather than one directory; the same flat picture has
 	// to survive that path.
-	const groups = await store.listDirectories();
+	const groups = await store.getSessionGroupList();
 	const group = groups.find((candidate) => candidate.sessions.some((session) => session.id === forkedId));
 	check("the directory listing carries the fork", group?.sessions.some((session) => session.id === forkedId) === true, JSON.stringify(group?.sessions.map((session) => session.id)));
 	check(
@@ -394,19 +393,19 @@ try {
 		agent.setTitle(renamedId, "新名字");
 		check("a live session reports the stored name", agent.snapshot(renamedId).title === "新名字", agent.snapshot(renamedId).title);
 
-		const rescanned = await store.findSessionRowById(renamedId);
+		const rescanned = await store.getSessionRowById(renamedId);
 		check("the file's row carries the stored name", rescanned?.title === "新名字", rescanned?.title);
 		check("a reopen reports it too", agent.snapshot(renamedId).title === "新名字", agent.snapshot(renamedId).title);
 
 		const renameFork = agent.forkFrom(renamedId, null);
-		const forkRow = await store.findSessionRowById(renameFork);
+		const forkRow = await store.getSessionRowById(renameFork);
 		check("a fork lands with the source's stored name", forkRow?.title === "新名字", forkRow?.title);
 		agent.setTitle(renameFork, "另一条");
 		check(
 			"renaming the fork leaves the source alone",
-			(await store.findSessionRowById(renamedId))?.title === "新名字" &&
-				(await store.findSessionRowById(renameFork))?.title === "另一条",
-			`${(await store.findSessionRowById(renamedId))?.title} / ${(await store.findSessionRowById(renameFork))?.title}`,
+			(await store.getSessionRowById(renamedId))?.title === "新名字" &&
+				(await store.getSessionRowById(renameFork))?.title === "另一条",
+			`${(await store.getSessionRowById(renamedId))?.title} / ${(await store.getSessionRowById(renameFork))?.title}`,
 		);
 	}
 
@@ -492,7 +491,7 @@ try {
 	// hold 的存在性校验随簿记退场（票 03）：id 是否有所指现在是 Manager 的地址解析。facade 的
 	// 窄读对无所指的 id 回答「没有」——不拼装、不出生。
 	check("an unknown id resolves to no file", agent.fileAbsPathOf("0123456789abcdef") === undefined);
-	check("and nothing entered the registry", !agent.hasLiveHalf("0123456789abcdef"), String(agent.hasLiveHalf("0123456789abcdef")));
+	check("and nothing entered the registry", !internalsOf(agent).hasLiveHalf("0123456789abcdef"), String(internalsOf(agent).hasLiveHalf("0123456789abcdef")));
 
 	process.stdout.write("the settings files name the tools a session that never chose opens on\n");
 	// The global default tool set is a settings field, and the mode pointer is the session's own
@@ -529,7 +528,7 @@ try {
 			resolveSettings(
 				replayed(),
 				settingsTools.toolDefaults(),
-				{ rows: new ModelManager({ agentRepository: settingsStore }).catalog() },
+				{ rows: new ModelManager({ agentRepository: settingsStore }).getModelConfigList() },
 				settingsSessions.sessionDefaults(),
 				known,
 			).tools;
@@ -572,7 +571,7 @@ try {
 				`${recold.mode} vs ${agent.snapshot(sessionId).mode}`,
 			);
 		} finally {
-			await agent.close(sessionId);
+			await internalsOf(agent).close(sessionId);
 		}
 	} finally {
 		await rm(settingsRoot, { recursive: true, force: true });
@@ -588,7 +587,7 @@ try {
 	try {
 		const readId = await http.agent.createAndPrompt(root, "read me");
 		sessionsOf(http.agent).appendMessage(bagOf(http.agent, readId), userMessage("and me"));
-		check("the session is idle before the read", !http.agent.hasLiveHalf(readId), String(http.agent.hasLiveHalf(readId)));
+		check("the session is idle before the read", !internalsOf(http.agent).hasLiveHalf(readId), String(internalsOf(http.agent).hasLiveHalf(readId)));
 
 		const firstRead = await get(`${http.url}/api/sessions/${readId}`);
 		check("GET /api/sessions/{id} answers 200", firstRead.status === 200, `status=${firstRead.status}`);
@@ -596,9 +595,9 @@ try {
 	// above adds the third — each birth is +2 against the ledger under ADR-0021.
 	check("the cold session is not empty", (firstRead.session?.messages.length ?? 0) === 3, `${firstRead.session?.messages.length} messages`);
 		// This is the whole phase: a read never runs the session — the read is also the window's
-		// decision about whether to attach a stream, and a snapshot that reports `running: false` is
+		// decision about whether to attach a stream, and a snapshot that reports `idle` is
 		// one the window renders without opening one.
-		check("and it reports the session as idle", firstRead.session?.running === false, String(firstRead.session?.running));
+		check("and it reports the session as idle", firstRead.session?.phase === "idle", String(firstRead.session?.phase));
 
 		const secondRead = await get(`${http.url}/api/sessions/${readId}`);
 		check(
@@ -631,9 +630,8 @@ try {
 		check("the cold read matches the live session field for field", mismatched.length === 0, mismatched.join(","));
 
 		const onlyALoopAnswers = new Set<keyof SessionSnapshot>([
-			"running",
+			"phase",
 			"queued",
-			"isRetrying",
 			"retryAttempt",
 			"pendingApprovals",
 		]);
@@ -734,7 +732,7 @@ try {
 				check("the folder is exactly where it was", existsSync(before));
 				const kept = await get(`${http.url}/api/sessions/${id}`);
 				check("the session still names its own directory", resolve(kept.session?.workDirAbsPath ?? "") === resolve(before), kept.session?.workDirAbsPath);
-				check("and its session is still under that key", (await rigSessions.list(before)).some((session) => session.id === id));
+				check("and its session is still under that key", (await rigSessions.getSessionRowList(before)).some((session) => session.id === id));
 				check("the listing draws the path, not any label", (await listed()).includes(resolve(before)));
 				check("the other directory is still listed", (await listed()).includes(resolve(other)));
 
@@ -782,7 +780,7 @@ try {
 			check("a second delete is a 404 too", second.status === 404, `status=${second.status}`);
 			// 文件对在闸内异步落盘：第二次删除已是 404（它不再撞闸等待），收尾的 rm 可能仍在途——
 			// 最终断言轮询到它落地为止，不赌调度器的时机。
-			check("and the file is really gone", await until(() => store.findSessionFilePathById(victim) === undefined));
+			check("and the file is really gone", await until(() => store.getSessionFilePathById(victim) === undefined));
 		}
 	} finally {
 		await http.close();
@@ -908,7 +906,7 @@ try {
 					"the commit marker goes first, the stream waits in the middle",
 					!existsSync(snapshotPathOf(midJsonl)) && existsSync(midJsonl),
 				);
-				check("and the id reads as missing mid-removal", store.findSessionFilePathById(gateId) === undefined);
+				check("and the id reads as missing mid-removal", store.getSessionFilePathById(gateId) === undefined);
 				let titleRefusal: unknown;
 				try {
 					store.setTitle(victim, "闸内的名字");
@@ -935,7 +933,7 @@ try {
 				await removing;
 				setRemoveGate(undefined);
 			}
-			check("the removal finished once the gate let go", store.findSessionFilePathById(gateId) === undefined);
+			check("the removal finished once the gate let go", store.getSessionFilePathById(gateId) === undefined);
 			check(
 				"and no file of the session survived",
 				readdirSync(storeRoot).every((name) => !name.startsWith(gateId)),
@@ -984,7 +982,7 @@ try {
 				await removing;
 				setRemoveGate(undefined);
 			}
-			check("the deletion finished once the gate let go", store.findSessionFilePathById(collideId) === undefined);
+			check("the deletion finished once the gate let go", store.getSessionFilePathById(collideId) === undefined);
 			// 复活守卫（主发现）：闸条目退场后撞不到 closing，写入被标记复核挡住——两个写法各验一次，
 			// 因为它们复活的是不同的半边（appendFileSync 造流，state 重写造快照）。
 			let lateAppendRefusal: unknown;
@@ -1008,7 +1006,7 @@ try {
 			);
 			check(
 				"and no scan resurrects the deleted session",
-				!(await store.list(root)).some((info) => info.id === collideId),
+				!(await store.getSessionRowList(root)).some((info) => info.id === collideId),
 			);
 		}
 
@@ -1023,7 +1021,7 @@ try {
 				"utf8",
 			);
 			check("the half-born pair looks exactly like the mid-removal state", existsSync(`${halfBornStem}.jsonl`) && !existsSync(`${halfBornStem}.json`));
-			const listed = await store.list(root);
+			const listed = await store.getSessionRowList(root);
 			check("the scan lists none of it", !listed.some((info) => info.id === "halfborn"), JSON.stringify(listed.map((info) => info.id)));
 			check("and the scan swept the half-born stream", !existsSync(`${halfBornStem}.jsonl`));
 		}
@@ -1090,7 +1088,7 @@ try {
 		const vetoHome = join(root, "agent-home-veto");
 		await mkdir(vetoHome, { recursive: true });
 		const vetoStore = new AgentFileStore({ home: vetoHome, storeDir: storeRoot });
-		new ModelManager({ agentRepository: vetoStore }).replaceRows(vetoRows);
+		new ModelManager({ agentRepository: vetoStore }).replaceRows(vetoModelConfigList);
 		const agent = await openAgent({
 			session,
 			modelPort: gate.modelPort,
@@ -1099,7 +1097,7 @@ try {
 
 		const running = agent.prompt(id, "删除动手时我还在流式", { selection: { model: "anthropic" } });
 		check("the run reaches the transport gate", await until(() => gate.held()));
-		check("and the file pair exists while it streams", store.findSessionFilePathById(id) !== undefined);
+		check("and the file pair exists while it streams", store.getSessionFilePathById(id) !== undefined);
 
 		const removed = await agent.deleteSessionBySessionId(id).then(
 			() => true,
@@ -1111,10 +1109,10 @@ try {
 		);
 		check("the delete of a running session succeeds (the veto wins)", removed === true, String(removed));
 		check("the run received the abort", gate.sawAbort());
-		check("the aborted run has settled", await until(() => !agent.isRunning(id)));
+		check("the aborted run has settled", await until(() => !internalsOf(agent).isRunning(id)));
 		void running.catch(() => undefined);
 		check("the table no longer holds the live half", entryOf(agent, id) === undefined);
-		check("the file pair is gone", store.findSessionFilePathById(id) === undefined);
+		check("the file pair is gone", store.getSessionFilePathById(id) === undefined);
 		check(
 			"and no file of the session survived on disk",
 			readdirSync(storeRoot).every((name) => !name.startsWith(id)),
@@ -1151,7 +1149,7 @@ try {
 			await writeFile(`${wrongStem}.json`, JSON.stringify({ version: CURRENT_SESSION_VERSION + 1, id: "wrong", timestamp: stamp, workDir: legacyRoot }), "utf8");
 			await writeFile(`${wrongStem}.jsonl`, `${entries.join("\n")}\n`, "utf8");
 
-			const listed = await store.list(legacyRoot);
+			const listed = await store.getSessionRowList(legacyRoot);
 			check("the listing returns none of them", listed.length === 0, JSON.stringify(listed.map((info) => info.id)));
 			check("the v4 file is gone", !existsSync(v4File));
 			check("the unpaired snapshot is gone", !existsSync(orphanJson));
@@ -1175,7 +1173,7 @@ try {
 
 	process.stdout.write("shutdown settles everything\n");
 	await agent.closeAll();
-	check("nothing is left running", !agent.hasLiveHalf(landing) && !agent.hasLiveHalf(created), "a live half survived shutdown");
+	check("nothing is left running", !internalsOf(agent).hasLiveHalf(landing) && !internalsOf(agent).hasLiveHalf(created), "a live half survived shutdown");
 } finally {
 	// The store was pointed at a scratch directory, so removing it takes every session this run
 	// wrote with it.

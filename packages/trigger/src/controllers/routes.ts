@@ -7,7 +7,7 @@ import type { ApiRoute, Controllers } from "../types.ts";
 import type { SessionController, SystemController } from "./sessions.ts";
 
 export function createRoutes(controllers: Controllers): ApiRoute[] {
-	const routes: ApiRoute[] = [
+	const apiRouteList: ApiRoute[] = [
 		route({
 			method: "GET",
 			path: "/api/health",
@@ -18,13 +18,13 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			method: "GET",
 			path: "/api/models",
 			params: {},
-			handle: (_params, _request, response) => sendJson(response, 200, { models: controllers.systemController.models() }),
+			handle: (_params, _request, response) => sendJson(response, 200, controllers.systemController.getModelOptionList()),
 		}),
 		route({
 			method: "GET",
 			path: "/api/tools",
 			params: {},
-			handle: (_params, _request, response) => sendJson(response, 200, { tools: controllers.systemController.toolNames() }),
+			handle: (_params, _request, response) => sendJson(response, 200, { tools: controllers.systemController.getToolNameList() }),
 		}),
 		route({
 			method: "PUT",
@@ -37,7 +37,7 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			method: "GET",
 			path: "/api/settings",
 			params: {},
-			handle: (_params, _request, response) => sendJson(response, 200, controllers.systemController.settings()),
+			handle: (_params, _request, response) => sendJson(response, 200, controllers.systemController.getGlobalSettings()),
 		}),
 		route({
 			method: "PATCH",
@@ -50,19 +50,13 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			method: "GET",
 			path: "/api/directories",
 			params: {},
-			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.directories()),
+			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.getSessionGroupList()),
 		}),
 		route({
 			method: "GET",
 			path: "/api/sessions",
 			params: {},
-			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.sessions()),
-		}),
-		route({
-			method: "GET",
-			path: "/api/sessions/current",
-			params: {},
-			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.current()),
+			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.getSessionRowListByDirectory()),
 		}),
 		route({
 			method: "POST",
@@ -79,6 +73,14 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			path: "/api/sessions/:id",
 			params: { id: stringParam },
 			handle: async (params, _request, response) => sendJson(response, 200, await controllers.sessionController.read(params.id)),
+		}),
+		route({
+			// 历史的一页，往上游翻（用户滚动到顶时）：游标与页大小住 query——过滤器，不是路由。
+			method: "GET",
+			path: "/api/sessions/:id/history",
+			params: { id: stringParam },
+			handle: async (params, request, response) =>
+				sendJson(response, 200, await controllers.sessionController.history(params.id, request)),
 		}),
 		route({
 			method: "POST",
@@ -103,15 +105,12 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 		}),
 		route({
 			method: "POST",
-			// 会话没有在等的一个 toolCallId 是 409 而不是静默的 no-op——controller 在 answers 表和会话听到这个尝试之前就拒绝了。
-			path: "/api/sessions/:id/approvals/:toolCallId",
-			params: { id: stringParam, toolCallId: stringParam },
+			// 一批答案一起走一个请求：一次模型响应留下的三个悬空调用必须由同一次恢复遍关闭。
+			// 会话没有在等的一个 toolCallId 是 409 而不是静默的 no-op——controller 在答案表启动之前就拒绝了。
+			path: "/api/sessions/:id/approvals",
+			params: { id: stringParam },
 			handle: async (params, request, response) =>
-				sendJson(
-					response,
-					200,
-					await controllers.sessionController.approve(params.id, params.toolCallId, await readObjectBody(request)),
-				),
+				sendJson(response, 200, await controllers.sessionController.approve(params.id, await readObjectBody(request))),
 		}),
 		route({
 			method: "POST",
@@ -145,5 +144,5 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 				sendJson(response, 200, await controllers.sessionController.branch(params.id, await readObjectBody(request))),
 		}),
 	];
-	return routes;
+	return apiRouteList;
 }

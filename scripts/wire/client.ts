@@ -111,14 +111,14 @@ export function connect(url: string): Promise<WireClient> {
 /** 把一个已握手的 socket 包成 WireClient。 */
 function wireOver(webSocket: WebSocket): WireClient {
 	/** 全部原始信封，按到达顺序。 */
-	const frames: ServerFrame[] = [];
+	const serverFrameList: ServerFrame[] = [];
 	/** 按流分道的 item。连接级帧（`streamId: null`）一帧都不进这里。 */
 	const streams = new Map<string, ServerMessage[]>();
 	/** 收到过终帧与错帧的流。终帧计次数：一条流可以终了再重开。 */
 	const ended = new Map<string, number>();
 	const streamErrors = new Map<string, string[]>();
 	/** 连接级载荷（heartbeat / sessions / session_row），按到达顺序。 */
-	const connectionItems: ConnectionEnvelope[] = [];
+	const connectionEnvelopeList: ConnectionEnvelope[] = [];
 	/** 关闭的 code 与 reason；null 表示还没关。 */
 	let closeInfo: { code: number; reason: string } | null = null;
 	const closeWaiters: Array<(info: { code: number; reason: string }) => void> = [];
@@ -131,11 +131,11 @@ function wireOver(webSocket: WebSocket): WireClient {
 			throw new Error(`wire: 收到一段不是 JSON 的下行：${String(event.data).slice(0, 200)}`);
 		}
 		const frame = assertEnvelope(parsed);
-		frames.push(frame);
+		serverFrameList.push(frame);
 
 		if (frame.streamId === null) {
 			// 连接级座位：heartbeat / sessions / session_row，外加"先定义不实现"的信封级 error。
-			connectionItems.push(frame as ConnectionEnvelope);
+			connectionEnvelopeList.push(frame as ConnectionEnvelope);
 			return;
 		}
 		if ("end" in frame) {
@@ -218,13 +218,13 @@ function wireOver(webSocket: WebSocket): WireClient {
 			return streams.get(sessionId) ?? [];
 		},
 		connection(): readonly ConnectionEnvelope[] {
-			return connectionItems;
+			return connectionEnvelopeList;
 		},
 		waitFor,
 		async waitForConnection(match, ms = 5_000): Promise<ConnectionEnvelope | undefined> {
 			const deadline = Date.now() + ms;
 			for (;;) {
-				const found = connectionItems.find(match);
+				const found = connectionEnvelopeList.find(match);
 				if (found !== undefined) return found;
 				if (Date.now() > deadline) return undefined;
 				await sleep(POLL_MS);
@@ -233,7 +233,7 @@ function wireOver(webSocket: WebSocket): WireClient {
 		endOf(sessionId: string): { ended: boolean; errors: readonly string[]; ends: number } {
 			return { ended: (ended.get(sessionId) ?? 0) > 0, errors: streamErrors.get(sessionId) ?? [], ends: ended.get(sessionId) ?? 0 };
 		},
-		frames,
+		frames: serverFrameList,
 		closed(): Promise<{ code: number; reason: string }> {
 			if (closeInfo !== null) return Promise.resolve(closeInfo);
 			return new Promise((resolve) => closeWaiters.push(resolve));

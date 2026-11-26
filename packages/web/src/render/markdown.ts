@@ -77,15 +77,15 @@ function splitRow(line: string): string[] {
 function tableAlign(line: string): Align[] | undefined {
 	const cells = splitRow(line);
 	if (cells.length === 0) return undefined;
-	const align: Align[] = [];
+	const alignList: Align[] = [];
 	for (const cell of cells) {
 		const trimmed = cell.trim();
 		if (!/^:?-{1,}:?$/.test(trimmed)) return undefined;
 		const left = trimmed.startsWith(":");
 		const right = trimmed.endsWith(":");
-		align.push(left && right ? "center" : right ? "right" : left ? "left" : undefined);
+		alignList.push(left && right ? "center" : right ? "right" : left ? "left" : undefined);
 	}
-	return align;
+	return alignList;
 }
 
 /**
@@ -98,7 +98,7 @@ function tableAlign(line: string): Align[] | undefined {
  * 分界点。`lastStart` 报告它：增量调用者保留它之前的一切，只从那里重新解析。
  */
 function parseFrom(lines: string[], start: number): { blocks: Block[]; lastStart: number } {
-	const blocks: Block[] = [];
+	const blockList: Block[] = [];
 	let index = start;
 	let lastStart = start;
 
@@ -130,19 +130,19 @@ function parseFrom(lines: string[], start: number): { blocks: Block[]; lastStart
 				body.push(candidate);
 				index += 1;
 			}
-			blocks.push({ kind: "code", language: fence.language, code: body.join("\n") });
+			blockList.push({ kind: "code", language: fence.language, code: body.join("\n") });
 			continue;
 		}
 
 		const heading = headingLevel(line);
 		if (heading !== undefined) {
-			blocks.push({ kind: "heading", level: heading, text: line.replace(/^\s{0,3}#{1,6}\s+/, "").trim() });
+			blockList.push({ kind: "heading", level: heading, text: line.replace(/^\s{0,3}#{1,6}\s+/, "").trim() });
 			index += 1;
 			continue;
 		}
 
 		if (isRule(line)) {
-			blocks.push({ kind: "rule" });
+			blockList.push({ kind: "rule" });
 			index += 1;
 			continue;
 		}
@@ -153,7 +153,7 @@ function parseFrom(lines: string[], start: number): { blocks: Block[]; lastStart
 				quoted.push(lines[index]!.replace(/^\s{0,3}>\s?/, ""));
 				index += 1;
 			}
-			blocks.push({ kind: "quote", lines: quoted });
+			blockList.push({ kind: "quote", lines: quoted });
 			continue;
 		}
 
@@ -177,7 +177,7 @@ function parseFrom(lines: string[], start: number): { blocks: Block[]; lastStart
 				}
 				break;
 			}
-			blocks.push({ kind: "list", ordered, start: first, items });
+			blockList.push({ kind: "list", ordered, start: first, items });
 			continue;
 		}
 
@@ -192,7 +192,7 @@ function parseFrom(lines: string[], start: number): { blocks: Block[]; lastStart
 					rows.push(splitRow(lines[index]!).map((cell) => cell.trim()));
 					index += 1;
 				}
-				blocks.push({ kind: "table", header, rows, align });
+				blockList.push({ kind: "table", header, rows, align });
 				continue;
 			}
 		}
@@ -210,10 +210,10 @@ function parseFrom(lines: string[], start: number): { blocks: Block[]; lastStart
 			paragraph.push(line);
 			index += 1;
 		}
-		blocks.push({ kind: "paragraph", lines: paragraph });
+		blockList.push({ kind: "paragraph", lines: paragraph });
 	}
 
-	return { blocks, lastStart };
+	return { blocks: blockList, lastStart };
 }
 
 /** 把 Markdown 拆成块。 */
@@ -236,7 +236,7 @@ export function renderMarkdown(container: HTMLElement, text: string, markdownSta
 	// 增长是流式消息唯一的形态；更短或被改写的文本是替换（与 delta 不一致的 `message_end`、
 	// 从新快照画出的回合）。
 	const continued = markdownState !== undefined && text.length >= markdownState.text.length && text.startsWith(markdownState.text);
-	let blocks: Block[];
+	let blockList: Block[];
 	let tailOffset: number;
 
 	if (continued) {
@@ -248,37 +248,37 @@ export function renderMarkdown(container: HTMLElement, text: string, markdownSta
 		const tail = parseFrom(tailLines, 0);
 		// 尾部的块可能比被替换的那个更少、相等或更多 —— 新文本用空行拆开的段落变成两个 —— 下面的
 		// DOM 补丁处理这三种。
-		blocks = [...markdownState.blocks.slice(0, kept), ...tail.blocks];
+		blockList = [...markdownState.blocks.slice(0, kept), ...tail.blocks];
 		tailOffset = markdownState.tailOffset + offsetOfLine(tailLines, tail.lastStart);
 	} else {
 		const lines = text.split("\n");
 		const parsed = parseFrom(lines, 0);
-		blocks = parsed.blocks;
+		blockList = parsed.blocks;
 		tailOffset = offsetOfLine(lines, parsed.lastStart);
 	}
 
 	// 值得补丁的唯一情形是"块数相同、尾部类型未变"：尾部之前的每个块都已落定，所以屏幕只差最后
 	// 一个元素，元素自己还能保住身份。其余都是形状变化，老路径从切点重加。
 	const kept = previous.length - 1;
-	if (continued && blocks.length === previous.length && kept >= 0) {
+	if (continued && blockList.length === previous.length && kept >= 0) {
 		const tail = container.lastElementChild as HTMLElement | null;
-		if (tail !== null && patchBlock(tail, previous[kept]!, blocks[kept]!)) {
-			return { text, blocks, tailOffset };
+		if (tail !== null && patchBlock(tail, previous[kept]!, blockList[kept]!)) {
+			return { text, blocks: blockList, tailOffset };
 		}
 	}
 
-	if (!continued || blocks.length < previous.length) {
+	if (!continued || blockList.length < previous.length) {
 		// 一次替换，或丢失了块的尾部：容器重建，而不是对着已不存在的块打补丁。
 		container.replaceChildren();
-		appendBlocks(container, blocks, 0);
+		appendBlocks(container, blockList, 0);
 	} else {
 		// 重加之前先丢掉尾部：它是仍在写的块，刚解析出的那个类型不同（或列表改了类型），无法
 		// 补丁。
 		if (previous.length > 0) container.lastElementChild?.remove();
-		appendBlocks(container, blocks, Math.max(0, previous.length - 1));
+		appendBlocks(container, blockList, Math.max(0, previous.length - 1));
 	}
 
-	return { text, blocks, tailOffset };
+	return { text, blocks: blockList, tailOffset };
 }
 
 /** 行 `index` 在 `lines` 所拆出的文本中的字符偏移。 */
@@ -635,7 +635,7 @@ function hasInlineMarkup(text: string): boolean {
 
 /** 一次行内流渲染出的节点，按序 —— 尾部补丁为它的字面段换入的东西。 */
 function inlineNodes(text: string): Node[] {
-	const nodes: Node[] = [];
+	const nodeList: Node[] = [];
 	const found: { at: number; source: string }[] = [];
 	INLINE.lastIndex = 0;
 	let match: RegExpExecArray | null;
@@ -643,12 +643,12 @@ function inlineNodes(text: string): Node[] {
 
 	let last = 0;
 	for (const part of found) {
-		if (part.at > last) nodes.push(document.createTextNode(text.slice(last, part.at)));
-		nodes.push(renderInline(part.source));
+		if (part.at > last) nodeList.push(document.createTextNode(text.slice(last, part.at)));
+		nodeList.push(renderInline(part.source));
 		last = part.at + part.source.length;
 	}
-	if (last < text.length) nodes.push(document.createTextNode(text.slice(last)));
-	return nodes;
+	if (last < text.length) nodeList.push(document.createTextNode(text.slice(last)));
+	return nodeList;
 }
 
 /** 块内的行内 span：代码、加粗、强调、删除线和链接。 */

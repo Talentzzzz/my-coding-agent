@@ -4,8 +4,8 @@ import { Type, type Static } from "typebox";
 import { DEFAULT_BASH_SETTINGS, type BashSettings } from "../types.ts";
 import { defaultLauncher } from "./shell.ts";
 import { truncate } from "./truncate.ts";
-import type { BashHooks } from "./types.ts";
-import { textResult, throwIfAborted } from "./types.ts";
+import type { BashHooks } from "../types.ts";
+import { textResult, throwIfAborted } from "../types.ts";
 
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const UPDATE_INTERVAL_MS = 150;

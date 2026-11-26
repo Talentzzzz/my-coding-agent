@@ -8,10 +8,11 @@ import type {
 	AgentSessionEvent,
 	PendingApproval,
 	QueuedPrompt,
+	SessionRow,
 	SessionSnapshot,
+	SessionPhase,
 	UsageTotals,
 } from "./agent/types.ts";
-import type { SessionRow } from "./agent/session/types.ts";
 
 // —— 会话流上的一帧 ——
 
@@ -32,9 +33,20 @@ export type ServerMessage =
 	 * 行为与从前完全一样。
 	 */
 	| { type: "entry"; entryId: string; messageTimestamp?: number }
-	| { type: "approval_request"; request: PendingApproval }
-	| { type: "approval_settled"; toolCallId: string }
-	| { type: "status"; usage: UsageTotals; running: boolean; queued: QueuedPrompt[]; isRetrying: boolean; retryAttempt: number }
+	/**
+	 * 一次状态的完整投影：阶段、计量、队列与**当前完整的待审批名单**。
+	 *
+	 * 审批随这一帧每次都带全量（空数组也带），因为它是状态而不是事件：窗口整份替换，不需要记住
+	 * 上一帧说过什么，服务端也不必为每条观看养一份差量影子。
+	 */
+	| {
+			type: "status";
+			usage: UsageTotals;
+			phase: SessionPhase;
+			queued: QueuedPrompt[];
+			retryAttempt: number;
+			pendingApprovals: PendingApproval[];
+	  }
 	/**
 	 * 某件事在任何请求够不到的地方失败了。
 	 *
@@ -121,6 +133,18 @@ export type ConnectionFrame =
 export type ServerFrame =
 	| ({ streamId: StreamId } & StreamFrame)
 	| ({ streamId: null } & ConnectionFrame);
+
+/**
+ * 一次批量审批应答里的一项。
+ *
+ * 请求体与窗口的发送侧共用这一个形状：一个 `toolCallId` 加它的裁决。`reason` 只在 deny 时有意义，
+ * 省略时由恢复遍用「用户拒绝了它」的那句话补齐。
+ */
+export interface ApprovalAnswer {
+	toolCallId: string;
+	approved: boolean;
+	reason?: string;
+}
 
 /**
  * 客户端可以发送什么。两个动作，没有信封——帧就是协议。

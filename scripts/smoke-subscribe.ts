@@ -2,7 +2,7 @@
 // 它不读 hub 的任何内部表（没有按会话的订阅表、没有全局通道），所以这套断言在订阅
 // 实现被拆成 wire 与 session stream 前后应当一字不改地通过。
 //
-// 断言与装配分离：造 hub / mux、造假 FrameSink、把上行帧喂进连接，全部收在
+// 断言与装配分离：造 hub / mux、造假 socket、把上行帧喂进连接，全部收在
 // openRig() 里；openRig 返回的 View 只提供「开、关、取消、看帧」这几个驱动动作，断言区不出现
 // 任何构造调用。后续拆分只允许改 openRig。
 //
@@ -12,21 +12,41 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Agent, type ModelConfig } from "@my-agent/domain";
-import { createSessionAgent } from "@my-agent/domain";
+import { createSessionAgent, isBusyPhase } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
 import type { ServerFrame } from "@my-agent/domain";
-import { createMuxServer, type MuxConnection } from "@my-agent/trigger";
+import { MuxController, WebSocketConnection, createMuxServer, resolveMuxOptions, type MuxConnection } from "@my-agent/trigger";
 import { SessionController } from "@my-agent/trigger";
 import { sessionListeners } from "@my-agent/trigger";
-import type { FrameSink } from "@my-agent/trigger";
+import type { SocketLike } from "@my-agent/trigger";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall, type FakeTransport } from "./fake-transport.ts";
+import { internalsOf } from "./agent-internals.ts";
 
 let failures = 0;
 
 function check(label: string, condition: boolean, detail = ""): void {
 	process.stdout.write(`${condition ? "  ok  " : "  FAIL"} ${label}${condition ? "" : ` ${detail}`}\n`);
 	if (!condition) failures += 1;
+}
+
+/**
+ * 假 socket 收到的是 `WebSocketConnection` 已编码的服务器帧：只解文本帧，控制帧（ping / close）
+ * 对这里的断言没有意义，直接跳过。服务器帧从不掩码，所以没有掩码段要剥。
+ */
+function decodeServerFrame(chunk: Buffer | string): ServerFrame | undefined {
+	const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+	if ((buffer[0]! & 0x0f) !== 0x1) return undefined;
+	let length = buffer[1]! & 0x7f;
+	let offset = 2;
+	if (length === 126) {
+		length = buffer.readUInt16BE(2);
+		offset = 4;
+	} else if (length === 127) {
+		length = Number(buffer.readBigUInt64BE(2));
+		offset = 10;
+	}
+	return JSON.parse(buffer.subarray(offset, offset + length).toString("utf8")) as ServerFrame;
 }
 
 /** 轮询直到 `ready` 成立，任何检查都不猜测异步读取的时机。 */
@@ -85,7 +105,7 @@ interface Rig {
 	 * `onRemoved` 随后丢掉这一行（`session_gone`）。
 	 */
 	deleteSession(sessionId: string): Promise<void>;
-	/** 作答一个审批：记下答案（供 settled 帧）并恢复运行。 */
+	/** 作答一个审批：记下答案并恢复运行（名单变空随后由状态帧说出）。 */
 	approve(sessionId: string, toolCallId: string, approved: boolean): void;
 	close(): Promise<void>;
 }
@@ -107,10 +127,9 @@ async function openRig(): Promise<Rig> {
 		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: storeRoot }),
 	});
 	agent.replaceModels([ROW]);
-	const muxServer = createMuxServer({ agent }, {});
+	const muxServer = createMuxServer(new MuxController(agent), {});
 	// 与 start 的同一套接线：controller 的删除经 sessionListeners 落到事件总线的行发布口上。
-	const deps = { agent, workDirAbsPath: root };
-	const sessionController = new SessionController(deps, sessionListeners({ agent }));
+	const sessionController = new SessionController(agent, root, sessionListeners(agent));
 
 	return {
 		agent,
@@ -122,40 +141,43 @@ async function openRig(): Promise<Rig> {
 			return id;
 		},
 		async connect(): Promise<View> {
-			const frames: ServerFrame[] = [];
+			const serverFrameList: ServerFrame[] = [];
 			let closed = false;
-			const frameSink: FrameSink = {
-				send(frame) {
-					frames.push(frame);
+			const socket: SocketLike = {
+				write(chunk) {
+					const frame = decodeServerFrame(chunk);
+					if (frame !== undefined) serverFrameList.push(frame);
 					// 恒为 true：本 smoke 不演练写侧背压，帧总是被收下。
 					return true;
 				},
-				ping() {},
-				close() {
+				on() {},
+				end() {
 					closed = true;
 				},
-				terminate() {
+				destroy() {
 					closed = true;
 				},
-				get isClosed() {
+				get destroyed() {
 					return closed;
 				},
 			};
-			const muxConnection: MuxConnection = await muxServer.accept(frameSink);
+			const muxConnection: MuxConnection = await muxServer.accept(
+				new WebSocketConnection(socket, resolveMuxOptions({})),
+			);
 			return {
-				frames: (streamId) => frames.filter((frame) => frame.streamId === streamId),
-				sequence: () => [...frames],
+				frames: (streamId) => serverFrameList.filter((frame) => frame.streamId === streamId),
+				sequence: () => [...serverFrameList],
 				open: (sessionId) => muxServer.handle(muxConnection, JSON.stringify({ type: "open", sessionId })),
 				cancel: (sessionId) => muxServer.handle(muxConnection, JSON.stringify({ type: "cancel", sessionId })),
 				closeConnection: () => muxServer.forget(muxConnection),
-				frameCount: () => frames.length,
+				frameCount: () => serverFrameList.length,
 			};
 		},
 		async deleteSession(sessionId: string): Promise<void> {
 			await sessionController.remove(sessionId);
 		},
 		approve(sessionId, toolCallId, approved) {
-			// 与审批端点同一顺序：恢复运行（它会让待审批集合变空，settled 帧与结果事件随之而来）。
+			// 与审批端点同一顺序：恢复运行（它会让待审批集合变空，随后的一帧状态与结果事件随之而来）。
 			void agent.respondApproval(sessionId, toolCallId, approved);
 		},
 		async close(): Promise<void> {
@@ -175,7 +197,7 @@ const releases: (() => void | Promise<void>)[] = [];
 async function born(text: string, workDirAbsPath?: string): Promise<string> {
 	rig.transport.setResponses([fakeAssistantMessage(`answered: ${text}`)]);
 	const id = await rig.birth({ text, ...(workDirAbsPath === undefined ? {} : { workDirAbsPath }) });
-	await until(() => !rig.agent.hasLiveHalf(id));
+	await until(() => !internalsOf(rig.agent).hasLiveHalf(id));
 	return id;
 }
 
@@ -202,13 +224,13 @@ try {
 	const run = rig.agent.prompt(inFlightId, "门口的下一轮");
 	void run;
 	releases.push(release);
-	await until(() => rig.agent.hasLiveHalf(inFlightId) && rig.agent.snapshot(inFlightId).running);
+	await until(() => internalsOf(rig.agent).hasLiveHalf(inFlightId) && isBusyPhase(rig.agent.snapshot(inFlightId).phase));
 	view.open(inFlightId);
 	// 活半的订阅与快照在同一个同步块里，open 返回时帧已经在 sink 上。
 	const liveFirst = view.frames(inFlightId)[0];
 	check(
 		"第一个流帧是 baseline，且带着袋里的在飞状态",
-		liveFirst !== undefined && "item" in liveFirst && liveFirst.item.type === "baseline" && liveFirst.item.session.running === true,
+		liveFirst !== undefined && "item" in liveFirst && liveFirst.item.type === "baseline" && isBusyPhase(liveFirst.item.session.phase),
 		JSON.stringify(liveFirst),
 	);
 
@@ -348,20 +370,21 @@ try {
 	]);
 	await rig.agent.prompt(approvalId, "读一下 notes.txt");
 
-	const approvalFrames = (target: View): ServerFrame[] =>
-		target.frames(approvalId).filter((frame) => "item" in frame && (frame.item.type === "approval_request" || frame.item.type === "approval_settled"));
-	check("两个窗口都收到 approval_request", await until(() => approvalFrames(viewA).some((frame) => "item" in frame && frame.item.type === "approval_request") && approvalFrames(viewB).some((frame) => "item" in frame && frame.item.type === "approval_request")), JSON.stringify({ a: approvalFrames(viewA), b: approvalFrames(viewB) }));
-	const requestFrame = approvalFrames(viewA).find((frame) => "item" in frame && frame.item.type === "approval_request");
-	const toolCallId = requestFrame !== undefined && "item" in requestFrame && requestFrame.item.type === "approval_request" ? requestFrame.item.request.toolCallId : "";
+	// 审批随状态帧整份到达：一条通道上每份名单就是那一拍的全部待审批。
+	const pendingLists = (target: View): string[][] =>
+		target.frames(approvalId).flatMap((frame) =>
+			"item" in frame && frame.item.type === "status"
+				? [frame.item.pendingApprovals.map((approval) => approval.toolCallId)]
+				: [],
+		);
+	check("两个窗口都在状态帧里看到了那个待审批", await until(() => pendingLists(viewA).some((ids) => ids.length > 0) && pendingLists(viewB).some((ids) => ids.length > 0)), JSON.stringify({ a: pendingLists(viewA), b: pendingLists(viewB) }));
+	const toolCallId = pendingLists(viewA).find((ids) => ids.length > 0)?.[0] ?? "";
 	rig.approve(approvalId, toolCallId, true);
 	check(
-		"作答之后两边都收到 approval_settled，且各自都看到恢复运行关闭这个调用的执行结束事件",
+		"作答之后两边都看到名单清空，且各自都看到恢复运行关闭这个调用的执行结束事件",
 		await until(() => {
-			const settled = (target: View): boolean =>
-				approvalFrames(target).some(
-					(frame) => "item" in frame && frame.item.type === "approval_settled" && frame.item.toolCallId === toolCallId,
-				);
-			// verdict 不在 settled 帧上：结果由那次关闭自己的执行事件说——grant 是恢复运行重发
+			const settled = (target: View): boolean => pendingLists(target).some((ids) => ids.length === 0);
+			// verdict 不在状态帧上：结果由那次关闭自己的执行事件说——grant 是恢复运行重发
 			// 调用的执行，它的 tool_execution_end 就是两边共同听到的那句"批准了、跑完了"。
 			const ran = (target: View): boolean =>
 				target.frames(approvalId).some(
@@ -373,15 +396,15 @@ try {
 				);
 			return settled(viewA) && settled(viewB) && ran(viewA) && ran(viewB);
 		}),
-		JSON.stringify({ a: approvalFrames(viewA), b: approvalFrames(viewB) }),
+		JSON.stringify({ a: pendingLists(viewA), b: pendingLists(viewB) }),
 	);
 	check(
-		"另一个会话的窗口收不到任何审批帧",
-		viewC.frames(otherId).every((frame) => !("item" in frame) || (frame.item.type !== "approval_request" && frame.item.type !== "approval_settled")),
+		"另一个会话的窗口收不到任何待审批名单",
+		viewC.frames(otherId).every((frame) => !("item" in frame) || frame.item.type !== "status" || frame.item.pendingApprovals.length === 0),
 		JSON.stringify(viewC.frames(otherId)),
 	);
 	// 恢复的那一轮跑完后会话离开活半，收尾时不会留下一个还在写文件的袋。
-	await until(() => !rig.agent.hasLiveHalf(approvalId));
+	await until(() => !internalsOf(rig.agent).hasLiveHalf(approvalId));
 
 	process.stdout.write("断线：此后跑一轮、再删除，假 sink 上不再出现新帧\n");
 	const goneId = await born("一条断线之后还在跑的会话");

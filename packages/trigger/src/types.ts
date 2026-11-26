@@ -1,102 +1,98 @@
-// @my-agent/trigger 的自有类型（自 wire / mux / frames / http / routing / websocket / controllers
+// @my-agent/trigger 的自有类型（自 mux / frames / http / routing / websocket / controllers
 // 搬出）：传输面的选项、连接缝与路由词汇。各实现文件保留自己的类与函数，类型声明集中在这一份
 // 文件，包内消费者与 src/index.ts 从这里取。
 import type { Server, IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
-import type { Agent, PendingApproval, ServerFrame } from "@my-agent/domain";
+import type { ServerFrame, SessionRow } from "@my-agent/domain";
 import type { Router } from "./http/routing.ts";
+import type { WebSocketConnection } from "./http/websocket.ts";
 import type { SessionController, SystemController } from "./controllers/sessions.ts";
 
-// —— wire（自 wire.ts 搬出） ——
+// —— mux（自 mux.ts 搬出） ——
 
 /**
- * 本层写入的对象，让队列可以在没有 socket 的情况下测试。
- *
- * 四个成员，恰好是策略需要的四个：socket 还收不收、如何问它一个协议层的问题、如何礼貌地关闭、以及停止应答时如何丢弃。再多一点就是这条缝伪装不了的 socket 了——这正是这条缝存在的意义。
- */
-export interface FrameSink {
-	/**
-	 * 写一帧。
-	 *
-	 * 返回 socket 自己的 `write()` 返回的值。`false` 意味着这条连接不再能被直接写入，它是整个停滞策略赖以成立的唯一信号。
-	 */
-	send(frame: ServerFrame): boolean;
-	/** 向 peer 问一个它必须应答的协议层问题。 */
-	ping(): void;
-	/** 礼貌地关闭，带上 peer 将看到的 code 和 reason。 */
-	close(code: number, reason: string): void;
-	/** 不等 peer，直接丢弃连接。 */
-	terminate(): void;
-	/** 这个 sink 是否已结束，无论由谁结束。 */
-	readonly isClosed: boolean;
-}
-
-/**
- * 本层的定时器和预算如何度量。
+ * 连接自己的定时器和预算如何度量。
  *
  * 之所以是选项，只是为了让 smoke 用毫秒驱动它们；生产中没有任何东西设置它。测试够不到的定时器
  * 就是测试检查不了的定时器，而用 sleep 去够会让测试套件又慢又飘。
  */
-export interface WireOptions {
-	/** 见 {@link PING_INTERVAL_MS}。 */
+export interface MuxOptions {
+	/** 见 `PING_INTERVAL_MS`。 */
 	pingIntervalMs?: number;
-	/** 见 {@link MAX_MISSED_PONGS}。 */
+	/** 见 `MAX_MISSED_PONGS`。 */
 	maxMissedPongs?: number;
-	/** 见 {@link HEARTBEAT_INTERVAL_MS}。 */
+	/** 见 `HEARTBEAT_INTERVAL_MS`。 */
 	heartbeatIntervalMs?: number;
-	/** 见 {@link STALL_BUDGET_BYTES}。 */
+	/** 见 `STALL_BUDGET_BYTES`。 */
 	stallBudgetBytes?: number;
-	/** 见 {@link STALL_DEADLINE_MS}。 */
+	/** 见 `STALL_DEADLINE_MS`。 */
 	stallDeadlineMs?: number;
 	/** 关于停滞连接的那一行日志的去处。默认是 console。 */
 	log?: (line: string) => void;
 }
 
 /** 所有选项解析完毕后的形态，连接和服务器实际接收的就是它。 */
-export type ResolvedWireOptions = Required<WireOptions>;
-
-// —— 会话面（hub 退场后只剩两个默认值，ADR-0046/0047） ——
+export type ResolvedMuxOptions = Required<MuxOptions>;
 
 /**
- * REST 与 mux 共同面对的会话面。
+ * 一条常驻连接的全部状态，纯数据。
  *
- * 不是门面：`agent` 就是编排层本身，订阅、行与命令都直接拼它（hub 的能力在 ADR-0047 并入了
- * `Agent`）；剩下的两个标量是服务器自己的默认值——新会话落点与 `--session` 钉住的会话——编排层
- * 不拥有它们。
+ * 它是「这条连接现在在看什么」的唯一事实来源，也是 ws 面的「请求自己」：controller 每次调用都
+ * 收它当一级参数，在那儿现读现写，自己不留任何连接级字段——与 REST 的 `(params, request,
+ * response)` 同一个形状（ADR-0058、ADR-0061）。它没有方法：写它的动词住 `MuxController`，协议
+ * 机械住 `WebSocketConnection`，两者之间只剩这份记录。
+ *
+ * 由 `createMuxConnection` 一处造出，`MuxServer.accept` 持有它并把它递给 controller。
  */
-export interface SessionDeps {
-	readonly agent: Agent;
-	/** 服务器自己的 root：新会话的默认落点、健康检查与列表端点的范围。 */
-	readonly workDirAbsPath: string;
-	/** 连接未指名时落到的会话；`undefined` 表示停在欢迎态。 */
-	readonly sessionId?: string;
+export interface MuxConnection {
+	/** 这条连接唯一的写出口：队列、背压、`1013`、字节数与存活探测都在它身上。 */
+	readonly socket: WebSocketConnection;
+	/** 本连接正在观看的会话，按会话 id。每个会话一条流，绝无两条。 */
+	readonly muxWatcherMap: Map<string, MuxWatcher>;
+	/**
+	 * overview 还在路上时到达的行增量，overview 写出后为 `null`。
+	 *
+	 * 与观看流的 pendingFrameList 同一个模式：行是现算的（ADR-0027），首读要扫盘，扫描期间发布的
+	 * 增量扣在这里，overview 之后按序冲刷——先看到整表，再看到其后的每个变更。这是暂存的握手
+	 * 队列，不是存储：它的生命周期就是这一条连接的开场。
+	 */
+	pendingRowList: SessionRow[] | null;
+	/** 全局列表订阅的退订函数，`begin` 挂上之前为 `undefined`。 */
+	cancelGlobalSubscription: (() => void) | undefined;
+	/** 关停之后，上行帧与在途回调一律作废。 */
+	disposed: boolean;
 }
-
-// —— mux（自 mux.ts 搬出） ——
 
 /**
- * mux 作为连接级 controller 注入的服务。
+ * 一条连接对一个会话的观看。
  *
- * 与 REST 侧同形：`Router` 把请求交给 controller，controller 调 `agent`；这里 `MuxServer` 把一条
- * socket 交给 `MuxConnection`，它读、订阅的是同一个 `agent`（ADR-0025、ADR-0047）。依赖方向因此是
- * `mux → agent`，没有回边。
+ * 订阅是一个*连接 × 会话*对，这就是它住在这里的原因：同一会话的两个窗口各持有一个，各自保有
+ * 自己的 baseline 前待写帧与撤销栈，两者都不是关于会话的事实。
+ *
+ * 它不占任何持有：观看一个会话不让它保持运行，所以这里的任何东西都不是"会话能否关闭"的输入。
+ * 这个分离是承重的——如果观看占一个持有，一个开着窗口盯着空闲会话的浏览器就会让一个无人使用的
+ * `Agent` 永远驻留。
  */
-export interface MuxDeps {
-	readonly agent: Agent;
+export interface MuxWatcher {
+	/**
+	 * baseline 发出之前产生的帧，baseline 发出后为 `null`。
+	 *
+	 * 数组表示"还欠一份 baseline"；`null` 表示已经发出。这个区分正是它不做长度判断的原因——两种
+	 * 状态下数组都合法地可以为空，而 baseline 之后空列表是常态而非特例。
+	 */
+	pendingFrameList: ServerFrame[] | null;
+	/**
+	 * 所有要撤销的东西，按设置的顺序。
+	 *
+	 * 用列表而不是单个可重赋值的函数，原因在于这些事发生的顺序：`agent.subscribe` 在返回的同一拍
+	 * 就*同步*回调，所以订阅元素在这个观看还没创建完之前就已挂上。一个每步包裹前一步的函数会被
+	 * 下一次赋值覆盖掉工作——而丢掉的恰好是订阅元素那半，正是让一个已结束的连接保持存活、还在为
+	 * 客户端已取消的订阅写帧的那半。
+	 */
+	undo: (() => void)[];
 }
-
-/** mux 的选项就是 wire 的选项，逐字透传：定时器与预算的含义归 wire。 */
-export type MuxOptions = WireOptions;
 
 // —— frames（自 frames.ts 搬出） ——
-
-/** 两个待审批集合之间，对一个观看而言真正动了的那些。 */
-export interface ApprovalDiff {
-	/** 新出现的：要上报为 `approval_request`。 */
-	appearing: PendingApproval[];
-	/** 消失的：要上报为 `approval_settled`。 */
-	disappearing: string[];
-}
 
 // —— http（自 http.ts 搬出） ——
 
@@ -171,6 +167,25 @@ export type ApiRoute = RouteEntry<any>;
  *
  * 三个回调，因为连接层恰好有三件事要说：一个客户端 frame 到达、连接结束、以及——单独一回事——连接*不可用*。最后一件就是停滞的 peer 从这里看起来的样子；把它并入"结束"会把存活性问题当成一次普通断连报告出去。
  */
+/**
+ * `WebSocketConnection` 眼里的 socket：恰好是读写两侧需要的那些成员。
+ *
+ * 生产里传进来的是一个刚升级的 `Duplex`；smoke 传一个桩，于是"永不读取的 peer"就是 `write`
+ * 返回 `false` 的桩——没有真网络、没有 RFC 6455 客户端。它不是一个层，只是一条构造入参的形状。
+ */
+export interface SocketLike {
+	/** 写一段字节。返回 socket 自己的 `write()` 返回值：`false` 是背压策略赖以成立的唯一信号。 */
+	write(chunk: Buffer | string): boolean;
+	on(event: "data", listener: (chunk: Buffer) => void): unknown;
+	on(event: "close" | "end" | "error", listener: () => void): unknown;
+	/** 半关闭写入侧，让已排队的字节写完。 */
+	end(): void;
+	/** 不等 peer，直接丢弃。 */
+	destroy(): void;
+	/** 底层 socket 是否已经消失，无论协议层怎么认为。 */
+	readonly destroyed: boolean;
+}
+
 export interface WebSocketHandlers {
 	/** 一条完整的文本消息，已去掩码、已拼装。 */
 	onMessage(text: string): void;
@@ -193,7 +208,7 @@ export interface WebSocketHandlers {
  *
  * 这相当于 Spring controller 上的注解，集中在一个文件里，读一次就能回答"这个服务器暴露了什么"。每个 entry 指名一个 controller 上的方法；这里没有任何东西自己做工作。
  *
- * **mux 的上行 frame 不在这里，而且这不是遗漏。** 它们不走 URL：`open` 和 `cancel` 作为 WebSocket 消息到达那条常驻连接上，router 永远见不到它们。所以这张表就是完整的 REST surface——每个 entry 都是一个用 `curl` 就能发出的请求——而它之上的 frame 是窗口表达想看什么的方式。两者的分界不是任意的：一个拥有自己的资源、有持久后果、且 URL 能复现它的动作是命令，属于这里；只改变"这条连接收到什么"的动作属于 mux。
+ * **mux 的上行 frame 不在这里，而且这不是遗漏。** 它们不走 URL：`open` 和 `cancel` 作为 WebSocket 消息到达那条常驻连接上，router 永远见不到它们——它们的归属地是 `MuxController`（`controllers/mux.ts`），一只每进程一份、方法收 `(connection, 帧里的参数)` 的 controller，与路由表无关（ADR-0061）。所以这张表就是完整的 REST surface——每个 entry 都是一个用 `curl` 就能发出的请求——而它之上的 frame 是窗口表达想看什么的方式。两者的分界不是任意的：一个拥有自己的资源、有持久后果、且 URL 能复现它的动作是命令，属于这里；只改变"这条连接收到什么"的动作属于 mux。
  *
  * 动词承载语义而不只是约定：
  *
@@ -212,9 +227,15 @@ export interface Controllers {
 /**
  * controller 向 transport 报告的事项，因为流归 transport 所有。
  *
- * 这是"请求与流分离"的结果：一次运行的失败已经没有响应可以上报，所以它指名自己所属的会话，在会话自己的流上说出。
+ * 这是"请求与流分离"的结果：一次运行失败时已经没有响应可以上报。但流上那一句**不归这里**——它由
+ * 编排层自己说（一条不落盘的路，走的是会话的订阅表），本接口拿到的是同一件事的日志副本。
  */
 export interface SessionListener {
+	/**
+	 * 一次运行没能收场：`message` 是它的死因，只供日志。
+	 *
+	 * 说给窗口的那一帧由编排层自己推出，不经过这里——所以这个回调不承担任何交付责任，丢掉它只丢日志。
+	 */
 	onRunFailure?(sessionId: string, message: string): void;
 	/**
 	 * 一个会话出生或 fork 落地：重读它，让侧栏的行在会话存在的那一拍出现。

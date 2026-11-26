@@ -22,6 +22,10 @@ import {
 	type SessionLedgerView,
 	type ToolResultContent,
 	uuidv7,
+	type ContextManagerOptions,
+	type ContextOutcome,
+	type ContextRequest,
+	type SpillRequest,
 } from "../types.ts";
 import type { AgentRepository } from "../agent-repository.ts";
 import type { ModelPort } from "../model-port.ts";
@@ -29,12 +33,6 @@ import { clearableToolResultIds, isCacheProbablyExpired } from "./clear.ts";
 import { compact, compactionThresholdFor, estimateTokens, shouldCompact, type CompactionResult } from "./compaction.ts";
 import { SPILL_KEEP_CHARS, oversizedText, spillPathFor, spillView } from "./spill.ts";
 import { trimmableMessageIds } from "./trim.ts";
-import type {
-	ContextManagerOptions,
-	ContextOutcome,
-	ContextRequest,
-	SpillRequest,
-} from "./types.ts";
 
 /**
  * 上下文管理：把视图收进窗口的那条阶梯，以及写边界上那一次「这一条结果要不要归档」的判定。
@@ -232,7 +230,7 @@ export class ContextManager {
 		const cutIndex = view.messageIds.indexOf(result.firstKeptEntryId);
 		const keepFrom = cutIndex < 0 ? view.messages.length : cutIndex;
 		const at = Date.now();
-		const messages: Message[] = [
+		const messageList: Message[] = [
 			{
 				role: "user",
 				content: [{ type: "text", text: `${COMPACTION_SUMMARY_PREFIX}${result.summary}${COMPACTION_SUMMARY_SUFFIX}` }],
@@ -240,10 +238,10 @@ export class ContextManager {
 			},
 			...view.messages.slice(keepFrom),
 		];
-		const firstUserText = firstUserTextOf(messages);
+		const firstUserText = firstUserTextOf(messageList);
 		return {
 			...view,
-			messages,
+			messages: messageList,
 			messageIds: [null, ...view.messageIds.slice(keepFrom)],
 			stamps: [at, ...view.stamps.slice(keepFrom)],
 			leafId: uuidv7(),

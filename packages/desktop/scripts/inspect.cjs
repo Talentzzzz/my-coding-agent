@@ -49,7 +49,7 @@ async function inspect() {
 		port: 0,
 		vite: process.env.INSPECT_DEV === "1",
 	});
-	console.log(`server ${server.url}  pinned ${process.env.MY_AGENT_SESSION ?? "(unset)"}`);
+	console.log(`server ${server.url}`);
 
 	const browserWindow = new BrowserWindow({
 		width: 1280,

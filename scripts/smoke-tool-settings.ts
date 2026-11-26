@@ -2,7 +2,7 @@
 // （`tools.json`）——读时迁移、写前重读、只动点名字段。写入经由 ToolManager 完成，再用对相同
 // 路径的*全新*读读回，因此必须能穿过 JSON.stringify → parse → 补默认视图回来。
 // 这里不触网，无需服务器和 provider key；机器自己的 home 永不被碰——文件行为全部发生在临时
-// home，零参工厂只验证建表（`names()` 不触碰 tools.json）。
+// home，零参工厂只验证建表（`getToolNameList()` 不触碰 tools.json）。
 // 运行：node scripts/smoke-tool-settings.ts
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -251,9 +251,9 @@ process.stdout.write("\ntools.json：写前重读，进程外的手编不被下�
 process.stdout.write("\ntools.json：零参 createToolManager 在默认 home 照常建表\n");
 
 {
-	// names()/get() 只触常驻实例表，不读 tools.json——机器自己的文件因此不被碰。
+	// getToolNameList()/get() 只触常驻实例表，不读 tools.json——机器自己的文件因此不被碰。
 	const manager = toolsOf(mkdtempSync(join(tmpdir(), "my-agent-tool-settings-zero-")));
-	check("零参工厂照常建表", manager.names().length === 6 && manager.get("bash") !== undefined, JSON.stringify(manager.names()));
+	check("零参工厂照常建表", manager.getToolNameList().length === 6 && manager.get("bash") !== undefined, JSON.stringify(manager.getToolNameList()));
 }
 
 process.stdout.write(failures === 0 ? "\ntool settings ok\n" : `\n${failures} 项失败\n`);

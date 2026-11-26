@@ -1,4 +1,4 @@
-import type { SessionRow, DirectoryGroup } from "@my-agent/domain";
+import { groupSessionsByDirectory, type SessionRow, type SessionGroup } from "@my-agent/domain";
 
 /**
  * 侧栏的行，保存在连接层。
@@ -94,7 +94,7 @@ export class SessionRows {
 	 * 会把一个正在运行的会话的行覆盖成空闲。返回是否被采纳，让调用者能区分"刷新了"和"通道现在
 	 * 拥有这些行"。
 	 */
-	loadFrom(groups: readonly DirectoryGroup[], channelIsLive: boolean): boolean {
+	loadFrom(groups: readonly SessionGroup[], channelIsLive: boolean): boolean {
 		if (channelIsLive) return false;
 		this.sessionRowMap.clear();
 		for (const group of groups) {
@@ -110,34 +110,20 @@ export class SessionRows {
 	}
 
 	/** 所有行，最新活动在前 —— 侧栏绘制的顺序。 */
-	list(): SessionRow[] {
+	getSessionRowList(): SessionRow[] {
 		return [...this.sessionRowMap.values()].sort((a, b) => (b.modifyTime ?? 0) - (a.modifyTime ?? 0));
 	}
 
 	/**
 	 * 以侧栏分组的形式返回行，每组按自己的最新行排序。
 	 *
-	 * 与服务端投影的应答形状相同、排序也相同 —— 组按最新活动排，最近的在前，所以刚收到消息的目录
-	 * 是侧栏显示的第一组。REST 回退与 live 通道产生完全相同的列表：各自排序的存储与读者，第一次
-	 * 行移动时就会分歧。
+	 * 规则不在这个文件里：`groupSessionsByDirectory` 就是服务端分组用的那一份（`@my-agent/domain`）。
+	 * 窗口之所以还要自己调一次，是因为通道一帧只到达一行——组结构没人送过来，只能就地表算；而算法
+	 * 与 REST 回退、与服务端投影完全相同，所以两条路给出的是同一张侧栏。
 	 */
-	groups(): DirectoryGroup[] {
-		const sessionRowMapByWorkDir = new Map<string, SessionRow[]>();
-		for (const sessionRow of this.list()) {
-			const workDir = sessionRow.workDirAbsPath ?? "";
-			const group = sessionRowMapByWorkDir.get(workDir);
-			if (group === undefined) sessionRowMapByWorkDir.set(workDir, [sessionRow]);
-			else group.push(sessionRow);
-		}
-		return [...sessionRowMapByWorkDir.entries()]
-			.map(([workDirAbsPath, sessions]) => ({ workDirAbsPath, sessions }))
-			.sort((a, b) => newest(b.sessions) - newest(a.sessions));
+	getSessionGroupList(): SessionGroup[] {
+		return groupSessionsByDirectory(this.getSessionRowList());
 	}
-}
-
-/** 一组最近的活动，正是组与组之间排序的依据。 */
-function newest(rows: readonly SessionRow[]): number {
-	return rows.reduce((latest, sessionRow) => Math.max(latest, sessionRow.modifyTime ?? 0), 0);
 }
 
 /**
@@ -152,7 +138,6 @@ function isCompleteRow(row: SessionRow): boolean {
 		row.createTime !== undefined &&
 		row.title !== undefined &&
 		row.modifyTime !== undefined &&
-		row.running !== undefined &&
-		row.pending !== undefined
+		row.phase !== undefined
 	);
 }

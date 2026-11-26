@@ -8,6 +8,8 @@ smoke-settings 全绿，输出与改动前一致——产品行为零变化；sm
 调整：[0053](0053-model-port-the-only-road.md)（**部分**——决定 4 的「domain 的 `llm/` 目录消亡，
 子包清单回到七个」与「`agent/model-manager.ts` 按 import 方向留在 agent 根」：**管理词汇的住址**
 被本篇调整，llm 子包以「模型簇管理」的身份回归；机械半搬 infra 与端口统一的决定**原样有效**）。
+被 [0055](0055-model-subpackage-and-one-types-home.md) **部分调整**（2026-11-24）：子包名 `llm` 改为
+`model`（`agent/model/`），决定 1–4 的编成、职责与方向纪律原样有效。
 不取代：0053 的端口统一、流式契约、注入清算、词汇半归根 `model-wire.ts`（wire 半原样）；
 [0028](0028-settings-ownership-per-manager.md) 的 `ModelManager` 职责；[0033](0033-per-package-types.md)
 的内核规则；[0043](0043-type-homes-in-owning-subpackage.md) 的住址纪律。

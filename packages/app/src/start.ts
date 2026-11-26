@@ -5,6 +5,7 @@ import {
 	createRoutes,
 	createMuxServer,
 	muxUpgrade,
+	MuxController,
 	sessionListeners,
 	Router,
 	SessionController,
@@ -32,7 +33,6 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 	const workDirAbsPath = options.workDirAbsPath;
 	const host = options.host ?? "127.0.0.1";
 	const port = options.port ?? 8080;
-	const sessionId = options.sessionId ?? process.env.MY_AGENT_SESSION ?? undefined;
 
 	if (!Number.isInteger(port) || port < 0 || port > 65_535) {
 		throw new Error(`Invalid port: ${port}`);
@@ -57,26 +57,21 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 		modelPort: options.modelPort ?? createModelPort(),
 	});
 
-	// controller 与 mux 面对同一件东西：编排层本身；两个标量是服务器自己的默认值。
-	const deps = {
-		agent,
-		workDirAbsPath,
-		...(sessionId === undefined ? {} : { sessionId }),
-	};
-
-	// mux 持有连接。顺序之所以重要，仅仅因为每条连接的第一帧就是 overview，所以编排层必须能在任何
-	// 窗口开口之前回答"有哪些会话"——那正是行读取的现算来源。
-	// mux 就是连接级 controller：服务在这里注入，所以每条连接自己不必去够任何全局，也不再
-	// 有一个工厂把"连接的业务侧"藏在 mux 背后（ADR-0025）。
-	const muxServer = createMuxServer({ agent }, options.mux ?? {});
-	// 两个 controller 共用一组 listener：目录改名由 system controller 接收，落在同一个行发布口上
-	// ——与会话 controller 的 rename 和 delete 走的是同一块。
-	const listeners = sessionListeners({ agent });
+	// REST 面的 controller 由这里造、进路由表；ws 面同形：`MuxController` 每进程一份、构造只收
+	// `agent`，每次调用收「这条连接」与「帧里的参数」（ADR-0061）。顺序之所以重要，仅仅因为每条连接
+	// 的第一帧就是 overview，所以编排层必须能在任何窗口开口之前回答"有哪些会话"——那正是行读取的现算来源。
+	const muxController = new MuxController(agent);
+	const muxServer = createMuxServer(muxController, options.mux ?? {});
+	// 两个 REST controller 与 mux 面对同一件东西：编排层本身；`workDirAbsPath` 是服务器自己的默认值，
+	// 编排层不拥有它——平铺着递过去，没有一只聚合袋。
+	// listener 只接给会话 controller：那四个回调说的都是"某个会话身上发生了什么"，而会改动行的命令
+	// 全在它身上（system controller 只读）。
+	const listeners = sessionListeners(agent);
 	const router = new Router(
 		createRoutes({
-			systemController: new SystemController(deps, listeners),
+			systemController: new SystemController(agent, workDirAbsPath),
 			// run 失败是关于一次运行的事实，而不是关于某个仍开着的请求，且是 transport 的分内事：见 {@link sessionListeners}，那是它唯一的家，smoke 借此可以经由与本服务器相同的函数接线。
-			sessionController: new SessionController(deps, listeners),
+			sessionController: new SessionController(agent, workDirAbsPath, listeners),
 		}),
 	);
 
@@ -94,7 +89,6 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 		url: `http://${host}:${bound}`,
 		port: bound,
 		workDirAbsPath,
-		sessionId: sessionId ?? null,
 		agent,
 		muxServer,
 		httpServerHandle,

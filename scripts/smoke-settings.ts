@@ -42,16 +42,16 @@ process.stdout.write("\nsettings：session 的选择与各持有者的现读组�
 		const repo = new AgentFileStore({ home, storeDir: join(workRoot, "sessions") });
 		const sessionManager = new SessionManager({ agentRepository: repo });
 		const known = ["read", "write", "edit", "glob", "grep", "bash"];
-		const rows: ModelConfig[] = [
+		const modelConfigList: ModelConfig[] = [
 			{ id: "b-1", name: "b", baseUrl: "http://x/v1", contextWindow: 128_000, maxTokens: 8_192 },
 			{ id: "a-1", name: "a", baseUrl: "http://x/v1", contextWindow: 128_000, maxTokens: 8_192 },
 		];
 		const toolManager = createToolManager({ agentRepository: repo });
 		const modelManager = new ModelManager({ agentRepository: repo });
-		modelManager.replaceRows(rows);
+		modelManager.replaceRows(modelConfigList);
 		// 组合的输入是各持有者的一次现读，与 agent 装配时的取法同形（ADR-0044：默认 ref 来自
 		// 会话簇，目录只出行）。
-		const modelView = (): { rows: readonly ModelConfig[] } => ({ rows: modelManager.catalog() });
+		const modelView = (): { rows: readonly ModelConfig[] } => ({ rows: modelManager.getModelConfigList() });
 		const defaults = () => sessionManager.sessionDefaults();
 		const bag = (): Session => createSession(workRoot, join(workRoot, "sessions"));
 
@@ -82,8 +82,8 @@ process.stdout.write("\nsettings：session 的选择与各持有者的现读组�
 			const plainRepo = new AgentFileStore({ home: plainHome, storeDir: join(plainHome, "sessions") });
 			const plainSessions = new SessionManager({ agentRepository: plainRepo });
 			const plainModels = new ModelManager({ agentRepository: plainRepo });
-			plainModels.replaceRows(rows);
-			const plainView = (): { rows: readonly ModelConfig[] } => ({ rows: plainModels.catalog() });
+			plainModels.replaceRows(modelConfigList);
+			const plainView = (): { rows: readonly ModelConfig[] } => ({ rows: plainModels.getModelConfigList() });
 			check("没指名时簇默认缺席", plainSessions.sessionDefaults().model === undefined, String(plainSessions.sessionDefaults().model));
 			const fallback = resolveSettings(plain, toolManager.toolDefaults(), plainView(), plainSessions.sessionDefaults(), known);
 			check("目录里没有内置默认行时落到第一行", fallback.model.config.name === "b", fallback.model.config.name);

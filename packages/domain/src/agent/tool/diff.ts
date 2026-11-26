@@ -8,11 +8,11 @@
  * 算法是常规做法：剥掉公共的头尾，然后对剩下的做 LCS。剥头尾是让常见情形保持便宜的原因——
  * 一万行文件里的一行改动给 LCS 只留下一行的中间段——下面的预算则约束其余情况。
  *
- * diff 报告的形状半（`DiffLine` / `FileDiff`）与选项形状（`DiffOptions`）都住 ./types.ts
- * （ADR-0043：定义属主是本包的 diff 算法，被 case/protocol 转发给 web）。本文件只留算法与预算。
+ * diff 报告的形状半（`DiffLine` / `FileDiff`）与选项形状（`DiffOptions`）都住 agent 根的 types.ts
+ * （2026-11-24 自 tool 子包的 types.ts 并入；定义属主仍是本包的 diff 算法，被 case/protocol 转发给
+ * web）。本文件只留算法与预算。
  */
-import type { DiffLine, FileDiff } from "./types.ts";
-import type { DiffOptions } from "./types.ts";
+import type { DiffLine, DiffOptions, FileDiff } from "../types.ts";
 
 /** 变更两侧各保留多少未变行，让变更在其上下文中可读。 */
 export const DIFF_CONTEXT = 3;
@@ -53,16 +53,16 @@ export function fileDiff(relPath: string, before: string, after: string, options
 
 	// 每一行在构建时就编号，在任何 hunk 丢掉它之前：一个因为相邻 hunk 被省略而移位的编号会指向
 	// 文件的错误一行。
-	const numbered: DiffLine[] = [];
+	const diffLineList: DiffLine[] = [];
 	let oldLine = 1;
 	let newLine = 1;
 	for (const op of ops) {
-		if (op.kind === "context") numbered.push({ kind: "context", oldLine: oldLine++, newLine: newLine++, text: op.text });
-		else if (op.kind === "remove") numbered.push({ kind: "remove", oldLine: oldLine++, newLine: null, text: op.text });
-		else numbered.push({ kind: "add", oldLine: null, newLine: newLine++, text: op.text });
+		if (op.kind === "context") diffLineList.push({ kind: "context", oldLine: oldLine++, newLine: newLine++, text: op.text });
+		else if (op.kind === "remove") diffLineList.push({ kind: "remove", oldLine: oldLine++, newLine: null, text: op.text });
+		else diffLineList.push({ kind: "add", oldLine: null, newLine: newLine++, text: op.text });
 	}
 
-	const lines = changedLines(numbered, options.context ?? DIFF_CONTEXT);
+	const lines = changedLines(diffLineList, options.context ?? DIFF_CONTEXT);
 	markRewrites(lines);
 
 	const limit = options.maxLines ?? lines.length;
@@ -163,27 +163,27 @@ function lcsScript(before: readonly string[], after: readonly string[]): Op[] {
 		}
 	}
 
-	const ops: Op[] = [];
+	const opList: Op[] = [];
 	let i = 0;
 	let j = 0;
 	while (i < before.length && j < after.length) {
 		if (before[i] === after[j]) {
-			ops.push({ kind: "context", text: before[i]! });
+			opList.push({ kind: "context", text: before[i]! });
 			i += 1;
 			j += 1;
 		} else if (counts[(i + 1) * width + j]! >= counts[i * width + j + 1]!) {
 			// 平局归给删除，于是重写的一对读作旧行在前、新行在后，而不是一次出现在自己删除上方
 			// 某处的插入。
-			ops.push({ kind: "remove", text: before[i]! });
+			opList.push({ kind: "remove", text: before[i]! });
 			i += 1;
 		} else {
-			ops.push({ kind: "add", text: after[j]! });
+			opList.push({ kind: "add", text: after[j]! });
 			j += 1;
 		}
 	}
-	while (i < before.length) ops.push({ kind: "remove", text: before[i++]! });
-	while (j < after.length) ops.push({ kind: "add", text: after[j++]! });
-	return ops;
+	while (i < before.length) opList.push({ kind: "remove", text: before[i++]! });
+	while (j < after.length) opList.push({ kind: "add", text: after[j++]! });
+	return opList;
 }
 
 /**
@@ -202,22 +202,22 @@ function changedLines(rows: readonly DiffLine[], context: number): DiffLine[] {
 		for (let mark = from; mark <= to; mark += 1) keep[mark] = true;
 	}
 
-	const lines: DiffLine[] = [];
+	const diffLineList: DiffLine[] = [];
 	let skipped = 0;
 	for (let index = 0; index < rows.length; index += 1) {
 		const row = rows[index]!;
 		if (keep[index]) {
 			if (skipped > 0) {
-				lines.push({ kind: "skip", oldLine: null, newLine: null, text: "", skipped });
+				diffLineList.push({ kind: "skip", oldLine: null, newLine: null, text: "", skipped });
 				skipped = 0;
 			}
-			lines.push(row);
+			diffLineList.push(row);
 			continue;
 		}
 		// 一行被丢的行只有在已经保留过东西之后才计数：文件的未变头尾不是两个 hunk 之间的间隙。
-		if (lines.length > 0) skipped += 1;
+		if (diffLineList.length > 0) skipped += 1;
 	}
-	return lines;
+	return diffLineList;
 }
 
 /**

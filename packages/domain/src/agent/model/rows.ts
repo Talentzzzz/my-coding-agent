@@ -1,14 +1,14 @@
-// 模型簇的行与目录管理词汇（ADR-0054：llm 子包回归——「管理模型列表、模型配置」住这里）。
+// 模型簇的行与目录管理词汇（ADR-0054：model 子包回归——「管理模型列表、模型配置」住这里）。
 // 发请求不在这里：`Model` 纯记录与 `createModel` 的构造、事件流与端口契约住根 model-wire.ts，
 // 本文件经子包向上的合法住址取用它们（R2 清单收 model-wire.ts）；目录行的持久化在 `model-manager.ts`
 // 的持有者手上。消费方：编排层（resolveSettings 的行解析、占位流的名字）、trigger 的模型面、
 // domain 根门面的模型词汇出口。
-import { createModel, getSupportedThinkingLevels, type Model, type ModelChoice } from "../model-wire.ts";
+import { createModel, getSupportedThinkingLevelList, type Model, type ModelChoice } from "../model-wire.ts";
 import type { ModelConfig, ModelOption } from "../types.ts";
 
 // ============================================================================
 // 一行成为的一切（原 models.ts，2026-11-20 并入 model-manager；票 01 随词汇半归根 model-wire.ts，
-// ADR-0054 随持有者回归 llm 子包）
+// ADR-0054 随持有者回归 model 子包）
 // ============================================================================
 
 /** 新行起步的默认值，让表单永远不出现空的数字字段。 */
@@ -85,7 +85,7 @@ export function coerceModelConfig(input: unknown): ModelConfig | undefined {
 	const baseUrl = stringOrUndefined(input.baseUrl);
 	if (baseUrl === undefined) return undefined;
 
-	// 只复制人能有意义指名的字段。`api`、`input`、`cost` 是本构建的常量，不从可能另有所称的文件里
+	// 只复制人能有意义指名的字段。`api`、`input` 是本构建的常量，不从可能另有所称的文件里
 	// 读回——与提交的 config 无权挑选自己的传输层是同一个道理。
 	return {
 		id,
@@ -144,25 +144,6 @@ export function rowOrPlaceholder(choice: ModelChoice, catalog: readonly ModelCon
  */
 export function modelFor(choice: ModelChoice, catalog: readonly ModelConfig[]): Model {
 	return createModel(rowOrPlaceholder(choice, catalog), choice.thinkingLevel);
-}
-
-/** 各行收窄成客户端可见的样子。密钥本身永不离开服务器。 */
-export function listModelOptions(models: readonly ModelConfig[]): ModelOption[] {
-	return models.map((config) => {
-		const model = createModel(config);
-		return {
-			id: config.id,
-			name: config.name,
-			api: model.api,
-			baseUrl: config.baseUrl,
-			contextWindow: config.contextWindow,
-			maxTokens: config.maxTokens,
-			// 档位随行一起走，让要挪模型的输入框在挪动抵达服务器之前就拿到列表。每一行都是同样四个；
-			// 字段保留是因为无论行是存储的、种下的还是会话报告的，输入框读的都是同一个形状。
-			thinkingLevels: [...getSupportedThinkingLevels()],
-			hasApiKey: (config.apiKey ?? "").length > 0,
-		};
-	});
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

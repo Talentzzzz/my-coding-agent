@@ -1,11 +1,13 @@
 import type {
+	ApprovalAnswer,
 	ConfigPatch,
-	DirectoryGroup,
+	SessionGroup,
 	GlobalSettingsSnapshot,
 	ModelInput,
 	ModelOption,
 	ModelSelection,
 	PromptBehavior,
+	SessionHistoryPage,
 	SessionSnapshot,
 } from "@my-agent/domain";
 import type { PanelSettingsPatch } from "./types.ts";
@@ -52,11 +54,14 @@ export class SessionApi {
 		await this.send("PATCH", `/api/sessions/${encodeURIComponent(sessionId)}`, { patch });
 	}
 
-	async approve(sessionId: string, toolCallId: string, approved: boolean): Promise<void> {
-		await this.post(
-			`/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(toolCallId)}`,
-			{ approved },
-		);
+	/**
+	 * 一起回答一批审批。
+	 *
+	 * 一次模型响应可以留下多个悬空调用；恢复遍只认同一批答案点名过的那些，未点名的会被当作孤儿
+	 * 关闭。所以这张表必须覆盖窗口上显示的整批问题，而不是只带用户刚点的那一项。
+	 */
+	async approve(sessionId: string, answers: readonly ApprovalAnswer[]): Promise<void> {
+		await this.post(`/api/sessions/${encodeURIComponent(sessionId)}/approvals`, { answers });
 	}
 
 	/**
@@ -68,7 +73,7 @@ export class SessionApi {
 	 * `behavior` 随消息携带，出生时不可能有在飞的运行。
 	 *
 	 * 答案指名新会话，让窗口把自己指过去。侧栏的行同一时刻只有一个写入者——通道可用时是通道，
-	 * 不可用时是 {@link listDirectories}——见 {@link sessionId}。
+	 * 不可用时是 {@link getSessionGroupList}——见 {@link sessionId}。
 	 */
 	async createSession(input: {
 		text: string;
@@ -117,15 +122,19 @@ export class SessionApi {
 	}
 
 	/**
-	 * 一个没有自己锚点的窗口应该打开哪个会话 —— `null` 表示"没有，停在欢迎状态"。
+	 * 会话历史的一页：往上游翻（transcript 滚动到顶时）。
 	 *
-	 * 服务端应答这个而不是客户端从列表里挑，因为选择是服务端的：`--session` 钉住一段对话，否则
-	 * 答案是服务端最后创建的会话，或 `null` —— 启动不选择任何东西，服务端也绝不会为了填这个答案
-	 * 而创建会话。自己挑"最新文件"的客户端会默默忽略钉住的会话。
+	 * `before` 是已持有的最早一条消息背后的 entry id——上一页的游标，或打开时 baseline `history`
+	 * 字段给的那一个。页按文件里写下的原样交付（原始链读法：压缩切口之前的历史照常到达），沿游标
+	 * 所在的链往链根方向走；分支由游标自己携带，请求不需要指名分支。
 	 */
-	async currentSession(): Promise<{ sessionId: string | null }> {
-		const answer = await this.send<{ sessionId: string | null }>("GET", "/api/sessions/current", undefined);
-		return { sessionId: answer.sessionId };
+	async sessionHistory(sessionId: string, before: string, limit: number): Promise<SessionHistoryPage> {
+		const query = `before=${encodeURIComponent(before)}&limit=${String(limit)}`;
+		return this.send(
+			"GET",
+			`/api/sessions/${encodeURIComponent(sessionId)}/history?${query}`,
+			undefined,
+		);
 	}
 
 	/**
@@ -139,11 +148,11 @@ export class SessionApi {
 	}
 
 	/** 这台机器有会话的每个目录，供侧栏的分组。 */
-	async listDirectories(): Promise<{ directories: DirectoryGroup[] }> {
+	async getSessionGroupList(): Promise<{ directories: SessionGroup[] }> {
 		return this.send("GET", "/api/directories", undefined);
 	}
 
-	async listModels(): Promise<{ models: ModelOption[] }> {
+	async getModelOptionList(): Promise<{ models: ModelOption[] }> {
 		return this.send("GET", "/api/models", undefined);
 	}
 
@@ -162,7 +171,7 @@ export class SessionApi {
 	}
 
 	/** 本构建注册的工具名清单（ADR-0020）：进程活着就不过期，启动时取一次。 */
-	async toolNames(): Promise<{ tools: string[] }> {
+	async getToolNameList(): Promise<{ tools: string[] }> {
 		return this.send("GET", "/api/tools", undefined);
 	}
 
@@ -177,7 +186,7 @@ export class SessionApi {
 	/**
 	 * 出生与 fork 的应答都是 `{ sessionId }`：id 是这两个命令的全部答案。
 	 *
-	 * 侧栏的行不随任何应答走——通道可用时由通道写、不可用时由 {@link listDirectories} 写。无条件
+	 * 侧栏的行不随任何应答走——通道可用时由通道写、不可用时由 {@link getSessionGroupList} 写。无条件
 	 * 采用命令应答里的列表会招来第二个写入者，而第二个写入者就是一行说一个正在工作的会话空闲的行。
 	 */
 	private async sessionId(method: string, path: string, body: unknown): Promise<{ sessionId: string }> {
@@ -186,13 +195,13 @@ export class SessionApi {
 	}
 
 	private async send<T>(method: string, path: string, body: unknown): Promise<T> {
-		const init: RequestInit = { method, headers: { accept: "application/json" } };
-		if (body !== undefined) {
-			init.headers = { ...init.headers, "content-type": "application/json" };
-			init.body = JSON.stringify(body);
-		}
+	const requestInit: RequestInit = { method, headers: { accept: "application/json" } };
+	if (body !== undefined) {
+		requestInit.headers = { ...requestInit.headers, "content-type": "application/json" };
+		requestInit.body = JSON.stringify(body);
+	}
 
-		const response = await fetch(path, init);
+	const response = await fetch(path, requestInit);
 		const text = await response.text();
 		const payload = text.length === 0 ? undefined : (JSON.parse(text) as unknown);
 		if (!response.ok) throw new ApiError(response.status, errorMessage(payload) ?? `${method} ${path} 请求失败：HTTP ${response.status}`);

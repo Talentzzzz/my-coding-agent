@@ -5,7 +5,7 @@
 // （`createSystemMessage` / `getInitialSystemMessage` / `toToolDeclaration` / `getSystemMessageText`）。
 // 它们被编排层、context 子包与 infra 的传输机械（票 02 起 llm 机械住 packages/infra/src/llm/）共同
 // 消费——被多个包消费、没有单一属主的定义归根（ADR-0033 的内核规则）。行与目录的管理词汇
-// （行 helpers、目录规则、占位行、客户端视图）住 llm 子包的 rows.ts（ADR-0054）；`Model` 自此退化为纯记录：不持传输引用、没有 stream 方法，「怎么发送」
+// （行 helpers、目录规则、占位行、客户端视图）住 model 子包的 rows.ts（ADR-0054）；`Model` 自此退化为纯记录：不持传输引用、没有 stream 方法，「怎么发送」
 // 是注入的 `ModelPort`（根 model-port.ts）的契约，不是模型自己的能力。
 import type {
 	Api,
@@ -13,10 +13,8 @@ import type {
 	CacheRetention,
 	Message,
 	ModelConfig,
-	ModelCost,
 	ModelInputLimits,
 	ModelOption,
-	ModelPromptCache,
 	StopReason,
 	SystemMessage,
 	ThinkingLevel,
@@ -276,7 +274,7 @@ export interface AnthropicMessagesCompat {
  * class，随端口统一又退回**纯记录**——上游写过的每个签名仍然原样接受它，而「怎么发送」不再是
  * 模型的能力：编排层与摘要都对着注入的 {@link ModelPort} 发请求（根 model-port.ts），模型只是
  * 请求描述自己时用的那批值。字段与原 class 的实例字段一一对应；`Model` 构造时补上的 `api`、
- * `input`、`cost` 仍是本构建的常量而不是配置项，所以磁盘上的行里没有它们。
+ * `input` 仍是本构建的常量而不是配置项，所以磁盘上的行里没有它们。
  */
 export interface Model<TApi extends Api = Api> {
 	id: string;
@@ -286,8 +284,6 @@ export interface Model<TApi extends Api = Api> {
 	baseUrl: string;
 	input: ("text" | "image")[];
 	inputLimits?: ModelInputLimits;
-	cost: ModelCost;
-	headers?: Record<string, string>;
 	/**
 	 * 请求这个模型时的 level。
 	 *
@@ -295,10 +291,8 @@ export interface Model<TApi extends Api = Api> {
 	 * 与 `off` 是同一个请求。
 	 */
 	thinkingLevel?: ThinkingLevel;
-	promptCache?: ModelPromptCache;
 	contextWindow: number;
 	maxTokens: number;
-	samplingParams?: Record<string, unknown>;
 	/** Anthropic Messages 兼容 API 的兼容性覆盖。 */
 	compat?: AnthropicMessagesCompat;
 }
@@ -308,9 +302,6 @@ const DEFAULT_API: Api = "anthropic-messages";
 
 /** config 未说明时模型采用的输入：text，因为这是本应用发送的东西。 */
 const DEFAULT_INPUT: ("text" | "image")[] = ["text"];
-
-/** 无实测开销。费率按每百万 token 计；不指名费率的 config 即声明为零。 */
-const ZERO_COST: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 /**
  * 一份 config 成为发起请求所用的模型。
@@ -331,13 +322,9 @@ export function createModel(config: ModelConfig, thinkingLevel?: string): Model 
 		apiKey: config.apiKey,
 		input: [...(config.input ?? DEFAULT_INPUT)],
 		inputLimits: config.inputLimits,
-		cost: { ...(config.cost ?? ZERO_COST) },
-		headers: config.headers,
 		thinkingLevel: config.thinkingLevel,
-		promptCache: config.promptCache,
 		contextWindow: config.contextWindow,
 		maxTokens: config.maxTokens,
-		samplingParams: config.samplingParams,
 		compat: config.compat,
 	};
 	const model: Model = { ...f };
@@ -347,14 +334,14 @@ export function createModel(config: ModelConfig, thinkingLevel?: string): Model 
 
 // ============================================================================
 // 会话的模型选择（wire 半）：会话模型状态的全部，有意别无其他。行与目录的管理词汇
-// （行 helpers、目录规则、占位行、客户端视图）住 llm 子包的 rows.ts（ADR-0054）。
+// （行 helpers、目录规则、占位行、客户端视图）住 model 子包的 rows.ts（ADR-0054）。
 // ============================================================================
 
 /**
  * 会话运行在什么之上：行的名字，以及被要求多用力。
  *
  * 这是会话模型状态的全部，有意别无其他。请求在此之外需要的一切——端点、密钥、窗口、compat 标志
- * ——属于名字指向的那一行，在构造模型的时刻从目录现读（llm 子包的 {@link modelFor}，ADR-0054），
+ * ——属于名字指向的那一行，在构造模型的时刻从目录现读（model 子包的 {@link modelFor}，ADR-0054），
  * 从不复制进来。副本是第二件要跟着文件编辑保持同步的东西；名字不是。
  *
  * 形状与输入框自己的（`ModelSelection`）相同，字段按其本相命名：wire 叫它 `model`，因为
@@ -381,7 +368,7 @@ export type ModelChoice = {
 const SUPPORTED_THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "high", "max"];
 
 /** session 可以处于的所有 thinking level，从低到高。 */
-export function getSupportedThinkingLevels(): ThinkingLevel[] {
+export function getSupportedThinkingLevelList(): ThinkingLevel[] {
 	return [...SUPPORTED_THINKING_LEVELS];
 }
 
@@ -393,7 +380,7 @@ export function getSupportedThinkingLevels(): ThinkingLevel[] {
  * wire 上把这一点说出来的是请求本身。
  */
 export function normalizeThinkingLevel(level: string | undefined): ThinkingLevel {
-	const allowed = getSupportedThinkingLevels();
+	const allowed = getSupportedThinkingLevelList();
 	return allowed.includes(level as ThinkingLevel) ? (level as ThinkingLevel) : "off";
 }
 

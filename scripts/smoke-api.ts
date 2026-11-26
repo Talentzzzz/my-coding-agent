@@ -23,7 +23,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { start } from "@my-agent/app";
-import { createAssistantMessageEventStream, type ModelPort } from "@my-agent/domain";
+import { createAssistantMessageEventStream, isBusyPhase, type ModelPort, type SessionPhase } from "@my-agent/domain";
 import { setRemoveGate } from "@my-agent/infra";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 
@@ -85,14 +85,14 @@ interface Envelope {
 	error?: { message: string };
 }
 
-const frames: Envelope[] = [];
+const envelopeList: Envelope[] = [];
 const webSocket = new WebSocket(`${base.replace(/^http/, "ws")}/mux`);
 const channelOpen = new Promise<void>((resolve, reject) => {
 	webSocket.addEventListener("open", () => resolve());
 	webSocket.addEventListener("error", () => reject(new Error("the mux connection failed")));
 });
 webSocket.addEventListener("message", (event) => {
-	frames.push(JSON.parse(String(event.data)) as Envelope);
+	envelopeList.push(JSON.parse(String(event.data)) as Envelope);
 });
 
 /** 发一个上行帧。命令留在 REST 上；这里仅有的两个动作是 subscribe 与 cancel。 */
@@ -111,8 +111,8 @@ let cursor = 0;
  */
 async function nextEnvelope(id: string, deadline: number): Promise<Envelope | undefined> {
 	for (;;) {
-		while (cursor < frames.length) {
-			const frame = frames[cursor++]!;
+		while (cursor < envelopeList.length) {
+			const frame = envelopeList[cursor++]!;
 			if (frame.streamId === id) return frame;
 		}
 		if (Date.now() > deadline) return undefined;
@@ -130,8 +130,8 @@ async function settleRun(id: string, ms = 30_000): Promise<boolean> {
 	const deadline = Date.now() + ms;
 	for (;;) {
 		const read = await request("GET", `/api/sessions/${encodeURIComponent(id)}`);
-		const session = (read.payload as { session?: { running?: boolean } }).session;
-		if (session?.running === false) return true;
+		const phase = (read.payload as { session?: { phase?: SessionPhase } }).session?.phase;
+		if (phase !== undefined && !isBusyPhase(phase)) return true;
 		if (Date.now() > deadline) return false;
 		await sleep(100);
 	}
@@ -180,14 +180,14 @@ async function waitFor(ready: () => boolean | Promise<boolean>, ms = 15_000): Pr
 /** 一台进程内服务器对指名会话的回答里本脚本要看的部分。 */
 interface GatedRead {
 	status: number;
-	running?: boolean;
+	phase?: SessionPhase;
 	pendingApprovals?: { toolCallId: string }[];
 }
 
 async function readSession(base: string, id: string): Promise<GatedRead> {
 	const read = await localCall("GET", `${base}/api/sessions/${encodeURIComponent(id)}`);
 	const session = read.payload.session as GatedRead | undefined;
-	return { status: read.status, running: session?.running, pendingApprovals: session?.pendingApprovals };
+	return { status: read.status, phase: session?.phase, pendingApprovals: session?.pendingApprovals };
 }
 
 /**
@@ -249,7 +249,7 @@ function holdGate(): {
 /** 这些检查会读的快照部分。 */
 interface TreeSession {
 	leafId: string | null;
-	running: boolean;
+	phase: SessionPhase;
 	messageEntryIds: (string | null)[];
 	branchGraph: { main: { entryId: string; preview: string }[]; branches: { attachTo: string; nodes: { entryId: string; preview: string }[] }[] };
 }
@@ -262,11 +262,12 @@ async function handleItem(id: string, item: { type: string; [key: string]: unkno
 			workDirAbsPath: string;
 			model: string;
 			thinkingLevel: string;
-			approvals: Record<string, boolean>;
+			phase: SessionPhase;
+			pendingApprovals: { toolCallId: string }[];
 			messages: unknown[];
 		};
 		pass(
-			`\nbaseline ${session.id}\n  workDirAbsPath=${session.workDirAbsPath}\n  model=${session.model}\n  thinking=${session.thinkingLevel}\n  approvals=${JSON.stringify(session.approvals)}\n  messages=${session.messages.length}`,
+			`\nbaseline ${session.id}\n  workDirAbsPath=${session.workDirAbsPath}\n  model=${session.model}\n  thinking=${session.thinkingLevel}\n  phase=${session.phase}\n  approvals=${session.pendingApprovals.length}\n  messages=${session.messages.length}`,
 		);
 
 		// 第二条流正是要点：服务器指名了一个 session，本脚本像标签页那样经 mux 挂到它上面。
@@ -293,11 +294,11 @@ async function handleItem(id: string, item: { type: string; [key: string]: unkno
 		return false;
 	}
 
-	if (item.type === "approval_request") {
-		const approval = item.request as { toolName: string; toolCallId: string };
-		pass(`approval requested for ${approval.toolName}`);
-		await request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approval.toolCallId)}`, {
-			approved: false,
+	if (item.type === "status" && ((item.pendingApprovals as { toolCallId: string }[] | undefined)?.length ?? 0) > 0) {
+		const approvals = item.pendingApprovals as { toolName: string; toolCallId: string }[];
+		pass(`approval requested for ${approvals.map((approval) => approval.toolName).join(", ")}`);
+		await request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/approvals`, {
+			answers: approvals.map((approval) => ({ toolCallId: approval.toolCallId, approved: false })),
 		});
 		return false;
 	}
@@ -421,7 +422,7 @@ async function gatedDeletes(): Promise<void> {
 				if (born.status !== 201 || id === "") fail(`the gated birth answered ${born.status}, expected 201 with an id`);
 				else {
 					pass("the gated birth is created (201)");
-					check("the birth run settles on its own", await waitFor(async () => (await readSession(http.url, id)).running === false), "the birth run never settled");
+					check("the birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSession(http.url, id)).phase ?? "running")), "the birth run never settled");
 					gate.arm();
 					const asked = await localCall("POST", `${http.url}/api/sessions/${encodeURIComponent(id)}/messages`, { text: "删除动手时我还在流式" });
 					if (asked.status !== 202) fail(`the prompt to the doomed session answered ${asked.status}, expected 202`);
@@ -433,7 +434,7 @@ async function gatedDeletes(): Promise<void> {
 					check("and the transport still holds the run when the answer lands", gate.held(), "the run settled before the answer");
 					check("the veto reached the run as an abort", gate.sawAbort());
 					const midRead = await readSession(http.url, id);
-					check("and the session still reports a run in flight at that moment", midRead.running === true, String(midRead.running));
+					check("and the session still reports a run in flight at that moment", isBusyPhase(midRead.phase ?? "idle"), String(midRead.phase));
 
 					gate.release();
 					check("the deletion completes once the run settles", await waitFor(async () => (await readSession(http.url, id)).status === 404), "the deleted session is still readable");
@@ -477,14 +478,14 @@ async function gatedDeletes(): Promise<void> {
 				const parkedId = String(born.payload.sessionId ?? "");
 				if (born.status !== 201 || parkedId === "") fail(`the parked birth answered ${born.status}, expected 201 with an id`);
 				else {
-					check("the birth run settles on its own", await waitFor(async () => (await readSession(http.url, parkedId)).running === false), "the birth run never settled");
+					check("the birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSession(http.url, parkedId)).phase ?? "running")), "the birth run never settled");
 					const asked = await localCall("POST", `${http.url}/api/sessions/${encodeURIComponent(parkedId)}/messages`, { text: "跑一次 bash" });
 					if (asked.status !== 202) fail(`the prompt to the doomed session answered ${asked.status}, expected 202`);
 					check(
 						"the run parks at the approval gate",
 						await waitFor(async () => {
 							const read = await readSession(http.url, parkedId);
-							return read.running === false && read.pendingApprovals?.length === 1;
+							return read.phase === "awaiting_approval" && read.pendingApprovals?.length === 1;
 						}),
 						"the run never parked at the gate",
 					);
@@ -520,7 +521,7 @@ async function gatedDeletes(): Promise<void> {
 				const id = String(born.payload.sessionId ?? "");
 				if (born.status !== 201 || id === "") fail(`the in-gate birth answered ${born.status}, expected 201 with an id`);
 				else {
-					check("the in-gate birth run settles on its own", await waitFor(async () => (await readSession(http.url, id)).running === false), "the birth run never settled");
+					check("the in-gate birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSession(http.url, id)).phase ?? "running")), "the birth run never settled");
 
 					let entered = false;
 					let release!: () => void;
@@ -582,10 +583,10 @@ async function main(): Promise<void> {
 
 	// 本构建注册的工具名，进程级事实（ADR-0020）：端点作答注册表的顺序，六个内置全在。
 	const tools = await request("GET", "/api/tools");
-	const toolNames = (tools.payload as { tools?: unknown[] }).tools ?? [];
+	const getToolNameList = (tools.payload as { tools?: unknown[] }).tools ?? [];
 	if (tools.status !== 200) fail(`tool names answered ${tools.status}, expected 200`);
-	else if (JSON.stringify(toolNames) !== JSON.stringify(["read", "write", "edit", "glob", "grep", "bash"]))
-		fail(`tool names are ${JSON.stringify(toolNames)}, expected the six built-ins`);
+	else if (JSON.stringify(getToolNameList) !== JSON.stringify(["read", "write", "edit", "glob", "grep", "bash"]))
+		fail(`tool names are ${JSON.stringify(getToolNameList)}, expected the six built-ins`);
 	else pass("tools reports the built-in registry in registration order");
 
 	// 一行的名字就是它的身份，所以列表端点是唯一能在撞名抵达磁盘之前抓住它的地方：两行同名会让
@@ -709,7 +710,9 @@ async function main(): Promise<void> {
 		// 一次没有任何东西在等的审批应答是冲突，不是一次沉默的 no-op：请求被理解并被拒绝。这个
 		// session 是 idle 的，所以这里每个 id 都不可应答——且被拒的尝试必须哪儿也没到，run 保持
 		// 已落定这一点仅在 REST 面上就确认了它。
-		const unknownApproval = await request("POST", `/api/sessions/${encodeURIComponent(treeId)}/approvals/no-such-call`, { approved: true });
+		const unknownApproval = await request("POST", `/api/sessions/${encodeURIComponent(treeId)}/approvals`, {
+			answers: [{ toolCallId: "no-such-call", approved: true }],
+		});
 		if (unknownApproval.status !== 409) fail(`an approval for an unanswerable id answered ${unknownApproval.status}, expected 409`);
 		else if (!JSON.stringify(unknownApproval.payload).includes("not a pending approval")) fail(`the 409 body does not say what was refused: ${JSON.stringify(unknownApproval.payload)}`);
 		else pass("an approval for an id nothing waits on is refused (409)");

@@ -17,13 +17,13 @@ function check(label: string, condition: boolean, detail = ""): void {
 }
 
 function all(root: FakeNode, className: string): FakeNode[] {
-	const found: FakeNode[] = [];
+	const fakeNodeList: FakeNode[] = [];
 	const walk = (node: FakeNode): void => {
-		if (node.classList.contains(className)) found.push(node);
+		if (node.classList.contains(className)) fakeNodeList.push(node);
 		for (const child of node.children) walk(child);
 	};
 	walk(root);
-	return found;
+	return fakeNodeList;
 }
 
 function settingsOf(): GlobalSettingsSnapshot {
@@ -64,7 +64,7 @@ process.stdout.write("\nmodel-form：新建表单的六个标签逐字一致\n")
 {
 	installDom();
 	const settingsPanel = new SettingsPanel(handlers());
-	settingsPanel.render({ settings: settingsOf(), models: [], toolNames: [] });
+	settingsPanel.render({ settings: settingsOf(), models: [], getToolNameList: [] });
 	settingsPanel.show("models");
 
 	// 添加表单就是展开的那一行本身：按钮把它原地展开。

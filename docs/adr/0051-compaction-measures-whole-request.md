@@ -42,7 +42,7 @@
    中文这类「一字符约一 token」文本的低估。重叠的那部分是安全余量，不是重复收费。
 6. **报告出去的数字不变**：`tokensBefore` / `contextTokens` 仍是消息自己的估算。事件契约、盘上
    `compaction` entry 的字段含义与 UI 读法全部零变化。
-7. **`Agent.maybeCompact` 按 0 计**（不装配请求），并在注释里说明这条路演练的是阶梯本身。
+7. **`Agent.maybeCompact` 按 0 计**（不装配请求），并在注释里说明这条路演练的是阶梯本身。（2026-11-24：公开门面收窄，该动词迁到 `scripts/agent-internals.ts` 的 `maybeCompact()`，仍经 `Agent.compact` 的 `0` 口径——决定本身不变，只是唯一消费者是冒烟。）
 
 ## 后果
 

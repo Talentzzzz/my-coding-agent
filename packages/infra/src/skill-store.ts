@@ -43,17 +43,17 @@ export class SkillStore {
 		roots.push(this.globalDir);
 
 		const seen = new Set<string>();
-		const skills: Skill[] = [];
+		const skillList: Skill[] = [];
 		for (const root of roots) {
 			for (const name of await skillDirectories(root)) {
 				const absPath = join(root, name, SKILL_FILE_NAME);
 				const skill = await this.readSkill(absPath, designatedNames);
 				if (skill === undefined || !isValidSkillName(skill.name) || seen.has(skill.name)) continue;
 				seen.add(skill.name);
-				skills.push(skill);
+				skillList.push(skill);
 			}
 		}
-		return skills;
+		return skillList;
 	}
 
 	/** 读一份 `SKILL.md` 并解析；文件不存在、超上限、读不出、正文为空或没写 `name` 都回答 undefined（静默跳过）。 */

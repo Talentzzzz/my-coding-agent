@@ -2,7 +2,7 @@
 // start 实现与 clientDirectory 常量留在 start.ts；类型声明集中在这一份文件，src/index.ts 从
 // 这里转发。
 import type { Agent, ModelPort } from "@my-agent/domain";
-import type { HttpServerHandle, MuxServer, WireOptions } from "@my-agent/trigger";
+import type { HttpServerHandle, MuxOptions, MuxServer } from "@my-agent/trigger";
 
 export interface StartOptions {
 	/** agent 可以触碰的目录。 */
@@ -13,7 +13,6 @@ export interface StartOptions {
 	 * 绑定端口。默认 8080；`0` 向操作系统要一个空闲端口，桌面 shell 要的就是这个，两个应用永远不为一个固定数字争执。
 	 */
 	port?: number;
-	sessionId?: string;
 	/**
 	 * 会话文件对、home JSON 文件族（`sessions.json` / `tools.json` / `models.json`）与默认模型
 	 * 所在的 agent home。缺省走 {@link AGENT_HOME} 的解析（`MY_AGENT_HOME ?? ~/.my-agent`，
@@ -35,12 +34,12 @@ export interface StartOptions {
 	 */
 	modelPort?: ModelPort;
 	/**
-	 * wire 自己的定时器与五个预算，可覆盖以便 smoke 用毫秒驱动它们；mux 只是把这个对象透传给
-	 * 每条连接自己的 wire。
+	 * 连接自己的定时器与五个预算，可覆盖以便 smoke 用毫秒驱动它们；mux 只是把这个对象透传给
+	 * 每条连接自己的 `WebSocketConnection`。
 	 *
 	 * 用透传而不是逐字段的枚举：连接层拥有这些值的含义，在这里复述等于多一个要保持诚实的地方。生产中没有任何东西设置它。
 	 */
-	mux?: WireOptions;
+	mux?: MuxOptions;
 	/** 用 Vite 服务 client 而不是构建产物，用于热更新。 */
 	vite?: boolean;
 }
@@ -50,12 +49,6 @@ export interface BootedServer {
 	url: string;
 	port: number;
 	workDirAbsPath: string;
-	/**
-	 * 连接未指名时落到的会话（`--session` 或环境变量）；`null` 表示停在欢迎态。
-	 *
-	 * 客户端向服务器要这个答案，而不是从存储里猜（ADR-0027 族）；服务器不记"最后创建的会话"。
-	 */
-	sessionId: string | null;
 	/** 本进程唯一的编排层：命令、快照、订阅与行都在它身上，REST 与 mux 面对的是同一个它（ADR-0047）。 */
 	agent: Agent;
 	/** 常驻连接层：每个升级的 socket 一个。 */

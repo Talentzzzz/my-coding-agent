@@ -1,7 +1,7 @@
 import { element, icon, iconButton } from "../dom.ts";
 import { openMenuAt } from "./menu.ts";
 import { askForText } from "./text-dialog.ts";
-import type { SessionRow, DirectoryGroup } from "@my-agent/domain";
+import type { SessionRow, SessionGroup } from "@my-agent/domain";
 import type { ChannelState, DirectoryPaging, SidebarHandlers, SidebarState } from "../types.ts";
 
 /**
@@ -14,8 +14,8 @@ import type { ChannelState, DirectoryPaging, SidebarHandlers, SidebarState } fro
  * "已打开"不需要席位：它就是 `aria-current` 的背景本身，行已经在说自己就是屏幕上的那个。
  */
 function busyOf(sessionRow: SessionRow): string | undefined {
-	if (sessionRow.pending) return "待审批";
-	if (sessionRow.running) return "运行中";
+	if (sessionRow.phase === "awaiting_approval") return "待审批";
+	if (sessionRow.phase === "running" || sessionRow.phase === "retrying") return "运行中";
 	return undefined;
 }
 
@@ -417,9 +417,9 @@ export class Sidebar {
 			this.openSessionMenu(treeRow.session.id, event.clientX, event.clientY);
 		});
 
-		const parts: RowParts = { slot, title, time };
-		this.drawnNodeMap.set(treeRow.session.id, { button, parts });
-		this.patchRow(parts, button, treeRow, sidebarState);
+		const rowParts: RowParts = { slot, title, time };
+		this.drawnNodeMap.set(treeRow.session.id, { button, parts: rowParts });
+		this.patchRow(rowParts, button, treeRow, sidebarState);
 		return button;
 	}
 
@@ -622,9 +622,9 @@ export class Sidebar {
 		collapse.addEventListener("click", () => this.handlers.onCollapseDirectory(workDirAbsPath));
 		const row = element("div", "session-paging");
 		row.append(more, collapse);
-		const paging: PagingRow = { row, more, collapse };
-		this.drawnNodeMap.set(key, { button: row, paging });
-		return paging;
+		const pagingRow: PagingRow = { row, more, collapse };
+		this.drawnNodeMap.set(key, { button: row, paging: pagingRow });
+		return pagingRow;
 	}
 
 	/** 写一条分页行的当前状态，且只写动了的。 */
@@ -774,7 +774,7 @@ interface TreeRow {
  * 函数，所以顺序必须每次渲染从行重新计算 —— 继承它意味着两个来源分歧的那一刻，列表悄悄违背
  * 规则，而这恰是人正在读顺序的时候。它只花一次排序。
  */
-function rowsOf(group: DirectoryGroup): TreeRow[] {
+function rowsOf(group: SessionGroup): TreeRow[] {
 		return [...group.sessions]
 			.sort((a, b) => (b.modifyTime ?? 0) - (a.modifyTime ?? 0))
 			.map((session) => ({ session, base: session.title ?? "", label: session.title ?? "" }));

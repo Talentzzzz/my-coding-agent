@@ -15,8 +15,9 @@ import {
 } from "@my-agent/domain";
 import { AgentFileStore, sessionStatePath } from "@my-agent/infra";
 import type { ClientFrame, ConnectionItem, ServerFrame, ServerMessage } from "@my-agent/domain";
-import { createSessionAgent } from "@my-agent/domain";
+import { createSessionAgent, isBusyPhase } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
+import { internalsOf, rowOf } from "./agent-internals.ts";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-projection-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-projection--store-"));
@@ -51,7 +52,7 @@ async function until(ready: () => boolean, ms = 5_000): Promise<boolean> {
 function heldBagOf(agent: Agent, id: string): Session {
 	// 会话是文件，不是字段（ADR-0013）：下面的手术需要一个 bag，于是它打开自己的 replay，
 	// 它做的写入也像任何其他写入一样是一次对 log 的写。
-	return agent.sessionManager.open(id);
+	return internalsOf(agent).sessionManager.open(id);
 }
 
 /** 排空微任务队列加一个宏任务，已 resolve 的探针因此落定。 */
@@ -87,22 +88,22 @@ try {
 
 	// 从此以后每一处行变化，按监听器看到的样子——行的唯一出口是事件总线的全局通道。总线推的是
 	// 增量（事件自带什么就带什么，ADR-0027），所以断言区自己按客户端的合并语义养一份合并表。
-	const seen: SessionRow[] = [];
+	const sessionRowList: SessionRow[] = [];
 	const merged = new Map<string, SessionRow>();
 	const stopListening = agent.subscribeGlobal({
 		rows: (patch) => {
-			seen.push(patch);
+			sessionRowList.push(patch);
 			const current = merged.get(patch.id);
 			merged.set(patch.id, current === undefined ? ({ ...patch } as SessionRow) : { ...current, ...patch });
 		},
 	});
 
-	const spokenRow = await agent.row(first);
+	const spokenRow = await rowOf(agent, first);
 	check("a born session has a row", spokenRow !== undefined, String(spokenRow));
 	check("with the working directory as its workDirAbsPath", spokenRow?.workDirAbsPath === root, spokenRow?.workDirAbsPath);
 	check("a row carries modifyTime, not only createTime", typeof spokenRow?.modifyTime === "number" && spokenRow.modifyTime > 0, String(spokenRow?.modifyTime));
 	check("and the title is the message the branch starts with", spokenRow?.title === "the conversation starts here", spokenRow?.title);
-	const groupsAtBirth = await agent.groups();
+	const groupsAtBirth = await agent.getSessionGroupList();
 	check(
 		"and a group names its directory at once",
 		groupsAtBirth.some((group) => group.workDirAbsPath === root),
@@ -111,11 +112,11 @@ try {
 
 	process.stdout.write("reads are computed, never stored\n");
 	await settle();
-	const quiet = seen.length;
+	const quiet = sessionRowList.length;
 	await settle();
-	check("an idle session publishes nothing on a read", seen.length === quiet, `${seen.length - quiet} extra`);
-	const [rows, groups] = await Promise.all([agent.rows(), agent.groups()]);
-	const again = await agent.rows();
+	check("an idle session publishes nothing on a read", sessionRowList.length === quiet, `${sessionRowList.length - quiet} extra`);
+	const [rows, groups] = await Promise.all([agent.getSessionRowList(), agent.getSessionGroupList()]);
+	const again = await agent.getSessionRowList();
 	check("both callers see the same rows", JSON.stringify(rows) === JSON.stringify(again));
 	check("the rows are the ones the scan found", rows.some((row) => row.id === first));
 	const mine = groups.find((group) => group.workDirAbsPath === root);
@@ -136,27 +137,27 @@ try {
 	// 没有接 controller，所以由它自己扮演那一拍：refresh 探测文件、发布行、开始跟随。
 	const second = await agent.createAndPrompt(root, "now the row has something to say");
 	await agent.refreshRow(second);
-	check("a birth reaches a row through the creation signal", await until(() => seen.some((row) => row.id === second)), JSON.stringify(seen.map((row) => row.id)));
+	check("a birth reaches a row through the creation signal", await until(() => sessionRowList.some((row) => row.id === second)), JSON.stringify(sessionRowList.map((row) => row.id)));
 
 	process.stdout.write("a run moves the row even though nothing is watching it\n");
 	// 无存储设计的全部意义：一个 session 运行，它的行随事件推进，在没有任何订阅者看内容流的
 	// 地方说着这件事。在途时 `running` 的增量，落定时以 idle 的增量收尾。
 	fake.setResponses([fakeAssistantMessage("answered")]);
 	const run = agent.prompt(second, "the row is watching itself now");
-	check("the row said running while the run was in flight", await until(() => seen.some((row) => row.id === second && row.running === true)));
+	check("the row said running while the run was in flight", await until(() => sessionRowList.some((row) => row.id === second && row.phase !== undefined && isBusyPhase(row.phase))));
 	await run;
-	const landed = await agent.row(second);
-	check("and the run ended idle", landed?.running === false && landed.pending === false, JSON.stringify(landed));
+	const landed = await rowOf(agent, second);
+	check("and the run ended idle", landed?.phase === "idle", JSON.stringify(landed));
 	check("the title is read from the branch, not the file", landed?.title === "now the row has something to say", landed?.title);
 
 	// 再来一次，这次盯住发布计数：一次 run 至少移动两次行。
-	const beforeSecondRun = seen.length;
+	const beforeSecondRun = sessionRowList.length;
 	fake.setResponses([fakeAssistantMessage("answered again")]);
 	const secondRun = agent.prompt(second, "the row is watching itself again");
-	check("the row said running again while the run was in flight", await until(() => seen.some((row) => row.id === second && row.running === true)));
+	check("the row said running again while the run was in flight", await until(() => sessionRowList.some((row) => row.id === second && row.phase !== undefined && isBusyPhase(row.phase))));
 	await secondRun;
-	check("and the second run ended", (await agent.row(second))?.running === false, JSON.stringify(await agent.row(second)));
-	check("the row moved more than once for one run", seen.length > beforeSecondRun + 1, `${seen.length - beforeSecondRun} updates`);
+	check("and the second run ended", (await rowOf(agent, second))?.phase === "idle", JSON.stringify(await rowOf(agent, second)));
+	check("the row moved more than once for one run", sessionRowList.length > beforeSecondRun + 1, `${sessionRowList.length - beforeSecondRun} updates`);
 
 	const moved = merged.get(second);
 	check(
@@ -167,48 +168,48 @@ try {
 	// 标题指名分支的第一条用户消息（ADR-0008），所以第二个回合移动行的活跃度而不重命名对话。
 	check("a later message does not rename the row", moved?.title === "now the row has something to say", moved?.title);
 
-	const settled = seen.length;
+	const settled = sessionRowList.length;
 	await settle();
-	check("an idle session publishes nothing on its own", seen.length === settled, `${seen.length - settled} extra`);
+	check("an idle session publishes nothing on its own", sessionRowList.length === settled, `${sessionRowList.length - settled} extra`);
 
 	process.stdout.write("the row outlives the run\n");
-	const reaped = await agent.row(second);
+	const reaped = await rowOf(agent, second);
 	check("its row is still there", reaped !== undefined && reaped.id === second, String(reaped?.id));
-	check("and says idle rather than claiming to run", reaped?.running === false, JSON.stringify(reaped));
+	check("and says idle rather than claiming to run", reaped?.phase === "idle", JSON.stringify(reaped));
 	check("with the title it had while running", reaped?.title === moved?.title, `${reaped?.title} vs ${moved?.title}`);
 
 	process.stdout.write("a row's title follows the branch, not the file\n");
 	// placeholder 规则现在住在 session 层——无人开口的 session 根本没有行，开头那节检查过。
 	// 这里行必须做的是携带分支给它的标题，直到分支移动。
-	const beforeBranch = await agent.row(first);
+	const beforeBranch = await rowOf(agent, first);
 	check("the row kept the title its branch gave it", beforeBranch?.title === "the conversation starts here", beforeBranch?.title);
 	fake.setResponses([fakeAssistantMessage("one"), fakeAssistantMessage("two")]);
 	await agent.prompt(first, "first turn");
 	await settle();
 	// 同一分支上的第二个回合不能重命名 session：回退标题是分支的第一条用户消息，而那条消息
 	// 没有移动。
-	check("a message landing does not rename the row", (await agent.row(first))?.title === "the conversation starts here", (await agent.row(first))?.title);
+	check("a message landing does not rename the row", (await rowOf(agent, first))?.title === "the conversation starts here", (await rowOf(agent, first))?.title);
 	check(
 		"and a cold probe agrees with the live row",
-		(await agent.findSessionRowById(first))?.title === "the conversation starts here",
-		(await agent.findSessionRowById(first))?.title,
+		(await internalsOf(agent).sessionManager.getSessionRowById(first))?.title === "the conversation starts here",
+		(await internalsOf(agent).sessionManager.getSessionRowById(first))?.title,
 	);
 
 	// leaf 在内存里，得知分支移动了的唯一办法是听 session 自己说——而标题要移动的唯一办法是
 	// 丢掉给了它名字的那些消息，因为分支总是跑回根部。重置 leaf 再发问会开一个新根，文件把它
 	// 替换的对话与新对话并排保留。这个重置是门面没有理由拼写的测试专用手术，所以 bag 从下面的
 	// 私有表探针来。
-	agent.sessionManager.resetLeaf(heldBagOf(agent, first));
+	internalsOf(agent).sessionManager.resetLeaf(heldBagOf(agent, first));
 	await agent.prompt(first, "a different opening");
 	await settle();
-	const reopened = await agent.row(first);
+	const reopened = await rowOf(agent, first);
 	check("a new root is named from the message it started with", reopened?.title === "a different opening", reopened?.title);
 	check(
 		"and the cold probe agrees with the live row, which is the whole point of one derivation",
-		(await agent.findSessionRowById(first))?.title === reopened?.title,
-		`${(await agent.findSessionRowById(first))?.title} vs ${reopened?.title}`,
+		(await internalsOf(agent).sessionManager.getSessionRowById(first))?.title === reopened?.title,
+		`${(await internalsOf(agent).sessionManager.getSessionRowById(first))?.title} vs ${reopened?.title}`,
 	);
-	check("the row is still there after the runs", (await agent.row(first)) !== undefined);
+	check("the row is still there after the runs", (await rowOf(agent, first)) !== undefined);
 
 	process.stdout.write("a fork knows its parent without a listing beside it\n");
 	// 出生消息就是 fork 挂点（ADR-0021）：birth 落地时账本里已有第一条 user entry，
@@ -217,11 +218,11 @@ try {
 	await settle();
 	const forked = agent.forkFrom(source, agent.snapshot(source).leafId);
 	await agent.refreshRow(forked);
-	await until(() => seen.some((row) => row.id === forked));
-	const forkRow = await agent.row(forked);
+	await until(() => sessionRowList.some((row) => row.id === forked));
+	const forkRow = await rowOf(agent, forked);
 	check("the fork reaches the store on its own", forkRow !== undefined, forked);
 	check("and wears its own stored title", forkRow !== undefined && typeof forkRow.title === "string" && forkRow.title.length > 0, String(forkRow?.title));
-	const sourceRow = await agent.row(source);
+	const sourceRow = await rowOf(agent, source);
 	check("while the session it came from is listed as usual", sourceRow !== undefined && sourceRow.id === source, String(sourceRow?.id));
 
 	process.stdout.write("watching a session is not the same as running it\n");
@@ -236,13 +237,13 @@ try {
 			heard += 1;
 		},
 	});
-	check("watching it did not assemble anything", !agent.hasLiveHalf(afterStop), String(agent.hasLiveHalf(afterStop)));
+	check("watching it did not assemble anything", !internalsOf(agent).hasLiveHalf(afterStop), String(internalsOf(agent).hasLiveHalf(afterStop)));
 	fake.setResponses([fakeAssistantMessage("seen")]);
 	await agent.prompt(afterStop, "does the watcher hear this");
 	check("the watcher heard the run's events without any rebinding", heard > 0, `${heard} events`);
-	check("nothing stays live after the run", !agent.hasLiveHalf(afterStop), String(agent.hasLiveHalf(afterStop)));
+	check("nothing stays live after the run", !internalsOf(agent).hasLiveHalf(afterStop), String(internalsOf(agent).hasLiveHalf(afterStop)));
 	// 行的诞生发布与 idle 重新发布都是异步读；等 idle 那次，而不是猜测运行结束时哪次已落地。
-	check("and the row says idle", await until(() => seen.some((row) => row.id === afterStop && row.running === false)), JSON.stringify(seen.filter((row) => row.id === afterStop)));
+	check("and the row says idle", await until(() => sessionRowList.some((row) => row.id === afterStop && row.phase === "idle")), JSON.stringify(sessionRowList.filter((row) => row.id === afterStop)));
 	stopWatching();
 	// 退订的可观察面在 scripts/smoke-subscribe.ts 的帧断言里：这里不再问观看表是否清空。
 
@@ -277,24 +278,24 @@ try {
 	// 一个全新的编排层：它的表随进程而空——这正是重启的样子——停在门口的行的
 	// pending 只能来自快照的标记。
 	const cold = createSessionAgent({ modelPort: fake.modelPort, agentRepository: store });
-	const coldRows = await cold.rows();
+	const coldRows = await cold.getSessionRowList();
 	const coldParked = coldRows.find((row) => row.id === parkedId);
-	check("the parked session's cold row is pending", coldParked?.pending === true, JSON.stringify(coldParked));
-	check("and not running: no host survived to claim it", coldParked?.running === false, JSON.stringify(coldParked));
+	check("the parked session's cold row is pending", coldParked?.phase === "awaiting_approval", JSON.stringify(coldParked));
+	check("and not running: no host survived to claim it", coldParked?.phase === "awaiting_approval", JSON.stringify(coldParked));
 	const coldStripped = coldRows.find((row) => row.id === strippedId);
-	check("a snapshot without the field reads as not pending", coldStripped?.pending === false, JSON.stringify(coldStripped));
+	check("a snapshot without the field reads as not pending", coldStripped?.phase === "idle", JSON.stringify(coldStripped));
 
 	// 重命名闭包：一个没有 host、停在门口的 session 被改名，刷新重新发布探针行——标记必须在
 	// 重读中存活，否则小圆点会在一次改名时熄灭。
 	agent.setTitle(parkedId, "parked and renamed");
 	await cold.refreshRow(parkedId);
-	const renamed = await cold.row(parkedId);
+	const renamed = await rowOf(cold, parkedId);
 	check("the rename reached the cold row", renamed?.title === "parked and renamed", JSON.stringify(renamed));
-	check("and the dot stayed lit", renamed?.pending === true, JSON.stringify(renamed));
+	check("and the dot stayed lit", renamed?.phase === "awaiting_approval", JSON.stringify(renamed));
 
 	process.stdout.write("the envelope types describe a multiplexed connection\n");
-	const item: ServerMessage = { type: "status", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 2, contextWindow: 100 }, running: true, queued: [], isRetrying: false, retryAttempt: 0 };
-	const onAStream: ServerFrame = { streamId: "session-a", item };
+	const serverMessage: ServerMessage = { type: "status", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 2, contextWindow: 100 }, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [] };
+	const onAStream: ServerFrame = { streamId: "session-a", item: serverMessage };
 	const heartbeat: ConnectionItem = { type: "heartbeat", everyMs: 5_000 };
 	const onTheConnection: ServerFrame = { streamId: null, item: heartbeat };
 	const rowsBaseline: ServerFrame = { streamId: null, item: { type: "sessions", sessions: [] satisfies SessionRow[] } };
@@ -319,7 +320,7 @@ try {
 	stopListening();
 	await cold.closeAll();
 	await agent.closeAll();
-	check("nothing is left running", [first, second, parkedId, strippedId].every((id) => !agent.isRunning(id)));
+	check("nothing is left running", [first, second, parkedId, strippedId].every((id) => !internalsOf(agent).isRunning(id)));
 } finally {
 	// session 住在 agent home 之下、按工作目录路径作键，所以只删临时目录不够：没有这一步，
 	// 每次运行都会留下一个孤儿目录。

@@ -13,7 +13,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { muxUpgrade, sessionListeners } from "@my-agent/trigger";
-import { createMuxServer } from "@my-agent/trigger";
+import { createMuxServer, MuxController } from "@my-agent/trigger";
 import { SessionController, SystemController } from "@my-agent/trigger";
 import { createRoutes } from "@my-agent/trigger";
 import { Router } from "@my-agent/trigger";
@@ -22,8 +22,9 @@ import { createFakeTransport, fakeAssistantMessage, type FakeTransport } from ".
 import { connect, until, type WireClient } from "./wire/client.ts";
 import type { AgentSessionEvent } from "@my-agent/domain";
 import type { Agent, ModelConfig } from "@my-agent/domain";
-import { createSessionAgent } from "@my-agent/domain";
+import { createSessionAgent, isBusyPhase, type SessionPhase } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
+import { internalsOf } from "./agent-internals.ts";
 
 let failures = 0;
 
@@ -65,7 +66,7 @@ async function waitAgentEnd(wire: WireClient, sessionId: string, ms = 15_000): P
 /** 等说 run 结束了的那个 status 帧，无论它走了哪条路到达那里。 */
 async function waitSettled(wire: WireClient, sessionId: string, ms = 15_000): Promise<boolean> {
 	return until(
-		() => wire.items(sessionId).some((message) => message.type === "status" && (message as { running?: boolean }).running === false),
+		() => wire.items(sessionId).some((message) => message.type === "status" && !isBusyPhase(message.phase)),
 		ms,
 	);
 }
@@ -76,7 +77,7 @@ const QUIET_MS = 700;
 /** 慢到 run 可观察地在途；快到整个 smoke 保持在一分钟内。 */
 const TOKENS_PER_SECOND = 400;
 
-const rows: ModelConfig[] = [
+const modelConfigList: ModelConfig[] = [
 	{
 		name: "scripted",
 		baseUrl: "http://127.0.0.1:1/v1",
@@ -102,15 +103,14 @@ async function openRig(): Promise<Rig> {
 		modelPort: transport.modelPort,
 		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: join(root, "sessions") }),
 	});
-	agent.replaceModels(rows);
+	agent.replaceModels(modelConfigList);
 
-	const listeners = sessionListeners({ agent });
-	const deps = { agent, workDirAbsPath: root };
-	const muxServer = createMuxServer({ agent }, { heartbeatIntervalMs: 150 });
+	const listeners = sessionListeners(agent);
+	const muxServer = createMuxServer(new MuxController(agent), { heartbeatIntervalMs: 150 });
 	const router = new Router(
 		createRoutes({
-			systemController: new SystemController(deps, listeners),
-			sessionController: new SessionController(deps, listeners),
+			systemController: new SystemController(agent, root),
+			sessionController: new SessionController(agent, root, listeners),
 		}),
 	);
 	const httpServerHandle = await createServer({ router, clientDir: "packages/web/dist", onUpgrade: muxUpgrade(muxServer) });
@@ -140,7 +140,7 @@ async function openRig(): Promise<Rig> {
  * 那一节久：返回的函数把真方法放回去，每个调用方在自己那趟失败的 run 结束后运行它。
  */
 function sabotagePersistence(agent: Agent): () => void {
-	const manager = agent.sessionManager as unknown as {
+	const manager = internalsOf(agent).sessionManager as unknown as {
 		appendMessage: (state: unknown, message: { role?: string }) => string;
 	};
 	const original = manager.appendMessage.bind(manager);
@@ -176,11 +176,11 @@ try {
 	const idleId = (created.payload as { sessionId: string }).sessionId;
 	const idle = await wire.open(idleId);
 	check("the lane opened with the snapshot", idle.id === idleId);
-	check("and an idle session says so", idle.running === false, String(idle.running));
+	check("and an idle session says so", idle.phase === "idle", idle.phase);
 
 	await sleep(QUIET_MS);
 	check("the lane is still there — nothing ended it", !wire.endOf(idleId).ended, JSON.stringify(wire.endOf(idleId)));
-	check("and nothing keeps a live half for the session", !rig.agent.hasLiveHalf(idleId), String(rig.agent.hasLiveHalf(idleId)));
+	check("and nothing keeps a live half for the session", !internalsOf(rig.agent).hasLiveHalf(idleId), String(internalsOf(rig.agent).hasLiveHalf(idleId)));
 
 	// 读也不是一次运行——窗口的冷路径。不存在的 session 是 404，它的读什么都不装配。
 	const cold = await request(rig.url, "GET", `/api/sessions/${encodeURIComponent(idleId)}`);
@@ -225,10 +225,10 @@ try {
 
 	rig.transport.setResponses([fakeAssistantMessage("c".repeat(600))]);
 	check("the prompt was accepted", (await prompt(rig.url, idleId, "one more long answer")) === 202);
-	check("the run started", await until(() => rig.agent.hasLiveHalf(idleId), 5_000), String(rig.agent.hasLiveHalf(idleId)));
+	check("the run started", await until(() => internalsOf(rig.agent).hasLiveHalf(idleId), 5_000), String(internalsOf(rig.agent).hasLiveHalf(idleId)));
 
 	const midflight = await wire.open(idleId);
-	check("the mid-run baseline reports the run", midflight.running === true, String(midflight.running));
+	check("the mid-run baseline reports the run", isBusyPhase(midflight.phase), midflight.phase);
 	// wire 客户端上的 `ended` 是"曾经终过"，而 idleId 的车道在上面那节已经终过一次，所以这里的
 	// 断言数的是这次 open 之后的 end 次数，而不是读那个布尔。
 	const endsAtOpen = wire.endOf(idleId).ends;
@@ -239,9 +239,9 @@ try {
 	check("and the lane went nowhere afterwards", await until(() => wire.endOf(idleId).ends === endsAtOpen, 5_000), JSON.stringify(wire.endOf(idleId)));
 
 	// ---------------------------------------------------------------------------------------------
-	// 4. 一个在 watcher 之下失败的 run：error 帧、settled 帧、日志。
+	// 4. 一个在 watcher 之下失败的 run：帧由编排层自己推（ADR-0056）。
 	// ---------------------------------------------------------------------------------------------
-	process.stdout.write("a run that fails under a watcher is heard in three places\n");
+	process.stdout.write("a run that fails under a watcher is heard on its lane\n");
 
 	const watched = await request(rig.url, "POST", "/api/sessions", { text: "the watched conversation" });
 	const watchedId = (watched.payload as { sessionId: string }).sessionId;
@@ -249,19 +249,12 @@ try {
 	const watchedLane = await wire.open(watchedId);
 	check("the lane opened on the session about to fail", watchedLane.id === watchedId);
 
-	const logged: string[] = [];
-	const realError = console.error;
-	console.error = (...parts: unknown[]) => {
-		logged.push(parts.map(String).join(" "));
-	};
-
 	rig.transport.setResponses([fakeAssistantMessage("never lands")]);
 	check("the prompt was accepted", (await prompt(rig.url, watchedId, "this run will fail")) === 202);
+	// 落盘被破坏 = 报告失败的正常路（合成 assistant 消息的 emit）也断了：编排层的 publishFailure
+	// 直接推一帧给订阅者（ADR-0056）——观看中的流收到它，不需要任何人转述，也没有日志的份。
 	check("the failure was announced on the lane", await until(() => wire.items(watchedId).some((message) => message.type === "error"), 10_000), JSON.stringify(wire.items(watchedId).map((message) => message.type)));
 	check("the lane was told the run was over", await waitSettled(wire, watchedId));
-	console.error = realError;
-
-	check("and the server logged what no frame could carry", logged.length > 0, JSON.stringify(logged));
 	// birth 的往来（ADR-0021：user + 出错即答的 assistant）早已落盘，这次失败只丢它自己的
 	// assistant 消息——留下的是出生的两条加上这次 prompt 的 user 消息。
 	check("the session is exactly what the failure let survive", ((await request(rig.url, "GET", `/api/sessions/${encodeURIComponent(watchedId)}`)).payload as { session: { messages: unknown[] } }).session.messages.length === 3);
@@ -269,18 +262,19 @@ try {
 	restoreWatched();
 
 	// 失败的运行自己散袋：没有停驻的审批，就没有留下活半的理由。
-	check("nothing stays live after the failed run", !rig.agent.hasLiveHalf(watchedId), String(rig.agent.hasLiveHalf(watchedId)));
+	check("nothing stays live after the failed run", !internalsOf(rig.agent).hasLiveHalf(watchedId), String(internalsOf(rig.agent).hasLiveHalf(watchedId)));
 
 	// ---------------------------------------------------------------------------------------------
-	// 5. 同样的失败、无人看着：日志是它唯一仍可听见的地方。
+	// 5. 同样的失败、无人看着：空表即无声（ADR-0056 决定 1），读路径是它唯一的可见性。
 	// ---------------------------------------------------------------------------------------------
-	process.stdout.write("a run that fails with nobody watching is heard only in the log\n");
+	process.stdout.write("a run that fails with nobody watching is silent, and the read path is all that answers\n");
 
 	const unwatched = await request(rig.url, "POST", "/api/sessions", { text: "the unwatched conversation" });
 	const unwatchedId = (unwatched.payload as { sessionId: string }).sessionId;
 	const restoreUnwatched = sabotagePersistence(rig.agent);
 
 	const loggedAlone: string[] = [];
+	const realError = console.error;
 	console.error = (...parts: unknown[]) => {
 		loggedAlone.push(parts.map(String).join(" "));
 	};
@@ -290,24 +284,27 @@ try {
 	// 而不是别的——簿记不掺和，运行自己散袋，session 无需任何收摊。
 	check(
 		"a run nobody watches still keeps its own live half",
-		rig.agent.hasLiveHalf(unwatchedId),
-		String(rig.agent.hasLiveHalf(unwatchedId)),
+		internalsOf(rig.agent).hasLiveHalf(unwatchedId),
+		String(internalsOf(rig.agent).hasLiveHalf(unwatchedId)),
 	);
-	// run 的结束不需要任何 lane 就可观察：循环结束后读路径答 `running: false`。只有那时才
+	// run 的结束不需要任何 lane 就可观察：循环结束后读路径答 idle。只有那时才
 	// 关闭日志捕获——更早恢复会让失败跑出它要监视的窗口。（手写的轮询，因为 `until` 收的是
 	// 同步谓词，async 谓词会被读成永远为真。）
 	const settleDeadline = Date.now() + 10_000;
 	for (;;) {
 		const read = await request(rig.url, "GET", `/api/sessions/${encodeURIComponent(unwatchedId)}`);
-		if (((read.payload as { session?: { running?: boolean } }).session?.running ?? true) === false) break;
+		const phase = (read.payload as { session?: { phase?: SessionPhase } }).session?.phase;
+		if (phase !== undefined && !isBusyPhase(phase)) break;
 		if (Date.now() > settleDeadline) break;
 		await sleep(50);
 	}
 	console.error = realError;
 	restoreUnwatched();
 
-	check("no lane existed to announce on, and the log line went out anyway", loggedAlone.length > 0, JSON.stringify(loggedAlone));
-	check("and nothing leaked: the failed run's own end swept the state", await until(() => !rig.agent.hasLiveHalf(unwatchedId), 10_000), String(rig.agent.hasLiveHalf(unwatchedId)));
+	// 无人看着 = 订阅表为空：publishFailure 的推帧是 no-op，controller 的 catch 也不出手（运行失败
+	// 不 reject 回 trigger，ADR-0056）——什么都不该被记录，静默本身是这条决定的一部分。
+	check("nobody watched, and nothing was logged: the empty table is silence by design", loggedAlone.length === 0, JSON.stringify(loggedAlone));
+	check("and nothing leaked: the failed run's own end swept the state", await until(() => !internalsOf(rig.agent).hasLiveHalf(unwatchedId), 10_000), String(internalsOf(rig.agent).hasLiveHalf(unwatchedId)));
 
 	// ---------------------------------------------------------------------------------------------
 	// 6. 流式回答以 delta 过 wire，run 中打开的车道被交予剩余部分。
@@ -374,7 +371,7 @@ try {
 	check("baseline plus the rest is the whole answer", lateText === deltaAnswer, `${lateText.length}/${deltaAnswer.length}`);
 
 	await late.close();
-	check("the delta session's state was swept by its own end", await until(() => !rig.agent.hasLiveHalf(deltaId), 10_000), String(rig.agent.hasLiveHalf(deltaId)));
+	check("the delta session's state was swept by its own end", await until(() => !internalsOf(rig.agent).hasLiveHalf(deltaId), 10_000), String(internalsOf(rig.agent).hasLiveHalf(deltaId)));
 
 	// ---------------------------------------------------------------------------------------------
 	// 7. shutdown 什么都不等。
@@ -383,12 +380,12 @@ try {
 
 	rig.transport.setResponses([fakeAssistantMessage("d".repeat(600))]);
 	check("the prompt was accepted", (await prompt(rig.url, idleId, "a run for shutdown to stop")) === 202);
-	check("the run started", await until(() => rig.agent.hasLiveHalf(idleId), 5_000), String(rig.agent.hasLiveHalf(idleId)));
+	check("the run started", await until(() => internalsOf(rig.agent).hasLiveHalf(idleId), 5_000), String(internalsOf(rig.agent).hasLiveHalf(idleId)));
 
 	const started = Date.now();
 	await rig.close();
 	check("closing with a run in flight and a lane attached returns", Date.now() - started < 5_000, `${Date.now() - started} ms`);
-	check("and no session is left running", !rig.agent.hasLiveHalf(idleId), String(rig.agent.hasLiveHalf(idleId)));
+	check("and no session is left running", !internalsOf(rig.agent).hasLiveHalf(idleId), String(internalsOf(rig.agent).hasLiveHalf(idleId)));
 } catch (error) {
 	failures += 1;
 	process.stdout.write(`\nFAIL ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);

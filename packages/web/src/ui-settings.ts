@@ -104,12 +104,12 @@ function hiddenDirectoriesOr(value: unknown): string[] | undefined {
 /** 任意来源的一块数据，规范化成补默认后的 {@link UiSettings}。 */
 export function uiSettingsOr(value: unknown): UiSettings {
 	const record = isRecord(value) ? value : {};
-	const view: UiSettings = { appearance: appearanceOr(record.appearance) };
+	const uiSettings: UiSettings = { appearance: appearanceOr(record.appearance) };
 	const hiddenDirectories = hiddenDirectoriesOr(record.hiddenDirectories);
-	if (hiddenDirectories !== undefined) view.hiddenDirectories = hiddenDirectories;
+	if (hiddenDirectories !== undefined) uiSettings.hiddenDirectories = hiddenDirectories;
 	const directoryNames = directoryNamesOr(record.directoryNames);
-	if (directoryNames !== undefined) view.directoryNames = directoryNames;
-	return view;
+	if (directoryNames !== undefined) uiSettings.directoryNames = directoryNames;
+	return uiSettings;
 }
 
 /**
@@ -117,26 +117,26 @@ export function uiSettingsOr(value: unknown): UiSettings {
  * 替换，directoryNames 按键合并（空字符串收回一个名字）。返回新的对象，不动传入的那份。
  */
 export function applyUiPatch(settings: UiSettings, patch: UiSettingsPatch): UiSettings {
-	const next: UiSettings = { ...settings };
+	const uiSettings: UiSettings = { ...settings };
 	if (patch.appearance !== undefined) {
 		const appearance: Record<string, unknown> = { ...settings.appearance };
 		for (const [key, value] of Object.entries(patch.appearance)) {
 			if (value === undefined) continue;
 			appearance[key] = value;
 		}
-		next.appearance = appearance as unknown as AppearanceSettings;
+		uiSettings.appearance = appearance as unknown as AppearanceSettings;
 	}
 	if (patch.hiddenDirectories !== undefined) {
-		if (patch.hiddenDirectories.length === 0) delete next.hiddenDirectories;
-		else next.hiddenDirectories = patch.hiddenDirectories;
+		if (patch.hiddenDirectories.length === 0) delete uiSettings.hiddenDirectories;
+		else uiSettings.hiddenDirectories = patch.hiddenDirectories;
 	}
 	if (patch.directoryNames !== undefined) {
 		const merged: Record<string, string> = { ...(settings.directoryNames ?? {}) };
 		for (const [path, name] of Object.entries(patch.directoryNames)) merged[path] = name;
-		if (Object.keys(merged).length === 0) delete next.directoryNames;
-		else next.directoryNames = merged;
+		if (Object.keys(merged).length === 0) delete uiSettings.directoryNames;
+		else uiSettings.directoryNames = merged;
 	}
-	return next;
+	return uiSettings;
 }
 
 /**

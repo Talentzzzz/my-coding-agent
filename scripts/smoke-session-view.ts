@@ -54,13 +54,13 @@ function makeSessionView(onBranch: (entryId: string) => void = () => {}): { fake
 // 读它让本文件不依赖 shim 里 `querySelector` 的属性语法。
  */
 function nodesOfClass(root: FakeNode, className: string): FakeNode[] {
-	const found: FakeNode[] = [];
+	const fakeNodeList: FakeNode[] = [];
 	const walk = (node: FakeNode): void => {
-		if (node.className.split(/\s+/).includes(className)) found.push(node);
+		if (node.className.split(/\s+/).includes(className)) fakeNodeList.push(node);
 		for (const child of node.children) walk(child);
 	};
 	walk(root);
-	return found;
+	return fakeNodeList;
 }
 
 /** 屏幕上的轮次区块，按序。 */

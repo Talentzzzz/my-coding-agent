@@ -7,16 +7,19 @@
 // 各取自己用到的那几行。infra 逐存储域实现（session-store / home-json / tool-results /
 // project-instructions / skill-store），infra 的
 // AgentFileStore 把它们组合起来满足这一个接口。端口面 = 触盘动词，袋子上的树操作不进端口。
-import type { ProjectInstructionFile } from "./instructions/types.ts";
-import type { Skill } from "./skill/types.ts";
-// 会话行/分支词汇的定义住 session 子包自己的 types.ts（ADR-0043）；端口说的是会话的语言，
-// 从属主导入。`SessionLedgerView` 是例外——context 子包也消费，住根 types.ts 的共享内核（R2）。
+// 全部形状都住根 types.ts（2026-11-24 起 agent 包的限界上下文只有那一份：子包的 types.ts 已并入）
+// ——端口说的是会话的语言，从它取用；`SessionLedgerView` 与 session 行/分支族现在同住那里。
 import type {
 	BranchGraph,
+	Message,
+	ProjectInstructionFile,
 	SessionAppendResult,
+	SessionHistoryPage,
+	SessionLedgerView,
 	SessionState,
-} from "./session/types.ts";
-import type { Message, SessionLedgerView, Usage } from "./types.ts";
+	Skill,
+	Usage,
+} from "./types.ts";
 
 /**
  * 「这个 id 不指名任何 session」这一失败，以类型而不是句子的形式——错误语义（契约 #2）的那半
@@ -117,7 +120,7 @@ export interface AgentRepository {
 	 * store 的发现冷半：readdir + 按 stem 配对 + 清除打不开的一切（未配对半边、版本不对、空流）。
 	 * 缺失或读不了的目录回答空表。
 	 */
-	scanPairs(): Promise<{ absJsonl: string; state: SessionState }[]>;
+	getSessionPairList(): Promise<{ absJsonl: string; state: SessionState }[]>;
 
 	/**
 	 * 追加一条消息行，并让配对在它该诞生的地方诞生（**唯一诞生者**）。
@@ -166,6 +169,23 @@ export interface AgentRepository {
 	 * 目标未知以 `Entry <id> not found` 拒绝；返回重投影后的视图（`leafId` 是移动后的位置）。
 	 */
 	moveLeaf(absJsonl: string, id: string | null, descend?: boolean): SessionLedgerView;
+
+	/**
+	 * 历史分页的一页：`before` 行的祖先链上、**严格在它之前**的消息行，按链序旧→新取最靠近
+	 * `before` 的 `limit` 条（{@link SessionHistoryPage}）。
+	 *
+	 * 这是**原始链**读法，与 `load` 的投影视图不同：压缩切口、清空的 tool result、截短的参数都不
+	 * 施加——每条消息按文件里写下的原样交付，切口之前的历史也照常到达。翻页的游标就是
+	 * `before`（上一页最早一条的行 id），它自己落在哪条链上，页就沿哪条链走——分支由游标携带，
+	 * 不需要单独指名。`hasMore` 说明朝链根方向还有没有更多消息。
+	 *
+	 * `before` 未指名任何行以 `Entry <id> not found` 拒绝（与 `moveLeaf` 同一措辞）；消息与 id
+	 * 逐位对齐，每一项都是真实行 id——原始历史里没有投影才有的 null 位。
+	 */
+	loadHistoryPage(
+		absJsonl: string,
+		options: { before: string; limit: number },
+	): SessionHistoryPage;
 
 	/**
 	 * 日志的分支图（{@link BranchGraph}）：主 list 是活跃链（`leafId` 定位）上的 user 消息，

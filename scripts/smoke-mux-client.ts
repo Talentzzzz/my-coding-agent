@@ -10,7 +10,7 @@ import { MuxClient } from "../packages/web/src/client.ts";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { reduceEnd, initialState, reduce } from "../packages/web/src/state.ts";
 import type { ChannelState, MuxHandlers, MuxOptions, MuxSocket, MuxSocketFactory, MuxTimers, ViewState } from "../packages/web/src/types.ts";
-import type { ServerMessage, SessionRow, SessionSnapshot } from "@my-agent/domain";
+import type { ServerMessage, SessionPhase, SessionRow, SessionSnapshot } from "@my-agent/domain";
 
 let failures = 0;
 
@@ -73,7 +73,7 @@ interface FakeSocket extends MuxSocket {
 }
 
 function fakeSockets(): { factory: MuxSocketFactory; all: FakeSocket[]; latest(): FakeSocket | undefined } {
-	const all: FakeSocket[] = [];
+	const fakeSocketList: FakeSocket[] = [];
 	const factory: MuxSocketFactory = (handlers) => {
 		const socket: FakeSocket = {
 			sent: [],
@@ -88,10 +88,10 @@ function fakeSockets(): { factory: MuxSocketFactory; all: FakeSocket[]; latest()
 			deliver: (text) => handlers.onMessage(text),
 			drop: () => handlers.onClose(),
 		};
-		all.push(socket);
+		fakeSocketList.push(socket);
 		return socket;
 	};
-	return { factory, all, latest: () => all.at(-1) };
+	return { factory, all: fakeSocketList, latest: () => fakeSocketList.at(-1) };
 }
 
 /** What the test watched the client do, in the order it happened. */
@@ -109,7 +109,7 @@ function heartbeat(everyMs = 100): string {
 }
 
 /** A snapshot with nothing in it but the fields a caller has to set, for building frames and folds. */
-function snapshot(sessionId: string, running = false): SessionSnapshot {
+function snapshot(sessionId: string, phase: SessionPhase = "idle"): SessionSnapshot {
 	return {
 		id: sessionId,
 		workDirAbsPath: "/tmp",
@@ -121,9 +121,8 @@ function snapshot(sessionId: string, running = false): SessionSnapshot {
 		messageEntryIds: [],
 		branchGraph: { main: [], branches: [] },
 		leafId: null,
-		running,
+		phase,
 		queued: [],
-		isRetrying: false,
 		retryAttempt: 0,
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, contextWindow: 1000 },
 		pendingApprovals: [],
@@ -131,8 +130,8 @@ function snapshot(sessionId: string, running = false): SessionSnapshot {
 }
 
 /** The opening frame a real server sends before anything else. */
-function baseline(sessionId: string, running = false): string {
-	return JSON.stringify({ streamId: sessionId, item: { type: "baseline", session: snapshot(sessionId, running) } });
+function baseline(sessionId: string, phase: SessionPhase = "idle"): string {
+	return JSON.stringify({ streamId: sessionId, item: { type: "baseline", session: snapshot(sessionId, phase) } });
 }
 
 /** Build a client wired to a fake clock and fake sockets, plus the recorder it writes into. */
@@ -142,21 +141,21 @@ function harness(
 	muxClient: MuxClient;
 	clock: ReturnType<typeof fakeClock>;
 	sockets: ReturnType<typeof fakeSockets>;
-	saw: Recorder;
+	recorder: Recorder;
 } {
 	const clock = fakeClock();
 	const sockets = fakeSockets();
-	const saw: Recorder = { channels: [], items: [], messages: [], ended: [], errors: [] };
+	const recorder: Recorder = { channels: [], items: [], messages: [], ended: [], errors: [] };
 
 	// Jitter pinned to its floor, so a backoff is exactly half its ceiling and the waits below are
 	// readable numbers rather than ranges.
 	const muxClient = new MuxClient(
 		{
-			onChannel: (state) => saw.channels.push(state),
-			onConnectionItem: (item) => saw.items.push(item.type),
-			onStreamMessage: (sessionId, message: ServerMessage) => saw.messages.push(`${sessionId}/${message.type}`),
-			onStreamEnd: (sessionId) => saw.ended.push(sessionId),
-			onStreamError: (sessionId, message) => saw.errors.push(`${sessionId || "-"}:${message}`),
+			onChannel: (state) => recorder.channels.push(state),
+			onConnectionItem: (item) => recorder.items.push(item.type),
+			onStreamMessage: (sessionId, message: ServerMessage) => recorder.messages.push(`${sessionId}/${message.type}`),
+			onStreamEnd: (sessionId) => recorder.ended.push(sessionId),
+			onStreamError: (sessionId, message) => recorder.errors.push(`${sessionId || "-"}:${message}`),
 		} satisfies MuxHandlers,
 		{
 			url: "ws://test/mux",
@@ -169,7 +168,7 @@ function harness(
 			...overrides,
 		},
 	);
-	return { muxClient, clock, sockets, saw };
+	return { muxClient, clock, sockets, recorder };
 }
 
 /** The uplink frames a socket received, as typed objects. */
@@ -187,7 +186,7 @@ function opens(socket: FakeSocket): { type: string; sessionId: string }[] {
 process.stdout.write("\nmux client: 就绪与判活\n");
 
 {
-	const { muxClient, clock, sockets, saw } = harness();
+	const { muxClient, clock, sockets, recorder } = harness();
 	muxClient.start();
 
 	// A socket that opened is not a channel yet: the ready deadline is what is running, and calling
@@ -197,7 +196,7 @@ process.stdout.write("\nmux client: 就绪与判活\n");
 		sockets.latest()?.deliver(heartbeat());
 		return muxClient.channel === "live";
 	})(), `got ${muxClient.channel}`);
-	check("心跳也交给窗口（相对时间的 tick）", saw.items.includes("heartbeat"), JSON.stringify(saw.items));
+	check("心跳也交给窗口（相对时间的 tick）", recorder.items.includes("heartbeat"), JSON.stringify(recorder.items));
 
 	// Three heartbeat intervals of quiet is the tolerance, because the tolerance is derived from what
 	// the server said rather than from a number written separately on this side.
@@ -218,7 +217,7 @@ process.stdout.write("\nmux client: 就绪与判活\n");
 process.stdout.write("\nmux client: 一次尝试的硬截止\n");
 
 {
-	const { muxClient, clock, sockets, saw } = harness();
+	const { muxClient, clock, sockets, recorder } = harness();
 	muxClient.start();
 	// A socket that opens and never delivers. The handshake completes in this state perfectly well,
 	// which is why "open" cannot be what proves a connection.
@@ -239,7 +238,7 @@ process.stdout.write("\nmux client: 一次尝试的硬截止\n");
 	check("退避未满不重试", sockets.all.length === 1, `built ${sockets.all.length}`);
 	clock.tick(1);
 	check("退避满后重试", sockets.all.length === 2, `built ${sockets.all.length}`);
-	check("重试期间窗口看到的是 connecting", saw.channels.at(-1) === "connecting", JSON.stringify(saw.channels));
+	check("重试期间窗口看到的是 connecting", recorder.channels.at(-1) === "connecting", JSON.stringify(recorder.channels));
 	muxClient.close();
 }
 
@@ -279,14 +278,14 @@ process.stdout.write("\nmux client: 重连后按引用重放\n");
 process.stdout.write("\nmux client: end 之后不再重开\n");
 
 {
-	const { muxClient, clock, sockets, saw } = harness();
+	const { muxClient, clock, sockets, recorder } = harness();
 	muxClient.start();
 	sockets.latest()?.deliver(heartbeat());
 	muxClient.retain("gone", "pane");
 	muxClient.retain("alive", "pane");
 
 	sockets.latest()?.deliver(JSON.stringify({ streamId: "gone", end: true }));
-	check("end 通知到窗口", saw.ended.includes("gone"), JSON.stringify(saw.ended));
+	check("end 通知到窗口", recorder.ended.includes("gone"), JSON.stringify(recorder.ended));
 	check("判终的流不再算被订阅", !muxClient.isWatching("gone"));
 
 	sockets.latest()?.drop();
@@ -330,7 +329,7 @@ process.stdout.write("\nmux client: 引用归零\n");
 process.stdout.write("\nmux client: 按 streamId 分派\n");
 
 {
-	const { muxClient, sockets, saw } = harness();
+	const { muxClient, sockets, recorder } = harness();
 	muxClient.start();
 	const socket = sockets.all[0];
 
@@ -341,10 +340,10 @@ process.stdout.write("\nmux client: 按 streamId 分派\n");
 	socket?.deliver("这不是 JSON");
 	socket?.deliver(JSON.stringify({ streamId: 42 }));
 
-	check("会话帧与连接帧各走各的路由", saw.messages.includes("s1/baseline") && saw.items.includes("heartbeat"), JSON.stringify(saw.messages));
+	check("会话帧与连接帧各走各的路由", recorder.messages.includes("s1/baseline") && recorder.items.includes("heartbeat"), JSON.stringify(recorder.messages));
 	check("读不懂的帧被丢掉而连接照旧活着", muxClient.channel === "live", `got ${muxClient.channel}`);
-	check("会话级错误带上会话 id", saw.errors.includes("s1:跑不起来"), JSON.stringify(saw.errors));
-	check("连接级错误不带会话 id", saw.errors.includes("-:服务端内部错误"), JSON.stringify(saw.errors));
+	check("会话级错误带上会话 id", recorder.errors.includes("s1:跑不起来"), JSON.stringify(recorder.errors));
+	check("连接级错误不带会话 id", recorder.errors.includes("-:服务端内部错误"), JSON.stringify(recorder.errors));
 	muxClient.close();
 }
 
@@ -352,8 +351,8 @@ process.stdout.write("\nmux client: 按 streamId 分派\n");
 
 process.stdout.write("\n行 store：一个写者\n");
 
-function row(id: string, modified: number, running = false, pending = false): SessionRow {
-	return { id, workDirAbsPath: "/w", createTime: 1, title: id, modifyTime: modified, running, pending };
+function row(id: string, modified: number, phase: SessionPhase = "idle"): SessionRow {
+	return { id, workDirAbsPath: "/w", createTime: 1, title: id, modifyTime: modified, phase };
 }
 
 {
@@ -362,21 +361,21 @@ function row(id: string, modified: number, running = false, pending = false): Se
 
 	// Newest activity first, and groups ordered by their own newest row — the same rule the server's
 	// hub's row store applies, so a live channel and a REST fallback draw the same list.
-	const groups = sessionRows.groups();
+	const groups = sessionRows.getSessionGroupList();
 	check("组内按 modifyTime 降序", groups[0]?.sessions.map((r) => r.id).join(",") === "b,a", JSON.stringify(groups[0]?.sessions.map((r) => r.id)));
 	check("整行替换", sessionRows.get("a")?.modifyTime === 100);
 
-	sessionRows.put({ ...row("a", 100), running: true });
-	check("增量替换整行", sessionRows.get("a")?.running === true);
+	sessionRows.put({ ...row("a", 100), phase: "running" });
+	check("增量替换整行", sessionRows.get("a")?.phase === "running");
 
 	// The rule that removes the race: while the channel owns the rows, a listing is refused outright
 	// rather than merged, so a file-derived snapshot can never put a working session back to idle.
-	const taken = sessionRows.loadFrom([{ workDirAbsPath: "/w", sessions: [row("a", 100, false)] }], true);
-	check("通道 live 时 REST 列表被拒收", taken === false && sessionRows.get("a")?.running === true, `taken=${taken}`);
+	const taken = sessionRows.loadFrom([{ workDirAbsPath: "/w", sessions: [row("a", 100, "idle")] }], true);
+	check("通道 live 时 REST 列表被拒收", taken === false && sessionRows.get("a")?.phase === "running", `taken=${taken}`);
 
-	sessionRows.loadFrom([{ workDirAbsPath: "/w", sessions: [row("a", 100, false)] }], false);
-	check("通道不在时 REST 兜底", sessionRows.get("a")?.running === false);
-	check("兜底也是整表替换（删掉的行会消失）", sessionRows.get("b") === undefined, JSON.stringify([...sessionRows.list()].map((r) => r.id)));
+	sessionRows.loadFrom([{ workDirAbsPath: "/w", sessions: [row("a", 100, "idle")] }], false);
+	check("通道不在时 REST 兜底", sessionRows.get("a")?.phase === "idle");
+	check("兜底也是整表替换（删掉的行会消失）", sessionRows.get("b") === undefined, JSON.stringify([...sessionRows.getSessionRowList()].map((r) => r.id)));
 }
 
 // ------------------------------------------------------------------- 8. reducer
@@ -409,9 +408,9 @@ process.stdout.write("\nreducer：end 与 baseline 的边界\n");
 	// left only ever came from the frame that scheduled the backoff, so there is nothing to rebuild
 	// from and the old value would be a countdown on a backoff this stream never watched begin.
 	const retrying: ViewState = { ...initialState(), retry: { attempt: 2, maxAttempts: 5, delayMs: 4000 } };
-	const afterRetry = reduce(retrying, { type: "baseline", session: snapshot("s1", true) });
+	const afterRetry = reduce(retrying, { type: "baseline", session: snapshot("s1", "running") });
 	check("baseline 清掉重试倒计时", afterRetry.retry === undefined, JSON.stringify(afterRetry.retry));
-	check("基线本身仍带着 isRetrying，头部照常显示重试中", afterRetry.snapshot?.isRetrying === false);
+	check("基线本身带着自己的阶段，头部照常显示在跑", afterRetry.snapshot?.phase === "running");
 }
 
 // ------------------------------------------------------- 9. navigation in flight
@@ -493,7 +492,7 @@ async function flushed(): Promise<void> {
 }
 
 {
-	const { muxClient, sockets, saw } = harness();
+	const { muxClient, sockets, recorder } = harness();
 	muxClient.start();
 	sockets.latest()?.deliver(heartbeat());
 
@@ -504,7 +503,7 @@ async function flushed(): Promise<void> {
 	await flushed();
 	const refused = opened();
 	check("error 帧让导航失败", refused.state === "rejected" && refused.error === "未知的会话。", JSON.stringify(refused));
-	check("窗口照原样收到这条错误", saw.errors.includes("nope:未知的会话。"), JSON.stringify(saw.errors));
+	check("窗口照原样收到这条错误", recorder.errors.includes("nope:未知的会话。"), JSON.stringify(recorder.errors));
 	check("失败不撤订阅（重试由用户发起）", muxClient.isRetained("nope") && muxClient.isWatching("nope"));
 	muxClient.close();
 }
@@ -592,7 +591,7 @@ async function flushed(): Promise<void> {
 process.stdout.write("\n两份基线：重复 open 再送一份，迟到的那份不画\n");
 
 {
-	const { muxClient, sockets, saw } = harness();
+	const { muxClient, sockets, recorder } = harness();
 	muxClient.start();
 	sockets.latest()?.deliver(heartbeat());
 
@@ -603,7 +602,7 @@ process.stdout.write("\n两份基线：重复 open 再送一份，迟到的那�
 	// handed over and none is turned into an error.
 	let series = 0;
 	const reported: string[] = [];
-	let drawn: ViewState = initialState();
+	let viewState: ViewState = initialState();
 	const navigate = (sessionId: string): (() => Outcome<SessionSnapshot>) => {
 		const mine = (series += 1);
 		const promise = muxClient.retain(sessionId, "pane", mine);
@@ -612,7 +611,7 @@ process.stdout.write("\n两份基线：重复 open 再送一份，迟到的那�
 			(snapshot) => {
 				// A snapshot for a click the pane has already left is dropped whole: no draw, no report.
 				if (mine !== series) return;
-				drawn = reduce(drawn, { type: "baseline", session: snapshot });
+				viewState = reduce(viewState, { type: "baseline", session: snapshot });
 			},
 			(error: unknown) => {
 				if (mine !== series) return;
@@ -641,17 +640,17 @@ process.stdout.write("\n两份基线：重复 open 再送一份，迟到的那�
 	const beforeComingBack = opensOn("s1");
 	const back = navigate("s1");
 	check("已订阅的会话再打开仍发 open", opensOn("s1") === beforeComingBack + 1, JSON.stringify(uplink(sockets.all[0]!)));
-	sockets.latest()?.deliver(baseline("s1", true));
+	sockets.latest()?.deliver(baseline("s1", "running"));
 	await flushed();
 	const reopened = back();
 	check(
 		"重复 open 的基线 settle 这次导航，而不是被拒绝",
-		reopened.state === "resolved" && reopened.value.running === true,
+		reopened.state === "resolved" && reopened.value.phase === "running",
 		JSON.stringify(reopened),
 	);
-	check("这份基线照常交给窗口（它是一次重画，不是一条错误）", saw.messages.filter((m) => m === "s1/baseline").length === 2, JSON.stringify(saw.messages));
-	check("也没有谁把重复 open 说成失败", saw.errors.length === 0 && reported.length === 0, JSON.stringify([saw.errors, reported]));
-	check("画的是刚到的这份（运行中的会话带 running）", drawn.snapshot?.id === "s1" && drawn.snapshot.running === true, JSON.stringify(drawn.snapshot?.running));
+	check("这份基线照常交给窗口（它是一次重画，不是一条错误）", recorder.messages.filter((m) => m === "s1/baseline").length === 2, JSON.stringify(recorder.messages));
+	check("也没有谁把重复 open 说成失败", recorder.errors.length === 0 && reported.length === 0, JSON.stringify([recorder.errors, reported]));
+	check("画的是刚到的这份（运行中的会话带 running 阶段）", viewState.snapshot?.id === "s1" && viewState.snapshot.phase === "running", JSON.stringify(viewState.snapshot?.phase));
 
 	// Two rows clicked in a row: each click asks for its own session, and the two baselines can come
 	// back in the other order — the late one belongs to a click the pane has already left.
@@ -661,7 +660,7 @@ process.stdout.write("\n两份基线：重复 open 再送一份，迟到的那�
 	sockets.latest()?.deliver(baseline("b"));
 	await flushed();
 	check("后点的那次先落地", now().state === "resolved", JSON.stringify(now()));
-	check("先落地的画面是后点的那条", drawn.snapshot?.id === "b", JSON.stringify(drawn.snapshot?.id));
+	check("先落地的画面是后点的那条", viewState.snapshot?.id === "b", JSON.stringify(viewState.snapshot?.id));
 
 	sockets.latest()?.deliver(baseline("a"));
 	await flushed();
@@ -669,9 +668,9 @@ process.stdout.write("\n两份基线：重复 open 再送一份，迟到的那�
 	// Still answered: the frame is an answer about `a`, and a promise nobody settles is a timer that
 	// fires three seconds later blaming a server that did exactly what it was asked.
 	check("迟到的基线仍答清它自己那次导航", stale.state === "resolved" && stale.value.id === "a", JSON.stringify(stale));
-	check("它被交到窗口手里（这层不吞帧）", saw.messages.includes("a/baseline"), JSON.stringify(saw.messages));
-	check("迟到的那份不画：画面仍是最后一次点击", drawn.snapshot?.id === "b", JSON.stringify(drawn.snapshot?.id));
-	check("也不报错（被作废的那次没有变成错误条）", saw.errors.length === 0 && reported.length === 0, JSON.stringify([saw.errors, reported]));
+	check("它被交到窗口手里（这层不吞帧）", recorder.messages.includes("a/baseline"), JSON.stringify(recorder.messages));
+	check("迟到的那份不画：画面仍是最后一次点击", viewState.snapshot?.id === "b", JSON.stringify(viewState.snapshot?.id));
+	check("也不报错（被作废的那次没有变成错误条）", recorder.errors.length === 0 && reported.length === 0, JSON.stringify([recorder.errors, reported]));
 	check(
 		"两条订阅都还在，也没有谁替它们发过 cancel",
 		muxClient.isRetained("a") && muxClient.isRetained("b") && !uplink(sockets.all[0]!).some((f) => f.type === "cancel"),

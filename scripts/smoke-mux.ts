@@ -10,16 +10,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { muxUpgrade, sessionListeners } from "@my-agent/trigger";
-import { createMuxServer } from "@my-agent/trigger";
-import { createSessionAgent } from "@my-agent/domain";
+import { createMuxServer, MuxController } from "@my-agent/trigger";
+import { createSessionAgent, isBusyPhase } from "@my-agent/domain";
 import { SessionController, SystemController } from "@my-agent/trigger";
 import { createRoutes } from "@my-agent/trigger";
 import { Router } from "@my-agent/trigger";
 import { createServer } from "@my-agent/trigger";
 import { createFakeTransport, fakeAssistantMessage, type FakeTransport } from "./fake-transport.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
-import type { Agent, SessionRow, SessionSnapshot, ModelConfig } from "@my-agent/domain";
+import type { Agent, SessionPhase, SessionRow, SessionSnapshot, ModelConfig } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
+import { internalsOf } from "./agent-internals.ts";
 
 let failures = 0;
 
@@ -51,7 +52,7 @@ async function prompt(base: string, sessionId: string, text: string): Promise<nu
 interface ReadSession {
 	id: string;
 	leafId: string | null;
-	running: boolean;
+	phase: SessionPhase;
 	messages: unknown[];
 	messageEntryIds: (string | null)[];
 	branchGraph: { main: unknown[]; branches: unknown[] };
@@ -67,7 +68,7 @@ async function settleRun(base: string, sessionId: string, ms = 15_000): Promise<
 	const deadline = Date.now() + ms;
 	for (;;) {
 		const session = await readSession(base, sessionId);
-		if (session?.running === false) return true;
+		if (session !== undefined && !isBusyPhase(session.phase)) return true;
 		if (Date.now() > deadline) return false;
 		await sleep(50);
 	}
@@ -89,7 +90,7 @@ function lastBaselineOn(wire: WireClient, sessionId: string): { session: Session
 	return wire.items(sessionId).filter((message) => message.type === "baseline").at(-1) as { session: SessionSnapshot } | undefined;
 }
 
-const rows: ModelConfig[] = [
+const modelConfigList: ModelConfig[] = [
 	{
 		name: "scripted",
 		baseUrl: "http://127.0.0.1:1/v1",
@@ -119,15 +120,14 @@ async function openRig(): Promise<Rig> {
 		modelPort: transport.modelPort,
 		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: join(root, "sessions") }),
 	});
-	agent.replaceModels(rows);
+	agent.replaceModels(modelConfigList);
 
-	const listeners = sessionListeners({ agent });
-	const deps = { agent, workDirAbsPath: root };
-	const muxServer = createMuxServer({ agent }, { heartbeatIntervalMs: 150 });
+	const listeners = sessionListeners(agent);
+	const muxServer = createMuxServer(new MuxController(agent), { heartbeatIntervalMs: 150 });
 	const router = new Router(
 		createRoutes({
-			systemController: new SystemController(deps, listeners),
-			sessionController: new SessionController(deps, listeners),
+			systemController: new SystemController(agent, root),
+			sessionController: new SessionController(agent, root, listeners),
 		}),
 	);
 	const httpServerHandle = await createServer({ router, clientDir: "packages/web/dist", onUpgrade: muxUpgrade(muxServer) });
@@ -154,10 +154,10 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("a connection opens with the overview and a heartbeat\n");
 
-	const wire: WireClient = await connect(`${rig.url.replace("http", "ws")}/mux`);
-	const overview = await wire.waitForConnection((envelope) => (envelope.item?.type ?? "") === "sessions");
+	const wireClient: WireClient = await connect(`${rig.url.replace("http", "ws")}/mux`);
+	const overview = await wireClient.waitForConnection((envelope) => (envelope.item?.type ?? "") === "sessions");
 	check("the connection-level overview arrived", overview !== undefined);
-	const heartbeat = await wire.waitForConnection((envelope) => (envelope.item?.type ?? "") === "heartbeat");
+	const heartbeat = await wireClient.waitForConnection((envelope) => (envelope.item?.type ?? "") === "heartbeat");
 	check("so did a heartbeat", heartbeat !== undefined);
 	const everyMs = (heartbeat?.item as { everyMs?: number } | undefined)?.everyMs;
 	check("the heartbeat names its own interval", typeof everyMs === "number" && everyMs > 0, String(everyMs));
@@ -165,7 +165,7 @@ try {
 	// 不得骑在 session 的 streamId 上。
 	check(
 		"neither of them rode a session's stream",
-		wire.frames
+		wireClient.frames
 			.filter((frame) => frame.streamId !== null)
 			.every((frame) => "item" in frame && !["sessions", "heartbeat", "session_row"].includes((frame.item as { type: string }).type)),
 	);
@@ -177,9 +177,9 @@ try {
 
 	const created = await request(rig.url, "POST", "/api/sessions", { text: "the lane conversation" });
 	const laneId = (created.payload as { sessionId: string }).sessionId;
-	const lane = await wire.open(laneId);
+	const lane = await wireClient.open(laneId);
 	check("the first frame on the stream is the session's baseline", lane.id === laneId);
-	check("and an idle session says so", lane.running === false, String(lane.running));
+	check("and an idle session says so", lane.phase === "idle", lane.phase);
 
 	// 第二次 `open` 要求的是与第一次相同的东西——这个 session 现在的状态，及其后的一切——所以
 	// 它的应答是已存在流上再多一份 baseline，底下的订阅原样不动（ADR-0009 决定 1）。这正是窗格
@@ -187,15 +187,15 @@ try {
 	// 是回程唯一可能得到的应答。
 	//
 	// 轮询而非固定 sleep 后采样：baseline 从 session 的文件上读，被等待的是帧，不是一段时长。
-	const beforeDuplicate = baselinesOn(wire, laneId);
-	wire.send({ type: "open", sessionId: laneId });
-	check("the duplicate open was answered with another baseline", await until(() => baselinesOn(wire, laneId) > beforeDuplicate, 5_000), JSON.stringify(wire.endOf(laneId)));
+	const beforeDuplicate = baselinesOn(wireClient, laneId);
+	wireClient.send({ type: "open", sessionId: laneId });
+	check("the duplicate open was answered with another baseline", await until(() => baselinesOn(wireClient, laneId) > beforeDuplicate, 5_000), JSON.stringify(wireClient.endOf(laneId)));
 	// 它已有的流原样未动：没有 error、没有 end、订阅还是同一个——下面的检查通过再次使用这条
 	// 车道来证明这一点。
 	check(
 		"and the stream it already had is untouched",
-		wire.endOf(laneId).errors.length === 0 && !wire.endOf(laneId).ended,
-		JSON.stringify(wire.endOf(laneId)),
+		wireClient.endOf(laneId).errors.length === 0 && !wireClient.endOf(laneId).ended,
+		JSON.stringify(wireClient.endOf(laneId)),
 	);
 
 	// ---------------------------------------------------------------------------------------------
@@ -203,9 +203,9 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("an unknown session is an error frame, not a dropped connection\n");
 
-	wire.send({ type: "open", sessionId: "does-not-exist" });
-	check("the unknown open was answered with an error", await until(() => wire.endOf("does-not-exist").errors.length > 0, 5_000), JSON.stringify(wire.endOf("does-not-exist")));
-	check("and an end", await until(() => wire.endOf("does-not-exist").ended, 5_000), JSON.stringify(wire.endOf("does-not-exist")));
+	wireClient.send({ type: "open", sessionId: "does-not-exist" });
+	check("the unknown open was answered with an error", await until(() => wireClient.endOf("does-not-exist").errors.length > 0, 5_000), JSON.stringify(wireClient.endOf("does-not-exist")));
+	check("and an end", await until(() => wireClient.endOf("does-not-exist").ended, 5_000), JSON.stringify(wireClient.endOf("does-not-exist")));
 	// 连接本身未被触碰：一条车道上的失误不得殃及其他。下一个检查通过再次使用通道来证明它活着。
 
 	// ---------------------------------------------------------------------------------------------
@@ -213,14 +213,14 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("nonsense uplink is dropped and logged, not fatal\n");
 
-	wire.send({ type: "teleport", sessionId: laneId });
-	wire.send({ note: "not even a frame" });
-	wire.sendRaw("this is not JSON at all");
+	wireClient.send({ type: "teleport", sessionId: laneId });
+	wireClient.send({ note: "not even a frame" });
+	wireClient.sendRaw("this is not JSON at all");
 	// 活着的证据来自唯一一种只有正常工作的连接才会自己产生的载荷：心跳保持它的间隔，三次心跳
 	// 意味着定时器的三轮往返熬过了那些胡话。
-	const heartbeatsBefore = wire.connection().filter((envelope) => envelope.item?.type === "heartbeat").length;
+	const heartbeatsBefore = wireClient.connection().filter((envelope) => envelope.item?.type === "heartbeat").length;
 	await sleep(600);
-	const heartbeatsAfter = wire.connection().filter((envelope) => envelope.item?.type === "heartbeat").length;
+	const heartbeatsAfter = wireClient.connection().filter((envelope) => envelope.item?.type === "heartbeat").length;
 	check("heartbeats kept their interval through the nonsense", heartbeatsAfter > heartbeatsBefore, `${heartbeatsBefore} -> ${heartbeatsAfter}`);
 
 	// ---------------------------------------------------------------------------------------------
@@ -230,12 +230,12 @@ try {
 
 	const second = await request(rig.url, "POST", "/api/sessions", { text: "the other conversation" });
 	const otherId = (second.payload as { sessionId: string }).sessionId;
-	const other = await wire.open(otherId);
+	const other = await wireClient.open(otherId);
 	check("the second stream opened with its own baseline", other.id === otherId && otherId !== laneId);
 
 	rig.transport.setResponses([fakeAssistantMessage("a".repeat(2000))]);
 	check("the prompt was accepted", (await prompt(rig.url, laneId, "say something long")) === 202);
-	const running = await wire.waitFor(laneId, (message) => message.type === "status" && (message as { running?: boolean }).running === true, 10_000);
+	const running = await wireClient.waitFor(laneId, (message) => message.type === "status" && isBusyPhase(message.phase), 10_000);
 	check("the run announced itself on its own lane", running !== undefined);
 
 	// 同一边界的重新接上一半，也是重复 `open` 存在的理由：别的东西（这里是 run）仍持有这个
@@ -245,17 +245,17 @@ try {
 	// 之前重接上的话它诚实地一行都没有。
 	await until(
 		() =>
-			wire
+			wireClient
 				.items(laneId)
 				.some((message) => message.type === "event" && (message as { event: { type: string } }).event.type === "message_update"),
 		10_000,
 	);
-	const laneEvents = (): number => wire.items(laneId).filter((message) => message.type === "event").length;
+	const laneEvents = (): number => wireClient.items(laneId).filter((message) => message.type === "event").length;
 	const eventsBeforeReattach = laneEvents();
-	const baselinesBeforeReattach = baselinesOn(wire, laneId);
-	wire.send({ type: "open", sessionId: laneId });
-	check("a duplicate open mid-run is answered with a baseline too", await until(() => baselinesOn(wire, laneId) > baselinesBeforeReattach, 5_000), JSON.stringify(wire.endOf(laneId)));
-	const reattached = lastBaselineOn(wire, laneId);
+	const baselinesBeforeReattach = baselinesOn(wireClient, laneId);
+	wireClient.send({ type: "open", sessionId: laneId });
+	check("a duplicate open mid-run is answered with a baseline too", await until(() => baselinesOn(wireClient, laneId) > baselinesBeforeReattach, 5_000), JSON.stringify(wireClient.endOf(laneId)));
+	const reattached = lastBaselineOn(wireClient, laneId);
 	check("and that baseline is the live state, partial answer included", reattached?.session.partial !== undefined, JSON.stringify(reattached?.session.partial));
 	// 帧序，整件事赖以成立的性质：baseline 到达*流内部*，delta 继续向它追加——不是第二条流，
 	// 不是 end，没有东西被重放两次。
@@ -263,14 +263,14 @@ try {
 
 	// run 流式期间，空闲的车道必须保持安静、心跳继续到来。
 	await sleep(300);
-	const heartbeatsDuring = wire.connection().filter((envelope) => envelope.item?.type === "heartbeat").length;
+	const heartbeatsDuring = wireClient.connection().filter((envelope) => envelope.item?.type === "heartbeat").length;
 	check("heartbeats kept arriving during the run", heartbeatsDuring > 0, String(heartbeatsDuring));
-	const idleLaneFrames = wire.items(otherId).filter((message) => message.type === "event");
+	const idleLaneFrames = wireClient.items(otherId).filter((message) => message.type === "event");
 	check("the idle lane received no event of the other session's run", idleLaneFrames.length === 0, String(idleLaneFrames.length));
 
 	// run 产出的每一帧事件都坐在运行中 session 自己的车道上——且不在其他任何一条上。
 	const eventLanes = new Set(
-		wire.frames.filter((frame) => "item" in frame && (frame.item as { type: string }).type === "event").map((frame) => frame.streamId),
+		wireClient.frames.filter((frame) => "item" in frame && (frame.item as { type: string }).type === "event").map((frame) => frame.streamId),
 	);
 	check(
 		"the run's content sat only on its own lane",
@@ -285,7 +285,7 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("a lane dropped and reattached converges on now\n");
 
-	wire.cancel(laneId);
+	wireClient.cancel(laneId);
 	// 变化发生在没有任何东西看着这条车道的时候：来自另一个窗口的 prompt，发在这个连接刚刚
 	// 停止监听的 session 上。
 	rig.transport.setResponses([fakeAssistantMessage("second answer")]);
@@ -295,19 +295,19 @@ try {
 	// re-open 成为一次诚实的冷读：活半在场时的 baseline 读的是袋里的在飞状态。
 	check(
 		"the settled run's state is gone, so the re-open is an honest cold one",
-		await until(() => !rig.agent.hasLiveHalf(laneId), 10_000),
-		String(rig.agent.hasLiveHalf(laneId)),
+		await until(() => !internalsOf(rig.agent).hasLiveHalf(laneId), 10_000),
+		String(internalsOf(rig.agent).hasLiveHalf(laneId)),
 	);
 
-	const baselinesBefore = baselinesOn(wire, laneId);
-	const reopened = await wire.open(laneId);
-	const fresh = lastBaselineOn(wire, laneId);
+	const baselinesBefore = baselinesOn(wireClient, laneId);
+	const reopened = await wireClient.open(laneId);
+	const fresh = lastBaselineOn(wireClient, laneId);
 	const stored = await readSession(rig.url, laneId);
 	check("reopening answered with a baseline", reopened.id === laneId);
 	check(
 		"it is a second baseline, not a continuation",
-		baselinesOn(wire, laneId) === baselinesBefore + 1,
-		`${baselinesBefore} -> ${baselinesOn(wire, laneId)}`,
+		baselinesOn(wireClient, laneId) === baselinesBefore + 1,
+		`${baselinesBefore} -> ${baselinesOn(wireClient, laneId)}`,
 	);
 	check(
 		"and it says what the session looks like now, not what it looked like before",
@@ -331,25 +331,25 @@ try {
 	const branchEntry = before?.messageEntryIds.find((id): id is string => typeof id === "string");
 	check("the session has a message entry to branch at", branchEntry !== undefined);
 	if (branchEntry !== undefined && before !== undefined) {
-		const baselinesAt = baselinesOn(wire, laneId);
+		const baselinesAt = baselinesOn(wireClient, laneId);
 		const moved = await request(rig.url, "POST", `/api/sessions/${encodeURIComponent(laneId)}/branch`, { entryId: branchEntry, descend: false });
 		check("the branch move was accepted", moved.status === 200, String(moved.status));
 
 		// 等计数增长，然后读最新的那份：`waitFor` 从头匹配，而这条车道已经带着上面各节的
 		// baseline。
-		const grew = await until(() => baselinesOn(wire, laneId) > baselinesAt, 5_000);
-		const changed = lastBaselineOn(wire, laneId);
+		const grew = await until(() => baselinesOn(wireClient, laneId) > baselinesAt, 5_000);
+		const changed = lastBaselineOn(wireClient, laneId);
 		check(
 			"the subscription was told — by a whole new baseline, not a difference",
-			grew && baselinesOn(wire, laneId) === baselinesAt + 1,
-			`${baselinesAt} -> ${baselinesOn(wire, laneId)}`,
+			grew && baselinesOn(wireClient, laneId) === baselinesAt + 1,
+			`${baselinesAt} -> ${baselinesOn(wireClient, laneId)}`,
 		);
 		check("and the move is inside it", changed?.session.leafId === branchEntry, JSON.stringify(changed?.session.leafId));
 	}
 
 	// 这条车道在会话没有被谁「使用着」的情况下继续活着——观看从来不是簿记，这是新契约值得写下
 	// 的那一半。
-	check("and the lane stays subscribed: watching is not holding", !wire.endOf(laneId).ended, JSON.stringify(wire.endOf(laneId)));
+	check("and the lane stays subscribed: watching is not holding", !wireClient.endOf(laneId).ended, JSON.stringify(wireClient.endOf(laneId)));
 
 	// ---------------------------------------------------------------------------------------------
 	// 8. Acceptance edge 3 (the overview half): a run with no subscriber still moves its row.
@@ -359,7 +359,7 @@ try {
 	const unwatched = await request(rig.url, "POST", "/api/sessions", { text: "the unwatched conversation" });
 	const unwatchedId = (unwatched.payload as { sessionId: string }).sessionId;
 	const rowsForSession = (): SessionRow[] =>
-		wire
+		wireClient
 			.connection()
 			.map(rowOf)
 			.filter((row): row is SessionRow => row?.id === unwatchedId);
@@ -370,21 +370,22 @@ try {
 
 	rig.transport.setResponses([fakeAssistantMessage("unwatched run ".repeat(20))]);
 	check("the prompt was accepted", (await prompt(rig.url, unwatchedId, "run without a viewer")) === 202);
-	// running:true 的行是锚点：下面的"结束"指的是在它*之后*到达的行，不是随便哪行说 false 的
-	// ——run 前的那行也说 false，而且这个装置的剧本化回答带着比 prompt 更老的时间戳，它的条目
+	// `running`/`retrying` 的行是锚点：下面的"结束"指的是在它*之后*到达的行，不是随便哪行说 idle 的
+	// ——run 前的那行也是 idle，而且这个装置的剧本化回答带着比 prompt 更老的时间戳，它的条目
 	// 永远不推进 `modifyTime`，两行共享同一个戳。到达顺序是这里唯一诚实的"之后"。
-	check("the run announced itself on its row", await until(() => rowsForSession().some((row) => row.running === true), 5_000), JSON.stringify(rowsForSession()));
-	const runningIndex = rowsForSession().findIndex((row) => row.running === true);
+	const inFlight = (row: SessionRow): boolean => row.phase !== undefined && isBusyPhase(row.phase);
+	check("the run announced itself on its row", await until(() => rowsForSession().some(inFlight), 5_000), JSON.stringify(rowsForSession()));
+	const runningIndex = rowsForSession().findIndex(inFlight);
 	check("it settled", await settleRun(rig.url, unwatchedId));
-	// 循环里 `running` 先变 false，session 才发布这个事实，所以说着 `running: false` 的行可能
+	// 循环里阶段先离开在飞，session 才发布这个事实，所以说着 `idle` 的行可能
 	// 比读路径已经开始作答晚一拍落地。
-	await until(() => rowsForSession().some((row, index) => index > runningIndex && row.running === false), 5_000);
+	await until(() => rowsForSession().some((row, index) => index > runningIndex && row.phase === "idle"), 5_000);
 
 	// 行升上去又降回来，文件的最后一条消息把它向前推——全程都在连接级座位上观察，那个 session
 	// 没有打开任何逻辑流。
 	const allRows = rowsForSession();
-	const finishedIndex = allRows.findIndex((row, index) => index > runningIndex && row.running === false);
-	check("the row reported the run while it was in flight", runningIndex >= 0, JSON.stringify(allRows.map((row) => row.running)));
+	const finishedIndex = allRows.findIndex((row, index) => index > runningIndex && row.phase === "idle");
+	check("the row reported the run while it was in flight", runningIndex >= 0, JSON.stringify(allRows.map((row) => row.phase)));
 	check("and reported it finished afterwards", finishedIndex > runningIndex, JSON.stringify(allRows));
 	check(
 		"birth itself put the row on the connection seat",
@@ -406,10 +407,10 @@ try {
 	const started = Date.now();
 	await rig.close();
 	check("closing the rig with a live connection returns", Date.now() - started < 5_000, `${Date.now() - started} ms`);
-	const closed = await wire.closed();
+	const closed = await wireClient.closed();
 	check("the client saw the connection end", typeof closed.code === "number");
 
-	await wire.close().catch(() => {});
+	await wireClient.close().catch(() => {});
 } catch (error) {
 	failures += 1;
 	process.stdout.write(`\nFAIL ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);

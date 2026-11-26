@@ -1,7 +1,7 @@
 // hooks 子包的机制半（2026-11-22 自 agent 根的 hooks.ts 独立成包，ADR-0041）：一张按名字键控的
 // 处理器表，与它的两个动词。形状半（`HookMap` / `HookName` / `HookEvent` / `HookResult` / `Hooks`）
-// 住本包自己的 types.ts（ADR-0043）——编排层与宿主从那里导入。
-import type { HookEvent, HookMap, HookName, HookResult, Hooks } from "./types.ts";
+// 住根 types.ts（agent 包的限界上下文，2026-11-24）——编排层与宿主从那里导入。
+import type { HookEvent, HookMap, HookName, HookResult, Hooks } from "../types.ts";
 
 /** 处理器的答案，或它的 promise：审批闸门在用户作答之前无法作答。 */
 type MaybePromise<T> = T | Promise<T>;

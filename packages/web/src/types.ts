@@ -11,7 +11,7 @@ import type {
 	BashSettings,
 	BranchGraph,
 	ConnectionItem,
-	DirectoryGroup,
+	SessionGroup,
 	FileDiff,
 	GlobalSettingsSnapshot,
 	ModeSettings,
@@ -280,6 +280,16 @@ export interface ViewState {
 	pendingEntries: PendingEntry[];
 	/** 会话的分支图，随每个快照更新，供头部的条目和分支页使用。 */
 	branchGraph?: BranchGraph;
+	/**
+	 * 历史分页事实，随 baseline 更新：`items` 只画了链尾一页时说明往前还有没有、游标在哪。
+	 *
+	 * `oldestEntryId` 是本页最早一条消息背后的 entry id，下一次往上翻的 `before`；摘要消息位回落
+	 * 到检查点行自己的 id。`null` 是「没有可定位的行，往前也没有历史」——只剩空会话一种情形。
+	 * 全量交付的快照没有这个字段——历史就在 items 里，无可再翻。
+	 */
+	history?: { hasMore: boolean; oldestEntryId: string | null };
+	/** 往上翻页的一页已经在路上：防重入，也让 transcript 画出加载中的状态。 */
+	historyLoading?: boolean;
 	streaming: boolean;
 	usage: UsageTotals;
 	approvals: PendingApproval[];
@@ -292,7 +302,7 @@ export interface ViewState {
 	/** 主题、字号和审批集。服务端应答过一次之前缺席。 */
 	settings?: GlobalSettingsSnapshot;
 	/** 本构建注册的工具名清单（ADR-0020），启动时从 `GET /api/tools` 取一次。拉取应答之前缺席。 */
-	toolNames?: string[];
+	getToolNameList?: string[];
 	error?: string;
 }
 
@@ -528,7 +538,7 @@ export interface SettingsState {
 	 * 本构建注册的工具名清单（ADR-0020），启动时从 `GET /api/tools` 取一次。名字清单是进程级
 	 * 事实、不随会话走，所以不再经过快照；清单还没取到的一瞬是空表，六个内置顶上。
 	 */
-	toolNames: readonly string[];
+	getToolNameList: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -628,7 +638,7 @@ export interface SidebarHandlers {
 
 export interface SidebarState {
 	/** 每个有存储会话的目录，最近使用在前。 */
-	directories: readonly DirectoryGroup[];
+	directories: readonly SessionGroup[];
 	activeSessionId?: string;
 	/**
 	 * 本窗口的草稿会话，按本地 id；缺失表示没有草稿。

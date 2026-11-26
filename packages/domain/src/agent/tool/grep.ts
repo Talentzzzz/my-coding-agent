@@ -5,7 +5,7 @@ import { Type, type Static } from "typebox";
 import { displayToolPath, resolveToolPath } from "./workdir.ts";
 import { DEFAULT_EXCLUDES } from "./glob.ts";
 import { truncate, truncateList } from "./truncate.ts";
-import { textResult, throwIfAborted } from "./types.ts";
+import { textResult, throwIfAborted } from "../types.ts";
 
 const MAX_MATCHES = 200;
 const MAX_FILES_SCANNED = 5_000;
@@ -45,9 +45,9 @@ export async function runGrep(
 	const info = await stat(absRoot).catch(() => undefined);
 	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(workDirAbsPath, absRoot)}`);
 
-	let expression: RegExp;
+	let regExp: RegExp;
 	try {
-		expression = new RegExp(params.fixed === true ? escapeRegExp(params.pattern) : params.pattern, "u");
+		regExp = new RegExp(params.fixed === true ? escapeRegExp(params.pattern) : params.pattern, "u");
 	} catch (error) {
 		throw new Error(`Invalid pattern: ${(error as Error).message}`);
 	}
@@ -77,8 +77,8 @@ export async function runGrep(
 		for (let index = 0; index < lines.length; index += 1) {
 			const line = (lines[index] ?? "").replace(/\r$/, "");
 			if (line.length > MAX_LINE_LENGTH) continue;
-			expression.lastIndex = 0;
-			if (!expression.test(line)) continue;
+			regExp.lastIndex = 0;
+			if (!regExp.test(line)) continue;
 			matchCount += 1;
 			if (hits.length < MAX_MATCHES) {
 				hits.push(`${displayToolPath(workDirAbsPath, absPath)}:${index + 1}: ${line.trim().slice(0, MAX_LINE_LENGTH)}`);

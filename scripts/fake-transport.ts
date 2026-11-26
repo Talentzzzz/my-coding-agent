@@ -356,7 +356,7 @@ export function createFakeTransport(options: FakeTransportOptions = {}): FakeTra
 	const maxTokenSize = Math.max(minTokenSize, options.tokenSize?.max ?? DEFAULT_MAX_TOKEN_SIZE);
 	const tokensPerSecond = options.tokensPerSecond;
 	const fakeState: FakeState = { callCount: 0, apiKeys: [], thinkingLevels: [] };
-	let pendingResponses: FakeResponseStep[] = [];
+	let pendingFakeResponseStepList: FakeResponseStep[] = [];
 
 	const resolveResponse = async (
 		step: FakeResponseStep,
@@ -370,7 +370,7 @@ export function createFakeTransport(options: FakeTransportOptions = {}): FakeTra
 
 	const stream = (model: Model<string>, context: Context, streamOptions?: ModelPortRequestOptions) => {
 		const assistantMessageEventStream = createAssistantMessageEventStream();
-		const step = pendingResponses.shift();
+		const step = pendingFakeResponseStepList.shift();
 		fakeState.callCount++;
 		// 在这里记录而不是在调用点断言：key 与 thinking 等级骑在 host 为本次请求构建的模型上，
 		// 所以这是检查能看到"一个请求实际会发送什么"的唯一地方。
@@ -406,13 +406,13 @@ export function createFakeTransport(options: FakeTransportOptions = {}): FakeTra
 		},
 		fakeState,
 		setResponses(responses: FakeResponseStep[]) {
-			pendingResponses = [...responses];
+			pendingFakeResponseStepList = [...responses];
 		},
 		appendResponses(responses: FakeResponseStep[]) {
-			pendingResponses.push(...responses);
+			pendingFakeResponseStepList.push(...responses);
 		},
 		getPendingResponseCount() {
-			return pendingResponses.length;
+			return pendingFakeResponseStepList.length;
 		},
 	};
 }

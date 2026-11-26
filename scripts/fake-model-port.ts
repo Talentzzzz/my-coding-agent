@@ -71,14 +71,14 @@ function userTextMessage(text: string): Message {
 }
 
 export function createFakeModelPort(): FakeModelPort {
-	const requests: RecordedRequest[] = [];
-	let pendingResponses: CannedResponse[] = [];
+	const recordedRequestList: RecordedRequest[] = [];
+	let pendingCannedResponseList: CannedResponse[] = [];
 	return {
-		requests,
+		requests: recordedRequestList,
 		port: {
 			request: (model: Model, context: Context, options?: ModelPortRequestOptions) => {
 				const assistantMessageEventStream = createAssistantMessageEventStream();
-				requests.push({
+				recordedRequestList.push({
 					model,
 					thinkingLevel: model.thinkingLevel,
 					// system 消息的正文就是 prompt（`createSystemMessage` 的产物；文本消息的 content
@@ -88,7 +88,7 @@ export function createFakeModelPort(): FakeModelPort {
 					maxTokens: options?.maxTokens,
 					signal: options?.signal,
 				});
-				const step = pendingResponses.shift();
+				const step = pendingCannedResponseList.shift();
 				queueMicrotask(() => {
 					if (!step) {
 						const message: AssistantMessage = {
@@ -131,7 +131,7 @@ export function createFakeModelPort(): FakeModelPort {
 			},
 		},
 		program(responses: CannedResponse[]) {
-			pendingResponses = [...responses];
+			pendingCannedResponseList = [...responses];
 		},
 	};
 }

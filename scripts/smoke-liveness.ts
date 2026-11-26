@@ -18,7 +18,7 @@ import type { ChannelState, MuxSocket, MuxSocketFactory, MuxSocketHandlers } fro
 import { faultyProxy, type FaultyProxy } from "./wire/proxy.ts";
 import { until } from "./wire/client.ts";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
-import { type ModelConfig } from "@my-agent/domain";
+import { isBusyPhase, type ModelConfig, type SessionPhase } from "@my-agent/domain";
 import type { ServerMessage } from "@my-agent/domain";
 
 let failures = 0;
@@ -63,7 +63,7 @@ const home = await mkdtemp(join(tmpdir(), "my-agent-liveness-home-"));
 const storeRoot = join(home, "sessions");
 
 /** 出生那一轮驱动的剧本化模型。它的端点永远不会被拨通：transport 自己应答。 */
-const modelRows: ModelConfig[] = [
+const modelConfigList: ModelConfig[] = [
 	{
 		name: "scripted",
 		baseUrl: "http://127.0.0.1:1/v1",
@@ -77,7 +77,8 @@ const modelRows: ModelConfig[] = [
 /** session 自己的快照是否说有一次 run 在途——判断出生那一轮何时落定用。 */
 async function running(base: string, sessionId: string): Promise<boolean> {
 	const response = await fetch(`${base}/api/sessions/${encodeURIComponent(sessionId)}`);
-	return ((await response.json()) as { session: { running: boolean } }).session.running;
+	const phase = ((await response.json()) as { session: { phase: SessionPhase } }).session.phase;
+	return isBusyPhase(phase);
 }
 
 // 心跳间隔是本 smoke 的整个时钟：服务器每 50 ms 说一次话，客户端容忍其中三次（它自己的规则，
@@ -85,7 +86,7 @@ async function running(base: string, sessionId: string): Promise<boolean> {
 const transport = createFakeTransport();
 const server: BootedServer = await start({ workDirAbsPath: root, port: 0, mux: { heartbeatIntervalMs: 50 }, modelPort: transport.modelPort, settingsHome: home });
 // 出生请求需要一行模型（ADR-0021：它自带第一条消息，于是那一轮当场开跑）。
-server.agent.replaceModels(modelRows);
+server.agent.replaceModels(modelConfigList);
 const proxy: FaultyProxy = await faultyProxy(new URL(server.url));
 
 const observed: Observed = { channels: [], heartbeats: 0, baselines: [], ended: [], errors: [] };

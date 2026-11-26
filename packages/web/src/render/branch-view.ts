@@ -308,7 +308,7 @@ export class BranchView {
 		}
 
 		const currentId = graph.main.at(-1)?.entryId;
-		const cards: HTMLElement[] = laid.nodes.map((node) => {
+		const htmlElementList: HTMLElement[] = laid.nodes.map((node) => {
 			const card = element("button", "gnode", undefined, { type: "button", "data-id": node.node.entryId });
 			card.style.left = `${node.depth * STEP_X}px`;
 			card.style.top = `${dotY(node.lane) - metrics.node / 2}px`;
@@ -331,7 +331,7 @@ export class BranchView {
 			return card;
 		});
 
-		this.zoomLayer.replaceChildren(svg, ...cards);
+		this.zoomLayer.replaceChildren(svg, ...htmlElementList);
 		this.applyTransform();
 		this.paintTools();
 	}
@@ -485,15 +485,15 @@ function cardMetrics(host: HTMLElement): CardMetrics {
  * 保证它先到，这一条只是手改文件的兜底。
  */
 function layout(graph: BranchGraph, metrics: CardMetrics): Layout {
-	const nodes: LaidNode[] = [];
+	const laidNodeList: LaidNode[] = [];
 	const byId = new Map<string, LaidNode>();
-	const lists: LaidList[] = [];
+	const laidListList: LaidList[] = [];
 	let lane = 1;
 
 	graph.main.forEach((node, depth) => {
-		const laid: LaidNode = { node, depth, lane: 0, onMain: true };
-		nodes.push(laid);
-		byId.set(node.entryId, laid);
+		const laidNode: LaidNode = { node, depth, lane: 0, onMain: true };
+		laidNodeList.push(laidNode);
+		byId.set(node.entryId, laidNode);
 	});
 
 	for (const list of graph.branches) {
@@ -506,20 +506,20 @@ function layout(graph: BranchGraph, metrics: CardMetrics): Layout {
 			depth += 1;
 			// 节点 id 全图唯一（服务端的前缀路规则保证）；重见即被手改成环的文件，丢掉多余的。
 			if (byId.has(node.entryId)) continue;
-			const laid: LaidNode = { node, depth, lane: row, onMain: false };
-			laidNodes.push(laid);
-			nodes.push(laid);
-			byId.set(node.entryId, laid);
+			const laidNode: LaidNode = { node, depth, lane: row, onMain: false };
+			laidNodes.push(laidNode);
+			laidNodeList.push(laidNode);
+			byId.set(node.entryId, laidNode);
 		}
-		if (laidNodes.length > 0) lists.push({ attach, nodes: laidNodes });
+		if (laidNodes.length > 0) laidListList.push({ attach, nodes: laidNodes });
 	}
 
-	const depths = nodes.reduce((max, node) => Math.max(max, node.depth), 0) + 1;
+	const depths = laidNodeList.reduce((max, node) => Math.max(max, node.depth), 0) + 1;
 	const lanes = Math.max(lane, 1);
 	return {
-		nodes,
+		nodes: laidNodeList,
 		byId,
-		lists,
+		lists: laidListList,
 		width: (depths - 1) * STEP_X + DOT_X + NODE_W,
 		height: lanes * metrics.lane,
 	};

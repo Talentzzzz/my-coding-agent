@@ -14,6 +14,7 @@ import type { MuxHandlers } from "../packages/web/src/types.ts";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
 import type { ConnectionItem, ServerMessage } from "@my-agent/domain";
+import { isBusyPhase, type SessionPhase } from "@my-agent/domain";
 import type { ModelConfig } from "@my-agent/domain";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-mux-live-"));
@@ -50,7 +51,8 @@ async function postPrompt(base: string, sessionId: string, text: string): Promis
 /** session 自己的快照是否说有一次 run 在途。 */
 async function running(base: string, sessionId: string): Promise<boolean> {
 	const response = await fetch(`${base}/api/sessions/${encodeURIComponent(sessionId)}`);
-	return ((await response.json()) as { session: { running: boolean } }).session.running;
+	const phase = ((await response.json()) as { session: { phase: SessionPhase } }).session.phase;
+	return isBusyPhase(phase);
 }
 
 /**
@@ -60,13 +62,13 @@ async function running(base: string, sessionId: string): Promise<boolean> {
  * 它正是下面 `onStreamMessage` 镜像的那个释放信号。
  */
 function settled(message: ServerMessage): boolean {
-	if (message.type === "status") return !message.running;
-	if (message.type === "baseline") return !message.session.running;
+	if (message.type === "status") return !isBusyPhase(message.phase);
+	if (message.type === "baseline") return !isBusyPhase(message.session.phase);
 	return false;
 }
 
 /** run 那一节驱动的剧本化模型。它的端点永远不会被拨通：transport 自己应答。 */
-const modelRows: ModelConfig[] = [
+const modelConfigList: ModelConfig[] = [
 	{
 		name: "scripted",
 		baseUrl: "http://127.0.0.1:1/v1",
@@ -85,7 +87,7 @@ const transport = createFakeTransport({ tokensPerSecond: 400 });
 const heartbeatEveryMs = 1_000;
 const server = await start({ workDirAbsPath: root, port: 0, mux: { heartbeatIntervalMs: heartbeatEveryMs }, modelPort: transport.modelPort, settingsHome: home });
 // 启动后、任何 prompt 之前交给 hub：下面那一节 run 需要一个可供运行的模型。
-server.agent.replaceModels(modelRows);
+server.agent.replaceModels(modelConfigList);
 
 try {
 	// 启动时现在不选任何东西，所以本 smoke 驱动的 session 是显式创建返回的那个。出生请求自带第一条
@@ -102,7 +104,7 @@ try {
 	check("开场 run 落定了", await until(async () => (await running(server.url, sessionId)) === false));
 
 	const channels: string[] = [];
-	const items: ConnectionItem[] = [];
+	const connectionItemList: ConnectionItem[] = [];
 	const messages: { sessionId: string; type: string }[] = [];
 	const ended: string[] = [];
 	const errors: string[] = [];
@@ -110,7 +112,7 @@ try {
 	const muxClient: MuxClient = new MuxClient(
 		{
 			onChannel: (state) => channels.push(state),
-			onConnectionItem: (item) => items.push(item),
+			onConnectionItem: (item) => connectionItemList.push(item),
 			// 与窗口自身的接线互为镜像：一个 send 的引用活得恰好与它启动的那次 run 一样久，一条
 			// 说 run 已落定的 status 就是它的出口之一。没有这个，下面的复现就不是用户撞到的那个。
 			onStreamMessage: (id, message: ServerMessage) => {
@@ -132,13 +134,13 @@ try {
 
 	// 通道自己的第一帧是心跳，所以这才是真的"已连接且确认无恙"。
 	check("收到第一帧心跳即 live", await until(() => muxClient.channel === "live"), `got ${muxClient.channel}`);
-	check("心跳带服务端自己的间隔", items.some((i) => i.type === "heartbeat" && i.everyMs === heartbeatEveryMs), JSON.stringify(items));
+	check("心跳带服务端自己的间隔", connectionItemList.some((i) => i.type === "heartbeat" && i.everyMs === heartbeatEveryMs), JSON.stringify(connectionItemList));
 
 	// 行表不订阅任何东西就到达连接座位——概览存在的全部理由正是一行在没人看着时不得冻结。
-	await until(() => items.some((i) => i.type === "sessions"));
-	const table = items.find((i) => i.type === "sessions");
+	await until(() => connectionItemList.some((i) => i.type === "sessions"));
+	const table = connectionItemList.find((i) => i.type === "sessions");
 	check("未订阅任何会话也收到整表", table?.type === "sessions" && table.sessions.some((r) => r.id === sessionId), JSON.stringify(table));
-	check("行带 modifyTime/running/pending", table?.type === "sessions" && table.sessions.every((r) => typeof r.modifyTime === "number" && typeof r.running === "boolean" && typeof r.pending === "boolean"));
+	check("行带 modifyTime/phase", table?.type === "sessions" && table.sessions.every((r) => typeof r.modifyTime === "number" && typeof r.phase === "string"));
 
 	// 订阅是一次 `open`，应答是那条流上的一份 baseline——设计要求的原子对，中间不存在
 	// "已订阅但还没 baseline"的状态。
@@ -148,11 +150,11 @@ try {
 
 	// 行存储收下通道的整表，并在通道持有它期间拒收 REST 列表。
 	const rows = new SessionRows();
-	for (const item of items) {
+	for (const item of connectionItemList) {
 		if (item.type === "sessions") rows.replaceAll(item.sessions);
 		if (item.type === "session_row") rows.put(item.session);
 	}
-	check("行 store 拿到了这个会话", rows.get(sessionId) !== undefined, JSON.stringify(rows.list().map((r) => r.id)));
+	check("行 store 拿到了这个会话", rows.get(sessionId) !== undefined, JSON.stringify(rows.getSessionRowList().map((r) => r.id)));
 	const refused = rows.loadFrom([{ workDirAbsPath: root, sessions: [] }], true);
 	check("通道 live 时 REST 列表被拒收", refused === false && rows.get(sessionId) !== undefined, `refused=${refused}`);
 
@@ -214,13 +216,13 @@ try {
 	/** 客户端自己的行表，按 `main.ts` 喂它的方式：最新的概览，随后的各行。 */
 	const rowTable = (): SessionRows => {
 		const store = new SessionRows();
-		for (const item of items) {
+		for (const item of connectionItemList) {
 			if (item.type === "sessions") store.replaceAll(item.sessions);
 			if (item.type === "session_row") store.put(item.session);
 		}
 		return store;
 	};
-	const overviews = (): number => items.filter((item) => item.type === "sessions").length;
+	const overviews = (): number => connectionItemList.filter((item) => item.type === "sessions").length;
 	const postSession = (workDirAbsPath: string, text: string): Promise<Response> =>
 		fetch(`${server.url}/api/sessions`, {
 			method: "POST",
@@ -236,7 +238,7 @@ try {
 	const firstResponse = await postSession(aside, "让目录落盘");
 	check("新目录里的开场 prompt 被接受 (201)", firstResponse.status === 201, `status=${firstResponse.status}`);
 	const first = (await firstResponse.json()) as { sessionId: string };
-	check("新目录的行到达了概览", await until(() => rowTable().get(first.sessionId) !== undefined), JSON.stringify(rowTable().list().map((row) => row.workDirAbsPath)));
+	check("新目录的行到达了概览", await until(() => rowTable().get(first.sessionId) !== undefined), JSON.stringify(rowTable().getSessionRowList().map((row) => row.workDirAbsPath)));
 	check("它也被 REST 列表列着", (await restDirectories()).includes(aside), JSON.stringify(await restDirectories()));
 
 	// 目录的搁置与领回随 UI 簇迁往客户端存储（ADR-0029）：服务端不再有 hide 端点、不再按设置

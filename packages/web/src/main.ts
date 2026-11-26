@@ -1,6 +1,7 @@
 import {
 	applyAppearance,
 	initialState,
+	prependHistoryPage,
 	reduce,
 	reduceEnd,
 } from "./state.ts";
@@ -33,13 +34,13 @@ import type {
 	UiSettingsPatch,
 	ViewState,
 } from "./types.ts";
+import { groupSessionsByDirectory } from "@my-agent/domain";
 import type {
 	ConnectionItem,
-	DirectoryGroup,
+	SessionGroup,
 	ModelOption,
 	ServerMessage,
 	SessionSnapshot,
-	SessionRow,
 } from "@my-agent/domain";
 
 /**
@@ -97,21 +98,21 @@ function describe(error: unknown): string {
  * 这个帧是否是某次 send 正在等待的运行的最后一句话。
  *
  * 两个成员携带这个事实，且各自把它藏在不同的地方，这就是为什么这是一个 helper 而不是调用点上的
- * 两个条件：运行的最后一句话是二者中恰好到达的那个上的 `running: false`，而 send 引用的释放
+ * 两个条件：运行的最后一句话是二者中恰好到达的那个上的"不再在飞"阶段，而 send 引用的释放
  * 绝不能取决于到达的是哪一个。
  *
  * 其余成员一律 `false`，因为它们大多对运行什么都没说 —— 而"什么都没说"绝不能读成"已结算"，
  * 否则运行还在进行时引用就被丢了。
  *
- * `running: true` 也不是答案，但它是*问题*：它标记这个会话是本窗口看过其运行开始的，只有被
- * 这样标记的会话才能被报告为结束。这个标记就是答案不能直接从帧上读出的原因 —— 见 `main` 里的
+ * `running` / `retrying` 也不是答案，但它是*问题*：它标记这个会话是本窗口看过其运行开始的，只有
+ * 被这样标记的会话才能被报告为结束。这个标记就是答案不能直接从帧上读出的原因 —— 见 `main` 里的
  * `runSeen`，集合住在那里，理由也在那里。
  */
 function runEnded(runSeen: Set<string>, sessionId: string, message: ServerMessage): boolean {
-	const running =
-		message.type === "status" ? message.running : message.type === "baseline" ? message.session.running : undefined;
-	if (running === undefined) return false;
-	if (running) {
+	const phase =
+		message.type === "status" ? message.phase : message.type === "baseline" ? message.session.phase : undefined;
+	if (phase === undefined) return false;
+	if (phase === "running" || phase === "retrying") {
 		runSeen.add(sessionId);
 		return false;
 	}
@@ -191,19 +192,7 @@ function main(): void {
 	 * 行被挡在状态之外是同一个理由。reducer 永远看不到它，基线无法覆盖它，而窗口能否发送仍然只
 	 * 取决于 `viewState.reachable`。
 	 */
-	let channel: ChannelState = "connecting";
-	/**
-	 * 通道第一次报告自己 live 时 resolve，之后再也不变。
-	 *
-	 * 页面加载是唯一没有东西可先点的导航，所以它是唯一必须等连接的地方：现在一个会话由 `open` 帧
-	 * 打开（ADR-0010），而在尚未证明自己的通道上没有帧可发。之后的每次导航都是一次手势，而手势
-	 * 在未就绪的通道上会得到一个带理由的拒绝，而不是被停在这个 promise 后面 —— 这就是它只 resolve
-	 * 一次、永不替换的原因。
-	 */
-	let channelProved: () => void = () => {};
-	const channelLive = new Promise<void>((resolve) => {
-		channelProved = resolve;
-	});
+	let channelState: ChannelState = "connecting";
 	/** 侧栏的行：通道可用时由它写，不可用时由 REST 写。 */
 	const sessionRows = new SessionRows();
 
@@ -260,6 +249,8 @@ function main(): void {
 	let branchChipDrawn: string | undefined;
 	/** 接管席位上一次绘制所依据的审批；新数组意味着有东西要回答。 */
 	let approvalsDrawn: ViewState["approvals"] | undefined;
+	/** 当前批量审批卡片的提交入口；卡片随审批数组重建。`force` 用于「全部拒绝」与 Escape。 */
+	let approvalSubmit: ((force?: boolean) => void) | undefined;
 	let noticesDrawn: ViewState["models"] | undefined;
 
 	// ---------------------------------------------------------------- 窗口带
@@ -347,6 +338,10 @@ function main(): void {
 		onBranch: (entryId) => void branch(entryId, false),
 	});
 	transcriptView.trackScroll();
+	// 打开的 baseline 按链尾截页：滚动到顶时往上游翻一页历史（`maybeLoadHistory`，见文件尾）。
+	transcriptHost.addEventListener("scroll", () => {
+		void maybeLoadHistory();
+	});
 
 	/**
 	 * 阅读列左缘的拖动把手。
@@ -526,7 +521,7 @@ function main(): void {
 		onModes: (anchor) => {
 			const settings = viewState.settings;
 			// 名字清单是启动时取一次的本构建事实（ADR-0020），不随会话走；缺席只在拉取应答前的一瞬。
-			const allTools = viewState.toolNames ?? [];
+			const allTools = viewState.getToolNameList ?? [];
 			const defaultTools = settings?.tools === undefined ? allTools : settings.tools.filter((name) => allTools.includes(name));
 			const current = currentModeName();
 			openMenu(
@@ -790,9 +785,7 @@ function main(): void {
 	const muxClient = new MuxClient(
 		{
 			onChannel: (next) => {
-				channel = next;
-				// 页面加载的门：通道证明自己之前没有 `open` 可发，所以唯一没有点击在先的导航等在这里。
-				if (next === "live") channelProved();
+				channelState = next;
 				// 通道恢复会带来新的行表，这里什么也不触发 fetch：从那一刻起通道自己的基线就是权威。
 				//
 				// 掉线是另一半。画出的行是本窗口最后被告知的东西，清空它们会在停止更新的那一刻藏起
@@ -901,7 +894,7 @@ function main(): void {
 		// 名字在签名里的理由与分页映射相同：改名不动行表的任何东西，忽略标签的签名意味着这次点击
 		// 什么都不重画。
 		const names = uiSettings.directoryNames;
-		const drawn = `${sessionRows.version}|${followed ?? ""}|${draft?.id ?? ""}|${draft?.workDirAbsPath ?? ""}|${draftRowMap.size}|${absPickedDirectory}|${collapsed ? 1 : 0}|${channel}|${JSON.stringify(paging)}|${JSON.stringify(names ?? {})}`;
+		const drawn = `${sessionRows.version}|${followed ?? ""}|${draft?.id ?? ""}|${draft?.workDirAbsPath ?? ""}|${draftRowMap.size}|${absPickedDirectory}|${collapsed ? 1 : 0}|${channelState}|${JSON.stringify(paging)}|${JSON.stringify(names ?? {})}`;
 		if (drawn === sidebarDrawn) return;
 		sidebarDrawn = drawn;
 		const activeSessionId = followed ?? draft?.id;
@@ -912,7 +905,7 @@ function main(): void {
 			paging,
 			...(names === undefined ? {} : { directoryNames: names }),
 			...(draftRowMap.size === 0 ? {} : { drafts: new Set(draftRowMap.keys()) }),
-			channel,
+			channel: channelState,
 		});
 	}
 
@@ -922,8 +915,8 @@ function main(): void {
 	 * 过滤在这里而不是服务端——隐藏列表是本窗口的 UI 设置（ADR-0029），服务端不再知道它。
 	 * 两个读取者（侧栏与目录芯片）共用这一份，让同一个决定只有一个答案。
 	 */
-	function visibleGroups(): DirectoryGroup[] {
-		const groups = [...sessionRows.groups()];
+	function visibleGroups(): SessionGroup[] {
+		const groups = [...sessionRows.getSessionGroupList()];
 		const hidden = uiSettings.hiddenDirectories ?? [];
 		if (hidden.length === 0) return groups;
 		return groups.filter((group) => !hidden.some((path) => sameDirectory(path, group.workDirAbsPath)));
@@ -932,36 +925,28 @@ function main(): void {
 	/**
 	 * 侧栏的分组：服务端的行，叠上草稿行。
 	 *
-	 * 草稿是窗口自己的事实，不进连接层的行表 —— 它插进自己目录的组（目录在草稿创建时就解析好了，
-	 * 所以组一定指得出），目录还没有组时草稿为它开一个。组的排序沿用最新活动在前的规则，所以一个
-	 * 刚写下的草稿排在本目录的最前、它的目录排到列表的最上。被藏起的目录不进列表（ADR-0029）。
+	 * 草稿是窗口自己的事实，不进连接层的行表 —— 它作为一行参与分组（目录在草稿创建时就解析好了，
+	 * 所以它一定落进有名有姓的组），目录还没有行时草稿为它开一个。分工是干净的：草稿只往行里添一
+	 * 行，怎么分组、组怎么排，全交给 `groupSessionsByDirectory`（与服务端同一份规则）。所以一个刚
+	 * 写下的草稿排在本目录的最前、它的目录排到列表的最上。被藏起的目录不进列表（ADR-0029）。
 	 */
-	function directoriesWithDrafts(): DirectoryGroup[] {
+	function directoriesWithDrafts(): SessionGroup[] {
 		const groups = visibleGroups();
+		if (draftRowMap.size === 0) return groups;
+		const rows = groups.flatMap((group) => group.sessions);
 		for (const draftSession of draftRowMap.values()) {
-			const row: SessionRow = {
+			// 没有目录的草稿没有组可进：它的行以空键为目录，落进「未选择目录」那一组，目录芯片一选定
+			// 就随新键归组。真实目录组永远以解析过的路径为键，空键只会由这里产生。
+			rows.push({
 				id: draftSession.id,
 				workDirAbsPath: draftSession.workDirAbsPath ?? "",
 				createTime: draftSession.createTime,
 				title: "新会话",
 				modifyTime: draftSession.createTime,
-				running: false,
-				pending: false,
-			};
-			// 没有目录的草稿没有组可进：它落进一个空键的假组（「未选择目录」），目录芯片一选定就
-			// 随新键归组。真实目录组永远以服务端的路径为键，空键只会由这里产生。
-			const groupKey = draftSession.workDirAbsPath ?? "";
-			const group = groups.find((candidate) => candidate.workDirAbsPath === groupKey);
-			if (group === undefined) groups.push({ workDirAbsPath: groupKey, sessions: [row] });
-			else group.sessions.push(row);
+				phase: "idle",
+			});
 		}
-		if (draftRowMap.size === 0) return groups;
-		return groups.sort((a, b) => newestGroupActivity(b) - newestGroupActivity(a));
-	}
-
-	/** 一组里最新的活动，组的排序依据，与行表自己的规则一致。 */
-	function newestGroupActivity(group: DirectoryGroup): number {
-		return group.sessions.reduce((latest, row) => Math.max(latest, row.modifyTime ?? 0), 0);
+		return groupSessionsByDirectory(rows);
 	}
 
 	/**
@@ -1137,7 +1122,7 @@ function main(): void {
 		settingsPanel.show(tab);
 		settingsPanel.render({
 			models: viewState.models,
-			toolNames: viewState.toolNames ?? [],
+			getToolNameList: viewState.getToolNameList ?? [],
 			appearance: uiSettings.appearance,
 			...(viewState.settings ? { settings: viewState.settings } : {}),
 			...(viewState.snapshot ? { snapshot: viewState.snapshot } : {}),
@@ -1284,7 +1269,7 @@ function main(): void {
 		if (settingsPanel.open) {
 			settingsPanel.render({
 				models: viewState.models,
-				toolNames: viewState.toolNames ?? [],
+				getToolNameList: viewState.getToolNameList ?? [],
 				...(viewState.settings ? { settings: viewState.settings } : {}),
 				...(snapshot ? { snapshot } : {}),
 			});
@@ -1328,51 +1313,95 @@ function main(): void {
 	}
 
 	/**
-	 * 接管席位：会话正在等待的每个审批一张卡片，坐在 composer 的位置上。
+	 * 接管席位：会话正在等待的整批审批一张卡片，坐在 composer 的位置上。
 	 *
-	 * 一个待审批是窗口在它站着期间唯一能行动的东西 —— 在 end-restart 语义下（ADR-0006 §5）运行
+	 * 一个待审批是窗口在它站着期间唯一能行动的东西 —— 在 end-restart 语义下（ADR-0005 §5）运行
 	 * 已在门处结束，此刻输入的提示会开启一次运行，其恢复趟会把仍然悬空的调用扫到一边。替换
-	 * composer 是对这件事诚实的呈现，卡片携带协议实际接受的两个答案；回答其中一个就开始恢复对话
-	 * 的那次运行。
+	 * composer 是对这件事诚实的呈现。
+	 *
+	 * 一批来自同一次模型响应，所以它们必须一起回答：恢复遍只认这次答案点名过的调用，没被点名的
+	 * 会当作孤儿关闭。每项单独选，统一提交——这不是三次请求的快捷方式，而是同一个问题集的一次作答。
 	 */
 	function renderApprovals(): void {
 		if (viewState.approvals === approvalsDrawn) return;
 		approvalsDrawn = viewState.approvals;
 		const pending = viewState.approvals;
-		approvalSeat.replaceChildren(...pending.map(approvalCard));
+		approvalSubmit = undefined;
+		approvalSeat.replaceChildren(...(pending.length === 0 ? [] : [approvalBatchCard(pending)]));
 		approvalSeat.hidden = pending.length === 0;
 		// composer 隐藏而不是禁用：审批卡片下面一个可见但变灰的输入框，会招致排队在问题后面的
 		// 输入。隐藏了，卡片*就是*输入。
 		composer.element.hidden = pending.length > 0;
 	}
 
-	function approvalCard(approval: ViewState["approvals"][number]): HTMLElement {
+	/**
+	 * 一批审批一张卡片：每项默认允许，可以单独翻成拒绝，最后由一次提交把整批答案送回。
+	 *
+	 * 默认允许让常见情形只花一次点击；「全部拒绝」与 Escape 是反向的整批手势，不必逐项翻。
+	 * 提交是唯一的后端往返：一批答案必须由同一次恢复遍消费。
+	 */
+	function approvalBatchCard(pending: ViewState["approvals"]): HTMLElement {
 		const card = element("div", "approval-card");
 
 		const strip = element("div", "approval-strip");
 		strip.append(element("span", "approval-dot"), element("span", undefined, "等待审批"));
+		if (pending.length > 1) strip.append(element("span", "approval-count", `${pending.length} 个操作`));
 		card.append(strip);
 
-		const body = element("div", "approval-body-wrap");
-		const cardTitle = element("div", "approval-headline");
-		cardTitle.append(icon("shield"), element("span", undefined, `允许运行 ${approval.toolName}？`));
-		body.append(cardTitle, element("pre", "approval-command", approval.summary));
+		const decisions = new Map<string, boolean>(pending.map((approval) => [approval.toolCallId, true]));
+		const body = element("div", "approval-body-wrap approval-batch");
+		for (const approval of pending) {
+			const item = element("div", "approval-item");
+			const headline = element("div", "approval-headline");
+			headline.append(icon("shield"), element("span", undefined, `允许运行 ${approval.toolName}？`));
+			item.append(headline, element("pre", "approval-command", approval.summary));
+
+			const deny = element("button", "button approval-choice-deny", "拒绝", { type: "button", "aria-pressed": "false" });
+			const allow = element("button", "button approval-choice-allow", "允许", { type: "button", "aria-pressed": "true" });
+			const paint = (approved: boolean): void => {
+				decisions.set(approval.toolCallId, approved);
+				allow.setAttribute("aria-pressed", String(approved));
+				deny.setAttribute("aria-pressed", String(!approved));
+			};
+			deny.addEventListener("click", () => paint(false));
+			allow.addEventListener("click", () => paint(true));
+
+			const choice = element("div", "approval-choice");
+			choice.append(deny, allow);
+			item.append(choice);
+			body.append(item);
+		}
 		card.append(body);
 
-		const deny = element("button", "button", undefined, { type: "button" });
-		deny.textContent = "拒绝";
-		const allow = element("button", "button primary", undefined, { type: "button" });
-		allow.textContent = "允许一次";
-		// 每个答案一次请求，发给提示所来自的那个会话。
-		deny.addEventListener("click", () => {
-			if (followed !== undefined) void sessionApi.approve(followed, approval.toolCallId, false).catch(report);
-		});
-		allow.addEventListener("click", () => {
-			if (followed !== undefined) void sessionApi.approve(followed, approval.toolCallId, true).catch(report);
-		});
+		// 一次提交就是一次后端往返：把整批决定放进同一个请求，恢复遍才会为每个调用找到答案。
+		let submitting = false;
+		const submit = (force?: boolean): void => {
+			if (submitting || followed === undefined) return;
+			submitting = true;
+			const answers = pending.map((approval) => ({
+				toolCallId: approval.toolCallId,
+				approved: force ?? decisions.get(approval.toolCallId) ?? true,
+			}));
+			void sessionApi.approve(followed, answers).then(
+				() => {
+					// 请求被收下；卡片等下一次 status 帧（名单里不再有它）来摘。这里放开守卫，让一次启动失败的运行还能被重答。
+					submitting = false;
+				},
+				(error: unknown) => {
+					submitting = false;
+					report(error);
+				},
+			);
+		};
+		approvalSubmit = submit;
+
+		const denyAll = element("button", "button danger", "全部拒绝", { type: "button" });
+		denyAll.addEventListener("click", () => submit(false));
+		const confirm = element("button", "button primary", "提交", { type: "button" });
+		confirm.addEventListener("click", () => submit());
 
 		const actions = element("div", "approval-actions");
-		actions.append(deny, allow);
+		actions.append(denyAll, confirm);
 		card.append(actions);
 		return card;
 	}
@@ -1403,8 +1432,9 @@ function main(): void {
 	/**
 	 * 把窗口指向一个会话，并开始观看它。
 	 *
-	 * 所有会话变更都经过的唯一路径 —— 侧栏的一次点击、一次新建、一次派生，以及落在
-	 * `GET /api/sessions/current` 所指会话上的页面加载。打开它是一个动作：`retain` 发送 `open`，
+	 * 所有会话变更都经过的唯一路径 —— 侧栏的一次点击、一次新建、一次派生。页面加载不在其中：窗口
+	 * 永远停在欢迎态，第一次导航是人的手势（服务端没有"该落在哪一个"这个问题，`--session` 钉住随
+	 * `GET /api/sessions/current` 一起退场）。打开它是一个动作：`retain` 发送 `open`，
 	 * 服务端应答的基线既是第一件被画的东西，也是之后每个帧追加的锚（ADR-0010）。它旁边没有读取，
 	 * 因此没有第二份同一对话稍后到达并替换第一份。
 	 *
@@ -1438,9 +1468,9 @@ function main(): void {
 		setPane("chat");
 		showLoading(series, true);
 
-		let snapshot: SessionSnapshot;
+		let sessionSnapshot: SessionSnapshot;
 		try {
-			snapshot = await muxClient.retain(sessionId, "pane", series);
+			sessionSnapshot = await muxClient.retain(sessionId, "pane", series);
 		} catch (error) {
 			showLoading(series, false);
 			// 被取代导航的失败不是窗格的新闻：用户正在看一个打开成功的会话，关于他们离开的那个
@@ -1458,11 +1488,11 @@ function main(): void {
 		reachable();
 		// 上一个窗格的引用现在放开，新的已落地，这条连接就为一个窗格观看一个会话。绝不为了正在
 		// 打开的会话：同一行第二次点击时引用是同一个，释放它会把流从即将绘制的窗格下面抽走。
-		if (followed !== undefined && followed !== snapshot.id) muxClient.release(followed, "pane");
+		if (followed !== undefined && followed !== sessionSnapshot.id) muxClient.release(followed, "pane");
 		// 离开的那个若是草稿，它的席位一并交出：屏幕上即将出现的会话是真实的，`draft` 的互斥半
 		// 从这里开始成立。
-		if (draft?.id !== snapshot.id) draft = undefined;
-		followed = snapshot.id;
+		if (draft?.id !== sessionSnapshot.id) draft = undefined;
+		followed = sessionSnapshot.id;
 		// 不同的对话是不同的席位：为前一个选择的，对这一个什么都说不出来，它以自己的分支记录的
 		// 东西开启。
 		chosen = {};
@@ -1471,7 +1501,7 @@ function main(): void {
 		absPickedDirectory = "";
 		// 与分支命令相同的渲染：快照就是快照，无论它是作为导航的答案到达，还是作为流中途的重新
 		// 基线化。
-		apply(reduce(viewState, { type: "baseline", session: snapshot }), { deferred: true });
+		apply(reduce(viewState, { type: "baseline", session: sessionSnapshot }), { deferred: true });
 
 		// 列表不被 await。它只重画侧栏，通道 live 时被直接拒绝（那时通道是行的权威），而它本会
 		// 拖住的帧正是读者正在等的帧。获取失败上报给窗口而不是窗格，所以它也撤销不了切换。
@@ -1480,11 +1510,11 @@ function main(): void {
 
 	/** 经 REST 重读侧栏的行，但只在通道不是权威时。 */
 	async function refreshLists(): Promise<void> {
-		const { directories } = await sessionApi.listDirectories();
+		const { directories } = await sessionApi.getSessionGroupList();
 		reachable();
 		// 通道 live 时被拒绝。一张表两个写入者正是要避免的竞态：从文件算出的列表会落在一次
 		// `running: true` 之后，把行拉回空闲，窗口就会把正在工作的会话显示成没在工作。
-		if (!sessionRows.loadFrom(directories, channel === "live")) return;
+		if (!sessionRows.loadFrom(directories, channelState === "live")) return;
 		renderSidebar();
 	}
 
@@ -1842,21 +1872,64 @@ function main(): void {
 	 * 提供的看一眼。
 	 */
 	function openUserMenu(entryId: string | undefined, x: number, y: number): void {
-		const items: MenuItem[] = [];
+		const menuItemList: MenuItem[] = [];
 		if (entryId !== undefined && !viewState.streaming) {
-			items.push({
+			menuItemList.push({
 				label: "从此分支",
 				icon: "fork",
 				title: "在本会话里从这条消息继续：其后内容保留为另一条分支",
 				onSelect: () => void branch(entryId, false),
 			});
 		}
-		if (items.length === 0) return;
-		openMenuAt(x, y, items);
+		if (menuItemList.length === 0) return;
+		openMenuAt(x, y, menuItemList);
 	}
 
 	function report(error: unknown): void {
 		apply({ ...viewState, error: describe(error) });
+	}
+
+	// ---------------------------------------------------------------- 历史分页
+
+	/** 触发翻页的距离：滚动离顶不到这个值时取上一页。 */
+	const HISTORY_LOAD_TRIGGER_PX = 80;
+	/** 每次往前翻的条数；打开的那一页由服务端的 `SESSION_BASELINE_TAIL_LIMIT` 决定，与本值无关。 */
+	const HISTORY_PAGE_LIMIT = 50;
+	/** 一页在路上的旗标：滚动事件一串接一串，防重入不靠状态比较。 */
+	let historyLoadInFlight = false;
+
+	/**
+	 * 滚动到顶时往上游翻一页历史。
+	 *
+	 * 游标来自视图状态：baseline 的 `history` 字段给了第一把，之后的每一页带出自己的下一把。没有
+	 * 游标（全量交付、页里只剩压缩摘要）或没有更多（`hasMore: false`）时这里什么都不做——链根
+	 * 的答案在服务端，客户端不数页数。防重入靠旗标而不是 `historyLoading` 的状态比较：滚动事件在
+	 * 一帧里连发数次，逐次 `apply` 的中间态读不到。
+	 *
+	 * 页插到头部后按内容增量补回滚动位置：一次 `apply` 是一次同步重画，增量的读是这一次翻页唯一
+	 * 的布局读。
+	 */
+	async function maybeLoadHistory(): Promise<void> {
+		if (historyLoadInFlight) return;
+		if (followed === undefined) return;
+		const history = viewState.history;
+		if (history === undefined || !history.hasMore || history.oldestEntryId === null) return;
+		if (transcriptHost.scrollTop > HISTORY_LOAD_TRIGGER_PX) return;
+		historyLoadInFlight = true;
+		apply({ ...viewState, historyLoading: true });
+		const requested = followed;
+		try {
+			const page = await sessionApi.sessionHistory(requested, history.oldestEntryId, HISTORY_PAGE_LIMIT);
+			// 翻页途中换了会话：页属于旧的链，丢弃。游标是按会话携带的，这份守卫只是把竞态说清楚。
+			if (followed !== requested) return;
+			const heightBefore = transcriptHost.scrollHeight;
+			apply(prependHistoryPage(viewState, page));
+			transcriptHost.scrollTop += transcriptHost.scrollHeight - heightBefore;
+		} catch (error) {
+			report(error);
+		} finally {
+			historyLoadInFlight = false;
+		}
 	}
 
 	// ---------------------------------------------------------------- 监听
@@ -1883,14 +1956,14 @@ function main(): void {
 				return;
 			}
 			if (viewState.approvals.length > 0 && followed !== undefined && !typingTarget()) {
-				void sessionApi.approve(followed, viewState.approvals[0]!.toolCallId, false).catch(report);
+				// Escape 拒绝整批：与卡片上的「全部拒绝」同一个手势，一次请求。
+				approvalSubmit?.(false);
 				return;
 			}
 		}
 		if (event.key === "Enter" && viewState.approvals.length > 0 && followed !== undefined && !typingTarget()) {
-			// Enter 允许，Escape 拒绝 —— 接管卡片提供的两个答案，用的正是它为输入框让出的那副
-			// 键盘。
-			void sessionApi.approve(followed, viewState.approvals[0]!.toolCallId, true).catch(report);
+			// Enter 按卡片上各项当前的选择提交；默认全允许，所以单纯回车就是「全部允许」。
+			approvalSubmit?.();
 			return;
 		}
 		if (event.key === "n" && (event.ctrlKey || event.metaKey)) {
@@ -1920,7 +1993,7 @@ function main(): void {
 	 * 设置面板仍然是修法。
 	 */
 	async function importedModels(): Promise<ModelOption[]> {
-		const { models } = await sessionApi.listModels();
+		const { models } = await sessionApi.getModelOptionList();
 		try {
 			const planted = await seedDefaultModel({
 				models,
@@ -1971,9 +2044,9 @@ function main(): void {
 			report(error);
 		}
 		try {
-			const { tools } = await sessionApi.toolNames();
+			const { tools } = await sessionApi.getToolNameList();
 			reachable();
-			apply({ ...viewState, toolNames: tools });
+			apply({ ...viewState, getToolNameList: tools });
 		} catch (error) {
 			report(error);
 		}
@@ -1988,25 +2061,6 @@ function main(): void {
 			await refreshLists();
 		} catch (error) {
 			report(error);
-		}
-		// 落在哪个会话是服务端的决定 —— `--session` 钉住一个，否则永远是 `null`
-		// 表示"没有，停在欢迎状态" —— 所以页面发问而不是从列表里挑。这个问题仍然走 REST：它问的是
-		// 服务端唯一会给出的那个答案，而通道是一条没有命令面的推送通道。
-		//
-		// 随后的打开等待通道证明自己，因为打开会话是 `open` 帧而没有读取可兜底。那次等待是
-		// ADR-0010 为页面加载记下的唯一一拍，对服务端永远上不来的窗口它也是诚实的答案：横幅这么说，
-		// 而不是一段永远不会更新的对话。
-		try {
-			const { sessionId } = await sessionApi.currentSession();
-			reachable();
-			await channelLive;
-			// 除非一次点击先到了。落地是默认 —— 服务端记得的那个会话，给还没被碰过的窗口 —— 而已经
-			// 点过一行的人已经说了比默认更新的东西。没有这个，答案会晚一拍到达，取代已经在屏幕上的
-			// 那次点击，把窗格拽回读者刚刚离开的对话。`openSeries` 只有在什么都还没打开过时才是零，
-			// 那正是这里要问的问题。
-			if (sessionId !== null && openSeries === 0) await openSession(sessionId);
-		} catch (error) {
-			unreachable(error);
 		}
 	})();
 

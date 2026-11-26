@@ -243,7 +243,7 @@ try {
 		const state = sessionStore.readSnapshot(scan);
 		check("首条 user 消息的截短标题进了快照", state.title === "q1", String(state.title));
 		check("快照标题与 getTitle 同源", state.title === sessionManager.getTitle(atSession), `${state.title} vs ${sessionManager.getTitle(atSession)}`);
-		const row = await sessionManager.findSessionRowById(atSession.sessionId);
+		const row = await sessionManager.getSessionRowById(atSession.sessionId);
 		check("侧栏行直接用快照标题与文件时间", row !== undefined && row.title === "q1" && typeof row.modifyTime === "number" && row.modifyTime > 0, JSON.stringify(row));
 	}
 

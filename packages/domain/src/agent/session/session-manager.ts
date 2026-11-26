@@ -1,31 +1,39 @@
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-// 会话行的公开词汇（SessionState / 侧栏行族 / 分支族）住本包自己的 types.ts
-// （ADR-0043，被 case/protocol 与 infra 经包出口消费）；`SessionLedgerView` 是唯一从根内核取的——
-// context 子包也消费它（R2）。ADR-0035 起行词汇是 infra 的私有实现，本文件不再 import 任何
-// entry 类型——袋说会话的语言（视图 + 记录动词）。
-import type { Message, SessionLedgerView, Usage } from "../types.ts";
-import { compactionSummaryOf, uuidv7 } from "../types.ts";
+// 会话行的公开词汇（SessionState / 侧栏行族 / 分支族）住根 types.ts（agent 包的限界上下文，
+// 2026-11-24 起本包没有 types.ts；被 case/protocol 与 infra 经包出口消费）——`SessionLedgerView`
+// 与它们同住一份。ADR-0035 起行词汇是 infra 的私有实现，本文件不再 import 任何 entry 类型——袋说
+// 会话的语言（视图 + 记录动词）。
+// 路径语义与设置默认值也在同一份根 types.ts 上（它是运行期叶子：对外只递类型与常量），持有者回落
+// 常量、编排层装配持有者，箭头只朝一个方向流——顶层求值也安全。`AGENT_HOME`/`settingsPath` 已随
+// 端口化迁出 domain（分层重构 §2.3）：存储与设置文件走注入的 AgentRepository（ADR-0036）。
+import {
+	compactionSummaryOf,
+	DEFAULT_GLOBAL_SETTINGS,
+	groupSessionsByDirectory,
+	normalizePath,
+	resolvePath,
+	uuidv7,
+	type QueueMode,
+} from "../types.ts";
 import type {
 	BranchGraph,
-	DirectoryGroup,
-	SessionAppendResult,
-	SessionState,
-	SessionRow,
-} from "./types.ts";
-// 路径语义与设置默认值在运行期叶子模块上（types.ts 对外只递类型与常量），持有者回落常量、编排层
-// 装配持有者，箭头只朝一个方向流——顶层求值也安全。`AGENT_HOME`/`settingsPath` 已随端口化迁出
-// domain（分层重构 §2.3）：存储与设置文件走注入的 AgentRepository（ADR-0036）。
-import { DEFAULT_GLOBAL_SETTINGS, normalizePath, resolvePath, type QueueMode } from "../types.ts";
-import { UnknownSessionError, type AgentRepository } from "../agent-repository.ts";
-import type {
+	Message,
 	Session,
+	SessionAppendResult,
 	SessionDefaultSetting,
+	SessionGroup,
+	SessionLedgerView,
 	SessionManagerOptions,
-} from "./types.ts";
+	SessionRow,
+	SessionState,
+	Usage,
+} from "../types.ts";
+import { UnknownSessionError, type AgentRepository } from "../agent-repository.ts";
 
-// 袋的值类型 `Session` 住本包 types.ts（ADR-0043）；这里转出口，旧消费者照旧从 session-manager.ts 取。
-export type { Session } from "./types.ts";
+// 袋的值类型 `Session` 住根 types.ts（agent 包的限界上下文）；这里转出口，旧消费者照旧从
+// session-manager.ts 取。
+export type { Session } from "../types.ts";
 
 /**
  * 本构建写入的盘上格式版本。
@@ -40,16 +48,10 @@ export type { Session } from "./types.ts";
  *
  * 刻意不做迁移。文件读不出 v6 配对的 session 会被*删除*，而不是拒绝后留在原地：格式归本构建所有，
  * v≤5 的文件在没有本代码已不再具备的 header 重放的情况下无法收养，留着它会让每次列表都为一个永远
- * 无法再打开的 session 付代价。删除点在列表扫描（端口的 `scanPairs`）和 `load`——见
+ * 无法再打开的 session 付代价。删除点在列表扫描（端口的 `getSessionPairList`）和 `load`——见
  * {@link AgentRepository} 的 load 契约。
  */
 export const CURRENT_SESSION_VERSION = 6;
-
-/** 侧栏分组下的一个目录，及其存储的 session。 */
-export interface DirectorySessions {
-	workDirAbsPath: string;
-	sessions: SessionRow[];
-}
 
 function createSessionId(): string {
 	return uuidv7();
@@ -80,20 +82,22 @@ function sessionWorkDirMatches(metaWorkDir: string | undefined, workDirAbsPath: 
  * 活动时间是端口的 `mtimeOf`——账本流自己的文件修改时间，与资源管理器同一问法，不读内容。压缩、
  * 移叶这些非消息行也抬它，这是选定的裁定：文件动过就是活动。
  *
- * 扫描的调用方（`scanPairs`）已配好文件并清除了打不开的，所以这里拿到 state 就意味着这是本构建能
- * 打开的 session；stat 拒绝（文件在扫描与读行之间消失）让这一行缺席。`running` 在结构上就是
- * false——它没有存储形态；活值由持有 host 的调用方从进程内快照覆盖。
+ * 扫描的调用方（`getSessionPairList`）已配好文件并清除了打不开的，所以这里拿到 state 就意味着这是本构建能
+ * 打开的 session；stat 拒绝（文件在扫描与读行之间消失）让这一行缺席。运行/重试阶段在结构上就是
+ * 不可能的——它们没有存储形态；活值由持有 host 的调用方从进程内快照覆盖。冷行只把闸门标记说成
+ * `awaiting_approval`。
  */
 function buildSessionRow(agentRepository: AgentRepository, absJsonlPath: string, state: SessionState): SessionRow | null {
 	try {
 		return {
 			id: state.id,
-			workDirAbsPath: state.workDir,
+			// 路径在这里解析一次（行是分组的键，见 `groupSessionsByDirectory`）：手写的会话文件里那个
+			// 工作目录可能是 `~` 或 shell 风格的盘符路径，两侧的分组都只认这一个值。
+			workDirAbsPath: state.workDir === "" ? "" : resolvePath(state.workDir),
 			createTime: new Date(state.timestamp).getTime(),
 			modifyTime: agentRepository.mtimeOf(absJsonlPath),
 			title: state.title ?? "新会话",
-			running: false,
-			pending: state.pendingApproval === true,
+			phase: state.pendingApproval === true ? "awaiting_approval" : "idle",
 		};
 	} catch {
 		return null;
@@ -197,7 +201,7 @@ function stateOf(session: Session): SessionState {
  * `storeDir` 是这次诞生要落进的 store（端口布局契约的 `storeDir` 半）；全参必填——「默认真实
  * home」不再是 domain 的知识（分层重构 §5.2）。
  *
- * 代价是在那条首条消息之前 id 无法按址找到：`findSessionFilePathById` 向 store 要一个配对，还没有
+ * 代价是在那条首条消息之前 id 无法按址找到：`getSessionFilePathById` 向 store 要一个配对，还没有
  * 配对的 id 在那里找不到。因此把 id 递出去、之后还要为它负责的调用方，会在那个窗口内持有状态
  * （或包着它的 `SessionManager` 外壳）——`SessionHub` 就持有那么久。
  */
@@ -274,6 +278,7 @@ export function fillSession(absFilePath: string, agentRepository: AgentRepositor
 		settings: sessionSettingOf(state),
 		messages: view.messages,
 		messageIds: view.messageIds,
+		...(view.checkpointRowId === undefined ? {} : { checkpointRowId: view.checkpointRowId }),
 		stamps: view.stamps,
 		leafId: view.leafId,
 		usageRecords: view.usageRecords,
@@ -298,6 +303,7 @@ export function newSession(session: Session): string | undefined {
 	session.messageIds = [];
 	session.stamps = [];
 	session.leafId = null;
+	delete session.checkpointRowId;
 	session.usageRecords = [];
 	session.lastStamp = 0;
 	session.fileCreated = false;
@@ -432,9 +438,9 @@ export class SessionManager {
 			adoptAppend(session, message, receipt);
 			return receipt;
 		}
-		const receipt: SessionAppendResult = { id: generateId(session), branched: false, at: Date.now(), created: false };
-		adoptAppend(session, message, receipt);
-		return receipt;
+		const sessionAppendResult: SessionAppendResult = { id: generateId(session), branched: false, at: Date.now(), created: false };
+		adoptAppend(session, message, sessionAppendResult);
+		return sessionAppendResult;
 	}
 
 	/**
@@ -535,6 +541,8 @@ export class SessionManager {
 	adoptView(session: Session, view: SessionLedgerView): void {
 		session.messages = view.messages;
 		session.messageIds = view.messageIds;
+		if (view.checkpointRowId === undefined) delete session.checkpointRowId;
+		else session.checkpointRowId = view.checkpointRowId;
 		session.stamps = view.stamps;
 		session.leafId = view.leafId;
 		session.usageRecords = view.usageRecords;
@@ -721,7 +729,7 @@ export class SessionManager {
 		const newSessionId = createSessionId();
 		const timestamp = new Date().toISOString();
 		const absNewSessionFile = newSessionPairPath(absDir, newSessionId);
-		const state: SessionState = {
+		const sessionState: SessionState = {
 			version: CURRENT_SESSION_VERSION,
 			id: newSessionId,
 			timestamp,
@@ -732,7 +740,7 @@ export class SessionManager {
 			...(sourceMeta.mode === undefined ? {} : { mode: sourceMeta.mode }),
 			...(sourceMeta.pendingApproval === undefined ? {} : { pendingApproval: sourceMeta.pendingApproval }),
 		};
-		this.agentRepository.forkLedger(absSourceJsonl, absNewSessionFile, entryId, state);
+		this.agentRepository.forkLedger(absSourceJsonl, absNewSessionFile, entryId, sessionState);
 
 		return { sessionId: newSessionId, sessionFileAbsPath: absNewSessionFile };
 	}
@@ -740,13 +748,13 @@ export class SessionManager {
 	/**
 	 * store 的发现半：一次扫描配好全部文件，再为每个会话构建一行。
 	 *
-	 * 冷半是端口的 `scanPairs`（readdir + 配对 + prune + 空流检测，infra）；行的两半——快照的
+	 * 冷半是端口的 `getSessionPairList`（readdir + 配对 + prune + 空流检测，infra）；行的两半——快照的
 	 * 身份字段与 `mtimeOf` 的文件时间——都是对文件表面的读取，逐行同步回答。
 	 */
 	private async listFromStore(signal?: AbortSignal): Promise<SessionRow[]> {
 		signal?.throwIfAborted();
 		try {
-			const pairs = await this.agentRepository.scanPairs();
+			const pairs = await this.agentRepository.getSessionPairList();
 			// 行构建是同步的（快照 + stat，两半都是文件表面）：整表一次成形，不再逐行并发。
 			return pairs
 				.map((pair) => buildSessionRow(this.agentRepository, pair.absJsonl, pair.state))
@@ -763,7 +771,7 @@ export class SessionManager {
 	 * store 持有所有项目的 session，所以目录是一个过滤器而不是一个位置：每个候选自己的快照说它属于
 	 * 哪个目录，比较的就是那个值——不是它碰巧坐落的文件夹，后者已不再指名一个项目。
 	 */
-	async list(workDirInput: string, signal?: AbortSignal): Promise<SessionRow[]> {
+	async getSessionRowList(workDirInput: string, signal?: AbortSignal): Promise<SessionRow[]> {
 		const workDirAbsPath = resolvePath(workDirInput);
 		const sessions = (await this.listFromStore(signal)).filter((session) =>
 			sessionWorkDirMatches(session.workDirAbsPath, workDirAbsPath),
@@ -775,33 +783,18 @@ export class SessionManager {
 	 * 本机器为之存储过 session 的每个目录，各带自己的清单。
 	 *
 	 * 侧栏按目录分组，而 store 不再摆出这个分组——一个扁平目录装下所有项目的 session——所以分组在
-	 * 这里从每个 session 自己的快照推导：session 启动时的 `workDir` 就是其分组的 key，同一项目的
-	 * 两个 session 无须相邻存放也能落进同一组。
+	 * 这里从每个 session 自己的快照推导：session 启动时的 `workDir` 就是其分组的 key（行在建的时候
+	 * 已把它 resolve 过，见 `buildSessionRow`），同一项目的两个 session 无须相邻存放也能落进同一组。
 	 *
-	 * 组按最近活动优先返回，header 没指名目录的 session 被丢弃，而不是显示成一个无头的组。
+	 * 分组的规则本身不住这里：`groupSessionsByDirectory` 是它与窗口共用的那一份。本方法只决定政策
+	 * ——取哪些行（header 没指名目录的 session 被丢弃，而不是显示成一个无头的组）。
 	 */
-	async listDirectories(signal?: AbortSignal): Promise<DirectorySessions[]> {
+	async getSessionGroupList(signal?: AbortSignal): Promise<SessionGroup[]> {
 		const sessions = (await this.listFromStore(signal)).filter(
 			(session): session is SessionRow & { workDirAbsPath: string } =>
 				session.workDirAbsPath !== undefined && session.workDirAbsPath !== "",
 		);
-
-		const byWorkDir = new Map<string, SessionRow[]>();
-		for (const session of sessions) {
-			const workDirAbsPath = resolvePath(session.workDirAbsPath);
-			const group = byWorkDir.get(workDirAbsPath) ?? [];
-			group.push(session);
-			byWorkDir.set(workDirAbsPath, group);
-		}
-
-		const groups: DirectorySessions[] = [];
-		for (const [workDirAbsPath, group] of byWorkDir) {
-			const rows = sortSessionRows(group);
-			if (rows.length === 0) continue;
-			groups.push({ workDirAbsPath, sessions: rows });
-		}
-
-		return groups.sort((a, b) => newestAt(b) - newestAt(a));
+		return groupSessionsByDirectory(sessions);
 	}
 
 	/**
@@ -809,12 +802,12 @@ export class SessionManager {
 	 *
 	 * 创建路径在复活一个文件系统已丢失的工作目录之前先问这里：store 认识的项目被恢复为空目录，
 	 * 打错的路径被拒绝。一次扫描，并且从快照回答而不是从任何文件夹名回答，因为 store 已经不再
-	 * 保存后者。随 `scanPairs` 异步化（spec §4.1 的同步/异步划分），REST 面不变——端点本就异步。
+	 * 保存后者。随 `getSessionPairList` 异步化（spec §4.1 的同步/异步划分），REST 面不变——端点本就异步。
 	 */
 	async hasSessionsFor(workDirAbsPath: string): Promise<boolean> {
 		const absWorkDir = resolvePath(workDirAbsPath);
 		try {
-			const pairs = await this.agentRepository.scanPairs();
+			const pairs = await this.agentRepository.getSessionPairList();
 			return pairs.some((pair) => sessionWorkDirMatches(pair.state.workDir, absWorkDir));
 		} catch {
 			return false;
@@ -828,19 +821,19 @@ export class SessionManager {
 	 * 的、刚 fork 的、或 store 手工捡回来的一个。所以这里定位那一个 session 并只解析它：一个 session
 	 * 出现的代价是一次快照读取加一次 stat，而不是对整台机器的一次扫描。
 	 */
-	async findSessionRowById(id: string, signal?: AbortSignal): Promise<SessionRow | undefined> {
+	async getSessionRowById(id: string, signal?: AbortSignal): Promise<SessionRow | undefined> {
 		signal?.throwIfAborted();
 		const absPath = this.agentRepository.locate(id);
 		if (absPath === undefined) return undefined;
 		// 定位那一半是快照读取，尽力而为：读不了或版本不对的文件不把其他 session 藏起来，也只让
 		// 这一行缺席。
-		let state: SessionState;
+		let sessionState: SessionState;
 		try {
-			state = this.agentRepository.readSnapshot(absPath);
+			sessionState = this.agentRepository.readSnapshot(absPath);
 		} catch {
 			return undefined;
 		}
-		return buildSessionRow(this.agentRepository, absPath, state) ?? undefined;
+		return buildSessionRow(this.agentRepository, absPath, sessionState) ?? undefined;
 	}
 
 	/**
@@ -851,7 +844,7 @@ export class SessionManager {
 	 * 流没了的快照是一次半途夭折的诞生，端口的 `load` 被要求打开它时会清除。查找走端口
 	 * （`locate`，含实现自己的旧布局迁移）。
 	 */
-	findSessionFilePathById(id: string): string | undefined {
+	getSessionFilePathById(id: string): string | undefined {
 		return this.agentRepository.locate(id);
 	}
 
@@ -995,30 +988,6 @@ function stringOrUndefined(value: unknown): string | undefined {
  */
 export function queueModeOr(value: unknown, fallback: QueueMode): QueueMode {
 	return value === "all" || value === "one-at-a-time" ? value : fallback;
-}
-
-/** 一个组里最近的活动，供侧栏目录排序。 */
-function newestAt(group: DirectorySessions): number {
-	return group.sessions.reduce((newest, session) => Math.max(newest, session.modifyTime ?? 0), 0);
-}
-
-/**
- * 按目录分组行，并按侧栏绘制的方式排序。
- *
- * 组内最近活动优先，组按各自最新的行排序。导出是因为 server 的投影持有同样的行、必须以同样的方式
- * 排序——各自排序的 store 和读者会在一行移动的那一刻开始不一致。
- */
-export function groupSessionsByDirectory(rows: readonly SessionRow[]): DirectorySessions[] {
-	const groups = new Map<string, SessionRow[]>();
-	for (const row of rows) {
-		const workDir = row.workDirAbsPath ?? "";
-		const group = groups.get(workDir);
-		if (group === undefined) groups.set(workDir, [row]);
-		else group.push(row);
-	}
-	return [...groups.entries()]
-		.map(([workDirAbsPath, sessions]) => ({ workDirAbsPath, sessions }))
-		.sort((a, b) => newestAt(b) - newestAt(a));
 }
 
 /** 最近活动优先，在副本上排，两个调用方不会互相重排对方的视图。 */

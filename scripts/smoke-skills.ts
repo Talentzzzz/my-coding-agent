@@ -112,14 +112,14 @@ try {
 	} as unknown as AgentRepository;
 	const manager = new SkillManager(repository);
 
-	const infos: Skill[] = [
+	const skillList: Skill[] = [
 		{ name: "zebra", description: "Last alphabetically", absPath: join(home, "skills", "zebra", "SKILL.md") },
 		{ name: "alpha", description: "", absPath: join(project, ".my-agent", "skills", "alpha", "SKILL.md") },
 	];
 	const stubOf = (skills: Skill[]) => ({ collectSkills: async () => skills }) as unknown as AgentRepository;
 
 	// 清单段：块状点名各字段（合成夹具：有描述的 zebra 与没描述的 alpha）；没有 prompt 就没有点名。
-	const prepared = await new SkillManager(stubOf(infos)).skillsForRun(workDir, undefined);
+	const prepared = await new SkillManager(stubOf(skillList)).skillsForRun(workDir, undefined);
 	const section = prepared.section ?? "";
 	check(
 		"清单段按名字排序，块首点名 name",
@@ -138,7 +138,7 @@ try {
 
 	// 跨盘算不出相对路径时退回绝对路径（read 也收绝对路径）。
 	const otherDrive =
-		(await new SkillManager(stubOf([{ ...infos[0]!, absPath: "D:\\elsewhere\\SKILL.md" }])).skillsForRun(workDir, undefined))
+		(await new SkillManager(stubOf([{ ...skillList[0]!, absPath: "D:\\elsewhere\\SKILL.md" }])).skillsForRun(workDir, undefined))
 			.section ?? "";
 	check("跨盘退回绝对路径", otherDrive.includes("D:/elsewhere/SKILL.md"), JSON.stringify(otherDrive));
 
