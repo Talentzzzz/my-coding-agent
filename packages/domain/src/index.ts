@@ -31,7 +31,7 @@ export type {
 	QueuedPrompt,
 	SessionEventListener,
 	SessionListener,
-	SessionHistoryPage,
+	SessionHistory,
 	SessionPhase,
 	SessionSnapshot,
 	SessionSubscription,

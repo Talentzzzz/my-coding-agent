@@ -4,7 +4,6 @@
 import type { Server, IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { Router } from "./http/routing.ts";
-import type { WebSocketConnection } from "./http/websocket.ts";
 import type { SessionController, SystemController } from "./controllers/sessions.ts";
 
 // —— mux（自 mux.ts 搬出） ——
@@ -32,25 +31,6 @@ export interface MuxOptions {
 
 /** 所有选项解析完毕后的形态，连接和服务器实际接收的就是它。 */
 export type ResolvedMuxOptions = Required<MuxOptions>;
-
-/**
- * 一条常驻连接的记录，纯数据——自票 02 起只剩 `socket`。
- *
- * 它仍是 ws 面的「请求自己」：controller 每次调用都收它当一级参数，自己不留任何连接级字段——
- * 与 REST 的 `(params, request, response)` 同一个形状（ADR-0058、ADR-0061）。它没有可写状态：
- * controller 只读它的 `socket`，会话订阅的写动词在编排层（ADR-0062），协议机械住
- * `WebSocketConnection`。
- *
- * 曾经挂在这里的会话观看表、全局开场暂存、退订句柄与死亡栓都已收进编排层的订阅契约：订阅的地址
- * 就是这条记录（`Agent.subscribe` / `subscribeGlobal` 的 owner），首部之前的域事件与行由编排层
- * 扣住，连接是否存活由 `MuxServer` 的连接集合回答。于是这个对象不再看起来像持有业务状态。
- *
- * 由 `createMuxConnection` 一处造出，`MuxServer.accept` 持有它并把它递给 controller。
- */
-export interface MuxConnection {
-	/** 这条连接唯一的写出口：队列、背压、`1013`、字节数与存活探测都在它身上。 */
-	readonly socket: WebSocketConnection;
-}
 
 // —— frames（自 frames.ts 搬出） ——
 

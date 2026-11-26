@@ -9,6 +9,9 @@
 决定 5 的 `GlobalSubscription` 形状，以及后果里「`MuxConnection` 仍是唯一持有『连接 × 会话』事实的
 地方……baseline 前的扣帧队列」那半。0059 已由 0061 取代，不在这里重复。
 
+取代者：[0063](0063-connection-is-socket.md)（部分，2026-11-26——决定 6 的「连接只剩 `socket`」再走
+一步：那份只剩一个字段的记录也退场，`WebSocketConnection` 直接当订阅 owner；其余决定原样成立）。
+
 ## 背景
 
 同一个形状在 2026-11-26 被改了第三次。[0058](0058-ws-controller-and-connection-record.md) 给 ws 面

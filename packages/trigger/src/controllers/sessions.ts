@@ -17,7 +17,7 @@ import {
 	type GlobalSettingsSnapshot,
 	type ModelConfig,
 	type SessionGroup,
-	type SessionHistoryPage,
+	type SessionHistory,
 	UnknownSessionError,
 } from "@my-agent/domain";
 import { resolve } from "node:path";
@@ -310,7 +310,7 @@ export class SystemController {
 }
 
 /**
- * 关于一个会话的一切：读它、改它的配置，以及那些曾是对 socket 消息的一个 `switch` 的各分支的命令。
+ * 关于一个会话的一切：读它的历史、改它的配置，以及那些曾是对 socket 消息的一个 `switch` 的各分支的命令。
  *
  * 每个方法都是对 orchestrator 的一次薄调用。只有两个决定住在这里：一个失败作为什么 status，以及命令在会话接受后立即返回——运行本身在事件流上报告，永远不在这个响应上。
  */
@@ -337,15 +337,6 @@ export class SessionController {
 	}
 
 	/**
-	 * 本进程正在运行、或可以打开的会话的当前状态。
-	 *
-	 * 本 controller 上唯一*不*改变会话的读取：读会话记录不得拼装会话或淘汰它，所以向编排层要快照而不是活对象。存在性也不在这里检查：读取指名会话，orchestrator 在无人应答时以 {@link UnknownSessionError} 拒绝——transport 把它变成与命令路径相同的 404。
-	 */
-	async read(sessionId: string): Promise<{ session: SessionSnapshot }> {
-		return { session: await this.agent.snapshotOf(sessionId) };
-	}
-
-	/**
 	 * 会话历史的一页：往上游翻（用户滚动到顶时）。
 	 *
 	 * `before` 是客户端已持有的最早一条消息背后的 entry id——上一页的游标，或打开时 baseline
@@ -355,7 +346,7 @@ export class SessionController {
 	 * query 是过滤器不是路由（routing.ts 的纪律），所以游标与页大小住 query 而不是 path：这是一次
 	 * 带参数的读取，不是对一个资源的点名。
 	 */
-	async history(sessionId: string, request: IncomingMessage): Promise<SessionHistoryPage> {
+	async getSessionHistory(sessionId: string, request: IncomingMessage): Promise<SessionHistory> {
 		const query = new URL(request.url ?? "/", "http://localhost").searchParams;
 		const before = query.get("before")?.trim() ?? "";
 		if (before.length === 0) {

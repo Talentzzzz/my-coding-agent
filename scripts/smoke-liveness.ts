@@ -18,7 +18,7 @@ import type { ChannelState, MuxSocket, MuxSocketFactory, MuxSocketHandlers } fro
 import { faultyProxy, type FaultyProxy } from "./wire/proxy.ts";
 import { until } from "./wire/client.ts";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
-import { isBusyPhase, type ModelConfig, type SessionPhase } from "@my-agent/domain";
+import { isBusyPhase, type ModelConfig } from "@my-agent/domain";
 import type { ServerMessage } from "@my-agent/domain";
 
 let failures = 0;
@@ -75,10 +75,9 @@ const modelConfigList: ModelConfig[] = [
 ];
 
 /** session 自己的快照是否说有一次 run 在途——判断出生那一轮何时落定用。 */
-async function running(base: string, sessionId: string): Promise<boolean> {
-	const response = await fetch(`${base}/api/sessions/${encodeURIComponent(sessionId)}`);
-	const phase = ((await response.json()) as { session: { phase: SessionPhase } }).session.phase;
-	return isBusyPhase(phase);
+async function running(sessionId: string): Promise<boolean> {
+	const snapshot = await server.agent.snapshotOf(sessionId);
+	return isBusyPhase(snapshot.phase);
 }
 
 // 心跳间隔是本 smoke 的整个时钟：服务器每 50 ms 说一次话，客户端容忍其中三次（它自己的规则，
@@ -129,7 +128,7 @@ try {
 	watchId = ((await created.json()) as { sessionId: string }).sessionId;
 	check(
 		"its birth run settled before the window opens",
-		await until(async () => (await running(server.url, watchId)) === false, 5_000),
+		await until(async () => (await running(watchId)) === false, 5_000),
 	);
 
 	// -----------------------------------------------------------------------------

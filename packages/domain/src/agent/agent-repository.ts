@@ -14,7 +14,7 @@ import type {
 	Message,
 	ProjectInstructionFile,
 	SessionAppendResult,
-	SessionHistoryPage,
+	SessionHistory,
 	SessionLedgerView,
 	SessionState,
 	Skill,
@@ -172,7 +172,7 @@ export interface AgentRepository {
 
 	/**
 	 * 历史分页的一页：`before` 行的祖先链上、**严格在它之前**的消息行，按链序旧→新取最靠近
-	 * `before` 的 `limit` 条（{@link SessionHistoryPage}）。
+	 * `before` 的 `limit` 条（{@link SessionHistory}）。
 	 *
 	 * 这是**原始链**读法，与 `load` 的投影视图不同：压缩切口、清空的 tool result、截短的参数都不
 	 * 施加——每条消息按文件里写下的原样交付，切口之前的历史也照常到达。翻页的游标就是
@@ -185,7 +185,7 @@ export interface AgentRepository {
 	loadHistoryPage(
 		absJsonl: string,
 		options: { before: string; limit: number },
-	): SessionHistoryPage;
+	): SessionHistory;
 
 	/**
 	 * 日志的分支图（{@link BranchGraph}）：主 list 是活跃链（`leafId` 定位）上的 user 消息，

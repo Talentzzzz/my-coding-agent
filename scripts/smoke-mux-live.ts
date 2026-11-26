@@ -14,7 +14,7 @@ import type { MuxHandlers } from "../packages/web/src/types.ts";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
 import type { ConnectionItem, ServerMessage } from "@my-agent/domain";
-import { isBusyPhase, type SessionPhase } from "@my-agent/domain";
+import { isBusyPhase } from "@my-agent/domain";
 import type { ModelConfig } from "@my-agent/domain";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-mux-live-"));
@@ -49,10 +49,9 @@ async function postPrompt(base: string, sessionId: string, text: string): Promis
 }
 
 /** session 自己的快照是否说有一次 run 在途。 */
-async function running(base: string, sessionId: string): Promise<boolean> {
-	const response = await fetch(`${base}/api/sessions/${encodeURIComponent(sessionId)}`);
-	const phase = ((await response.json()) as { session: { phase: SessionPhase } }).session.phase;
-	return isBusyPhase(phase);
+async function running(sessionId: string): Promise<boolean> {
+	const snapshot = await server.agent.snapshotOf(sessionId);
+	return isBusyPhase(snapshot.phase);
 }
 
 /**
@@ -101,7 +100,7 @@ try {
 	});
 	check("驱动会话已创建", created.status === 201, String(created.status));
 	const { sessionId } = await created.json() as { sessionId: string };
-	check("开场 run 落定了", await until(async () => (await running(server.url, sessionId)) === false));
+	check("开场 run 落定了", await until(async () => (await running(sessionId)) === false));
 
 	const channels: string[] = [];
 	const connectionItemList: ConnectionItem[] = [];
@@ -193,7 +192,7 @@ try {
 	muxClient.retain(sessionId, "send");
 	check("第一条 prompt 被接受", (await postPrompt(server.url, sessionId, "第一条")) === 202);
 	check("第一条 prompt 的帧到达了", await until(() => framesFor() > beforeFirst, 10_000), JSON.stringify(messages.slice(beforeFirst)));
-	check("这一轮落定了", await until(async () => (await running(server.url, sessionId)) === false, 10_000));
+	check("这一轮落定了", await until(async () => (await running(sessionId)) === false, 10_000));
 	check("窗格还在看，所以这条流没有被判终", !ended.includes(sessionId), JSON.stringify(ended));
 
 	// Run 2：同一个 session、新的一次 send 引用、窗格仍然持有它。窗口没有任何变化，所以帧必须

@@ -103,7 +103,7 @@ export function resolveMuxOptions(options: MuxOptions = {}): ResolvedMuxOptions 
  * 1. **RFC 6455**：握手、帧编解码、分片、掩码、UTF-8、Close 握手、Pong。
  * 2. **写侧策略**：有界队列、背压、停滞期限、`1013`、ping 计数与应用心跳。
  *
- * 读取侧刻意很薄：frame 在这里拼装，以整条文本消息上交；这层之上的任何东西都看不到 opcode、掩码或分片。写入侧必须可检视：`socket.write()` 返回 `false` 的那一刻就是队列接管的那一刻，重试、缓冲与丢弃的代价都由这里承担——上一层（`MuxConnection`）只负责决定发什么。
+ * 读取侧刻意很薄：frame 在这里拼装，以整条文本消息上交；这层之上的任何东西都看不到 opcode、掩码或分片。写入侧必须可检视：`socket.write()` 返回 `false` 的那一刻就是队列接管的那一刻，重试、缓冲与丢弃的代价都由这里承担——上一层（`MuxController`）只负责决定发什么。
  */
 export class WebSocketConnection {
 	/**

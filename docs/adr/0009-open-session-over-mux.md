@@ -35,6 +35,8 @@
 
 `GET /api/sessions/{id}` 与 `GET /api/sessions/current` **保留**：它们是资源式命令面的读一半（[0001](0001-transport-websocket-mux.md)），mux 是推送通道、不是命令面，两者不相干；脚本与诊断仍可用。**前端**不再用 `read` 打开会话——`api.read` 的窗口侧调用点删除；`current` 例外，它在页面加载时回答"该开哪一个"，然后由一帧 `open` 打开（见文末未决事项）。
 
+> 追记（2026-11-27）：`GET /api/sessions/{id}` 已删除——窗口从不发它，留在仓里的消费者只有 smoke 脚本。脚本改为读 `GET /api/sessions` 的行（行上带 `phase`）、会话 URL 上的历史页，或经 `open` 帧取 baseline；「读一份快照」不再有 REST 端点。`GET /api/sessions/current` 早已随 `--session` 钉住一同退场。
+
 ## 换来了什么
 
 - **导航路径只有一条。** "先 REST 画一版、channel 基线再替换"的双源结构、两源之间的一致性论证、`deferred` 绘制在两条路径上的重复——全部消失。窗口只有一个基线来源：帧。

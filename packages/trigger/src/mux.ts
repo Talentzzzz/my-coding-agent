@@ -1,4 +1,4 @@
-import type { MuxConnection, MuxOptions, ResolvedMuxOptions } from "./types.ts";
+import type { MuxOptions, ResolvedMuxOptions } from "./types.ts";
 import type { MuxController } from "./controllers/mux.ts";
 import * as frame from "./frames.ts";
 import {
@@ -14,17 +14,6 @@ import type { Duplex } from "node:stream";
 const MUX_PATH = "/mux";
 
 /**
- * 造一条连接：只有一个 socket。
- *
- * 没有动词——动词全在 {@link MuxController} 身上，每次调用都把这条记录当一级参数收下（ADR-0061）。
- * 观看表、首部前的缓冲、退订句柄与死亡栓都已收进编排层的订阅契约（票 01、票 02），所以这里什么
- * 也不暂存。唯一调用者是 `MuxServer.accept`。
- */
-export function createMuxConnection(socket: WebSocketConnection): MuxConnection {
-	return { socket };
-}
-
-/**
  * 所有连接，以及评判它们的两个定时器。
  *
  * 它只管传输面的寿命：socket 升级之后的连接集合、ping 与心跳两个定时器、关停。会话语义一概不在
@@ -37,7 +26,7 @@ export function createMuxConnection(socket: WebSocketConnection): MuxConnection 
  * 直接进它所属的连接。
  */
 export class MuxServer {
-	private readonly connections = new Set<MuxConnection>();
+	private readonly connections = new Set<WebSocketConnection>();
 	private readonly pingTimer: NodeJS.Timeout;
 	private readonly heartbeatTimer: NodeJS.Timeout;
 	private shuttingDown = false;
@@ -64,26 +53,24 @@ export class MuxServer {
 	 * 到达的上行帧仍在 socket 的缓冲里（`start` 还没挂监听器），等 `muxUpgrade` 调 `start` 之后
 	 * 才作为 `data` 事件到达——先看到整表，再看到其后的每个变更。
 	 *
-	 * 返回连接，让拥有 socket 的调用者能把上行帧交给它。
+	 * 返回的 promise 在开场完成（或被撤销）时落地；连接对象本身由调用者持有，上行帧交给 `handle`。
 	 */
-	async accept(socket: WebSocketConnection): Promise<MuxConnection> {
+	async accept(connection: WebSocketConnection): Promise<void> {
 		if (this.shuttingDown) {
-			socket.close(CLOSE_GOING_AWAY, REASON_SHUTTING_DOWN);
+			connection.close(CLOSE_GOING_AWAY, REASON_SHUTTING_DOWN);
 			throw new Error("The server is shutting down");
 		}
 
-		const connection = createMuxConnection(socket);
 		this.connections.add(connection);
 		// 连接自己关掉时（停滞期限、ping 容忍度耗尽）立即收尾：不等下一次 `pingAll` / `heartbeatAll`
 		// 撞见 `isClosed`，否则那条流还在为一个不再有读者的连接翻译帧。自关与外部 `close()` 因此走
 		// 同一条路径；`forget` 幂等。
-		socket.onClose(() => this.forget(connection));
+		connection.onClose(() => this.forget(connection));
 
 		await this.controller.begin(connection);
 
 		// `begin` 隔着一次扫盘 await，这期间连接可能已经关闭并从集合里消失：那就不再探测它。
-		if (this.connections.has(connection) && !socket.isClosed) socket.ping();
-		return connection;
+		if (this.connections.has(connection) && !connection.isClosed) connection.ping();
 	}
 
 	/**
@@ -94,12 +81,12 @@ export class MuxServer {
 	 * 成什么，而手写 smoke 里一个拼错的动作让窗口再也打不开，代价高于一行日志（见
 	 * `parseClientFrame`）。
 	 */
-	handle(connection: MuxConnection, text: string): void {
+	handle(connection: WebSocketConnection, text: string): void {
 		// 存活判断只有一个来源：服务器的连接集合。被忘记的连接不再处理任何上行帧。
 		if (!this.connections.has(connection)) return;
 		const incoming = frame.parseClientFrame(text);
 		if (incoming === undefined) {
-			connection.socket.log(`mux: 丢弃一帧看不懂的上行帧（${text.length} 字节）`);
+			connection.log(`mux: 丢弃一帧看不懂的上行帧（${text.length} 字节）`);
 			return;
 		}
 		if (incoming.type === "open") this.controller.open(connection, incoming.sessionId);
@@ -107,10 +94,10 @@ export class MuxServer {
 	}
 
 	/** 忘记一条已结束的连接：先出集合，再让它放下所有观看，最后关掉 socket。 */
-	forget(connection: MuxConnection): void {
+	forget(connection: WebSocketConnection): void {
 		if (!this.connections.delete(connection)) return;
 		this.controller.dispose(connection);
-		connection.socket.close();
+		connection.close();
 	}
 
 	/** 有多少连接开着。测试读它；生产中没有任何东西用。 */
@@ -120,7 +107,7 @@ export class MuxServer {
 
 	/** 协议层存活问题的一轮。 */
 	private pingAll(): void {
-		for (const connection of [...this.connections]) connection.socket.tick();
+		for (const connection of [...this.connections]) connection.tick();
 	}
 
 	/**
@@ -130,7 +117,7 @@ export class MuxServer {
 	 * 它是唯一仍会被做出的尝试，一条恢复的连接靠它把积压冲出去。
 	 */
 	private heartbeatAll(): void {
-		for (const connection of [...this.connections]) connection.socket.heartbeat();
+		for (const connection of [...this.connections]) connection.heartbeat();
 	}
 
 	/** 结束每条连接，让关闭进程不被一个从不离开的窗口吊着。 */
@@ -174,17 +161,17 @@ export function muxUpgrade(
 
 		void muxServer
 			.accept(webSocket)
-			.then((connection) => {
+			.then(() => {
 				// 在（被 await 的）overview 读取期间结束的连接，不能留在服务器的集合里却没有留下任何能关闭它的东西。
 				if (webSocket.isClosed) {
-					muxServer.forget(connection);
+					muxServer.forget(webSocket);
 					return;
 				}
 
 				webSocket.start({
 					// 连接被忘记之后到达的上行帧由 `handle` 的连接集合判活挡掉，不需要在这里再查一次。
-					onMessage: (text) => muxServer.handle(connection, text),
-					onClose: () => muxServer.forget(connection),
+					onMessage: (text) => muxServer.handle(webSocket, text),
+					onClose: () => muxServer.forget(webSocket),
 					onProtocolError: (reason) => {
 						console.warn(`mux: 协议错误，关闭连接：${reason}`);
 					},

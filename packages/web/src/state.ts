@@ -11,7 +11,7 @@ import {
 	type MessageDelta,
 	type PendingApproval,
 	type ServerMessage,
-	type SessionHistoryPage,
+	type SessionHistory,
 	type SessionSnapshot,
 } from "@my-agent/domain";
 import type {
@@ -400,7 +400,7 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
  * 游标随页更新：新页最早一条的 entry id 是下一次往前翻的 `before`；服务端的 `hasMore` 是链根
  * 方向还有没有更多的唯一答案。
  */
-export function prependHistoryPage(viewState: ViewState, page: SessionHistoryPage): ViewState {
+export function prependHistoryPage(viewState: ViewState, page: SessionHistory): ViewState {
 	let pageItemList: Item[] = [];
 	for (let index = 0; index < page.messageList.length; index += 1) {
 		pageItemList = replayMessage(pageItemList, page.messageList[index]!, page.entryIdList[index]!);

@@ -15,7 +15,7 @@ import { type Agent, type ModelConfig } from "@my-agent/domain";
 import { createSessionAgent, isBusyPhase } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
 import type { ServerFrame } from "@my-agent/domain";
-import { MuxController, WebSocketConnection, createMuxServer, resolveMuxOptions, type MuxConnection } from "@my-agent/trigger";
+import { MuxController, WebSocketConnection, createMuxServer, resolveMuxOptions } from "@my-agent/trigger";
 import { SessionController } from "@my-agent/trigger";
 import { sessionListeners } from "@my-agent/trigger";
 import type { SocketLike } from "@my-agent/trigger";
@@ -173,15 +173,14 @@ async function openRig(): Promise<Rig> {
 					return closed;
 				},
 			};
-			const muxConnection: MuxConnection = await muxServer.accept(
-				new WebSocketConnection(socket, resolveMuxOptions({})),
-			);
+			const connection = new WebSocketConnection(socket, resolveMuxOptions({}));
+			await muxServer.accept(connection);
 			return {
 				frames: (streamId) => serverFrameList.filter((frame) => frame.streamId === streamId),
 				sequence: () => [...serverFrameList],
-				open: (sessionId) => muxServer.handle(muxConnection, JSON.stringify({ type: "open", sessionId })),
-				cancel: (sessionId) => muxServer.handle(muxConnection, JSON.stringify({ type: "cancel", sessionId })),
-				closeConnection: () => muxServer.forget(muxConnection),
+				open: (sessionId) => muxServer.handle(connection, JSON.stringify({ type: "open", sessionId })),
+				cancel: (sessionId) => muxServer.handle(connection, JSON.stringify({ type: "cancel", sessionId })),
+				closeConnection: () => muxServer.forget(connection),
 				frameCount: () => serverFrameList.length,
 				connectionCount: () => muxServer.size,
 			};

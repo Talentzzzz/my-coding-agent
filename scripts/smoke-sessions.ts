@@ -54,29 +54,18 @@ interface ReadAnswer {
 }
 
 /**
- * One read over the real route table, so a status code here is the status code a client sees.
+ * A cold read of one session record: replay from the file pair, no assembly, no activation.
  *
- * Written on `node:http` with `agent: false` rather than on `fetch`, because this script starts a
- * server inside its own process: a pooled keep-alive socket outlives `close()`, and the explicit
- * `process.exit` at the end of this file then tears the loop down mid-notification. One connection
- * per request leaves nothing behind for that exit to race.
+ * 两步答案：快照，或「没有这个会话」——与命令路径同一份拒绝（`UnknownSessionError`），所以
+ * 这里的 404 就是 REST 上那个 404。
  */
-function get(url: string): Promise<ReadAnswer> {
-	return new Promise((resolve, reject) => {
-		const call = request(url, { agent: false, headers: { accept: "application/json" } }, (response) => {
-			let body = "";
-			response.setEncoding("utf8");
-			response.on("data", (chunk: string) => {
-				body += chunk;
-			});
-			response.on("end", () => {
-				const payload = body.length === 0 ? {} : (JSON.parse(body) as { session?: SessionSnapshot });
-				resolve({ status: response.statusCode ?? 0, session: payload.session });
-			});
-		});
-		call.on("error", reject);
-		call.end();
-	});
+async function readCold(agent: Agent, id: string): Promise<ReadAnswer> {
+	try {
+		return { status: 200, session: await agent.snapshotOf(id) };
+	} catch (error) {
+		if (error instanceof UnknownSessionError) return { status: 404 };
+		throw error;
+	}
 }
 
 /** A user message the session accepts; nothing here goes near a model. */
@@ -589,8 +578,8 @@ try {
 		sessionsOf(http.agent).appendMessage(bagOf(http.agent, readId), userMessage("and me"));
 		check("the session is idle before the read", !internalsOf(http.agent).hasLiveHalf(readId), String(internalsOf(http.agent).hasLiveHalf(readId)));
 
-		const firstRead = await get(`${http.url}/api/sessions/${readId}`);
-		check("GET /api/sessions/{id} answers 200", firstRead.status === 200, `status=${firstRead.status}`);
+		const firstRead = await readCold(http.agent, readId);
+		check("a cold read answers 200", firstRead.status === 200, `status=${firstRead.status}`);
 		// Birth writes two entries (the user message and the failed run's error message), and the append
 	// above adds the third — each birth is +2 against the ledger under ADR-0021.
 	check("the cold session is not empty", (firstRead.session?.messages.length ?? 0) === 3, `${firstRead.session?.messages.length} messages`);
@@ -599,13 +588,13 @@ try {
 		// one the window renders without opening one.
 		check("and it reports the session as idle", firstRead.session?.phase === "idle", String(firstRead.session?.phase));
 
-		const secondRead = await get(`${http.url}/api/sessions/${readId}`);
+		const secondRead = await readCold(http.agent, readId);
 		check(
 			"reading it twice gives the same answer",
 			JSON.stringify(secondRead.session) === JSON.stringify(firstRead.session),
 		);
 
-		const unknownRead = await get(`${http.url}/api/sessions/0123456789abcdef`);
+		const unknownRead = await readCold(http.agent, "0123456789abcdef");
 		check("an unknown id is still 404", unknownRead.status === 404, `status=${unknownRead.status}`);
 
 		// What the cold read must agree with. The facade's own snapshot is the comparison point:
@@ -653,7 +642,7 @@ try {
 			const created = await call("POST", `${http.url}/api/sessions`, { text: "出生在别处", workDirAbsPath: elsewhere });
 			check("a new directory is accepted (201)", created.status === 201, `status=${created.status}`);
 			const landed = String(created.payload.sessionId ?? "");
-			const landedRead = await get(`${http.url}/api/sessions/${landed}`);
+			const landedRead = await readCold(http.agent, landed);
 			check(
 				"and the session runs where it was told",
 				resolve(landedRead.session?.workDirAbsPath ?? "") === resolve(elsewhere),
@@ -730,7 +719,7 @@ try {
 				// Nothing on disk moves, whichever way the client's own view turns: the directory, the
 				// store keyed by it, and the header's workDirAbsPath all stay put.
 				check("the folder is exactly where it was", existsSync(before));
-				const kept = await get(`${http.url}/api/sessions/${id}`);
+				const kept = await readCold(http.agent, id);
 				check("the session still names its own directory", resolve(kept.session?.workDirAbsPath ?? "") === resolve(before), kept.session?.workDirAbsPath);
 				check("and its session is still under that key", (await rigSessions.getSessionRowList(before)).some((session) => session.id === id));
 				check("the listing draws the path, not any label", (await listed()).includes(resolve(before)));
@@ -766,7 +755,7 @@ try {
 			const named = await call("POST", `${http.url}/api/sessions/${victim}/title`, { title: "新名字" });
 			check("a rename is accepted (201)", named.status === 201, `status=${named.status}`);
 			check("the answer carries the stored name", named.payload.title === "新名字", JSON.stringify(named.payload));
-			const reread = await get(`${http.url}/api/sessions/${victim}`);
+			const reread = await readCold(http.agent, victim);
 			check("and the snapshot reports it", reread.session?.title === "新名字", reread.session?.title);
 
 			// 否决式（票 03）：删除不再被「有人在用」拒绝——409 退场。空闲删除即 202，应答先到；
@@ -774,7 +763,7 @@ try {
 			const removed = await call("DELETE", `${http.url}/api/sessions/${victim}`);
 			check("an idle session is deleted (202)", removed.status === 202, `status=${removed.status}`);
 			check("the answer says what happened", removed.payload.removed === true, JSON.stringify(removed.payload));
-			const gone = await get(`${http.url}/api/sessions/${victim}`);
+			const gone = await readCold(http.agent, victim);
 			check("and then it is a 404", gone.status === 404, `status=${gone.status}`);
 			const second = await call("DELETE", `${http.url}/api/sessions/${victim}`);
 			check("a second delete is a 404 too", second.status === 404, `status=${second.status}`);

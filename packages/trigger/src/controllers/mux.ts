@@ -1,15 +1,15 @@
 import type { Agent } from "@my-agent/domain";
 import * as frame from "../frames.ts";
-import type { MuxConnection } from "../types.ts";
+import type { WebSocketConnection } from "../http/websocket.ts";
 
 /**
  * ws 面的 controller：与 `SystemController` / `SessionController` 平级，方法收「这条连接」与
  * 「帧里的参数」两样东西（ADR-0058、ADR-0061）。
  *
- * 它只持 `agent`，没有任何连接级字段——`MuxConnection` 只有 `socket`，随调用递进来。这与 ADR-0006
- * 对服务的纪律是同一条：状态在用到它的那一行现取，服务本身无属性；订阅状态住编排层的订阅契约，
- * owner 就是这条连接（ADR-0062）。所以 controller 每进程一份，方法收连接与帧参数，自己不留连接级
- * 字段。
+ * 它只持 `agent`，没有任何连接级字段——`WebSocketConnection`（那条连接本身，也是订阅的 owner）
+ * 随调用递进来。这与 ADR-0006 对服务的纪律是同一条：状态在用到它的那一行现取，服务本身无属性；
+ * 订阅状态住编排层的订阅契约，owner 就是这条连接（ADR-0063 起不再包一层 `MuxConnection`，
+ * ADR-0062）。所以 controller 每进程一份，方法收连接与帧参数，自己不留连接级字段。
  *
  * 分工（票 01 起）：**顺序归订阅契约（domain）**——baseline 之前到达的域事件 / 状态由编排层扣住，
  * baseline 交付之后按原序放；**帧的措辞归 `frames.ts`**；controller 只决定**何时发**，把连接自己的
@@ -38,15 +38,15 @@ export class MuxController {
 	 * socket 自己的事实，不是第二份服务器级存活标志；被撤销的订阅会让首部 promise resolve，await
 	 * 仍然有终点。
 	 */
-	async begin(connection: MuxConnection): Promise<void> {
-		if (connection.socket.isClosed) return;
+	async begin(connection: WebSocketConnection): Promise<void> {
+		if (connection.isClosed) return;
 		// 先发一个心跳，刻意为之：它是客户端看门狗在等的那一帧，所以发出过它的连接已经是客户端
 		// 可以当作活着的连接。overview 随后跟上，socket 的写出顺序就是到达顺序。
-		connection.socket.heartbeat();
+		connection.heartbeat();
 		await this.agent.subscribeGlobal(connection, {
-			baseline: (rows) => connection.socket.send(frame.sessions(rows)),
-			rows: (sessionRow) => connection.socket.send(frame.row(sessionRow)),
-			gone: (sessionId) => connection.socket.send(frame.gone(sessionId)),
+			baseline: (rows) => connection.send(frame.sessions(rows)),
+			rows: (sessionRow) => connection.send(frame.row(sessionRow)),
+			gone: (sessionId) => connection.send(frame.gone(sessionId)),
 		});
 	}
 
@@ -63,29 +63,29 @@ export class MuxController {
 	 * 带归因的 `error` 帧，然后一个 `end`，让失败的尝试不至于继续看起来像一条只是安静的流——而
 	 * 连接本身无论哪种情况都不受影响。
 	 */
-	open(connection: MuxConnection, sessionId: string): void {
+	open(connection: WebSocketConnection, sessionId: string): void {
 		this.agent.subscribe(connection, sessionId, {
-			baseline: (snapshot) => connection.socket.send(frame.baseline(sessionId, snapshot)),
+			baseline: (snapshot) => connection.send(frame.baseline(sessionId, snapshot)),
 			baselineFailed: (error) => {
-				connection.socket.send(frame.refusal(sessionId, frame.baselineFailureText(sessionId, error)));
-				connection.socket.send(frame.end(sessionId));
+				connection.send(frame.refusal(sessionId, frame.baselineFailureText(sessionId, error)));
+				connection.send(frame.end(sessionId));
 			},
 			event: (change) => {
-				connection.socket.send(frame.event(sessionId, change));
+				connection.send(frame.event(sessionId, change));
 				// 叶子移动改变整条会话记录，所以为它发出的是会话的当前状态而不是差异：事件说树动了，
 				// 这帧说动到了哪里。重发由编排层在事件之后自己完成，这里只发事件本身。
 				if (change.type === "entry_appended") {
-					connection.socket.send(frame.entry(sessionId, change.entryId, change.at));
+					connection.send(frame.entry(sessionId, change.entryId, change.at));
 				}
 			},
 			// 状态帧即全部：阶段、计量、队列与完整的待审批名单一起到达。窗口整份替换，所以
 			// baseline 之后不需要第二种"审批变了"的消息。
-			state: (snapshot) => connection.socket.send(frame.status(sessionId, snapshot)),
+			state: (snapshot) => connection.send(frame.status(sessionId, snapshot)),
 			// 只在会话被删除（或进程收摊）时到达；观看中的流以 end 作别。domain 已把记录移出表，
 			// 所以 end 之后这条流再无帧。
-			gone: () => connection.socket.send(frame.end(sessionId)),
+			gone: () => connection.send(frame.end(sessionId)),
 			// 一次运行没能收场时编排层自己推到流上的那句失败：只发给观看中的流，没有读者就没有帧。
-			failure: (text) => connection.socket.send(frame.failure(sessionId, text)),
+			failure: (text) => connection.send(frame.failure(sessionId, text)),
 		});
 	}
 
@@ -100,7 +100,7 @@ export class MuxController {
 	 * 撤销地址就是这条连接（owner）；在途的冷交付由编排层作废。没有应答：客户端的意图在发出
 	 * `cancel` 时就完整了，回复会是一帧写在它刚刚声明不想要的流上。
 	 */
-	cancel(connection: MuxConnection, sessionId: string): void {
+	cancel(connection: WebSocketConnection, sessionId: string): void {
 		this.agent.unsubscribe(connection, sessionId);
 	}
 
@@ -113,7 +113,7 @@ export class MuxController {
 	 *
 	 * 只管订阅；把 socket 关掉是 `MuxServer` 的事——那是传输层的收尾，与这里分开（ADR-0061）。
 	 */
-	dispose(connection: MuxConnection): void {
+	dispose(connection: WebSocketConnection): void {
 		this.agent.unsubscribeAll(connection);
 	}
 }

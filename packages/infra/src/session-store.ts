@@ -34,7 +34,7 @@ import {
 	type BranchNode,
 	type Message,
 	type SessionAppendResult,
-	type SessionHistoryPage,
+	type SessionHistory,
 	type SessionLedgerView,
 	type SessionState,
 	type Usage,
@@ -1262,7 +1262,7 @@ export class SessionFileStore {
 		return branchGraphOf(index.rows, index.leafId);
 	}
 
-	loadHistoryPage(absJsonl: string, options: { before: string; limit: number }): SessionHistoryPage {
+	loadHistoryPage(absJsonl: string, options: { before: string; limit: number }): SessionHistory {
 		const resolved = resolvePath(absJsonl);
 		// 热读不进闸（与 branchGraph 同一裁定）：索引的 mtime+size 校验回答「文件动没动」。
 		const index = this.rowIndexOf(resolved);

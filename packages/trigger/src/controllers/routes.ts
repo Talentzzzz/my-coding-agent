@@ -69,18 +69,12 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 				sendJson(response, 201, await controllers.sessionController.birth(await readObjectBody(request))),
 		}),
 		route({
-			method: "GET",
-			path: "/api/sessions/:id",
-			params: { id: stringParam },
-			handle: async (params, _request, response) => sendJson(response, 200, await controllers.sessionController.read(params.id)),
-		}),
-		route({
 			// 历史的一页，往上游翻（用户滚动到顶时）：游标与页大小住 query——过滤器，不是路由。
 			method: "GET",
 			path: "/api/sessions/:id/history",
 			params: { id: stringParam },
 			handle: async (params, request, response) =>
-				sendJson(response, 200, await controllers.sessionController.history(params.id, request)),
+				sendJson(response, 200, await controllers.sessionController.getSessionHistory(params.id, request)),
 		}),
 		route({
 			method: "POST",

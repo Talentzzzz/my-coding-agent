@@ -50,7 +50,7 @@ import type {
 	QueueMode,
 	Settings,
 	SettingsPatch,
-	SessionHistoryPage,
+	SessionHistory,
 	SessionPhase,
 	SessionSnapshot,
 	SessionSubscription,
@@ -1004,7 +1004,7 @@ export class Agent {
 	 * 沿哪条链走），不需要单独指名。未知会话 404（`UnknownSessionError`）；未知游标以
 	 * `Entry <id> not found` 拒绝，传输层把它应答成 400。
 	 */
-	sessionHistoryPage(id: string, before: string, limit: number): SessionHistoryPage {
+	sessionHistoryPage(id: string, before: string, limit: number): SessionHistory {
 		const absJsonl = this.sessionManager.getSessionFilePathById(id);
 		if (absJsonl === undefined) throw new UnknownSessionError(id);
 		return this.agentRepository.loadHistoryPage(absJsonl, { before, limit });

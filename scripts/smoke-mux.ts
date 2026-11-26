@@ -58,16 +58,15 @@ interface ReadSession {
 	branchGraph: { main: unknown[]; branches: unknown[] };
 }
 
-async function readSession(base: string, sessionId: string): Promise<ReadSession | undefined> {
-	const read = await request(base, "GET", `/api/sessions/${encodeURIComponent(sessionId)}`);
-	return (read.payload as { session?: ReadSession } | undefined)?.session;
+async function readSession(agent: Agent, sessionId: string): Promise<ReadSession | undefined> {
+	return agent.snapshotOf(sessionId);
 }
 
-/** 等 run 落定，轮询读取路径——在途的 run 底下分支不能动。 */
-async function settleRun(base: string, sessionId: string, ms = 15_000): Promise<boolean> {
+/** 等 run 落定，轮询进程内快照——在途的 run 底下分支不能动。 */
+async function settleRun(agent: Agent, sessionId: string, ms = 15_000): Promise<boolean> {
 	const deadline = Date.now() + ms;
 	for (;;) {
-		const session = await readSession(base, sessionId);
+		const session = await readSession(agent, sessionId);
 		if (session !== undefined && !isBusyPhase(session.phase)) return true;
 		if (Date.now() > deadline) return false;
 		await sleep(50);
@@ -277,7 +276,7 @@ try {
 		eventLanes.size === 1 && eventLanes.has(laneId),
 		JSON.stringify([...eventLanes]),
 	);
-	check("the run settled", await settleRun(rig.url, laneId));
+	check("the run settled", await settleRun(rig.agent, laneId));
 
 	// ---------------------------------------------------------------------------------------------
 	// 6. Acceptance edge 2 (the active half): cancel, change elsewhere, open — the new baseline is
@@ -290,7 +289,7 @@ try {
 	// 停止监听的 session 上。
 	rig.transport.setResponses([fakeAssistantMessage("second answer")]);
 	check("the prompt was accepted", (await prompt(rig.url, laneId, "another run, unseen")) === 202);
-	check("that run settled", await settleRun(rig.url, laneId));
+	check("that run settled", await settleRun(rig.agent, laneId));
 	// run 自己的结束路径在落定的一拍把活半带出表（跑完即散，ADR-0013）。等它散掉，让下面的
 	// re-open 成为一次诚实的冷读：活半在场时的 baseline 读的是袋里的在飞状态。
 	check(
@@ -302,7 +301,7 @@ try {
 	const baselinesBefore = baselinesOn(wireClient, laneId);
 	const reopened = await wireClient.open(laneId);
 	const fresh = lastBaselineOn(wireClient, laneId);
-	const stored = await readSession(rig.url, laneId);
+	const stored = await readSession(rig.agent, laneId);
 	check("reopening answered with a baseline", reopened.id === laneId);
 	check(
 		"it is a second baseline, not a continuation",
@@ -323,11 +322,11 @@ try {
 	// 两次 run 给第一条用户消息一个续接，这正是让它成为分支点的动作。
 	rig.transport.setResponses([fakeAssistantMessage("one"), fakeAssistantMessage("two")]);
 	check("the first prompt was accepted", (await prompt(rig.url, laneId, "branch here")) === 202);
-	check("it settled", await settleRun(rig.url, laneId));
+	check("it settled", await settleRun(rig.agent, laneId));
 	check("the second prompt was accepted", (await prompt(rig.url, laneId, "and continue")) === 202);
-	check("it settled", await settleRun(rig.url, laneId));
+	check("it settled", await settleRun(rig.agent, laneId));
 
-	const before = await readSession(rig.url, laneId);
+	const before = await readSession(rig.agent, laneId);
 	const branchEntry = before?.messageEntryIds.find((id): id is string => typeof id === "string");
 	check("the session has a message entry to branch at", branchEntry !== undefined);
 	if (branchEntry !== undefined && before !== undefined) {
@@ -376,7 +375,7 @@ try {
 	const inFlight = (row: SessionRow): boolean => row.phase !== undefined && isBusyPhase(row.phase);
 	check("the run announced itself on its row", await until(() => rowsForSession().some(inFlight), 5_000), JSON.stringify(rowsForSession()));
 	const runningIndex = rowsForSession().findIndex(inFlight);
-	check("it settled", await settleRun(rig.url, unwatchedId));
+	check("it settled", await settleRun(rig.agent, unwatchedId));
 	// 循环里阶段先离开在飞，session 才发布这个事实，所以说着 `idle` 的行可能
 	// 比读路径已经开始作答晚一拍落地。
 	await until(() => rowsForSession().some((row, index) => index > runningIndex && row.phase === "idle"), 5_000);

@@ -23,7 +23,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { start } from "@my-agent/app";
-import { createAssistantMessageEventStream, isBusyPhase, type ModelPort, type SessionPhase } from "@my-agent/domain";
+import { createAssistantMessageEventStream, isBusyPhase, type Agent, type ModelPort, type SessionPhase } from "@my-agent/domain";
 import { setRemoveGate } from "@my-agent/infra";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 
@@ -123,14 +123,18 @@ async function nextEnvelope(id: string, deadline: number): Promise<Envelope | un
 /**
  * 等 session 的 run 落定。
  *
+ * 行上的 `phase` 就是活半此刻的事实（热行由 `withLiveFields` 覆盖），所以列表端点足够回答
+ * 「这一次还在飞吗」，而且不挂任何东西到会话上——树检查随后要的正是「没有任何东西挂着」。
+ *
  * run 在途时分支不能动——循环向 leaf 追加——所以下面的树检查必须先看到 provider 失败结束。
  * 这也是让下面的 409 成为真实回答、而不是与未落定 prompt 的赛跑的原因。
  */
 async function settleRun(id: string, ms = 30_000): Promise<boolean> {
 	const deadline = Date.now() + ms;
 	for (;;) {
-		const read = await request("GET", `/api/sessions/${encodeURIComponent(id)}`);
-		const phase = (read.payload as { session?: { phase?: SessionPhase } }).session?.phase;
+		const list = await request("GET", "/api/sessions");
+		const rows = (list.payload as { sessions?: { id: string; phase?: SessionPhase }[] }).sessions ?? [];
+		const phase = rows.find((row) => row.id === id)?.phase;
 		if (phase !== undefined && !isBusyPhase(phase)) return true;
 		if (Date.now() > deadline) return false;
 		await sleep(100);
@@ -177,17 +181,16 @@ async function waitFor(ready: () => boolean | Promise<boolean>, ms = 15_000): Pr
 	}
 }
 
-/** 一台进程内服务器对指名会话的回答里本脚本要看的部分。 */
-interface GatedRead {
-	status: number;
-	phase?: SessionPhase;
-	pendingApprovals?: { toolCallId: string }[];
+/** 进程内读一次会话快照：一个已删的会话以 `UnknownSessionError` 拒绝，与 REST 的 404 同一事实。 */
+async function readSnapshot(agent: Agent, id: string): Promise<{ phase: SessionPhase; pendingApprovals: { toolCallId: string }[] }> {
+	const snapshot = await agent.snapshotOf(id);
+	return { phase: snapshot.phase, pendingApprovals: snapshot.pendingApprovals };
 }
 
-async function readSession(base: string, id: string): Promise<GatedRead> {
-	const read = await localCall("GET", `${base}/api/sessions/${encodeURIComponent(id)}`);
-	const session = read.payload.session as GatedRead | undefined;
-	return { status: read.status, phase: session?.phase, pendingApprovals: session?.pendingApprovals };
+/** 已删会话在一个仍存在的读端点上是否 404——「删除完成了」的 HTTP 面说法。 */
+async function gone(base: string, id: string): Promise<boolean> {
+	const read = await localCall("GET", `${base}/api/sessions/${encodeURIComponent(id)}/history?before=any`);
+	return read.status === 404;
 }
 
 /**
@@ -252,6 +255,25 @@ interface TreeSession {
 	phase: SessionPhase;
 	messageEntryIds: (string | null)[];
 	branchGraph: { main: { entryId: string; preview: string }[]; branches: { attachTo: string; nodes: { entryId: string; preview: string }[] }[] };
+}
+
+/**
+ * 经 mux 打开一次会话、取回它的 baseline，随即取消订阅。
+ *
+ * 与窗口打开会话同一条路：baseline 就是那份快照的全部（ADR-0009）。取消订阅是刻意的——树检查要
+ * 证明的是「没有任何东西挂在上头时，移动仍活在文件里」，一份订阅不能把会话留住。
+ */
+async function openSnapshot(id: string, ms = 15_000): Promise<TreeSession | undefined> {
+	const deadline = Date.now() + ms;
+	send({ type: "open", sessionId: id });
+	for (;;) {
+		const frame = await nextEnvelope(id, deadline);
+		if (frame === undefined || frame.error !== undefined || frame.end === true) return undefined;
+		if (frame.item?.type === "baseline") {
+			send({ type: "cancel", sessionId: id });
+			return frame.item.session as TreeSession;
+		}
+	}
 }
 
 /** 处理被监视 session 流上的一份载荷。watch 应当结束时返回 true。 */
@@ -422,7 +444,7 @@ async function gatedDeletes(): Promise<void> {
 				if (born.status !== 201 || id === "") fail(`the gated birth answered ${born.status}, expected 201 with an id`);
 				else {
 					pass("the gated birth is created (201)");
-					check("the birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSession(http.url, id)).phase ?? "running")), "the birth run never settled");
+					check("the birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSnapshot(http.agent, id)).phase)), "the birth run never settled");
 					gate.arm();
 					const asked = await localCall("POST", `${http.url}/api/sessions/${encodeURIComponent(id)}/messages`, { text: "删除动手时我还在流式" });
 					if (asked.status !== 202) fail(`the prompt to the doomed session answered ${asked.status}, expected 202`);
@@ -433,11 +455,11 @@ async function gatedDeletes(): Promise<void> {
 					else pass("the delete of a running session is accepted before the run settles (202)");
 					check("and the transport still holds the run when the answer lands", gate.held(), "the run settled before the answer");
 					check("the veto reached the run as an abort", gate.sawAbort());
-					const midRead = await readSession(http.url, id);
-					check("and the session still reports a run in flight at that moment", isBusyPhase(midRead.phase ?? "idle"), String(midRead.phase));
+					const midRead = await readSnapshot(http.agent, id);
+					check("and the session still reports a run in flight at that moment", isBusyPhase(midRead.phase), midRead.phase);
 
 					gate.release();
-					check("the deletion completes once the run settles", await waitFor(async () => (await readSession(http.url, id)).status === 404), "the deleted session is still readable");
+					check("the deletion completes once the run settles", await waitFor(() => gone(http.url, id)), "the deleted session is still readable");
 					// 404 的应答只承诺提交标记已走；流的 rm 紧随其后，所以先等盘上无残留、再扫列表——
 					// 让列表的扫描永远看不到 rm 的两步之间的中间态。
 					check(
@@ -478,14 +500,14 @@ async function gatedDeletes(): Promise<void> {
 				const parkedId = String(born.payload.sessionId ?? "");
 				if (born.status !== 201 || parkedId === "") fail(`the parked birth answered ${born.status}, expected 201 with an id`);
 				else {
-					check("the birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSession(http.url, parkedId)).phase ?? "running")), "the birth run never settled");
+					check("the birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSnapshot(http.agent, parkedId)).phase)), "the birth run never settled");
 					const asked = await localCall("POST", `${http.url}/api/sessions/${encodeURIComponent(parkedId)}/messages`, { text: "跑一次 bash" });
 					if (asked.status !== 202) fail(`the prompt to the doomed session answered ${asked.status}, expected 202`);
 					check(
 						"the run parks at the approval gate",
 						await waitFor(async () => {
-							const read = await readSession(http.url, parkedId);
-							return read.phase === "awaiting_approval" && read.pendingApprovals?.length === 1;
+							const read = await readSnapshot(http.agent, parkedId);
+							return read.phase === "awaiting_approval" && read.pendingApprovals.length === 1;
 						}),
 						"the run never parked at the gate",
 					);
@@ -493,7 +515,7 @@ async function gatedDeletes(): Promise<void> {
 					const removed = await localCall("DELETE", `${http.url}/api/sessions/${encodeURIComponent(parkedId)}`);
 					if (removed.status !== 202) fail(`the delete of a parked session answered ${removed.status}, expected 202`);
 					else pass("the delete of a session parked at the approval gate is accepted (202)");
-					check("and the parked session is really deleted", await waitFor(async () => (await readSession(http.url, parkedId)).status === 404), "the parked session is still readable");
+					check("and the parked session is really deleted", await waitFor(() => gone(http.url, parkedId)), "the parked session is still readable");
 					const again = await localCall("DELETE", `${http.url}/api/sessions/${encodeURIComponent(parkedId)}`);
 					check("a second delete is a 404 too", again.status === 404, `status=${again.status}`);
 					const late = await localCall("POST", `${http.url}/api/sessions/${encodeURIComponent(parkedId)}/messages`, { text: "太迟的消息" });
@@ -521,7 +543,7 @@ async function gatedDeletes(): Promise<void> {
 				const id = String(born.payload.sessionId ?? "");
 				if (born.status !== 201 || id === "") fail(`the in-gate birth answered ${born.status}, expected 201 with an id`);
 				else {
-					check("the in-gate birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSession(http.url, id)).phase ?? "running")), "the birth run never settled");
+					check("the in-gate birth run settles on its own", await waitFor(async () => !isBusyPhase((await readSnapshot(http.agent, id)).phase)), "the birth run never settled");
 
 					let entered = false;
 					let release!: () => void;
@@ -543,7 +565,7 @@ async function gatedDeletes(): Promise<void> {
 						release();
 						setRemoveGate(undefined);
 					}
-					check("the deletion completes once the gate lets go", await waitFor(async () => (await readSession(http.url, id)).status === 404), "the deleted session is still readable");
+					check("the deletion completes once the gate lets go", await waitFor(() => gone(http.url, id)), "the deleted session is still readable");
 					check(
 						"and no file of the session survived on disk",
 						await waitFor(() => readdirSync(storeRoot).every((name) => !name.startsWith(id))),
@@ -627,8 +649,8 @@ async function main(): Promise<void> {
 	if (first.status !== 201) throw new Error(`could not create a session: ${first.status}`);
 	pass(`created ${(first.payload as { sessionId: string }).sessionId}`);
 
-	// 不存在的 session 必须在读取 URL 上是一个 404，而不是一份什么都没有的快照。
-	const missing = await request("GET", "/api/sessions/does-not-exist");
+	// 不存在的 session 必须在会话 URL 上是一个 404，而不是一份什么都没有的快照。
+	const missing = await request("GET", "/api/sessions/does-not-exist/history?before=any");
 	if (missing.status !== 404) fail(`an unknown session answered ${missing.status}, expected 404`);
 
 	// HTTP 上的树，任何时刻都没有东西挂在上头。移动在发生的那一刻就被 store 记录，所以它活过
@@ -644,10 +666,11 @@ async function main(): Promise<void> {
 	if (asked.status !== 202) fail(`a prompt on the session to branch answered ${asked.status}, expected 202`);
 	if (!(await settleRun(treeId))) fail("the run never settled, so the branch could not be checked");
 
-	const read = await request("GET", `/api/sessions/${encodeURIComponent(treeId)}`);
-	const before = (read.payload as { session: TreeSession }).session;
-	const entry = before.messageEntryIds.find((id): id is string => typeof id === "string");
-	if (entry === undefined) {
+	const before = await openSnapshot(treeId);
+	const entry = before?.messageEntryIds.find((id): id is string => typeof id === "string");
+	if (before === undefined) {
+		fail("the session to branch at has no baseline");
+	} else if (entry === undefined) {
 		fail("the session to branch at has no message entry");
 	} else {
 		const moved = await request("POST", `/api/sessions/${encodeURIComponent(treeId)}/branch`, { entryId: entry, descend: false });
@@ -670,8 +693,7 @@ async function main(): Promise<void> {
 		// 冷读从文件作答，它报告的 leafId 就是移动后的 entry——"因为 leaf 被持久化了"由此变成
 		// 可观察的：移动活在文件里，不在某个常驻 Agent 里。若 leaf 只在内存里，被 reap 的 session
 		// 会以它文件的最后一条 entry 作答——leaf 记录本身，而不是它指名的 entry。
-		const cold = await request("GET", `/api/sessions/${encodeURIComponent(treeId)}`);
-		const coldLeaf = (cold.payload as { session: TreeSession }).session.leafId;
+		const coldLeaf = (await openSnapshot(treeId))?.leafId;
 		if (coldLeaf !== entry) fail(`the cold read reports leafId ${String(coldLeaf)}, expected the moved ${entry}`);
 		else pass("the move survived the reap: a cold read reports the leaf the file recorded");
 
@@ -681,10 +703,9 @@ async function main(): Promise<void> {
 		if (again.status !== 202) fail(`the second prompt answered ${again.status}, expected 202`);
 		if (!(await settleRun(treeId))) fail("the second run never settled");
 
-		const reread = await request("GET", `/api/sessions/${encodeURIComponent(treeId)}`);
-		const forked = (reread.payload as { session: TreeSession }).session.branchGraph;
-		const way = forked.branches.find((candidate) => candidate.attachTo === entry);
-		if (forked.branches.length !== 1 || way === undefined) fail(`the entry became ${forked.branches.length} branch way(s), not one`);
+		const forked = (await openSnapshot(treeId))?.branchGraph;
+		const way = forked?.branches.find((candidate) => candidate.attachTo === entry);
+		if (forked === undefined || forked.branches.length !== 1 || way === undefined) fail(`the entry became ${forked?.branches.length} branch way(s), not one`);
 		else if (way.nodes.length !== 1) fail(`the branch way has ${way.nodes.length} nodes, expected 1`);
 		else pass(`the next prompt continued from the moved leaf: main tail "${forked.main.at(-1)?.preview}" | way "${way.nodes[0]?.preview}"`);
 
@@ -731,7 +752,7 @@ async function main(): Promise<void> {
 
 			// 改名与删除，走行菜单用的同一张面。改名创建一个条目——201——并以它存储的名字作答；
 			// 空名在文件听说之前就被拒绝。删除改否决式（票 03）：202 应答先到，真正的删除分离在
-			// 后台跑完，此后 session 永远是 404——读是、第二次删除也是。
+			// 后台跑完，此后 session 在任何会话 URL 上永远是 404——读是、第二次删除也是。
 			const named = await request("POST", `/api/sessions/${encodeURIComponent(treeId)}/title`, { title: "改过的名字" });
 			if (named.status !== 201) fail(`a rename answered ${named.status}, expected 201`);
 			else if ((named.payload as { title?: string }).title !== "改过的名字") fail(`a rename answered ${JSON.stringify(named.payload)}`);
@@ -743,7 +764,7 @@ async function main(): Promise<void> {
 			const removed = await request("DELETE", `/api/sessions/${encodeURIComponent(forkedId)}`);
 			if (removed.status !== 202) fail(`a delete answered ${removed.status}, expected 202`);
 			else pass("a delete is accepted (202)");
-			const goneRead = await request("GET", `/api/sessions/${encodeURIComponent(forkedId)}`);
+			const goneRead = await request("GET", `/api/sessions/${encodeURIComponent(forkedId)}/history?before=any`);
 			if (goneRead.status !== 404) fail(`the deleted session answered ${goneRead.status}, expected 404`);
 			else pass("and the deleted session is a 404 ever after");
 			// 否决序分离在后台跑完，第二次删除之前等删除真正完成：列表不再指名这个 id 意味着一次扫描

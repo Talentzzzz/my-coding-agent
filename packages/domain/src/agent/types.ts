@@ -1428,7 +1428,7 @@ export const SESSION_BASELINE_TAIL_LIMIT = 50;
  * 原始历史里每条消息都有自己的行，没有投影才有的 null 位。`hasMore` 说明链上朝链根方向还有没有
  * 更多消息。
  */
-export interface SessionHistoryPage {
+export interface SessionHistory {
 	messageList: Message[];
 	entryIdList: string[];
 	hasMore: boolean;

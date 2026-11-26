@@ -29,9 +29,9 @@ app（组合根，→ 全部）
 
 **domain** 是无头的：工作目录、导入的模型、工具、会话管理器、系统提示词、审批闸门，对 HTTP 和 DOM 一无所知，也**不知道「真实的 home」**——它对存储只认自己声明的端口（见*分层与端口*），触盘的只有 infra。它是 **ADR-0006 的无属性服务**——账本、模型行、工具三个域平级互不依赖，`Agent` 是编排层、只做跨域编排（持常驻表的一处例外：`ToolManager` 的一张实例表，[ADR-0011](adr/0011-tool-manager-instance-table.md)；第二张常驻表——hold 的文件对簿记——随端口化住 infra 的 session-store，[ADR-0023](adr/0023-holds-into-session-manager-veto-delete.md)）；一个会话在内存里只有**一件东西** `AgentState`：`{ sessionId, live }`——`live` 是两条队列、在飞运行、partial、重试与挂起位，由 `Agent` 按 id 键控持有；会话记录不在里面，它就是那两个文件，每次操作现读（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。账本、工具表与各设置簇的持有者由 `createSessionAgent()` 在构造时按注入的端口造出、只被编排层消费（设置按关注点拆给三个持有者，每簇一份自己的文件，[ADR-0028](adr/0028-settings-ownership-per-manager.md)），公开面在命令与引擎之外另有会话生命周期、纯数据窄读与设置/模型目录三类方法（[ADR-0012](adr/0012-agent-facade.md)）。它发出 `AgentSessionEvent` 值 —— `types.ts` 的 `AgentEvent`，加上它自己的成员：队列深度、压缩、消息落地、配置变更、重试。运行引擎是 `Agent` 的私有方法（[ADR-0016](adr/0016-loop-is-orchestration.md)）：一次运行的引擎、每轮填充与压缩的编排半、重试泵、两个工具闸门都写在编排层里，压缩的**决策半**是 context 包的模块级函数、阶梯与记录动词由同一包的 `ContextManager` 执行（[ADR-0037](adr/0037-context-split-from-session.md)，施加半随账本下沉 infra，[ADR-0035](adr/0035-ledger-sinks-below-port.md)，见*分层与端口*），三个运行入口各自把三件值（`RunInput`：`agentState` / `session` / `start`）递给 `Agent.run`，一次运行只走一条链 `Agent.prompt → startPromptedRun → run → runEngine → prepareRequest → emit`（`emit` 是唯一的事件出口：落盘、清队列、投影的组合政策是编排层与窗口契约的另一半，实现 `dispatchEvent` 留在编排层）；运行与命令面读同一批服务；事件与投影走 `Agent` 的私有发布方法（[ADR-0017](adr/0017-fanout-folded-into-agent.md)）。模型那一侧只认自己声明的端口 `ModelPort`（见*分层与端口*）：曾经的 `agent/llm/` 传输机械随网络归 infra 搬走（[ADR-0053](adr/0053-model-port-the-only-road.md)；出身见 [ADR-0010](adr/0010-llm-folded-into-core.md)），`model/` 子包（原名 `llm/`，2026-11-24 改名，[ADR-0055](adr/0055-model-subpackage-and-one-types-home.md)）随 [ADR-0054](adr/0054-llm-subpackage-model-cluster.md) 以「模型簇管理」的身份回归——持有者与行/目录管理词汇住那里，对发请求零知识——domain 对 HTTP 与 DOM 一无所知的陈述重新字面为真。
 
-**trigger** 拥有传输面：REST 路由与控制器、mux / wire / frames、静态文件。会话应用层退场后（[ADR-0046](adr/0046-case-layer-retired.md)），订阅表、交付顺序（baseline-first）与行折算**不在这一层**——它们随 hub 的能力一起住 `Agent`（[ADR-0047](adr/0047-subscriptions-into-agent.md)、[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)）；trigger 只剩两个服务器默认值与一层薄壳：`MuxConnection` 只有 `socket`，`MuxController` 四个动词，`MuxServer` 的连接集合就是存活判断（[ADR-0061](adr/0061-ws-controller-restored.md)、[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)）。`MuxController.open()` 只把这条连接（owner）与它的帧回调交给 `agent.subscribe(...)`，baseline 之前的域事件 / 快照由编排层扣住，两处状态因此不再有第二份。侧栏的行**不在内存里**——它与 `SessionSnapshot` 同一个模式：读取时从磁盘现算（`Agent.getSessionRowList()` 的冷半扫描 + 活半叠加），之后随事件推增量（[ADR-0027](adr/0027-rows-computed-not-stored.md)）。会话状态的那张表也归编排层：每 id 一份 `AgentState` 的 live 半（两条队列、在飞运行、partial、重试与挂起位），进程里唯一的跨栈内存会话态，由运行自己的结束路径与 `Agent.deleteSessionBySessionId` 删除（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。模型是**每次请求**都从 `models.json` 读，而不是缓存成一份目录；会话在每次请求前从它命名的那一行重新推导自己的模型，所以设置面板的一次编辑——密钥、端点、窗口、wire id——能抵达**每一个已经打开的会话**。
+**trigger** 拥有传输面：REST 路由与控制器、mux / wire / frames、静态文件。会话应用层退场后（[ADR-0046](adr/0046-case-layer-retired.md)），订阅表、交付顺序（baseline-first）与行折算**不在这一层**——它们随 hub 的能力一起住 `Agent`（[ADR-0047](adr/0047-subscriptions-into-agent.md)、[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)）；trigger 只剩两个服务器默认值与一层薄壳：连接本身就是 `WebSocketConnection`（订阅的 owner），`MuxController` 四个动词，`MuxServer` 的连接集合就是存活判断（[ADR-0061](adr/0061-ws-controller-restored.md)、[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)、[ADR-0063](adr/0063-connection-is-socket.md)）。`MuxController.open()` 只把这条连接（owner）与它的帧回调交给 `agent.subscribe(...)`，baseline 之前的域事件 / 快照由编排层扣住，两处状态因此不再有第二份。侧栏的行**不在内存里**——它与 `SessionSnapshot` 同一个模式：读取时从磁盘现算（`Agent.getSessionRowList()` 的冷半扫描 + 活半叠加），之后随事件推增量（[ADR-0027](adr/0027-rows-computed-not-stored.md)）。会话状态的那张表也归编排层：每 id 一份 `AgentState` 的 live 半（两条队列、在飞运行、partial、重试与挂起位），进程里唯一的跨栈内存会话态，由运行自己的结束路径与 `Agent.deleteSessionBySessionId` 删除（[ADR-0013](adr/0013-table-holds-live-half-only.md)）。模型是**每次请求**都从 `models.json` 读，而不是缓存成一份目录；会话在每次请求前从它命名的那一行重新推导自己的模型，所以设置面板的一次编辑——密钥、端点、窗口、wire id——能抵达**每一个已经打开的会话**。
 
-**连接那一侧是 mux**：`Router` 把请求变成对某个 controller 的一次调用，WS 那一侧的对应物是三个对象——`MuxController`（`controllers/mux.ts`，每进程一份）把解析好的帧参数变成 `Agent` 的一个动词，与 REST 的 controller 同形；它只持 `agent`，四个动词都把 `MuxConnection`（`types.ts`，每连接一份，纯数据，**只有 `socket`**）当一级参数收下、自己不留连接级字段；订阅的地址就是这条记录（owner），「已经看到哪儿」与 baseline 之前的缓冲住编排层的私有订阅记录（[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)）。`WebSocketConnection`（`http/websocket.ts`）把帧送到 socket，并承担有界队列、背压、停滞与存活探测。`MuxServer` 只持连接集合、两个定时器与关停，`handle(connection, text)` 是 ws 侧的 `Router`（解析一帧、把参数交给 controller），存活判断用连接集合本身。帧长什么样交给 `frames.ts` 的纯函数，**订阅不占闸**（[ADR-0061](adr/0061-ws-controller-restored.md)、[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)、[ADR-0026](adr/0026-projection-folded-into-hub.md)）。域词汇与 wire 信封直接来自 `@my-agent/domain`（信封住它的 `wire.ts`，ADR-0046）——触发面不再经网关；对 infra 至多纯 fs 读——今天服务 `web/dist` 的 `static.ts` 直接用 `node:fs` 完成，不产生对 infra 的 import。
+**连接那一侧是 mux**：`Router` 把请求变成对某个 controller 的一次调用，WS 那一侧的对应物是两个对象加一个连接本身——`MuxController`（`controllers/mux.ts`，每进程一份）把解析好的帧参数变成 `Agent` 的一个动词，与 REST 的 controller 同形；它只持 `agent`，四个动词都把连接本身（`WebSocketConnection`，`http/websocket.ts`）当一级参数收下、自己不留连接级字段；订阅的地址就是这条连接（owner），「已经看到哪儿」与 baseline 之前的缓冲住编排层的私有订阅记录（[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)、[ADR-0063](adr/0063-connection-is-socket.md)）。`WebSocketConnection` 把帧送到 socket，并承担有界队列、背压、停滞与存活探测。`MuxServer` 只持连接集合、两个定时器与关停，`handle(connection, text)` 是 ws 侧的 `Router`（解析一帧、把参数交给 controller），存活判断用连接集合本身。帧长什么样交给 `frames.ts` 的纯函数，**订阅不占闸**（[ADR-0061](adr/0061-ws-controller-restored.md)、[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)、[ADR-0026](adr/0026-projection-folded-into-hub.md)）。域词汇与 wire 信封直接来自 `@my-agent/domain`（信封住它的 `wire.ts`，ADR-0046）——触发面不再经网关；对 infra 至多纯 fs 读——今天服务 `web/dist` 的 `static.ts` 直接用 `node:fs` 完成，不产生对 infra 的 import。
 
 **infra** 拥有存储与网络机械：实现 domain 声明的全部端口（见*分层与端口*），按存储域三文件——`session-store.ts`（会话文件对全家：端口方法 + hold 闸 + `removeGate` 测试缝 + 旧布局迁移 + 文件对路径规则，外加账本的行、树与投影——`session-rows.ts` 的私有行词汇、视图投影与分支点导航，[ADR-0035](adr/0035-ledger-sinks-below-port.md)）、`home-json.ts`（home JSON 文件族原语，一个实现满足三份同形设置声明）、`tool-results.ts`（归档只写）；模型那一侧是 `llm/`（pi-ai 裁剪副本的网络半：`api/` 全部、`utils/` 的网络半与机械 `types.ts`）加 `model-port.ts` 的 `createModelPort()`——`ModelPort` 的实现（anthropic-messages 一条 wire，与 `AgentFileStore` 实现 `AgentRepository` 同构，[ADR-0053](adr/0053-model-port-the-only-road.md)）。infra import domain 的类型与错误词汇（`UnknownSessionError` 归 domain 声明、infra 抛出），不认识编排。
 
@@ -98,8 +98,8 @@ my-coding-agent/
     ├── trigger/src/  # @my-agent/trigger - 传输面：http.ts、http/（routing.ts 是唯一读 URL 的地方，
     │                 #   websocket.ts 是手写的 RFC6455）、
     │                 #   controllers/mux.ts（`MuxController`：每进程一份，四动词，方法收连接与帧参数，ADR-0061）、
-    │                 #   mux.ts（`MuxConnection` 的工厂——只有 socket——与 `MuxServer`：连接集合即存活判断、
-    │                 #   帧解析分派、探活与关停，ADR-0062）、
+    │                 #   mux.ts（`MuxServer`：连接集合即存活判断、帧解析分派、探活与关停，
+    │                 #   ADR-0062；连接本身是 `WebSocketConnection`，ADR-0063）、
     │                 #   frames.ts（帧构造、上行帧解析、失败措辞——纯函数；顺序归订阅契约，不在这里）、
     │                 #   http/websocket.ts（手写 RFC6455 + 写侧队列、背压与心跳）、
     │                 #   controllers/（routes.ts 是 API 表、sessions.ts 是 REST 会话控制器）、
@@ -390,7 +390,7 @@ type AgentSessionEvent =
 
 no-gap——先看到状态，再看到其后的每个变更，按发生顺序——不是两处各保证一半，而是**一条订阅契约**（[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)）。`subscribe` 在 `Agent` 内部一体完成注册、活冷分岔与 baseline 交付——活半在返回之前的同一个同步块里 `snapshotNow` 并同步交回快照（`baseline(snapshot)` 也在这一拍，注册后、快照前没有任何 `await`、没有任何事件循环拍）；冷半读盘（`snapshotOf`）后异步交回**恰好一次**；冷读取失败交回原始 error，**恰好一次**，此后除 `gone` 的告别外不再有交付。于是旧写法里「注册之后必须在同一同步块内写 baseline」那条**约定**退场了：分岔在编排层内部完成，调用方只收结果——没有拿到"一半决策权"的写法，想违反都没有违反的写法。重发路径（已订阅流上的第二个 `open`、分支移动）不重新注册，走 `subscribe` 的内部重发：同一 `(owner, sessionId)` 的第二次订阅只再交一份 baseline；`branch_changed` 先交事件、再由编排层为每条相关订阅重发 baseline。
 
-**顺序也是订阅契约的另一半**：每条订阅的 baseline 恰好一次，且**先于**该订阅的任何 `event` / `state` / `failure`。活半的 baseline 在 `subscribe` 返回前同步交付，此后的事件只能落在下一个事件循环拍；冷半读盘期间到达的交付按发生顺序扣在编排层的私有记录里，baseline 交付后按原序放。被扣住的是域事件 / 快照 / 失败，不是线上帧——`MuxConnection` 不再有 backlog。
+**顺序也是订阅契约的另一半**：每条订阅的 baseline 恰好一次，且**先于**该订阅的任何 `event` / `state` / `failure`。活半的 baseline 在 `subscribe` 返回前同步交付，此后的事件只能落在下一个事件循环拍；冷半读盘期间到达的交付按发生顺序扣在编排层的私有记录里，baseline 交付后按原序放。被扣住的是域事件 / 快照 / 失败，不是线上帧——连接对象（`WebSocketConnection`）不再有 backlog。
 
 **缝在域值与帧的措辞之间**：编排层只交域值（快照、事件、行或原始 error），`frames.ts` 决定它们长什么样，`MuxController` 只决定挂到哪条流上；失败时「先 `refusal` 后 `end`」与 `baselineFailureText` 的文案仍归帧层。判据仍是分层那一条：离开 HTTP/WS 还成立的问题归编排层，所以读盘、顺序与幂等归它，帧文案留帧层。
 
@@ -481,7 +481,7 @@ fork 出来的会话在列表里与普通会话没有任何区别——没有出
 | `GET` | `/api/directories` | — | `{ directories: SessionGroup[] }`——每组的 `sessions` 是 `SessionRow[]`（含 `modifyTime` / `phase`）；机器的全部目录都在其中，客户端按自己的隐藏列表过滤（ADR-0029） |
 | `GET` | `/api/sessions` | — | `{ sessions: SessionRow[] }`——唯一的列表端点，为脚本与诊断作答 |
 | `POST` | `/api/sessions` | `{ absWorkDir?: string }`（可为空体） | `201 { sessionId }`——带 `absWorkDir` 时会话落在那个目录；行随通道的 `session_row` 帧到达 |
-| `GET` | `/api/sessions/{id}` | — | `{ session: SessionSnapshot }` |
+| `GET` | `/api/sessions/{id}/history` | `?before=<entryId>&limit=<n>` | `SessionHistory`——沿游标所在链往链根方向的一页原始历史，旧→新 |
 | `POST` | `/api/sessions/{id}/messages` | `{ text, behavior? }` | `202 { accepted }` |
 | `POST` | `/api/sessions/{id}/abort` | — | `{ stopped }` |
 | `PATCH` | `/api/sessions/{id}` | `{ patch: ConfigPatch }` | `{ session }` |
@@ -497,7 +497,7 @@ fork 出来的会话在列表里与普通会话没有任何区别——没有出
 
 `GET /api/directories` 扫描 agent home 的会话目录，所以侧边栏可以按目录分组，尽管本进程是**恰好**在其中一个之上启动的；从另一个分组打开会话要使用该会话自己快照里的 `workDir`。`PATCH /api/settings` 刻意比 `PATCH /api/sessions/{id}` 更窄：主题、字号、审批集合、全局默认工具集在任何会话存在之前就要读，所以它们不能住在某一个会话上。
 
-表里`GET /api/sessions/{id}`与会话的打开有关，而**打开**不是它做的。它是一次**读取**——脚本、诊断、以及任何不是窗口的客户端用得上它，窗口从不发它（打开会话就是一次 `open` 帧，基线是那个问题的全部答案，[ADR-0009](adr/0009-open-session-over-mux.md)）。**没有"该落在哪一个"这个端点**：`--session` 钉住（连同 `MY_AGENT_SESSION`）与 `GET /api/sessions/current` 一起退场——没有 CLI，也就没有钉住——所以窗口永远停在欢迎态（输入框随之隐藏），历史归侧边栏，第一次导航是人的一次手势：点一行、新建一个、或者发出第一条消息。服务器不记"最后创建的会话"，也没有任何东西会为了填一个落点而造一个会话；照着猜的客户端只会静默显示与服务器正在服务的**不同**的对话。
+窗口从不读一份会话快照：打开会话就是一次 `open` 帧，基线是那个问题的全部答案（[ADR-0009](adr/0009-open-session-over-mux.md)），所以没有"读一份会话快照"的 REST 端点——脚本与诊断要列表就读 `GET /api/sessions`（行上带 `phase`），要历史就读历史页，要整份快照就走同一条 mux。**没有"该落在哪一个"这个端点**：`--session` 钉住（连同 `MY_AGENT_SESSION`）与 `GET /api/sessions/current` 一起退场——没有 CLI，也就没有钉住——所以窗口永远停在欢迎态（输入框随之隐藏），历史归侧边栏，第一次导航是人的一次手势：点一行、新建一个、或者发出第一条消息。服务器不记"最后创建的会话"，也没有任何东西会为了填一个落点而造一个会话；照着猜的客户端只会静默显示与服务器正在服务的**不同**的对话。
 
 路径参数在控制器看到它们之前按段做百分号解码，所以一个不透明的 id——工具调用 id 可能含冒号——能安然走完这段路而不会被二次编码。失败是 JSON——`{ error }`——配上说明发生了什么的 status：`404` 表示 id 不是会话，`400` 表示请求体不是 JSON、字段类型不对、同一 `toolCallId` 重复、或答案没有覆盖此刻全部待审批，`409` 表示会话拒绝的一次变更（未知工具名、没有任何行提供的模型），或一个不是待回答审批的 `toolCallId`——会话存在、请求合法，但此刻收不下这个答案，`405` 带 `Allow` 表示该路径在另一个动词下存在。审批端点在收下答案之前先做只读检查，所以一次被 409 拒掉的请求不给任何会话留下痕迹，也不会在流上生成任何帧；一批答案必须一次来齐，否则漏掉的那些会被恢复遍当作孤儿关闭。
 
@@ -513,7 +513,7 @@ type ServerFrame =
 
 于是"把连接级载荷塞进某条会话的流"和反过来都成了**不可表示**的状态，而不只是"不推荐"。信封刻意在 `ServerMessage` 之外、而不是塞进它每个成员的字段里：好几个调用方构造协议消息时背后根本没有流（一次 REST 读取、一次 fork），内联 id 会逼它们去发明一个。
 
-服务器侧把帧送上线的路径只有三个对象，与本节的线上三层不是一回事：`MuxController` 决定**把哪些域值挂到哪条流上**（四个动词，连接只带 `socket`），`MuxConnection.socket` 就是 `WebSocketConnection`——它把帧编码一次、写进那条连接的有界队列，并在写不进去时按预算关掉整条连接；`frames.ts` 只回答"同一件事在线上长什么样"。帧的**顺序**不在这里维护：baseline 先于其后的任何交付是订阅契约（编排层扣住域事件 / 快照 / 行，交付后按序放），controller 只按回调的先后发。理由与取舍见 [ADR-0061](adr/0061-ws-controller-restored.md)、[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)。
+服务器侧把帧送上线的路径只有两个对象（外加连接本身），与本节的线上三层不是一回事：`MuxController` 决定**把哪些域值挂到哪条流上**（四个动词，连接就是 `WebSocketConnection`），`WebSocketConnection` 把帧编码一次、写进那条连接的有界队列，并在写不进去时按预算关掉整条连接；`frames.ts` 只回答"同一件事在线上长什么样"。帧的**顺序**不在这里维护：baseline 先于其后的任何交付是订阅契约（编排层扣住域事件 / 快照 / 行，交付后按序放），controller 只按回调的先后发。理由与取舍见 [ADR-0061](adr/0061-ws-controller-restored.md)、[ADR-0062](adr/0062-subscriptions-own-delivery-order.md)。
 
 一条逻辑流有三种形状（`StreamFrame`），用字段名而不是判别式区分：`item` 装一条 `ServerMessage`，`end: true` 说这条流结束了，`error` 说这条流上出了事。`end` **不带原因**：该分的是"这条逻辑流上有没有过 `baseline`"，不是"服务端为什么结束它"。`error` 也**不是**终帧——流还开着，客户端接下来怎么做取决于它有没有见过 `baseline`。
 
@@ -569,7 +569,7 @@ type ClientFrame =
   -> domain/agent/hooks/                       context、审批闸门（before_tool / after_tool 的注册表，ADR-0041）
   -> domain/agent/tool/*                       经 ToolManager 取实例，在服务器文件系统上执行
   -> domain/agent/agent.ts                     追加每条消息和每个工具结果（appendMessageEntry 是写入口）
-  -> trigger/controllers/mux.ts + mux.ts        MuxController：订阅与帧的措辞；baseline 与扣住的域值由编排层按序交付；MuxConnection.socket（WebSocketConnection）编码、排队、写出
+  -> trigger/controllers/mux.ts + mux.ts        MuxController：订阅与帧的措辞；baseline 与扣住的域值由编排层按序交付；WebSocketConnection 编码、排队、写出
   -> web/client.ts, web/state.ts               按 streamId 分道，解析、折叠，交给渲染器
   -> web/render/*                              增量更新 DOM
 ```

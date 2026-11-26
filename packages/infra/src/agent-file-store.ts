@@ -8,7 +8,7 @@ import type {
 	BranchGraph,
 	Message,
 	SessionAppendResult,
-	SessionHistoryPage,
+	SessionHistory,
 	SessionLedgerView,
 	SessionState,
 	Skill,
@@ -107,7 +107,7 @@ export class AgentFileStore implements AgentRepository {
 		return this.sessions.branchGraph(absJsonl);
 	}
 
-	loadHistoryPage(absJsonl: string, options: { before: string; limit: number }): SessionHistoryPage {
+	loadHistoryPage(absJsonl: string, options: { before: string; limit: number }): SessionHistory {
 		return this.sessions.loadHistoryPage(absJsonl, options);
 	}
 

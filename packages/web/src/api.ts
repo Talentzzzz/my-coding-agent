@@ -7,7 +7,7 @@ import type {
 	ModelOption,
 	ModelSelection,
 	PromptBehavior,
-	SessionHistoryPage,
+	SessionHistory,
 	SessionSnapshot,
 } from "@my-agent/domain";
 import type { PanelSettingsPatch } from "./types.ts";
@@ -23,9 +23,8 @@ import type { PanelSettingsPatch } from "./types.ts";
  * 这个拆分就是本文件完全没有连接概念的原因。它可以在通道完全健康时失败，窗口把这两件事分别上报
  * 而不是让一个代替另一个。
  *
- * 一个读取被刻意省略：`GET /api/sessions/{id}` 仍为脚本和诊断而存在，但窗口不再用它打开会话。
- * 它用一个 `open` 帧打开会话并绘制应答的基线（ADR-0009），于是屏幕上只有一份基线，而不是一次
- * 读取的副本与通道的赛跑。
+ * 一个读取不存在：没有任何 REST 端点能把整份会话快照读给窗口。它用一个 `open` 帧打开会话并绘制
+ * 应答的基线（ADR-0009），于是屏幕上只有一份基线，而不是一次读取的副本与通道的赛跑。
  */
 export class SessionApi {
 	/**
@@ -128,7 +127,7 @@ export class SessionApi {
 	 * 字段给的那一个。页按文件里写下的原样交付（原始链读法：压缩切口之前的历史照常到达），沿游标
 	 * 所在的链往链根方向走；分支由游标自己携带，请求不需要指名分支。
 	 */
-	async sessionHistory(sessionId: string, before: string, limit: number): Promise<SessionHistoryPage> {
+	async sessionHistory(sessionId: string, before: string, limit: number): Promise<SessionHistory> {
 		const query = `before=${encodeURIComponent(before)}&limit=${String(limit)}`;
 		return this.send(
 			"GET",

@@ -5,7 +5,7 @@
 // 类型声明住 ./types.ts，这里转发；类与函数留在各自的实现文件。
 export { createServer } from "./http.ts";
 export { Router, route, stringParam } from "./http/routing.ts";
-export { createMuxConnection, createMuxServer, muxUpgrade, MuxServer } from "./mux.ts";
+export { createMuxServer, muxUpgrade, MuxServer } from "./mux.ts";
 export { MuxController } from "./controllers/mux.ts";
 export {
 	CLOSE_GOING_AWAY,
@@ -25,7 +25,6 @@ export type {
 	Controllers,
 	HttpOptions,
 	HttpServerHandle,
-	MuxConnection,
 	MuxOptions,
 	ResolvedMuxOptions,
 	SessionListener,
