@@ -90,7 +90,8 @@ try {
 	// 增量（事件自带什么就带什么，ADR-0027），所以断言区自己按客户端的合并语义养一份合并表。
 	const sessionRowList: SessionRow[] = [];
 	const merged = new Map<string, SessionRow>();
-	const stopListening = agent.subscribeGlobal({
+	const listenOwner = {};
+	void agent.subscribeGlobal(listenOwner, {
 		rows: (patch) => {
 			sessionRowList.push(patch);
 			const current = merged.get(patch.id);
@@ -318,7 +319,7 @@ try {
 	check("and cancels one the same way", cancel.type === "cancel" && cancel.sessionId === "session-a");
 	check("no frame carries a request id", !("requestId" in open) && !("subscriptionId" in open));
 
-	stopListening();
+	agent.unsubscribeGlobal(listenOwner);
 	await cold.closeAll();
 	await agent.closeAll();
 	check("nothing is left running", [first, second, parkedId, strippedId].every((id) => !internalsOf(agent).isRunning(id)));

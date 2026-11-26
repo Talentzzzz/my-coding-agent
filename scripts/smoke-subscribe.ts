@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { type Agent, type ModelConfig } from "@my-agent/domain";
 import { createSessionAgent, isBusyPhase } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
-import type { ServerFrame } from "@my-agent/domain";
+import type { ServerFrame, SessionRow } from "@my-agent/domain";
 import { MuxController, WebSocketConnection, createMuxServer, resolveMuxOptions, type MuxConnection } from "@my-agent/trigger";
 import { SessionController } from "@my-agent/trigger";
 import { sessionListeners } from "@my-agent/trigger";
@@ -207,6 +207,52 @@ try {
 	const view = await rig.connect();
 	const opening = view.frames(null).map((frame) => ("item" in frame ? frame.item.type : "?"));
 	check("开场第一帧是应用心跳，第二帧是 overview", opening[0] === "heartbeat" && opening[1] === "sessions", opening.join("|"));
+
+	process.stdout.write("全局首部：overview 先于其后的行增量，且由 owner 撤销\n");
+	// 票 02 的最小守卫（完整用例集归票 03）：整表首部由 domain 交付，其后的行增量排在它之后；
+	// 全局订阅以 owner 为地址，撤销之后不再有任何交付。协议与帧形状不变。
+	const overviewAt = view.sequence().findIndex((frame) => "item" in frame && frame.item.type === "sessions");
+	check("开场恰好一份 overview", view.sequence().filter((frame) => "item" in frame && frame.item.type === "sessions").length === 1);
+	const firstRowId = await born("全局首部之后出生的一行");
+	const firstRowAt = view.sequence().findIndex(
+		(frame) => "item" in frame && frame.item.type === "session_row" && frame.item.session.id === firstRowId,
+	);
+	check("其后的行增量排在 overview 之后", overviewAt >= 0 && firstRowAt > overviewAt, `${overviewAt} -> ${firstRowAt}`);
+
+	const branchEntry = (await rig.agent.snapshotOf(firstRowId)).messageEntryIds.find((id): id is string => typeof id === "string");
+	check("前置：有一行可以挪分支，用来在扫盘途中同步发布行增量", branchEntry !== undefined);
+	const globalOwner = {};
+	const deliveries: string[] = [];
+	let deliveredTable: SessionRow[] | undefined;
+	const subscribed = rig.agent.subscribeGlobal(globalOwner, {
+		baseline: (rows) => {
+			deliveries.push("baseline");
+			deliveredTable = rows;
+		},
+		rows: (row) => deliveries.push(`row:${row.id}`),
+		gone: (sessionId) => deliveries.push(`gone:${sessionId}`),
+	});
+	// 扫盘在途的同一拍里同步发布一行（branch_changed 的行增量）：它必须被扣住，直到首部交付。
+	rig.agent.branchTo(firstRowId, branchEntry as string, false);
+	await subscribed;
+	check(
+		"首部恰好一份，且是整表",
+		deliveries.filter((entry) => entry === "baseline").length === 1 &&
+			deliveredTable !== undefined &&
+			deliveredTable.some((row) => row.id === firstRowId),
+		deliveries.join("|"),
+	);
+	check(
+		"首部之前到达的行增量被扣住、排在首部之后",
+		deliveries[0] === "baseline" && deliveries.findIndex((entry) => entry.startsWith("row:")) > 0,
+		deliveries.join("|"),
+	);
+	await rig.agent.refreshRow(firstRowId);
+	check("首部之后的行增量照常到达", deliveries.includes(`row:${firstRowId}`), deliveries.join("|"));
+	rig.agent.unsubscribeGlobal(globalOwner);
+	const deliveredBeforeCancel = deliveries.length;
+	await rig.agent.refreshRow(firstRowId);
+	check("撤销之后不再交付", deliveries.length === deliveredBeforeCancel, deliveries.slice(deliveredBeforeCancel).join("|"));
 
 	process.stdout.write("活半：open 之后第一帧就是 baseline，且是在飞状态\n");
 	// 一个停在 transport 门口的会话：剧本的下一步等放行，所以 running 一直为真。

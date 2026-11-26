@@ -139,6 +139,26 @@ type PendingDelivery =
 	| { kind: "failure"; message: string };
 
 /**
+ * 一条全局订阅的私有记录：订阅元素本身、它是否还欠着一份首部、欠着期间到达的行变化、撤销闸，
+ * 以及首部 promise 的兑现口（恰好一次）。订阅方无权读写。
+ *
+ * 缓冲里放的是 `SessionRow` 与行消失的 id，不是线上帧——编排层仍不认识帧（spec 的数据形状）。
+ */
+interface GlobalSubscriptionRecord {
+	sub: GlobalSubscription;
+	awaitingBaseline: boolean;
+	pending: PendingRow[];
+	cancelled: boolean;
+	/** 首部 promise 的兑现口；恰好一次。 */
+	finish: (error?: unknown) => void;
+}
+
+/** 全局首部交付之前被扣住的一次行变化。 */
+type PendingRow =
+	| { kind: "row"; row: SessionRow }
+	| { kind: "gone"; sessionId: string };
+
+/**
  * 本进程跑的每一段对话共有的编排服务。
  *
  * 这是无状态架构的编排层（ADR-0005 §1）：四个域是无状态单例，而跨域的顺序——应用输入框的选择、
@@ -223,11 +243,12 @@ export class Agent {
 	 */
 	private readonly sessionSubscriberMap = new Map<string, Map<SubscriptionOwner, SessionSubscriptionRecord>>();
 	/**
-	 * 这台机器上的列表的订阅者：无键，因为列表没有会话 id。
+	 * 这台机器上的列表的订阅者：按 owner 键控，因为列表没有会话 id（票 02 起与会话半同形）。
 	 *
-	 * 它收到的是现算的整表与随事件而来的行增量——编排层不为行养任何内存。
+	 * 它收到的是现算的整表与随事件而来的行增量——编排层不为行养任何内存。首部（整表）由编排层
+	 * 自己扫盘产生，扫盘期间到达的行变化扣在记录的 `pending` 里，交付后按原序放。
 	 */
-	private readonly globalSubscribers = new Set<GlobalSubscription>();
+	private readonly globalSubscriberMap = new Map<SubscriptionOwner, GlobalSubscriptionRecord>();
 	/**
 	 * 本进程所知各会话的 live 半，按 id 为键（ADR-0013）。
 	 *
@@ -488,10 +509,11 @@ export class Agent {
 	}
 
 	/**
-	 * 撤销一个 owner 的全部会话订阅：断线走这一条，所以清理漏项成为不可能，而不是靠遍历一张本地表。
+	 * 撤销一个 owner 的全部订阅——会话侧与全局侧：断线走这一条，所以清理漏项成为不可能，而不是靠
+	 * 遍历一张本地表（票 02 起全局半也收在这里）。
 	 *
-	 * 遍历每个会话 map，删掉该 owner 的记录并标 `cancelled`；顺手清理空 map。全局订阅的半由票 02
-	 * 在同一方法末尾补上——签名不变。
+	 * 遍历每个会话 map，删掉该 owner 的记录并标 `cancelled`；顺手清理空 map。最后撤销全局订阅，
+	 * 一并 resolve 在途的首部 promise。幂等：没有记录时每个分支都是空操作。
 	 */
 	unsubscribeAll(owner: SubscriptionOwner): void {
 		for (const [sessionId, records] of [...this.sessionSubscriberMap]) {
@@ -501,6 +523,7 @@ export class Agent {
 			records.delete(owner);
 			if (records.size === 0) this.sessionSubscriberMap.delete(sessionId);
 		}
+		this.unsubscribeGlobal(owner);
 	}
 
 	/**
@@ -616,12 +639,134 @@ export class Agent {
 		);
 	}
 
-	/** 登记一个全局订阅：这台机器上的列表，无键，所以不按会话。 */
-	subscribeGlobal(sub: GlobalSubscription): () => void {
-		this.globalSubscribers.add(sub);
-		return () => {
-			this.globalSubscribers.delete(sub);
+	/**
+	 * 订阅这台机器上的列表：注册、判定要不要首部、交付首部，一体在这一次调用里完成。
+	 *
+	 * 地址是 `owner`（不透明对象，编排层只拿它当键）：同一 owner 对全局列表至多一条记录，撤销走
+	 * {@link unsubscribeGlobal} / {@link unsubscribeAll}，不返回退订闭包。
+	 *
+	 * 返回的 promise 只是**首部完成的信号**，不是退订句柄：首部交付完成（或订阅被撤销）时 resolve，
+	 * 整表读取失败时 reject（`GlobalSubscription` 没有 `baselineFailed`——失败经这条 rejection 交给
+	 * `begin` 的 `await`，保持今天「`accept` 被拒绝」的路径）。传 `sub` 而不读返回值的人忽略它。
+	 *
+	 * 交付契约（首部-first）：
+	 *
+	 * - **注册即扫盘**：`sub.baseline` 存在时记录进表并立即由编排层发起一次
+	 *   {@link getSessionRowList}；扫盘完成前到达的 `rows` / `gone` 按发生顺序进私有缓冲，完成后先
+	 *   `baseline(rows)`、再按序 flush。`sub.baseline === undefined` 时不扫盘、不扣行，promise
+	 *   立即 resolve——与 `subscribe` 的「没有 baseline 就不读盘」同一条纪律。
+	 * - **重登记**：同一 owner 再次 `subscribeGlobal` 时先作废旧记录（标 `cancelled`、清缓冲、
+	 *   resolve 旧 promise），再按新 `sub` 注册。全局列表没有「在已注册的流上重发首部」的语义，
+	 *   `begin` 也只调用一次。
+	 * - **撤销**：{@link unsubscribeGlobal} 把在途首部的 promise resolve 掉；迟到的扫盘结果不得再调
+	 *   `baseline` / `rows` / `gone`（`cancelled` 闸）。
+	 * - **失败**：标 `cancelled`、清缓冲、记录出表、reject——此后不再有任何交付。
+	 */
+	subscribeGlobal(owner: SubscriptionOwner, sub: GlobalSubscription): Promise<void> {
+		// 重登记：先作废旧记录，再按新 sub 注册。
+		const previous = this.globalSubscriberMap.get(owner);
+		if (previous !== undefined) {
+			previous.cancelled = true;
+			previous.pending = [];
+			this.globalSubscriberMap.delete(owner);
+			previous.finish();
+		}
+
+		let settle!: (error?: unknown) => void;
+		const settled = new Promise<void>((resolve, reject) => {
+			let done = false;
+			settle = (error?: unknown) => {
+				if (done) return;
+				done = true;
+				if (error === undefined) resolve();
+				else reject(error);
+			};
+		});
+		const record: GlobalSubscriptionRecord = {
+			sub,
+			awaitingBaseline: false,
+			pending: [],
+			cancelled: false,
+			finish: settle,
 		};
+		this.globalSubscriberMap.set(owner, record);
+
+		// 没有声明首部：只注册，行直接流，不扫盘。
+		if (sub.baseline === undefined) {
+			settle();
+			return settled;
+		}
+
+		record.awaitingBaseline = true;
+		void this.getSessionRowList().then(
+			(rows) => {
+				if (record.cancelled) return;
+				// 首部回调期间若又来了行变化，它进 pending；先放首部，再按序冲刷。
+				record.sub.baseline?.(rows);
+				record.awaitingBaseline = false;
+				this.flushGlobalRecord(record);
+				settle();
+			},
+			(error: unknown) => {
+				if (record.cancelled) return;
+				record.cancelled = true;
+				record.pending = [];
+				this.removeGlobalRecord(owner, record);
+				settle(error);
+			},
+		);
+		return settled;
+	}
+
+	/**
+	 * 撤销一个 owner 的全局订阅：标 `cancelled`、清缓冲、从表里删除，并 resolve 在途的首部 promise。
+	 *
+	 * 在途扫盘落地时若记录已不在表里（或 `cancelled`），不得再调 `baseline` / `rows` / `gone`——
+	 * 撤掉一条订阅之后迟到的帧不会写进已经重开的流。
+	 */
+	unsubscribeGlobal(owner: SubscriptionOwner): void {
+		const record = this.globalSubscriberMap.get(owner);
+		if (record === undefined) return;
+		record.cancelled = true;
+		record.pending = [];
+		this.globalSubscriberMap.delete(owner);
+		record.finish();
+	}
+
+	/** 一条全局记录的统一投递：已撤销则丢，欠着首部则扣住，否则直接交给对应回调。 */
+	private deliverToGlobal(record: GlobalSubscriptionRecord, pending: PendingRow): void {
+		if (record.cancelled) return;
+		if (record.awaitingBaseline) {
+			record.pending.push(pending);
+			return;
+		}
+		this.deliverRowNow(record, pending);
+	}
+
+	/** 按序放掉首部之前扣住的行变化；撤销发生在中途时剩下的直接丢弃。 */
+	private flushGlobalRecord(record: GlobalSubscriptionRecord): void {
+		const pending = record.pending;
+		record.pending = [];
+		for (const delivery of pending) {
+			if (record.cancelled) return;
+			this.deliverRowNow(record, delivery);
+		}
+	}
+
+	private deliverRowNow(record: GlobalSubscriptionRecord, pending: PendingRow): void {
+		switch (pending.kind) {
+			case "row":
+				record.sub.rows?.(pending.row);
+				return;
+			case "gone":
+				record.sub.gone?.(pending.sessionId);
+				return;
+		}
+	}
+
+	/** 扫盘失败：按记录身份把它移出表（记录本身不持有 owner）。 */
+	private removeGlobalRecord(owner: SubscriptionOwner, record: GlobalSubscriptionRecord): void {
+		if (this.globalSubscriberMap.get(owner) === record) this.globalSubscriberMap.delete(owner);
 	}
 
 	/**
@@ -662,7 +807,9 @@ export class Agent {
 
 	/** 一行消失了：id 就是全部要说的事。没听过的 id 对客户端是无操作。 */
 	forgetRow(sessionId: string): void {
-		for (const sub of this.globalSubscribers) sub.gone?.(sessionId);
+		for (const record of [...this.globalSubscriberMap.values()]) {
+			this.deliverToGlobal(record, { kind: "gone", sessionId });
+		}
 	}
 
 	/**
@@ -697,7 +844,9 @@ export class Agent {
 
 	/** 一行变了（通常是增量）：扇给全局订阅。只转发载荷，不看内容。 */
 	private publishRow(row: SessionRow): void {
-		for (const sub of this.globalSubscribers) sub.rows?.(row);
+		for (const record of [...this.globalSubscriberMap.values()]) {
+			this.deliverToGlobal(record, { kind: "row", row });
+		}
 	}
 
 	/**
@@ -2442,7 +2591,13 @@ export class Agent {
 			}
 		}
 		this.sessionSubscriberMap.clear();
-		this.globalSubscribers.clear();
+		// 全局半只标撤销、清表、resolve 在途首部——`closeAll` 不对全局调 `gone`，这一点不变。
+		for (const record of this.globalSubscriberMap.values()) {
+			record.cancelled = true;
+			record.pending = [];
+			record.finish();
+		}
+		this.globalSubscriberMap.clear();
 	}
 
 	// ---------------------------------------------------------------------------- 配置报告

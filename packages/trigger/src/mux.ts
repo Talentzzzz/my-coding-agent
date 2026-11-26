@@ -14,19 +14,14 @@ import type { Duplex } from "node:stream";
 const MUX_PATH = "/mux";
 
 /**
- * 造一条连接的状态记录：一个 socket、一列开场暂存的行、一个全局退订函数、一个死亡栓。
+ * 造一条连接：只有一个 socket。
  *
  * 没有动词——动词全在 {@link MuxController} 身上，每次调用都把这条记录当一级参数收下（ADR-0061）。
- * 会话的观看表与 baseline 前的缓冲已随票 01 搬进编排层（订阅地址就是这条记录本身），所以这里
- * 不再有 `muxWatcherMap`。唯一调用者是 `MuxServer.accept`。
+ * 观看表、首部前的缓冲、退订句柄与死亡栓都已收进编排层的订阅契约（票 01、票 02），所以这里什么
+ * 也不暂存。唯一调用者是 `MuxServer.accept`。
  */
 export function createMuxConnection(socket: WebSocketConnection): MuxConnection {
-	return {
-		socket,
-		pendingRowList: [],
-		cancelGlobalSubscription: undefined,
-		disposed: false,
-	};
+	return { socket };
 }
 
 /**
@@ -85,7 +80,8 @@ export class MuxServer {
 
 		await this.controller.begin(connection);
 
-		socket.ping();
+		// `begin` 隔着一次扫盘 await，这期间连接可能已经关闭并从集合里消失：那就不再探测它。
+		if (this.connections.has(connection) && !socket.isClosed) socket.ping();
 		return connection;
 	}
 
@@ -98,7 +94,8 @@ export class MuxServer {
 	 * `parseClientFrame`）。
 	 */
 	handle(connection: MuxConnection, text: string): void {
-		if (connection.disposed) return;
+		// 存活判断只有一个来源：服务器的连接集合。被忘记的连接不再处理任何上行帧。
+		if (!this.connections.has(connection)) return;
 		const incoming = frame.parseClientFrame(text);
 		if (incoming === undefined) {
 			connection.socket.log(`mux: 丢弃一帧看不懂的上行帧（${text.length} 字节）`);
@@ -184,7 +181,7 @@ export function muxUpgrade(
 				}
 
 				webSocket.start({
-					// 连接被忘记之后到达的上行帧由 `disposed` 挡掉，不需要在这里再查一次集合。
+					// 连接被忘记之后到达的上行帧由 `handle` 的连接集合判活挡掉，不需要在这里再查一次。
 					onMessage: (text) => muxServer.handle(connection, text),
 					onClose: () => muxServer.forget(connection),
 					onProtocolError: (reason) => {
