@@ -1000,6 +1000,12 @@ export type AgentSessionEvent =
 export type SessionEventListener = (event: AgentSessionEvent) => void;
 
 /**
+ * 订阅的地址：不透明对象，编排层只拿它当键。
+ * 编排层不 import 传输面的任何类型（check-layering 的 R1 继续绿）。
+ */
+export type SubscriptionOwner = object;
+
+/**
  * 一个会话的一个订阅者：要什么由实现了哪几个可选方法说，不要由某个标志位说（ADR-0047）。
  *
  * 一张按会话的表装下了此前两张表（观看者与分发表）的同一批消费者——窗口要 baseline、事件、

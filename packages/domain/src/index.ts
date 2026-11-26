@@ -36,6 +36,7 @@ export type {
 	SessionSnapshot,
 	SessionSubscription,
 	GlobalSubscription,
+	SubscriptionOwner,
 	SubscriptionSink,
 	Settings,
 	UsageTotals,

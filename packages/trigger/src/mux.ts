@@ -14,15 +14,15 @@ import type { Duplex } from "node:stream";
 const MUX_PATH = "/mux";
 
 /**
- * 造一条连接的状态记录：一个 socket、一张观看表、一列开场暂存的行、一个全局退订函数、一个死亡栓。
+ * 造一条连接的状态记录：一个 socket、一列开场暂存的行、一个全局退订函数、一个死亡栓。
  *
  * 没有动词——动词全在 {@link MuxController} 身上，每次调用都把这条记录当一级参数收下（ADR-0061）。
- * 唯一调用者是 `MuxServer.accept`。
+ * 会话的观看表与 baseline 前的缓冲已随票 01 搬进编排层（订阅地址就是这条记录本身），所以这里
+ * 不再有 `muxWatcherMap`。唯一调用者是 `MuxServer.accept`。
  */
 export function createMuxConnection(socket: WebSocketConnection): MuxConnection {
 	return {
 		socket,
-		muxWatcherMap: new Map(),
 		pendingRowList: [],
 		cancelGlobalSubscription: undefined,
 		disposed: false,

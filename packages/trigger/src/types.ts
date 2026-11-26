@@ -3,7 +3,7 @@
 // 文件，包内消费者与 src/index.ts 从这里取。
 import type { Server, IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
-import type { ServerFrame, SessionRow } from "@my-agent/domain";
+import type { SessionRow } from "@my-agent/domain";
 import type { Router } from "./http/routing.ts";
 import type { WebSocketConnection } from "./http/websocket.ts";
 import type { SessionController, SystemController } from "./controllers/sessions.ts";
@@ -42,54 +42,27 @@ export type ResolvedMuxOptions = Required<MuxOptions>;
  * response)` 同一个形状（ADR-0058、ADR-0061）。它没有方法：写它的动词住 `MuxController`，协议
  * 机械住 `WebSocketConnection`，两者之间只剩这份记录。
  *
+ * 会话的订阅地址就是这条记录本身（`Agent.subscribe` 的 owner）：观看表与 baseline 前的缓冲已随
+ * 票 01 搬进编排层，所以这里不再有 `muxWatcherMap` / `MuxWatcher`。剩下的三个字段是全局订阅的
+ * 开场暂存与死亡栓——它们的 owner 化留给票 02。
+ *
  * 由 `createMuxConnection` 一处造出，`MuxServer.accept` 持有它并把它递给 controller。
  */
 export interface MuxConnection {
 	/** 这条连接唯一的写出口：队列、背压、`1013`、字节数与存活探测都在它身上。 */
 	readonly socket: WebSocketConnection;
-	/** 本连接正在观看的会话，按会话 id。每个会话一条流，绝无两条。 */
-	readonly muxWatcherMap: Map<string, MuxWatcher>;
 	/**
 	 * overview 还在路上时到达的行增量，overview 写出后为 `null`。
 	 *
-	 * 与观看流的 pendingFrameList 同一个模式：行是现算的（ADR-0027），首读要扫盘，扫描期间发布的
-	 * 增量扣在这里，overview 之后按序冲刷——先看到整表，再看到其后的每个变更。这是暂存的握手
-	 * 队列，不是存储：它的生命周期就是这一条连接的开场。
+	 * 行是现算的（ADR-0027），首读要扫盘，扫描期间发布的增量扣在这里，overview 之后按序冲刷——
+	 * 先看到整表，再看到其后的每个变更。这是暂存的握手队列，不是存储：它的生命周期就是这一条
+	 * 连接的开场。
 	 */
 	pendingRowList: SessionRow[] | null;
 	/** 全局列表订阅的退订函数，`begin` 挂上之前为 `undefined`。 */
 	cancelGlobalSubscription: (() => void) | undefined;
 	/** 关停之后，上行帧与在途回调一律作废。 */
 	disposed: boolean;
-}
-
-/**
- * 一条连接对一个会话的观看。
- *
- * 订阅是一个*连接 × 会话*对，这就是它住在这里的原因：同一会话的两个窗口各持有一个，各自保有
- * 自己的 baseline 前待写帧与撤销栈，两者都不是关于会话的事实。
- *
- * 它不占任何持有：观看一个会话不让它保持运行，所以这里的任何东西都不是"会话能否关闭"的输入。
- * 这个分离是承重的——如果观看占一个持有，一个开着窗口盯着空闲会话的浏览器就会让一个无人使用的
- * `Agent` 永远驻留。
- */
-export interface MuxWatcher {
-	/**
-	 * baseline 发出之前产生的帧，baseline 发出后为 `null`。
-	 *
-	 * 数组表示"还欠一份 baseline"；`null` 表示已经发出。这个区分正是它不做长度判断的原因——两种
-	 * 状态下数组都合法地可以为空，而 baseline 之后空列表是常态而非特例。
-	 */
-	pendingFrameList: ServerFrame[] | null;
-	/**
-	 * 所有要撤销的东西，按设置的顺序。
-	 *
-	 * 用列表而不是单个可重赋值的函数，原因在于这些事发生的顺序：`agent.subscribe` 在返回的同一拍
-	 * 就*同步*回调，所以订阅元素在这个观看还没创建完之前就已挂上。一个每步包裹前一步的函数会被
-	 * 下一次赋值覆盖掉工作——而丢掉的恰好是订阅元素那半，正是让一个已结束的连接保持存活、还在为
-	 * 客户端已取消的订阅写帧的那半。
-	 */
-	undo: (() => void)[];
 }
 
 // —— frames（自 frames.ts 搬出） ——

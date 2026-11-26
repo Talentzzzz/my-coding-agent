@@ -59,6 +59,7 @@ import type {
 	HookResult,
 	Hooks,
 	SessionRow,
+	SubscriptionOwner,
 	SubscriptionSink,
 	SnapshotInput,
 	ThinkingLevel,
@@ -117,6 +118,25 @@ import {
  * 一个只活在文档里的数字，改代码的人看不见。
  */
 const DELETE_SETTLE_MAX_ROUNDS = 10;
+
+/**
+ * 一条会话订阅的私有记录：订阅元素本身、它是否还欠着一份 baseline、以及欠着期间到达的一切。
+ *
+ * 缓冲是 event / state / failure 的三态联合，而不是 spec 字面写的 `AgentSessionEvent[]`：交付契约
+ * 要求 baseline 先于**三者**，所以状态与失败也必须一起扣住。它只在编排层内部流动，订阅方无权读写。
+ */
+interface SessionSubscriptionRecord {
+	sub: SessionSubscription;
+	awaitingBaseline: boolean;
+	pending: PendingDelivery[];
+	cancelled: boolean;
+}
+
+/** 一条订阅在 baseline 交付之前被扣住的一次交付。 */
+type PendingDelivery =
+	| { kind: "event"; event: AgentSessionEvent }
+	| { kind: "state"; snapshot: SessionSnapshot }
+	| { kind: "failure"; message: string };
 
 /**
  * 本进程跑的每一段对话共有的编排服务。
@@ -192,12 +212,16 @@ export class Agent {
 	 */
 	private readonly agentRepository: AgentRepository;
 	/**
-	 * 每个会话的全体订阅者，按 id（ADR-0047：hub 退场后这张表住编排层）。
+	 * 每个会话的订阅者，按会话 id、再按 owner 键控（ADR-0047：hub 退场后这张表住编排层；
+	 * 票 01 起地址是 owner，同一 owner 对同一会话至多一条记录）。
 	 *
 	 * 永远不是计数，也永远不是让会话保持存活的理由：观看一个会话不让它运行，运行它也不意味着
-	 * 有人在看。条目在第一次订阅时出生、在最后一个退订函数清理时消失。
+	 * 有人在看。条目在第一次订阅时出生、在 `unsubscribe` / `unsubscribeAll` / 失败出表 / 告别时消失。
+	 *
+	 * 记录里带着 baseline-first 的缓冲：baseline 交付之前到达的域事件、状态与失败扣在 `pending` 里，
+	 * 交付之后按原序放——顺序是订阅契约的一半，所以它住这里，不住传输面。
 	 */
-	private readonly subscribers = new Map<string, Set<SessionSubscription>>();
+	private readonly sessionSubscriberMap = new Map<string, Map<SubscriptionOwner, SessionSubscriptionRecord>>();
 	/**
 	 * 这台机器上的列表的订阅者：无键，因为列表没有会话 id。
 	 *
@@ -313,8 +337,20 @@ export class Agent {
 	 * 同一条路按序流出。
 	 */
 	private emitEvent(agentState: AgentState, event: AgentSessionEvent): void {
-		this.onRowEvent(agentState.sessionId, event);
-		for (const sub of this.subscribers.get(agentState.sessionId) ?? []) sub.event?.(event);
+		const sessionId = agentState.sessionId;
+		this.onRowEvent(sessionId, event);
+		const records = this.sessionSubscriberMap.get(sessionId);
+		if (records === undefined) return;
+		for (const record of [...records.values()]) {
+			// 分支移动改变整条会话记录，所以每条订阅用一帧新的 baseline 来回应它：先发事件、再发
+			// baseline（与今天传输面的顺序一致）。已经欠着一份 baseline 时只把事件排进缓冲，不再要
+			// 第二份——同一条流上不得出现两份未交付的 baseline。
+			const owedBaseline = record.awaitingBaseline;
+			this.deliverToSessionRecord(record, { kind: "event", event });
+			if (event.type === "branch_changed" && !owedBaseline && !record.cancelled && record.sub.baseline !== undefined) {
+				this.startBaseline(sessionId, record);
+			}
+		}
 	}
 
 	/**
@@ -381,7 +417,9 @@ export class Agent {
 		const sessionId = agentState.sessionId;
 		// 行的活字段与任何观看者无关：无人在看时一个会话的行也照样更新。
 		this.publishRow({ id: sessionId, phase: snapshot.phase });
-		for (const sub of this.subscribers.get(sessionId) ?? []) sub.state?.(snapshot);
+		const records = this.sessionSubscriberMap.get(sessionId);
+		if (records === undefined) return;
+		for (const record of [...records.values()]) this.deliverToSessionRecord(record, { kind: "state", snapshot });
 	}
 
 	// ---------------------------------------------------------------- 订阅与行（hub 能力并入，ADR-0047）
@@ -389,70 +427,167 @@ export class Agent {
 	/**
 	 * 订阅一个会话：注册、判定活冷、交付 baseline，一体在这一次调用里完成。
 	 *
-	 * 这是 no-gap 契约的机制半。返回前订阅元素已经拿到 baseline（活半）或知道它在路上（冷半），
-	 * 调用方没有任何分岔要自己做——「活半还是冷半、baseline 从哪读」是会话状态的决策，它住在这里
-	 * 而不住在任何帧层调用方手里；想违反 no-gap 都没有违反的写法。
+	 * 地址是 `owner`（不透明对象，编排层只拿它当键）：同一 owner 对同一会话至多一条记录，
+	 * 「谁在订、订了什么、还没看到什么」因此只有一个归属。撤销走 {@link unsubscribe} /
+	 * {@link unsubscribeAll}，不再返回退订闭包。
 	 *
-	 * 契约逐条：
+	 * 交付契约（baseline-first）：
 	 *
-	 * - **活半**：订阅元素在注册的同一拍已在表里（恒成立，冷会话同样成立——分发按 id 进行），
-	 *   然后在**本方法返回之前的同一同步块内**取快照并同步回调 `sub.baseline`。注册与快照之间
-	 *   没有任何 `await`、没有任何事件循环拍，所以注册后、快照前不可能有事件落入缝隙。
-	 * - **冷半**：`await snapshotOf(sessionId)` 读盘重放，完成后**异步**回调 `baseline`
-	 *   **恰好一次**。
-	 * - **失败**：冷读盘失败（含未知会话的 `UnknownSessionError`）→ `baselineFailed(error)`
-	 *   **恰好一次**，此后该订阅不再收到任何交付。交的是原始 error 对象——错误归因的措辞
-	 *   （用户可读的帧文案）归帧层。
-	 * - **恰好一次**：由 {@link deliverBaseline} 的 `delivered` 与退订的 `cancelled` 两个标志保证。
+	 * - **注册与快照原子（活半）**：第一次订阅时记录进表；若 `sub.baseline` 存在，立即在同一同步块
+	 *   内走 {@link deliverBaseline}。活半的交付同步回调，所以本方法返回前 `baseline(snapshot)` 已经
+	 *   发生、baseline 帧已经写出。注册与快照之间没有 `await`、没有事件循环拍。
+	 * - **冷半**：`deliverBaseline` 异步读盘；期间到达的事件 / 状态 / 失败按发生顺序进私有缓冲，
+	 *   读盘完成后先 `baseline`（或 `baselineFailed`），再按序 flush。
+	 * - **幂等**：`(owner, sessionId)` 已有记录时不新增记录、不新增事件流；冷读在途
+	 *   （`awaitingBaseline`）时直接返回，不再要第二份 baseline；否则用**已注册的那条记录的 `sub`**
+	 *   重开一次交付——本次调用传入的新 `sub` 不替换监听者。已注册的 `sub` 没有 `baseline` 方法时
+	 *   什么也不发。
+	 * - **无 baseline 声明**：`sub.baseline === undefined` 时只注册，事件直接流，不读盘。
+	 * - **失败**：`baselineFailed` 恰好一次；此后记录标 `cancelled` 并出表，迟到的 flush 不得发生。
+	 *   这与 `SessionSubscription.baselineFailed` 的「此后不再有任何交付」一致，也是「error 帧之后
+	 *   不得再有该流帧」的机制保证。交的是原始 error 对象——错误归因的措辞归帧层。
 	 * - **`gone()`**：只在会话删除（`endSession`）或进程收摊（`closeAll`）时到达。
 	 */
-	subscribe(sessionId: string, sub: SessionSubscription): () => void {
-		const subs = this.subscribers.get(sessionId) ?? new Set<SessionSubscription>();
-		if (!this.subscribers.has(sessionId)) this.subscribers.set(sessionId, subs);
-		subs.add(sub);
-
-		// 恰好一次的守门住在 deliverBaseline 内；这里的 `cancelled` 只是退订给冷半的闸——
-		// 活半的交付在同一同步块内完成，退订只可能发生在本方法返回之后，拦不到它。
-		let cancelled = false;
-		if (sub.baseline !== undefined) {
-			this.deliverBaseline(
-				sessionId,
-				{
-					onBaseline: (snapshot) => sub.baseline?.(snapshot),
-					onError: (error) => sub.baselineFailed?.(error),
-				},
-				() => cancelled,
-			);
+	subscribe(owner: SubscriptionOwner, sessionId: string, sub: SessionSubscription): void {
+		const records = this.sessionSubscriberMap.get(sessionId);
+		const existing = records?.get(owner);
+		if (existing !== undefined) {
+			// 幂等：不新增记录、不新增事件流。已经欠着一份 baseline 时不再要第二份；否则用已注册的
+			// 那条记录重发——同一个连接的两个 `open` 回调等价，不替换监听者。
+			if (existing.awaitingBaseline || existing.sub.baseline === undefined) return;
+			this.startBaseline(sessionId, existing);
+			return;
 		}
 
-		return () => {
-			cancelled = true;
-			subs.delete(sub);
-			// 认的是这一次订阅拿到的那只 Set，不是这个 id：同 id 上后来的订阅可能已经换了新
-			// 的集合，迟到的退订不得替它清掉条目，否则后来的订阅者再也收不到告别。
-			if (this.subscribers.get(sessionId) === subs && subs.size === 0) this.subscribers.delete(sessionId);
+		const record: SessionSubscriptionRecord = {
+			sub,
+			awaitingBaseline: false,
+			pending: [],
+			cancelled: false,
 		};
+		const target = records ?? new Map<SubscriptionOwner, SessionSubscriptionRecord>();
+		if (records === undefined) this.sessionSubscriberMap.set(sessionId, target);
+		target.set(owner, record);
+		if (sub.baseline !== undefined) this.startBaseline(sessionId, record);
 	}
 
 	/**
-	 * 给已经持有的订阅重发一份 baseline：回答「这个会话此刻是什么状态」，不回答「之后的变化归谁」。
+	 * 撤销一个 owner 对一个会话的订阅：标 `cancelled`、从会话 map 删除；空 map 连 sessionId 条目
+	 * 一起删。
 	 *
-	 * 重发路径（对已订阅流的第二个 open、`branch_changed` 触发）需要一份当前状态，但它不能走
-	 * {@link subscribe}——那会重复注册订阅元素、多挂一份交付；它也不能自己读盘——读法归这里。
-	 * 交付契约与 subscribe 的 baseline 半逐条相同；本方法不碰订阅表，因此不返回退订函数。
+	 * 在途的冷交付由 `cancelled` 作废——`cancel` 之后迟到的 baseline 不会写进已经重开的流。
+	 * 同一个会话的其他 owner 不受影响。
 	 */
-	snapshotFor(sessionId: string, sink: SubscriptionSink): void {
-		this.deliverBaseline(sessionId, sink);
+	unsubscribe(owner: SubscriptionOwner, sessionId: string): void {
+		const records = this.sessionSubscriberMap.get(sessionId);
+		const record = records?.get(owner);
+		if (records === undefined || record === undefined) return;
+		record.cancelled = true;
+		records.delete(owner);
+		if (records.size === 0) this.sessionSubscriberMap.delete(sessionId);
 	}
 
 	/**
-	 * 两个订阅动词共用的那一处活冷分岔：活半同步交付、冷半读盘后异步交付、失败 onError。
+	 * 撤销一个 owner 的全部会话订阅：断线走这一条，所以清理漏项成为不可能，而不是靠遍历一张本地表。
+	 *
+	 * 遍历每个会话 map，删掉该 owner 的记录并标 `cancelled`；顺手清理空 map。全局订阅的半由票 02
+	 * 在同一方法末尾补上——签名不变。
+	 */
+	unsubscribeAll(owner: SubscriptionOwner): void {
+		for (const [sessionId, records] of [...this.sessionSubscriberMap]) {
+			const record = records.get(owner);
+			if (record === undefined) continue;
+			record.cancelled = true;
+			records.delete(owner);
+			if (records.size === 0) this.sessionSubscriberMap.delete(sessionId);
+		}
+	}
+
+	/**
+	 * 为一条已注册的记录（重新）开始一次 baseline 交付。
+	 *
+	 * 欠着一份 baseline 时到达的一切先进 `pending`；交付成功时先回调 `sub.baseline`、再按序放。
+	 * 失败时 `baselineFailed` 恰好一次，记录标 `cancelled` 并出表——此后不再有任何交付。
+	 */
+	private startBaseline(sessionId: string, record: SessionSubscriptionRecord): void {
+		record.awaitingBaseline = true;
+		record.pending = [];
+		this.deliverBaseline(
+			sessionId,
+			{
+				onBaseline: (snapshot) => {
+					if (record.cancelled) return;
+					// baseline 回调期间若又来了事件，它进 pending；先放 baseline，再按序冲刷。
+					record.sub.baseline?.(snapshot);
+					record.awaitingBaseline = false;
+					this.flushSessionRecord(record);
+				},
+				onError: (error) => {
+					if (record.cancelled) return;
+					record.cancelled = true;
+					record.awaitingBaseline = false;
+					this.removeSessionRecord(sessionId, record);
+					record.sub.baselineFailed?.(error);
+				},
+			},
+			() => record.cancelled,
+		);
+	}
+
+	/** 一条记录的统一投递：已撤销则丢，欠着 baseline 则扣住，否则直接交给对应回调。 */
+	private deliverToSessionRecord(record: SessionSubscriptionRecord, delivery: PendingDelivery): void {
+		if (record.cancelled) return;
+		if (record.awaitingBaseline) {
+			record.pending.push(delivery);
+			return;
+		}
+		this.deliverNow(record, delivery);
+	}
+
+	/** 按序放掉 baseline 之前扣住的交付；撤销发生在中途时剩下的直接丢弃。 */
+	private flushSessionRecord(record: SessionSubscriptionRecord): void {
+		const pending = record.pending;
+		record.pending = [];
+		for (const delivery of pending) {
+			if (record.cancelled) return;
+			this.deliverNow(record, delivery);
+		}
+	}
+
+	private deliverNow(record: SessionSubscriptionRecord, delivery: PendingDelivery): void {
+		switch (delivery.kind) {
+			case "event":
+				record.sub.event?.(delivery.event);
+				return;
+			case "state":
+				record.sub.state?.(delivery.snapshot);
+				return;
+			case "failure":
+				record.sub.failure?.(delivery.message);
+				return;
+		}
+	}
+
+	/** 按记录身份把它移出表（失败出表用；记录本身不持有 owner）。 */
+	private removeSessionRecord(sessionId: string, record: SessionSubscriptionRecord): void {
+		const records = this.sessionSubscriberMap.get(sessionId);
+		if (records === undefined) return;
+		for (const [owner, candidate] of records) {
+			if (candidate !== record) continue;
+			records.delete(owner);
+			break;
+		}
+		if (records.size === 0) this.sessionSubscriberMap.delete(sessionId);
+	}
+
+	/**
+	 * 一条订阅记录的活冷分岔：活半同步交付、冷半读盘后异步交付、失败 onError。
 	 *
 	 * 判定、读取与交付的守门只写这一份：活半与快照之间没有 await，快照的前提在同一拍内由构造成立；
 	 * 冷半与失败共享 `delivered`，任何 sink 都收不到两次交付、也收不到一条 baseline 加一条 error。
 	 *
-	 * `cancelled` 是退订的闸（可选）：subscribe 的退订函数把它置真，让冷读盘在飞的那段窗口终结
-	 * 交付；snapshotFor 不注册也不退订，不传闸。
+	 * `cancelled` 是撤销的闸：`unsubscribe` / `unsubscribeAll` / 失败出表都把它置真，让冷读盘在飞
+	 * 的那段窗口终结交付。
 	 */
 	private deliverBaseline(sessionId: string, sink: SubscriptionSink, cancelled?: () => boolean): void {
 		let delivered = false;
@@ -500,7 +635,9 @@ export class Agent {
 	 * 那句话该不该说、怎么说，不归调用方。没有订阅者就是无声——出生之前、或窗口早已离开，都不是错误。
 	 */
 	private publishFailure(sessionId: string, message: string): void {
-		for (const sub of this.subscribers.get(sessionId) ?? []) sub.failure?.(message);
+		const records = this.sessionSubscriberMap.get(sessionId);
+		if (records === undefined) return;
+		for (const record of [...records.values()]) this.deliverToSessionRecord(record, { kind: "failure", message });
 	}
 
 	/**
@@ -510,8 +647,17 @@ export class Agent {
 	 * 这个次序调用（controller 的删除端点）。
 	 */
 	endSession(sessionId: string): void {
-		// 快照一份再遍历：`gone()` 里的观看者会退订，边遍历边删同一个 Set 会漏掉后面的订阅者。
-		for (const sub of [...(this.subscribers.get(sessionId) ?? [])]) sub.gone?.();
+		const records = this.sessionSubscriberMap.get(sessionId);
+		if (records === undefined) return;
+		// 快照一份再遍历：`gone()` 里的观看者会退订，边遍历边删同一张 map 会漏掉后面的订阅者。
+		// 顺序是「标 cancelled → 调 gone → 出表」：先关掉迟到的交付，再让订阅方收尾；记录不再留在
+		// 表里，所以 `end` 之后这条流不可能再有帧。
+		for (const [owner, record] of [...records]) {
+			record.cancelled = true;
+			record.sub.gone?.();
+			records.delete(owner);
+		}
+		if (records.size === 0) this.sessionSubscriberMap.delete(sessionId);
 	}
 
 	/** 一行消失了：id 就是全部要说的事。没听过的 id 对客户端是无操作。 */
@@ -2288,10 +2434,14 @@ export class Agent {
 	async closeAll(): Promise<void> {
 		await Promise.all([...this.agentStateMap.keys()].map((id) => this.close(id)));
 		// 进程收摊也带走订阅：每条观看中的流在这里收到告别，两张表随之清空（ADR-0047）。
-		for (const subs of [...this.subscribers.values()]) {
-			for (const sub of [...subs]) sub.gone?.();
+		// 快照一份再遍历：`gone()` 里的观看者可能退订。两类缓冲随记录一起丢弃。
+		for (const records of [...this.sessionSubscriberMap.values()]) {
+			for (const record of [...records.values()]) {
+				record.cancelled = true;
+				record.sub.gone?.();
+			}
 		}
-		this.subscribers.clear();
+		this.sessionSubscriberMap.clear();
 		this.globalSubscribers.clear();
 	}
 
