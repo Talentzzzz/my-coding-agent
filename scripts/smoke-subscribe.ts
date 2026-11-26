@@ -64,6 +64,16 @@ async function settle(): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
+/** 一帧里条目类型的简写；流级失败 / 结束读作 `"?"`，断言只比较类型。 */
+function itemTypeOf(frame: ServerFrame): string {
+	return "item" in frame ? frame.item.type : "?";
+}
+
+/** 这条流上所有 `entry` 帧点名的 entryId，按到达顺序。 */
+function entryIdListOf(frames: readonly ServerFrame[]): string[] {
+	return frames.flatMap((frame) => ("item" in frame && frame.item.type === "entry" ? [frame.item.entryId] : []));
+}
+
 /** 本 smoke 的每个会话都运行在这一行上——剧本化 transport 应答它，所以活得起来。 */
 const ROW: ModelConfig = {
 	name: "faux",
@@ -88,6 +98,8 @@ interface View {
 	closeConnection(): void;
 	/** 假 sink 上累计收到的帧数，事后比较用。 */
 	frameCount(): number;
+	/** 服务器此刻持有的连接数（测试读它；生产中无用，`MuxServer.size` 的只读映射）。 */
+	connectionCount(): number;
 }
 
 /** 装置给出的驱动面——断言区只碰这些，不碰任何构造。 */
@@ -171,6 +183,7 @@ async function openRig(): Promise<Rig> {
 				cancel: (sessionId) => muxServer.handle(muxConnection, JSON.stringify({ type: "cancel", sessionId })),
 				closeConnection: () => muxServer.forget(muxConnection),
 				frameCount: () => serverFrameList.length,
+				connectionCount: () => muxServer.size,
 			};
 		},
 		async deleteSession(sessionId: string): Promise<void> {
@@ -218,6 +231,8 @@ try {
 		(frame) => "item" in frame && frame.item.type === "session_row" && frame.item.session.id === firstRowId,
 	);
 	check("其后的行增量排在 overview 之后", overviewAt >= 0 && firstRowAt > overviewAt, `${overviewAt} -> ${firstRowAt}`);
+	const anyRowAt = view.sequence().findIndex((frame) => "item" in frame && frame.item.type === "session_row");
+	check("开场 overview 先于任何 session_row", overviewAt >= 0 && anyRowAt > overviewAt, `${overviewAt} -> ${anyRowAt}`);
 
 	const branchEntry = (await rig.agent.snapshotOf(firstRowId)).messageEntryIds.find((id): id is string => typeof id === "string");
 	check("前置：有一行可以挪分支，用来在扫盘途中同步发布行增量", branchEntry !== undefined);
@@ -296,6 +311,13 @@ try {
 		coldFirst !== undefined && "item" in coldFirst && coldFirst.item.type === "baseline" && coldEvents.length > 0 && coldFrames.indexOf(coldEvents[0] as ServerFrame) > 0,
 		coldFrames.map((frame) => ("item" in frame ? frame.item.type : "?")).join("|"),
 	);
+	const coldBaselineAt = coldFrames.findIndex((frame) => "item" in frame && frame.item.type === "baseline");
+	const coldStatusIndices = coldFrames.flatMap((frame, index) => ("item" in frame && frame.item.type === "status" ? [index] : []));
+	check(
+		"读盘期间发布的状态帧也排在 baseline 之后",
+		coldBaselineAt >= 0 && coldStatusIndices.length > 0 && coldStatusIndices.every((index) => index > coldBaselineAt),
+		`baseline@${coldBaselineAt} status@${coldStatusIndices.join(",")} | ${coldFrames.map(itemTypeOf).join("|")}`,
+	);
 	await settle();
 	check("等够时间也没有第二份 baseline", view.frames(coldId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === 1, JSON.stringify(view.frames(coldId)));
 
@@ -338,6 +360,74 @@ try {
 		"原有的流继续可用：其后的事件照常到达",
 		await until(() => view.frames(coldId).filter((frame) => "item" in frame && frame.item.type === "event").length > eventsBeforeDuplicate),
 		JSON.stringify(view.frames(coldId)),
+	);
+
+	process.stdout.write("重复 open：两次 open 之间写入的条目只出现一次\n");
+	// 第二次 open 只重发 baseline，不重放事件流：两次 open 之间落下的条目在该流上必须恰好一帧。
+	// 这一条与上一条互补——上一条看 baseline 计数，这条看「已经交付过的条目没有因重开而翻倍」。
+	const betweenOpenId = await born("一个在两次 open 之间说话的会话");
+	view.open(betweenOpenId);
+	check(
+		"前置：第一次 open 得到 baseline",
+		await until(() => view.frames(betweenOpenId).some((frame) => "item" in frame && frame.item.type === "baseline")),
+		JSON.stringify(view.frames(betweenOpenId)),
+	);
+	rig.transport.setResponses([fakeAssistantMessage("两次 open 之间落地的回答")]);
+	await rig.agent.prompt(betweenOpenId, "两次 open 之间发出的一条消息");
+	const betweenEntryIds = entryIdListOf(view.frames(betweenOpenId));
+	check("前置：中间那一轮产生了条目帧", betweenEntryIds.length > 0, JSON.stringify(betweenEntryIds));
+	const baselinesBeforeSecondOpen = view.frames(betweenOpenId).filter((frame) => "item" in frame && frame.item.type === "baseline").length;
+	view.open(betweenOpenId);
+	check(
+		"第二次 open 只多一份 baseline",
+		await until(() => view.frames(betweenOpenId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === baselinesBeforeSecondOpen + 1),
+		JSON.stringify(view.frames(betweenOpenId)),
+	);
+	await settle();
+	check(
+		"等够时间 baseline 不再增长",
+		view.frames(betweenOpenId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === baselinesBeforeSecondOpen + 1,
+		JSON.stringify(view.frames(betweenOpenId)),
+	);
+	const betweenEntryIdsAfter = entryIdListOf(view.frames(betweenOpenId));
+	check(
+		"两次 open 之间落下的条目帧各恰好出现一次（不因第二次 open 而重复）",
+		betweenEntryIds.every((entryId) => betweenEntryIdsAfter.filter((id) => id === entryId).length === 1),
+		JSON.stringify(betweenEntryIdsAfter),
+	);
+
+	process.stdout.write("取消：在途冷读被作废，重开得到新 baseline\n");
+	// 冷读在飞时同一拍取消：迟到的 baseline 不得写进这条流；再 open 得到一份新的 baseline，
+	// 旧订阅既没有留下迟到帧、也没有留下第二个监听者。
+	const cancelledId = await born("一个冷读在途时被取消的会话");
+	view.open(cancelledId);
+	view.cancel(cancelledId);
+	await settle();
+	check("取消之后该流上零帧", view.frames(cancelledId).length === 0, JSON.stringify(view.frames(cancelledId)));
+	view.open(cancelledId);
+	check(
+		"重开得到恰好一份 baseline",
+		await until(() => view.frames(cancelledId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === 1),
+		JSON.stringify(view.frames(cancelledId)),
+	);
+	await settle();
+	check(
+		"旧订阅的迟到交付没有写进新流：仍然只有一份 baseline",
+		view.frames(cancelledId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === 1,
+		JSON.stringify(view.frames(cancelledId)),
+	);
+	rig.transport.setResponses([fakeAssistantMessage("重开之后照常应答")]);
+	await rig.agent.prompt(cancelledId, "重开之后再发一条");
+	check(
+		"重开之后新流照常收到事件",
+		await until(() => view.frames(cancelledId).some((frame) => "item" in frame && frame.item.type === "event")),
+		JSON.stringify(view.frames(cancelledId)),
+	);
+	const cancelledEntryIds = entryIdListOf(view.frames(cancelledId));
+	check(
+		"没有重复的监听者：每条条目帧恰好一次",
+		cancelledEntryIds.length > 0 && cancelledEntryIds.every((entryId) => cancelledEntryIds.filter((id) => id === entryId).length === 1),
+		JSON.stringify(cancelledEntryIds),
 	);
 
 	process.stdout.write("未知会话：先 error 再 end，连接本身不受影响\n");
@@ -476,16 +566,34 @@ try {
 	viewD.open(goneId);
 	await until(() => viewD.frames(goneId).some((frame) => "item" in frame && frame.item.type === "baseline"));
 	const framesAtDisconnect = viewD.frameCount();
+	const connectionsAtDisconnect = viewD.connectionCount();
 	viewD.closeConnection();
+	check(
+		"断线之后服务器的连接数恰好少一",
+		viewD.connectionCount() === connectionsAtDisconnect - 1,
+		`${connectionsAtDisconnect} -> ${viewD.connectionCount()}`,
+	);
 	rig.transport.setResponses([fakeAssistantMessage("断线之后仍然跑完的一轮")]);
 	await rig.agent.prompt(goneId, "断线之后再发一条");
 	await rig.deleteSession(goneId);
 	await settle();
 	check("断线之后不再造帧", viewD.frameCount() === framesAtDisconnect, `${framesAtDisconnect} -> ${viewD.frameCount()}`);
+	const afterDisconnectId = await born("断线之后出生的另一条会话");
+	await settle();
+	check(
+		"断线之后全局行变化也不再产生帧（全局订阅随 unsubscribeAll 撤销）",
+		viewD.frameCount() === framesAtDisconnect,
+		`${framesAtDisconnect} -> ${viewD.frameCount()} (${afterDisconnectId})`,
+	);
 
 	// 目录的隐藏/领回随 UI 簇迁往客户端存储（ADR-0029）：服务端不再按设置过滤 overview，也不再
 	// 广播整表重发——两个场景随之退场。这里保留的最后一句话记录那条契约的归宿。
 	process.stdout.write("目录视图已归客户端：overview 不再按服务端设置过滤\n");
+
+	process.stdout.write("连接集合：全部断开之后服务器一条都不持有\n");
+	// 存活判断只有一个来源（服务器的连接集合）：每个 View 自己关一次，集合必须归零。
+	for (const openView of [view, viewA, viewB, viewC, viewG, viewD]) openView.closeConnection();
+	check("全部连接断开之后 connectionCount 归零", view.connectionCount() === 0, `${view.connectionCount()}`);
 } finally {
 	for (const release of releases) await release();
 	await rig.close();

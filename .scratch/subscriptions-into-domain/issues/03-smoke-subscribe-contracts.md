@@ -1,7 +1,7 @@
 # 03 - smoke-subscribe：把 baseline-first 的七条契约钉在帧面上
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 Blocked-by: 02
 
 ## 背景与指针
@@ -104,3 +104,56 @@ npm.cmd run check
 
 在文件底部追加 `## Answer`（新增了哪些断言、验证结果、发现并修掉的问题），`Status:` 改
 `resolved`，向合并者报告。
+
+## Answer
+
+### 新增/强化的帧面断言（只改 `scripts/smoke-subscribe.ts`）
+
+- **`View` 增加 `connectionCount()`**：只读映射 `muxServer.size`，供断线与收尾断言使用；没有新增
+  白盒探针，也没有读编排层私有表。
+- **1. 冷会话 baseline-first（状态半）**：`frames(coldId)` 里第一份 `baseline` 的索引小于**任何**
+  `status` 帧，且要求至少存在一份状态帧（冷读期间那条 prompt 的 running / idle 状态确实被扣住）；
+  既有「事件排在 baseline 之后」「baseline 恰好一份」原样保留。
+- **2. 重复 open 的幂等（条目半）**：新会话第一次 `open` 后发一条 prompt，记下这轮流产生的所有
+  `entryId`；第二次 `open` 只让 `baseline` 计数 +1，等够时间不再增长；两次 open 之间的每条
+  `entry` 帧在该流上**恰好一次**（第二次 open 不重放事件流）。
+- **3. cancel 与在途冷读**：冷会话 `open` 后同一拍 `cancel`，`settle()` 后该流零帧（迟到 baseline
+  被作废）；再 `open` 恰好一份 baseline，等够时间仍是这一份；随后 prompt 的新事件照常到达，且每条
+  `entry` 帧恰好一次（旧订阅没有留下第二个监听者）。
+- **4. 断线（forget）**：断线后 `connectionCount()` 恰好比之前少 1；既有「不再造帧」保留；新增
+  「断线之后出生另一条会话（触发 `refreshRow`）也不再产生帧」，证明全局订阅随 `unsubscribeAll`
+  撤销；收尾前关闭全部 View，断言 `connectionCount() === 0`。
+- **5. 全局首部**：新增 `sessions` 帧索引小于**任何** `session_row` 索引（既有「第一帧心跳、第二帧
+  overview」与「首部先于其后行增量」保留）。
+- **6. 删除顺序**与 **7. 审批整批 / `failure`**：未改断言。
+
+既有断言一条未删；所有新增判据都只读假 socket 收到的 `ServerFrame`（类型、次数、顺序）与
+`connectionCount()`。
+
+### 验证（Node 22.14，均带 `NODE_OPTIONS=--experimental-strip-types`）
+
+- `node scripts/smoke-subscribe.ts`：`subscribe ok`，EXIT=0（新增 15 条检查；连续跑三次稳定）。
+- `node scripts/smoke-mux.ts`：`mux ok`，EXIT=0。
+- `node scripts/smoke-stream.ts`：`stream ok`，EXIT=0。
+- `node scripts/smoke-approval.ts`：`approval ok`，EXIT=0（并行跑四个 smoke 时出现过一次无关的
+  `call_shared` toolCallId 抖动，单独重跑即绿；与本次改动无关）。
+- `node scripts/smoke-backpressure.ts`：`backpressure ok`，EXIT=0。
+- `npm.cmd run check`：EXIT=0（两个 tsc 工程 + tokens + `check-layering` 全绿）。
+
+### 红-绿证据
+
+做了一次受控变异：把 `deliverToSessionRecord` 的 `awaitingBaseline` 缓冲改成只扣 `event`、不扣
+`state`，`smoke-subscribe` 立刻红在「第一帧是 baseline，期间发布的事件全部排在它之后」与新增的
+「读盘期间发布的状态帧也排在 baseline 之后」（`status|baseline|...`）；随后原样还原，生产文件零
+改动。
+
+### 发现并修掉的问题
+
+没有。新断言没有暴露生产缺陷，因此本票未改任何生产文件。
+
+### 本地装配注记
+
+worktree 初始没有 `node_modules`。为运行 check / smoke，在 worktree 本地建了真实的
+`node_modules` 目录（`.bin` / `@types` / `typescript` / `undici-types` 以 junction 指向主仓，
+`@my-agent/*` 以 junction 指向本 worktree 的 `packages/*`），并给六个包建了指向主仓对应
+`node_modules` 的 junction。这些均未跟踪、不在提交里。
