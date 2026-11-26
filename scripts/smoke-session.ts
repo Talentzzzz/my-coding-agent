@@ -273,12 +273,13 @@ function homeOf(agent: Agent): string {
 /**
  * Subscribe to the session's own event stream.
  *
- * Dispatch lives on the orchestrator itself now (ADR-0047): `Agent.subscribe` hands back the
- * unsubscribe closure the removed `Agent.onEvent` used to, and nothing has to be captured at
- * construction to hear a session's events.
+ * Dispatch lives on the orchestrator itself now (ADR-0047): subscriptions are addressed by an
+ * owner (ticket 01), and nothing has to be captured at construction to hear a session's events.
+ * Each call gets a fresh owner, preserving the old semantics of "every subscription is its own
+ * independent listener"; no call site takes an unsubscribe handle.
  */
-function onSessionEvent(agent: Agent, listener: SessionEventListener): () => void {
-	return agent.subscribe(sidOf(agent), { event: listener });
+function onSessionEvent(agent: Agent, listener: SessionEventListener): void {
+	agent.subscribe({}, sidOf(agent), { event: listener });
 }
 
 /**

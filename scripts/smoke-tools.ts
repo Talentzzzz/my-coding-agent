@@ -1050,7 +1050,7 @@ async function exercisePruning(): Promise<void> {
 		...portsOf(compactionHome),
 	});
 	// 订阅是编排层自己的动词（ADR-0047）：播报的三种事件各记一笔，其余不关心。
-	agent.subscribe(store2.sessionId, {
+	agent.subscribe({}, store2.sessionId, {
 		event: (event) => {
 			if (event.type === "compaction" || event.type === "compaction_failed" || event.type === "tool_results_cleared") announced.push(event.type);
 		},
@@ -1171,7 +1171,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 		// 这一處是 canned 断言的新调用点。
 		const agent = createSessionAgent({ agentRepository: store, modelPort: fake.port });
 		const agentSessionEventList: AgentSessionEvent[] = [];
-		agent.subscribe(session.sessionId, { event: (event) => agentSessionEventList.push(event) });
+		agent.subscribe({}, session.sessionId, { event: (event) => agentSessionEventList.push(event) });
 		return { agent, session, id: session.sessionId, fixture: session.sessionFileAbsPath ?? "", announced: agentSessionEventList };
 	}
 	let cannedHomes = 0;

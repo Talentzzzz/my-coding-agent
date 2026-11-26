@@ -232,7 +232,8 @@ try {
 	// 在 session 运行之前订阅：订阅元素在注册的同一拍就在表里，之后随运行自流入，无需任何重绑。
 	// 装配走公开订阅原语 subscribe——这个 smoke 不关心 baseline，所以不声明它；它观看的
 	// 只是事件流与「观看不拼装任何东西」本身。
-	const stopWatching = agent.subscribe(afterStop, {
+	const watchOwner = {};
+	agent.subscribe(watchOwner, afterStop, {
 		event: () => {
 			heard += 1;
 		},
@@ -244,7 +245,7 @@ try {
 	check("nothing stays live after the run", !internalsOf(agent).hasLiveHalf(afterStop), String(internalsOf(agent).hasLiveHalf(afterStop)));
 	// 行的诞生发布与 idle 重新发布都是异步读；等 idle 那次，而不是猜测运行结束时哪次已落地。
 	check("and the row says idle", await until(() => sessionRowList.some((row) => row.id === afterStop && row.phase === "idle")), JSON.stringify(sessionRowList.filter((row) => row.id === afterStop)));
-	stopWatching();
+	agent.unsubscribe(watchOwner, afterStop);
 	// 退订的可观察面在 scripts/smoke-subscribe.ts 的帧断言里：这里不再问观看表是否清空。
 
 	process.stdout.write("a parked session's cold row lights up from the snapshot marker\n");

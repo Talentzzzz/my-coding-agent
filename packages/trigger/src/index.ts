@@ -27,7 +27,6 @@ export type {
 	HttpServerHandle,
 	MuxConnection,
 	MuxOptions,
-	MuxWatcher,
 	ResolvedMuxOptions,
 	SessionListener,
 	SocketLike,

@@ -1,7 +1,7 @@
 # 01 - domain + trigger：会话订阅改 owner-first，baseline-first 契约住编排层
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 Blocked-by: （无——这是图的根）
 
 ## 背景与指针
@@ -220,3 +220,60 @@ node scripts/smoke-subscribe.ts
 
 按 issue tracker 的关闭方式：在文件底部追加 `## Answer`（做了什么、验证命令与结果、偏离 spec 的地方），
 把 `Status:` 改成 `resolved`，然后向合并者报告。
+
+## Answer
+
+### 做了什么
+
+- **domain（`packages/domain/src/agent/`）**：
+  - 新增 `SubscriptionOwner = object`（`types.ts`，随 `index.ts` 出包）。
+  - 订阅表改为 `Map<sessionId, Map<SubscriptionOwner, SessionSubscriptionRecord>>`；记录是
+    `{ sub, awaitingBaseline, pending, cancelled }`。
+  - 公开面改为 `subscribe(owner, sessionId, sub)` / `unsubscribe(owner, sessionId)` /
+    `unsubscribeAll(owner)`，不再返回退订闭包；`snapshotFor` 删除。
+  - baseline-first 落在记录上：活半同步交付；冷半读盘期间的事件 / 状态 / 失败进 `pending`，
+    交付后按序 flush。同一 `(owner, sessionId)` 第二次 `subscribe` 不新增记录、不新增事件流；
+    冷读在途时直接返回，否则用已注册的 `sub` 重发。
+  - `branch_changed` 由 `emitEvent` 自己「先发事件、再发 baseline」；已欠着 baseline 时只把事件
+    排进 `pending`。
+  - 失败时 `baselineFailed` 恰好一次，记录标 `cancelled` 并出表；`unsubscribe` /
+    `unsubscribeAll` / `endSession` / `closeAll` 都按「标 cancelled → 通知 → 出表」收尾。
+  - `pending` 是 `event | state | failure` 三态联合（票里 A2 已说明这是对 spec 字面
+    `AgentSessionEvent[]` 的必要收窄，代码注释里也写了）。
+- **trigger（`packages/trigger/src/`）**：
+  - `MuxConnection` 删除 `muxWatcherMap`；`MuxWatcher` 类型与 `index.ts` 的导出删除；
+    `pendingRowList` / `cancelGlobalSubscription` / `disposed` 按票留给票 02。
+  - `MuxController` 从十个私有步骤砍成 `begin` / `open` / `cancel` / `dispose` 四个动词：
+    `open` 直接 `agent.subscribe(connection, …)`，`cancel` 走 `agent.unsubscribe`，`dispose`
+    走 `agent.unsubscribeAll`；失败时的「先 `refusal` 后 `end`」内联在 `baselineFailed`。
+  - `frames.ts` 零改动；协议、`/mux` 路径、帧形状不变。
+- **机械迁移（断言未改）**：`smoke-session` 的 `onSessionEvent` 每次传新 owner 并返回 `void`；
+  `smoke-projection` 用一个 `watchOwner` 并在结尾 `unsubscribe`；`smoke-tools` 两处各传 `{}`。
+  `smoke-subscribe` 只**新增**一条幂等断言（冷读在途时第二次 `open` 不产生第二份 baseline），
+  既有断言一字未改。
+
+### 验证（Node 22.14，均带 `NODE_OPTIONS=--experimental-strip-types`）
+
+- `npm.cmd run check`：绿（两个 tsc 工程 + tokens + layering）。
+- `node scripts/smoke-subscribe.ts`：`subscribe ok`，EXIT=0。
+- `node scripts/smoke-session.ts`：`session ok`，EXIT=0。
+- `node scripts/smoke-projection.ts`：**1 failure**，`a new root is named from the message it started
+  with`。已在 integration tip（`0fc342b`，stash 掉本票改动后）复跑，同一条红、同一措辞——
+  这是 ADR-0047 末尾记录的既有失败，与本票无关。
+- `node scripts/smoke-tools.ts`：`all tool checks passed`，EXIT=0。
+- `node scripts/smoke-mux.ts`：`mux ok`，EXIT=0。
+- `node scripts/smoke-stream.ts`：`stream ok`，EXIT=0。
+- `node scripts/smoke-approval.ts`：`approval ok`，EXIT=0。
+- `node scripts/smoke-backpressure.ts`：`backpressure ok`，EXIT=0。
+
+### 偏离 / 说明
+
+- **没有行为级红灯可写**：本票的目标是「把交付顺序从传输面搬进编排层」，线上行为按 spec 要求
+  零变化。TDD 的红来自新公开签名（`subscribe(owner, …)` 编译不过）；帧级断言在改动前后应当
+  一样绿。为此在 `smoke-subscribe` 补了一条冷读在途幂等断言作为回归守卫，它是绿的（旧实现由
+  trigger 的 `pendingFrameList` 去重，新实现由 domain 的 `awaitingBaseline` 去重）。
+- `SubscriptionSink` 仍从 domain 门面导出（票允许按最小改动处理）；它现在只是
+  `deliverBaseline` 的内部形状。
+- 未改 `AGENTS.md` / `docs/architecture.md` / ADR 索引，也未写 ADR-0062——按票属于 04。
+- 全局订阅（`subscribeGlobal` / `globalSubscribers` / `MuxConnection` 的另外三个字段）保持旧形状，
+  `unsubscribeAll` 目前只覆盖会话半；票 02 在同一方法末尾补全局半。

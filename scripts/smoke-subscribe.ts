@@ -253,6 +253,24 @@ try {
 	await settle();
 	check("等够时间也没有第二份 baseline", view.frames(coldId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === 1, JSON.stringify(view.frames(coldId)));
 
+	process.stdout.write("冷读在途时的第二次 open：不再要第二份 baseline\n");
+	// 幂等的另一半（票 01 起归编排层）：已经欠着一份 baseline 时，第二个 open 只被认出、不再要一份，
+	// 否则同一条流上会出现两份未交付的 baseline，冷半还会多读一次盘。
+	const inFlightOpenId = await born("一个冷读在途时被开两次的会话");
+	view.open(inFlightOpenId);
+	view.open(inFlightOpenId);
+	check(
+		"冷读在途时第二次 open 不产生第二份 baseline",
+		await until(() => view.frames(inFlightOpenId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === 1),
+		JSON.stringify(view.frames(inFlightOpenId)),
+	);
+	await settle();
+	check(
+		"等够时间仍然只有一份 baseline",
+		view.frames(inFlightOpenId).filter((frame) => "item" in frame && frame.item.type === "baseline").length === 1,
+		JSON.stringify(view.frames(inFlightOpenId)),
+	);
+
 	process.stdout.write("重复 open：再送一份 baseline，不报错、不结束，原流继续可用\n");
 	const baselinesBeforeDuplicate = view.frames(coldId).filter((frame) => "item" in frame && frame.item.type === "baseline").length;
 	const eventsBeforeDuplicate = view.frames(coldId).filter((frame) => "item" in frame && frame.item.type === "event").length;
