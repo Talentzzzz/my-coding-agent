@@ -1030,6 +1030,14 @@ export interface SessionSubscription {
 
 /** 这台机器上的列表：无键，所以不是按会话的订阅。 */
 export interface GlobalSubscription {
+	/**
+	 * 首部（整表）：声明它 = 要初始列表；没有这个方法就不扫盘、不交首部。
+	 *
+	 * 它与 `SessionSubscription.baseline` 同一条纪律：首部恰好一次，且先于该订阅此后的任何 `rows` /
+	 * `gone`。首部扫盘期间到达的行变化由编排层扣住，交付后按原序放——顺序是订阅契约的一半，所以
+	 * 它住编排层，不住传输面（ADR-0047）。
+	 */
+	baseline?(rows: SessionRow[]): void;
 	/** 一行变了：整行与增量同一个形状（`SessionRow`），缺席字段读作「没动」；完整行出现在出生与存储型改名上。 */
 	rows?(row: SessionRow): void;
 	gone?(sessionId: string): void;

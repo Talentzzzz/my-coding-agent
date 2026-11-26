@@ -28,34 +28,25 @@ export class MuxController {
 	/**
 	 * 一条连接的开场：应用心跳 → overview（整台机器）→ 注册全局列表订阅。
 	 *
-	 * 顺序即现状，且必须 await：overview 是让侧栏正确、却一次 `GET` 都不需要的那一帧，而一条还
-	 * 得被问"有什么"的连接，正是这个 transport 要替代的东西。在它返回之前到达的上行帧，由
-	 * `muxUpgrade` 扣在 socket 缓冲里，等本方法返回、`start` 挂上监听器之后才 replay。
+	 * 顺序即契约：overview 是让侧栏正确、却一次 `GET` 都不需要的那一帧。首部与行增量的先后由
+	 * domain 的首部契约保证——记录先注册，扫盘期间到达的行变化扣在那里，整表经 `baseline` 先写出、
+	 * 随后按序放。本方法必须 await：返回之前到达的上行帧由 `muxUpgrade` 扣在 socket 缓冲里，等
+	 * `start` 挂上监听器之后才 replay。
 	 *
-	 * 本方法隔着一次 `await`，所以中间那一拍连接可能已经消失：两个 `disposed` 检查不是防御性
-	 * 编程，而是这条 await 的直接后果。全局首部的 owner 化与 baseline-first 留给票 02；本票不动。
+	 * 本方法隔着一次 `await`，所以中间那一拍连接可能已经消失：入口用 `socket.isClosed` 判活——这是
+	 * socket 自己的事实，不是第二份服务器级存活标志；被撤销的订阅会让首部 promise resolve，await
+	 * 仍然有终点。
 	 */
 	async begin(connection: MuxConnection): Promise<void> {
-		if (connection.disposed) return;
+		if (connection.socket.isClosed) return;
 		// 先发一个心跳，刻意为之：它是客户端看门狗在等的那一帧，所以发出过它的连接已经是客户端
 		// 可以当作活着的连接。overview 随后跟上，socket 的写出顺序就是到达顺序。
 		connection.socket.heartbeat();
-		// 订阅先于读取：注册与首读之间的增量扣进 pendingRowList，overview 写出后按序冲刷。
-		connection.cancelGlobalSubscription = this.agent.subscribeGlobal({
-			rows: (sessionRow) => {
-				if (connection.pendingRowList !== null) {
-					connection.pendingRowList.push(sessionRow);
-					return;
-				}
-				connection.socket.send(frame.row(sessionRow));
-			},
+		await this.agent.subscribeGlobal(connection, {
+			baseline: (rows) => connection.socket.send(frame.sessions(rows)),
+			rows: (sessionRow) => connection.socket.send(frame.row(sessionRow)),
 			gone: (sessionId) => connection.socket.send(frame.gone(sessionId)),
 		});
-		connection.socket.send(frame.sessions(await this.agent.getSessionRowList()));
-		if (connection.disposed) return;
-		const queued = connection.pendingRowList ?? [];
-		connection.pendingRowList = null;
-		for (const sessionRow of queued) connection.socket.send(frame.row(sessionRow));
 	}
 
 	/**
@@ -113,20 +104,15 @@ export class MuxController {
 	}
 
 	/**
-	 * 放弃这条连接的所有观看。
+	 * 放弃这条连接的所有订阅：会话侧与全局侧各一半，都由一次 `unsubscribeAll` 收走。
 	 *
-	 * 一次 `unsubscribeAll` 撤销会话订阅全部；全局订阅的退订仍在这里（票 02 会把全局半也收进
-	 * `unsubscribeAll`）。被丢弃的连接是一个永远不会被应答的客户端，它持有的每个观看都在这里
-	 * 放弃：与 `cancel`、刷新、断线同一种等价处理。幂等：`MuxServer.forget` 与连接自关走同一条
-	 * 收尾路径，`disposed` 让第二次成为空操作。
+	 * 被丢弃的连接是一个永远不会被应答的客户端：断线清理漏项因此成为不可能，而不是靠遍历一张
+	 * 本地表。这里不需要幂等标志——`unsubscribeAll` 本身幂等，而 `MuxServer.forget` 先从连接集合
+	 * 里删除，第二次调用根本到不了这里。
 	 *
-	 * 只管会话侧；把 socket 关掉是 `MuxServer` 的事——那是传输层的收尾，与这里分开（ADR-0061）。
+	 * 只管订阅；把 socket 关掉是 `MuxServer` 的事——那是传输层的收尾，与这里分开（ADR-0061）。
 	 */
 	dispose(connection: MuxConnection): void {
-		if (connection.disposed) return;
-		connection.disposed = true;
-		connection.cancelGlobalSubscription?.();
-		connection.cancelGlobalSubscription = undefined;
 		this.agent.unsubscribeAll(connection);
 	}
 }

@@ -1,7 +1,7 @@
 # 02 - 全局订阅 owner-first、`MuxConnection` 只剩 socket、`MuxServer` 以连接集合判活
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 Blocked-by: 01
 
 ## 背景与指针
@@ -189,3 +189,77 @@ node scripts/smoke-subscribe.ts
 
 在文件底部追加 `## Answer`（做了什么、验证命令与结果、偏离 spec 的地方），`Status:` 改 `resolved`，
 向合并者报告。
+
+## Answer
+
+### 做了什么
+
+- **domain 的全局订阅面改为 owner-first（`packages/domain/src/agent/`）**：
+  - `GlobalSubscription` 新增 `baseline?(rows: SessionRow[])`（`types.ts`）：声明它 = 要整表首部；
+    没有它就不扫盘、不交首部。
+  - 表从 `Set<GlobalSubscription>` 改为 `Map<SubscriptionOwner, GlobalSubscriptionRecord>`，记录是
+    `{ sub, awaitingBaseline, pending, cancelled, finish }`；`pending` 是
+    `row | gone` 两态联合（spec 的 `PendingRow`），放的是域值，不是线上帧。
+  - 公开面改为 `subscribeGlobal(owner, sub): Promise<void>` / `unsubscribeGlobal(owner): void`，
+    不再返回退订闭包；`unsubscribeAll(owner)` 在会话半之后追加 `unsubscribeGlobal(owner)`。
+  - 首部-first：声明了 `baseline` 时注册即由编排层自己发起一次 `getSessionRowList()`；扫盘期间
+    到达的 `rows` / `gone` 按序进 `pending`，完成后先 `baseline(rows)`、再按序 flush。没有
+    `baseline` 时立即 resolve、不扣行。
+  - promise 的语义（写进 JSDoc）：首部交付完成或被撤销时 resolve，扫盘失败时 reject（记录标
+    `cancelled`、清缓冲、出表）——`GlobalSubscription` 不新增 `baselineFailed`，失败仍走
+    `begin` 的 `await` / `accept` 被拒绝这条既有路径。
+  - 同一 owner 重登记：先作废旧记录（标 `cancelled`、清缓冲、resolve 旧 promise），再按新 sub
+    注册；全局列表没有「在已注册的流上重发首部」的语义。
+  - `publishRow` / `forgetRow` 改经统一的 `deliverToGlobal`；`closeAll` 的全局半标撤销、清表、
+    resolve 在途首部，仍不对全局调 `gone`。
+- **trigger 收尾（`packages/trigger/src/`）**：
+  - `MuxConnection` 只剩 `readonly socket`；删除 `pendingRowList` / `cancelGlobalSubscription` /
+    `disposed`，`createMuxConnection` 只造 `{ socket }`。
+  - `MuxController.begin` 在心跳之后 `await agent.subscribeGlobal(connection, { baseline, rows, gone })`，
+    不再读/写任何连接级暂存；入口用 `connection.socket.isClosed` 判活。
+  - `MuxController.dispose` 只剩一行 `this.agent.unsubscribeAll(connection)`；幂等由
+    `unsubscribeAll` 与 `MuxServer.forget` 的集合删除共同保证。
+  - `MuxServer.handle` 用 `connections.has(connection)` 判活；`accept` 在 `begin` 返回后只在
+    「仍在集合里且 socket 未关」时 `ping()`；`forget` 顺序不变；`muxUpgrade` 的注释改为集合判活。
+  - `frames.ts`、帧形状、`/mux` 路径零改动。
+- **机械迁移（断言未改）**：`scripts/smoke-projection.ts` 的全局监听改为
+  `const listenOwner = {}; void agent.subscribeGlobal(listenOwner, { rows })`，收尾改
+  `agent.unsubscribeGlobal(listenOwner)`。
+
+### 测试（TDD）
+
+先在 `scripts/smoke-subscribe.ts` 写最小守卫（红：`subscribeGlobal` 参数个数与
+`unsubscribeGlobal` 不存在），再实现：
+
+- 开场恰好一份 overview，且其后的行增量排在它之后；
+- 首部恰好一份、内容是整表；
+- **首部前扣住行**：在 `subscribeGlobal` 返回、扫盘 promise 尚未落地时用同步的 `branchTo`
+  发布一行，断言 `baseline` 在 `deliveries[0]`、被扣住的行排在其后；
+- 首部之后的行增量照常到达；`unsubscribeGlobal` 之后不再交付。
+
+完整用例集（重登记、失败 reject、删除顺序等）仍归票 03；本票没有扩到那套断言。
+
+### 验证（Node 22.14，均带 `NODE_OPTIONS=--experimental-strip-types`）
+
+- `npm.cmd run check`：绿（两个 tsc 工程 + tokens + `check-layering`）。
+- `node scripts/smoke-subscribe.ts`：`subscribe ok`，EXIT=0（新增 7 条检查全绿）。
+- `node scripts/smoke-projection.ts`：**1 failure**，仍是既有红
+  `a new root is named from the message it started with`（ADR-0047 末尾记录、票 01 Answer
+  已在 integration tip 复现）；其余全部 ok。
+- `node scripts/smoke-mux.ts`：`mux ok`，EXIT=0。
+- `node scripts/smoke-stream.ts`：`stream ok`，EXIT=0。
+- `node scripts/smoke-approval.ts`：`approval ok`，EXIT=0。
+- `node scripts/smoke-backpressure.ts`：`backpressure ok`，EXIT=0。
+- `node scripts/smoke-boot.ts`：`boot ok`，EXIT=0。
+
+### 偏离 / 说明
+
+- 公开面与 spec 一致：没有退回订闭包；`Promise<void>` 只是首部完成信号（票 A1 已明确允许并
+  要求写进 JSDoc）。唯一的实现选择是首部 promise 在**撤销**时 resolve 而不是 reject——断线不是
+  「扫盘失败」，`begin` 的 await 必须仍有终点。
+- 本票未写 ADR-0062、未改 `AGENTS.md` / `docs/architecture.md` / ADR 索引（归票 04），也未改
+  `frames.ts`。
+- 本地环境注记：worktree 初始没有 `node_modules`。为运行 `check`/smoke，临时把主仓的
+  `node_modules` 与六个 `packages/*/node_modules` 以 junction 链进来，并把
+  `node_modules/@my-agent/*` 的 workspace junction 重指到本 worktree 的 `packages/*`（否则 tsc
+  会经主仓源码解析、看不到本票的改动）。这些都是未跟踪的本地装配，不在提交里。

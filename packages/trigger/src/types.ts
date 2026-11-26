@@ -3,7 +3,6 @@
 // 文件，包内消费者与 src/index.ts 从这里取。
 import type { Server, IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
-import type { SessionRow } from "@my-agent/domain";
 import type { Router } from "./http/routing.ts";
 import type { WebSocketConnection } from "./http/websocket.ts";
 import type { SessionController, SystemController } from "./controllers/sessions.ts";
@@ -35,34 +34,21 @@ export interface MuxOptions {
 export type ResolvedMuxOptions = Required<MuxOptions>;
 
 /**
- * 一条常驻连接的全部状态，纯数据。
+ * 一条常驻连接的记录，纯数据——自票 02 起只剩 `socket`。
  *
- * 它是「这条连接现在在看什么」的唯一事实来源，也是 ws 面的「请求自己」：controller 每次调用都
- * 收它当一级参数，在那儿现读现写，自己不留任何连接级字段——与 REST 的 `(params, request,
- * response)` 同一个形状（ADR-0058、ADR-0061）。它没有方法：写它的动词住 `MuxController`，协议
- * 机械住 `WebSocketConnection`，两者之间只剩这份记录。
+ * 它仍是 ws 面的「请求自己」：controller 每次调用都收它当一级参数，自己不留任何连接级字段——
+ * 与 REST 的 `(params, request, response)` 同一个形状（ADR-0058、ADR-0061）。它没有方法：写它的
+ * 动词住 `MuxController`，协议机械住 `WebSocketConnection`。
  *
- * 会话的订阅地址就是这条记录本身（`Agent.subscribe` 的 owner）：观看表与 baseline 前的缓冲已随
- * 票 01 搬进编排层，所以这里不再有 `muxWatcherMap` / `MuxWatcher`。剩下的三个字段是全局订阅的
- * 开场暂存与死亡栓——它们的 owner 化留给票 02。
+ * 曾经挂在这里的会话观看表、全局开场暂存、退订句柄与死亡栓都已收进编排层的订阅契约：订阅的地址
+ * 就是这条记录（`Agent.subscribe` / `subscribeGlobal` 的 owner），首部之前的域事件与行由编排层
+ * 扣住，连接是否存活由 `MuxServer` 的连接集合回答。于是这个对象不再看起来像持有业务状态。
  *
  * 由 `createMuxConnection` 一处造出，`MuxServer.accept` 持有它并把它递给 controller。
  */
 export interface MuxConnection {
 	/** 这条连接唯一的写出口：队列、背压、`1013`、字节数与存活探测都在它身上。 */
 	readonly socket: WebSocketConnection;
-	/**
-	 * overview 还在路上时到达的行增量，overview 写出后为 `null`。
-	 *
-	 * 行是现算的（ADR-0027），首读要扫盘，扫描期间发布的增量扣在这里，overview 之后按序冲刷——
-	 * 先看到整表，再看到其后的每个变更。这是暂存的握手队列，不是存储：它的生命周期就是这一条
-	 * 连接的开场。
-	 */
-	pendingRowList: SessionRow[] | null;
-	/** 全局列表订阅的退订函数，`begin` 挂上之前为 `undefined`。 */
-	cancelGlobalSubscription: (() => void) | undefined;
-	/** 关停之后，上行帧与在途回调一律作废。 */
-	disposed: boolean;
 }
 
 // —— frames（自 frames.ts 搬出） ——
