@@ -30,7 +30,7 @@ const LOAD_FAILED_HEADLINE = "窗口没能加载 agent 服务";
  *   应用对象：只用它的 `on`。
  * @param {() => object} options.createWindow 构建绘制报告的窗口。外壳自己的工厂决定边框、主题和
  *   preload；报告不得成为第二种窗口。
- * @param {(workDirAbsPath: string) => Promise<{ url: string }>} options.boot 启动服务器，无法启动时 reject。
+ * @param {(cwd: string) => Promise<{ url: string }>} options.boot 启动服务器，无法启动时 reject。
  * @param {number} [options.bootBudgetMs] 覆盖 {@link BOOT_BUDGET_MS}，让 smoke 用毫秒驱动挂起的
  *   boot，而不是等完真实预算。
  * @param {(line: string) => void} [options.log] 诊断行的去处。默认 `console.error`；smoke 改为收集。
@@ -213,10 +213,10 @@ function createObservability(options) {
 	 * 都有一行日志把这件事说出来（成功说出 url，失败说出原因），因为报告已经画出去的那一次启动
 	 * 不该无声无息地结束。
 	 *
-	 * @param {string} workDirAbsPath 交给 {@link boot} 的工作目录。
+	 * @param {string} cwd 交给 {@link boot} 的工作目录。
 	 * @returns {Promise<{ url: string } | null>} 预算内的服务器，或预算耗尽／启动失败时的 `null`。
 	 */
-	function bootWithinBudget(workDirAbsPath) {
+	function bootWithinBudget(cwd) {
 		return new Promise((resolve) => {
 			let settled = false;
 			const watchdog = setTimeout(() => {
@@ -226,7 +226,7 @@ function createObservability(options) {
 				report("agent 服务没有启动起来", new Error(`the server did not come up within ${budgetMs} ms`));
 				resolve(null);
 			}, budgetMs);
-			boot(workDirAbsPath).then(
+			boot(cwd).then(
 				(booted) => {
 					if (settled) {
 						log(`desktop: the server came up late, on ${booted.url}`);

@@ -68,18 +68,18 @@ export class InstructionsManager {
 	 * `.github/copilot-instructions.md`），工作目录之外的文件退回绝对路径——模型看到的是「哪一层在
 	 * 说话」，而不是一串盘符。最近的文件放在最后：越近的指示越具体，也最先保住预算。
 	 */
-	async instructionsForRun(workDirAbsPath: string): Promise<string | undefined> {
-		const files = await this.repository.collect(workDirAbsPath);
-		return this.section(files, workDirAbsPath);
+	async instructionsForRun(cwd: string): Promise<string | undefined> {
+		const files = await this.repository.collect(cwd);
+		return this.section(files, cwd);
 	}
 
 	/** 折段：从最近的文件往回走，超预算的截断、预算见底即停，最后翻回由远及近的顺序。 */
-	private section(files: readonly ProjectInstructionFile[], workDirAbsPath: string): string | undefined {
+	private section(files: readonly ProjectInstructionFile[], cwd: string): string | undefined {
 		if (files.length === 0) return undefined;
 		let budget = MAX_TOTAL_CHARS;
 		const sections: string[] = [];
 		for (const file of files.toReversed()) {
-			const label = labelOf(file.absPath, workDirAbsPath);
+			const label = labelOf(file.absPath, cwd);
 			const content = file.content.length > budget ? `${file.content.slice(0, budget)}\n[... truncated ...]` : file.content;
 			budget -= content.length;
 			sections.push(`### ${label}\n${content}`);
@@ -92,7 +92,7 @@ export class InstructionsManager {
 /** 标签用相对工作目录的路径（`AGENTS.md`、`.github/copilot-instructions.md`、上层的
  * `../../AGENTS.md`）；跨盘之类算不出相对路径的，退回绝对路径。Windows 的分隔符折成正斜杠：
  * 标签是给模型看的路径，不是本机的盘符写法。 */
-function labelOf(absPath: string, workDirAbsPath: string): string {
-	const rel = relative(workDirAbsPath, absPath);
+function labelOf(absPath: string, cwd: string): string {
+	const rel = relative(cwd, absPath);
 	return rel.length > 0 && !isAbsolute(rel) ? rel.replaceAll("\\", "/") : absPath;
 }

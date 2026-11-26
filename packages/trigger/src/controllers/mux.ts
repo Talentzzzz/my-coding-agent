@@ -27,7 +27,10 @@ export class MuxController {
 	}
 
 	/**
-	 * 一条连接的开场：应用心跳 → overview（整台机器）→ 注册全局列表订阅。
+	 * 一条连接的开场：应用心跳 → overview（这个 `cwd` 的会话）→ 注册全局列表订阅。
+	 *
+	 * `cwd` 由 `MuxServer` 从握手 URL 的 `?cwd=` 读出（缺席时用服务器默认目录）并 `resolvePath`
+	 * 过。它既是首部的过滤条件，也是此后行增量的过滤条件——这条连接只为一台机器上的一个项目服务。
 	 *
 	 * 顺序即契约：overview 是让侧栏正确、却一次 `GET` 都不需要的那一帧。首部与行增量的先后由
 	 * domain 的首部契约保证——记录先注册，扫盘期间到达的行变化扣在那里，整表经 `baseline` 先写出、
@@ -38,12 +41,13 @@ export class MuxController {
 	 * socket 自己的事实，不是第二份服务器级存活标志；被撤销的订阅会让首部 promise resolve，await
 	 * 仍然有终点。
 	 */
-	async begin(connection: WebSocketConnection): Promise<void> {
+	async begin(connection: WebSocketConnection, cwd: string): Promise<void> {
 		if (connection.isClosed) return;
 		// 先发一个心跳，刻意为之：它是客户端看门狗在等的那一帧，所以发出过它的连接已经是客户端
 		// 可以当作活着的连接。overview 随后跟上，socket 的写出顺序就是到达顺序。
 		connection.heartbeat();
 		await this.agent.subscribeGlobal(connection, {
+			cwd,
 			baseline: (rows) => connection.send(frame.sessions(rows)),
 			rows: (sessionRow) => connection.send(frame.row(sessionRow)),
 			gone: (sessionId) => connection.send(frame.gone(sessionId)),

@@ -11,6 +11,8 @@
 
 取代者：[0063](0063-connection-is-socket.md)（部分，2026-11-26——决定 6 的「连接只剩 `socket`」再走
 一步：那份只剩一个字段的记录也退场，`WebSocketConnection` 直接当订阅 owner；其余决定原样成立）。
+[0064](0064-cwd-scoped-lists.md)（部分，2026-11-27——决定 5 的 `baseline?(rows)` 改为必填，全局列表
+按客户端指名的 `cwd` 在服务端收窄；交付顺序与重发契约原样成立）。
 
 ## 背景
 

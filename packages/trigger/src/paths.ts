@@ -13,10 +13,10 @@ import type { Agent } from "@my-agent/domain";
  * 目录里创建第一个会话的唯一正道，而那恰恰是新目录挣得自己在侧栏中的位置的方式。
  *
  * 导出是因为拒绝应得的 status 由 controller 决定，不是这里的：controller 自己跑这个检查，坏路径
- * 可以被答成 400；{@link workDirAbsPathForCreate} 再跑一遍，让任何内部调用者都无法绕过检查写入会话。
+ * 可以被答成 400；{@link cwdForCreate} 再跑一遍，让任何内部调用者都无法绕过检查写入会话。
  */
-export async function workDirAbsPathOrThrow(workDirInput: string): Promise<string> {
-	const absRoot = resolve(workDirInput);
+export async function cwdOrThrow(cwd: string): Promise<string> {
+	const absRoot = resolve(cwd);
 	let stats;
 	try {
 		stats = await stat(absRoot);
@@ -34,10 +34,10 @@ export async function workDirAbsPathOrThrow(workDirInput: string): Promise<strin
  * 指向它——此时诚实的做法是把目录放回来、空的，因为用户的东西从来没有一样是归我们保管的。本机
  * 没有会话的路径仍然拒绝：选择器里的一个拼写错误不得变成一个没人要求的文件夹。
  */
-export async function workDirAbsPathForCreate(agent: Agent, workDirInput: string): Promise<string> {
-	const absRoot = resolve(workDirInput);
+export async function cwdForCreate(agent: Agent, cwd: string): Promise<string> {
+	const absRoot = resolve(cwd);
 	try {
-		return await workDirAbsPathOrThrow(absRoot);
+		return await cwdOrThrow(absRoot);
 	} catch (error) {
 		if (!(await agent.hasSessionsFor(absRoot))) throw error;
 		await mkdir(absRoot, { recursive: true });

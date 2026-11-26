@@ -154,7 +154,7 @@ export class ContextManager {
 		const text = oversizedText(request.content);
 		if (text === undefined) return undefined;
 		const { absPath, relPath } = spillPathFor(
-			request.workDirAbsPath,
+			request.cwd,
 			request.sessionId,
 			request.toolName,
 			request.toolCallId,

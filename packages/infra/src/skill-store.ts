@@ -24,8 +24,8 @@ export class SkillStore {
 		this.globalDir = join(options.home, GLOBAL_SKILLS_DIR);
 	}
 
-	async collectSkills(workDirAbsPath: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]> {
-		return this.scan(workDirAbsPath, designatedNames);
+	async collectSkills(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]> {
+		return this.scan(cwd, designatedNames);
 	}
 
 	/**
@@ -34,10 +34,10 @@ export class SkillStore {
 	 * 顺序是**由近及远、全局最后**，同名只留第一条——近的定义盖过远的（项目盖过全局，近的项目
 	 * 盖过远的）。清单就是这份答案：模型要正文，按清单里的路径用它自己的 `read` 取。
 	 */
-	private async scan(workDirAbsPath: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]> {
+	private async scan(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]> {
 		// 根按优先级排：每一层祖先的项目级在前（近的在前），全局最后。作用域只是这个顺序，不进记录。
 		const roots: string[] = [];
-		for (const directory of ancestorsNearestFirst(workDirAbsPath)) {
+		for (const directory of ancestorsNearestFirst(cwd)) {
 			roots.push(join(directory, PROJECT_SKILLS_DIR));
 		}
 		roots.push(this.globalDir);

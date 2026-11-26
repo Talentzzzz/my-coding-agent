@@ -387,7 +387,7 @@ export type ToolExecutionMode = "sequential" | "parallel";
 /**
  * 工具行动所用的 per-request 值。
  *
- * 工具不绑定目录：它作用于的东西是随调用到达的值，不是实例闭包的东西。{@link workDirAbsPath} 是
+ * 工具不绑定目录：它作用于的东西是随调用到达的值，不是实例闭包的东西。{@link cwd} 是
  * 相对路径解析的基准、命令启动的地方；`bash` 带着为同一次请求读取的超时。两者都随调用离开，所以
  * 一个实例服务所有 session 和所有目录（ADR-0011）。
  *
@@ -398,7 +398,7 @@ export type ToolExecutionMode = "sequential" | "parallel";
  */
 export interface ToolRunContext {
 	/** 相对路径解析的基准目录，命令启动的地方。没有围栏。 */
-	workDirAbsPath: string;
+	cwd: string;
 	/** `bash` 的超时；调用方未指名时用默认值。 */
 	bash?: BashSettings;
 }
@@ -1032,13 +1032,23 @@ export interface SessionSubscription {
 /** 这台机器上的列表：按 owner（连接）键控，不是按会话的订阅。 */
 export interface GlobalSubscription {
 	/**
-	 * 首部（整表）：声明它 = 要初始列表；没有这个方法就不扫盘、不交首部。
+	 * 这条订阅只收这个目录的行——绝对路径，建行时已 `resolvePath` 过。
 	 *
-	 * 它与 `SessionSubscription.baseline` 同一条纪律：首部恰好一次，且先于该订阅此后的任何 `rows` /
-	 * `gone`。首部扫盘期间到达的行变化由编排层扣住，交付后按原序放——顺序是订阅契约的一半，所以
-	 * 它住编排层，不住传输面（ADR-0062）。
+	 * 客户端在请求里指名它（`/mux?cwd=`）；`MuxController` 把服器默认目录填进来。首部按它过滤，
+	 * 之后的行增量也按它过滤：不属于这里的会话从不进入这条流。
 	 */
-	baseline?(rows: SessionRow[]): void;
+	cwd: string;
+	/**
+	 * 首部（整表）：这个目录此刻的所有行，恰好一次、先于该订阅此后的任何 `rows` / `gone`。
+	 *
+	 * 它是**必填**的，与 `SessionSubscription.baseline` 的可选不同：行增量只带变化的字段（缺席
+	 * 读作「没动」），所以「这一行属不属于本订阅」只能由首部建立的名单回答。没有首部就没有名单，
+	 * 增量无从归因——与其让一条没有地名的订阅静默收不到行，不如让类型拒绝它。
+	 *
+	 * 首部扫盘期间到达的行变化由编排层扣住，交付后按原序放——顺序是订阅契约的一半，所以它住编排层，
+	 * 不住传输面（ADR-0062）。
+	 */
+	baseline(rows: SessionRow[]): void;
 	/** 一行变了：整行与增量同一个形状（`SessionRow`），缺席字段读作「没动」；完整行出现在出生与存储型改名上。 */
 	rows?(row: SessionRow): void;
 	gone?(sessionId: string): void;
@@ -1237,7 +1247,7 @@ export interface OpenAgentOptions {
  * 有意比 {@link OpenAgentOptions} 窄。差别是权威性：这扇门属于编排层，所以服务是*它自己的*
  * ——调用方无法递给它第二只 `ModelManager` 或自己的工具表，这正是 `adopt` 曾允许而无人检查的
  * 失配。留在这里的是编排层无法知道的那部分：**哪个** 会话记录（宿主的决定，session manager 的
- * 重放）——会话记录 在 `settings.workDirAbsPath` 上自带工作目录。
+ * 重放）——会话记录 在 `settings.cwd` 上自带工作目录。
  *
  * 模型字段不是宿主控制默认值的把手。面向宿主的动词（`createAndPrompt`、`snapshotOf`）
  * 都不收它：会话的模型是一个设置事实，装配在每次打开时从磁盘现读；出生时的选择由
@@ -1318,7 +1328,7 @@ export type SessionPhase = "idle" | "running" | "retrying" | "awaiting_approval"
  */
 export interface SessionSnapshot {
 	id: string;
-	workDirAbsPath: string;
+	cwd: string;
 	createTime: number;
 	title: string;
 	/** 会话所在行的名字。 */
@@ -1387,7 +1397,7 @@ export interface SnapshotInput {
 	/** 会话记录自己的状态：下面每次读取的来源袋。 */
 	session: Session;
 	/** session 运行所在的工作目录，绝对路径。 */
-	workDirAbsPath: string;
+	cwd: string;
 	/** 已解析：`createModel(row, level)` 或 `placeholderModel()`。 */
 	model: Model<Api>;
 	/** 会话所在的模式座位；undefined 即内置「默认」。 */
@@ -1537,7 +1547,7 @@ export interface ContextRequest {
  */
 export interface SpillRequest {
 	/** 归档放在哪个工作目录之下（`.my-agent/tool-results/`）。 */
-	workDirAbsPath: string;
+	cwd: string;
 	/** 归档目录按会话分开，所以它是路径的一部分。 */
 	sessionId: string;
 	/** 文件名的一部分：读回来时知道这是谁产出的。 */
@@ -1717,7 +1727,7 @@ export interface SessionState {
 	/** session 创建时的 ISO 时间戳；文件名以同一时刻开头。 */
 	timestamp: string;
 	/** session 打开时所在的工作目录，绝对路径。 */
-	workDir: string;
+	cwd: string;
 	/** 会话自己的名字，由人起的；缺席即「去派生」。 */
 	title?: string;
 	/** session 最后一次运行的模型行，以其标识名记录。 */
@@ -1819,8 +1829,13 @@ export interface BranchGraph {
 export interface SessionRow {
 	/** 哪一行。整行与增量都以它为地址。 */
 	id: string;
-	/** 本会话工作的目录，绝对路径：增量归组、整行分组都靠它。建行时 `resolvePath` 过——分组因此只需比较字符串。 */
-	workDirAbsPath?: string;
+	/**
+	 * 本会话工作的目录，绝对路径。建行时 `resolvePath` 过——分组因此只需比较字符串。
+	 *
+	 * 只有**完整行**（出生、存储型改名、refreshRow）带它；事件折算出的增量不带（缺席即「没动」），
+	 * 所以一条订阅「这一行属不属于我」靠首部的名单加完整行判定，不靠增量。
+	 */
+	cwd?: string;
 	/** 创建时刻的毫秒时间戳：快照头部的时间，写下后永不再变。 */
 	createTime?: number;
 	/** 会话的名字，人在快照上记下的；首条 user 消息到来时由追加派生落档，之后只有改名才换。 */
@@ -1832,13 +1847,13 @@ export interface SessionRow {
 }
 
 /**
- * 一个目录的会话，侧栏分组的一段。
+ * 一个 `cwd` 目录的会话，侧栏分组的一段。
  *
- * 分组来自存储而不是服务器自己的根：一个进程在一个目录里启动，但这台机器跑过的每个目录的会话都
- * 在磁盘上各自待着。
+ * store 是扁平的，会话属于哪个项目只住在它自己的快照里；调用方用 `cwd` 收窄读取，所以一张表
+ * 至多一组。形状保留一个数组，是因为窗口与 REST 兜底共用同一条渲染路径。
  */
 export interface SessionGroup {
-	workDirAbsPath: string;
+	cwd: string;
 	sessions: SessionRow[];
 }
 
@@ -1853,19 +1868,19 @@ export interface SessionGroup {
  * 输入的顺序不进结果：组内在这里重排（行已排好时是无操作）。没有工作目录的行落进空键的组——要不
  * 要它们、要不要那一组，是调用方的政策（服务端在分组前就丢掉它们，窗口用空键放草稿的假组）。
  *
- * 组键就是行上的 `workDirAbsPath`：路径算术（`resolvePath`）发生在建行的时候，不在这里——客户端
+ * 组键就是行上的 `cwd`：路径算术（`resolvePath`）发生在建行的时候，不在这里——客户端
  * 不该、也不必做路径解析。
  */
 export function groupSessionsByDirectory(rows: readonly SessionRow[]): SessionGroup[] {
 	const groups = new Map<string, SessionRow[]>();
 	for (const row of rows) {
-		const workDirAbsPath = row.workDirAbsPath ?? "";
-		const group = groups.get(workDirAbsPath);
-		if (group === undefined) groups.set(workDirAbsPath, [row]);
+		const cwd = row.cwd ?? "";
+		const group = groups.get(cwd);
+		if (group === undefined) groups.set(cwd, [row]);
 		else group.push(row);
 	}
 	return [...groups.entries()]
-		.map(([workDirAbsPath, sessions]) => ({ workDirAbsPath, sessions: byNewest(sessions) }))
+		.map(([cwd, sessions]) => ({ cwd, sessions: byNewest(sessions) }))
 		.sort((a, b) => newestActivity(b) - newestActivity(a));
 }
 
@@ -1940,7 +1955,7 @@ export interface Session {
 	 */
 	settings: {
 		/** session 打开时所在的工作目录，绝对路径。 */
-		workDirAbsPath: string;
+		cwd: string;
 		/** 会话自己的名字，由人起的；缺席即「去派生」。 */
 		title?: string;
 		/**
@@ -2034,7 +2049,7 @@ export interface Skill {
  */
 export interface SystemPromptInput {
 	/** 相对路径解析的基准目录，命令启动的目录。不是边界。 */
-	workDirAbsPath: string;
+	cwd: string;
 	getToolNameList: readonly string[];
 	/** 运行前需要用户审批的工具。 */
 	approvalTools: readonly string[];
@@ -2193,7 +2208,7 @@ import { isAbsolute, join, resolve as nodeResolve } from "node:path";
 // ----------------------------------------------------------------------------
 // 路径语义（自 session/paths.ts 迁入，分层重构 §2.3）
 //
-// session 包与 agent 根都消费的两件路径语义（session-manager 的文件键、袋构造的 workDir 解析），
+// session 包与 agent 根都消费的两件路径语义（session-manager 的文件键、袋构造的 cwd 解析），
 // 子包只准 import 根 types.ts（守卫 R2），所以只能住这里；`AGENT_HOME` 迁往组合根（app）之后，
 // 这两个函数是 types.ts 里仅存的路径语义。
 // ----------------------------------------------------------------------------

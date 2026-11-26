@@ -92,6 +92,10 @@ try {
 	const merged = new Map<string, SessionRow>();
 	const listenOwner = {};
 	void agent.subscribeGlobal(listenOwner, {
+		cwd: root,
+		// 首部是必填的，因为增量不带 `cwd`，订阅方要靠首部建立名单。本节只观察增量，所以这份
+		// 整表刻意丢掉——它进的是 `rows`，不是下面那份记录。
+		baseline: () => {},
 		rows: (patch) => {
 			sessionRowList.push(patch);
 			const current = merged.get(patch.id);
@@ -101,14 +105,14 @@ try {
 
 	const spokenRow = await rowOf(agent, first);
 	check("a born session has a row", spokenRow !== undefined, String(spokenRow));
-	check("with the working directory as its workDirAbsPath", spokenRow?.workDirAbsPath === root, spokenRow?.workDirAbsPath);
+	check("with the working directory as its cwd", spokenRow?.cwd === root, spokenRow?.cwd);
 	check("a row carries modifyTime, not only createTime", typeof spokenRow?.modifyTime === "number" && spokenRow.modifyTime > 0, String(spokenRow?.modifyTime));
 	check("and the title is the message the branch starts with", spokenRow?.title === "the conversation starts here", spokenRow?.title);
-	const groupsAtBirth = await agent.getSessionGroupList();
+	const groupsAtBirth = await agent.getSessionGroupList(root);
 	check(
 		"and a group names its directory at once",
-		groupsAtBirth.some((group) => group.workDirAbsPath === root),
-		JSON.stringify(groupsAtBirth.map((group) => group.workDirAbsPath)),
+		groupsAtBirth.some((group) => group.cwd === root),
+		JSON.stringify(groupsAtBirth.map((group) => group.cwd)),
 	);
 
 	process.stdout.write("reads are computed, never stored\n");
@@ -116,12 +120,12 @@ try {
 	const quiet = sessionRowList.length;
 	await settle();
 	check("an idle session publishes nothing on a read", sessionRowList.length === quiet, `${sessionRowList.length - quiet} extra`);
-	const [rows, groups] = await Promise.all([agent.getSessionRowList(), agent.getSessionGroupList()]);
-	const again = await agent.getSessionRowList();
+	const [rows, groups] = await Promise.all([agent.getSessionRowList(root), agent.getSessionGroupList(root)]);
+	const again = await agent.getSessionRowList(root);
 	check("both callers see the same rows", JSON.stringify(rows) === JSON.stringify(again));
 	check("the rows are the ones the scan found", rows.some((row) => row.id === first));
-	const mine = groups.find((group) => group.workDirAbsPath === root);
-	check("this directory's group holds this session's row", mine?.sessions.some((row) => row.id === first) === true, JSON.stringify(mine?.workDirAbsPath));
+	const mine = groups.find((group) => group.cwd === root);
+	check("this directory's group holds this session's row", mine?.sessions.some((row) => row.id === first) === true, JSON.stringify(mine?.cwd));
 	check(
 		"a group is ordered by activity, newest first",
 		(mine?.sessions ?? []).every((row, index, all) => index === 0 || (all[index - 1]?.modifyTime ?? 0) >= (row.modifyTime ?? 0)),
@@ -280,7 +284,7 @@ try {
 	// 一个全新的编排层：它的表随进程而空——这正是重启的样子——停在门口的行的
 	// pending 只能来自快照的标记。
 	const cold = createSessionAgent({ modelPort: fake.modelPort, agentRepository: store });
-	const coldRows = await cold.getSessionRowList();
+	const coldRows = await cold.getSessionRowList(root);
 	const coldParked = coldRows.find((row) => row.id === parkedId);
 	check("the parked session's cold row is pending", coldParked?.phase === "awaiting_approval", JSON.stringify(coldParked));
 	check("and not running: no host survived to claim it", coldParked?.phase === "awaiting_approval", JSON.stringify(coldParked));

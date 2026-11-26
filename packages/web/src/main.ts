@@ -81,7 +81,7 @@ const DEFAULT_MODE_NAME = "默认";
 interface DraftSession {
 	id: string;
 	/** 会话将落地的目录；undefined 表示还没选 —— 输入框在选定之前禁用。 */
-	workDirAbsPath?: string;
+	cwd?: string;
 	/** 草稿上选的模式指针；缺省就是内置「默认」，与快照的 `mode` 字段同一语义。 */
 	mode?: string | null;
 	/** 草稿创建的本地时刻，供侧栏行的时间字段。 */
@@ -147,8 +147,16 @@ function main(): void {
 	 * 字段就被丢掉，这就是席位从覆盖变回跟随会话的方式。
 	 */
 	let chosen: { model?: string; thinkingLevel?: string } = {};
-	/** 本服务端运行其上的目录；新会话不再回落到它（ADR-0021），仅作记录保留。 */
-	let absCurrentDirectory = "";
+	/**
+	 * 页面 URL 上的 `?cwd=`：这个窗口打开的是哪个项目。
+	 *
+	 * 桌面外壳在加载页面时写上它，目录选择器切换项目时改写它；浏览器直接打开时缺席，由 health
+	 * 报的目录补上。REST 与 `/mux` 都从这里拿同一个值——服务端按它过滤，客户端与服务器因此永远
+	 * 对"现在在看哪个项目"有同一个答案。
+	 */
+	const pageCwd = new URL(window.location.href).searchParams.get("cwd")?.trim() ?? "";
+	/** 本窗口的项目目录；health 到达之前可能还是空字符串。 */
+	let absCurrentDirectory = pageCwd;
 	/**
 	 * 目录选择器自己的选择，由窗口持有，服务端从不持有。
 	 *
@@ -577,14 +585,14 @@ function main(): void {
 			[
 				...groups.map((group) => ({
 					icon: "folder" as const,
-					label: uiSettings.directoryNames?.[group.workDirAbsPath] ?? directoryName(group.workDirAbsPath),
-					title: group.workDirAbsPath,
-					active: group.workDirAbsPath === absChosenDir,
+					label: uiSettings.directoryNames?.[group.cwd] ?? directoryName(group.cwd),
+					title: group.cwd,
+					active: group.cwd === absChosenDir,
 					onSelect: () => {
-						absPickedDirectory = group.workDirAbsPath;
+						absPickedDirectory = group.cwd;
 						// 打开的草稿随选择落地：写入即归组，输入框随之解禁 —— 这是无目录草稿唯一的
 						// 解禁之路。
-						if (followed === undefined && draft !== undefined) draft.workDirAbsPath = group.workDirAbsPath;
+						if (followed === undefined && draft !== undefined) draft.cwd = group.cwd;
 						render();
 					},
 				})),
@@ -611,9 +619,9 @@ function main(): void {
 		// 标题自己的「新建会话」指名它被按下的目录；顶行的按钮什么都不指名、跟随选择器。选择在
 		// create 发出*之前*就折进 `absPickedDirectory`，因为 `openSession` 会清除它 —— 会话一旦
 		// 存在，选择器就完成了使命。
-		onNewSession: (workDirAbsPath) => {
-			if (workDirAbsPath !== undefined) absPickedDirectory = workDirAbsPath;
-			void newSession(workDirAbsPath);
+		onNewSession: (cwd) => {
+			if (cwd !== undefined) absPickedDirectory = cwd;
+			void newSession(cwd);
 		},
 		onSelectSession: (sessionId) => void (draftRowMap.has(sessionId) ? openDraft(sessionId) : openSession(sessionId)),
 		onToggleCollapsed: () => {
@@ -627,30 +635,30 @@ function main(): void {
 		onForkSession: (sessionId) => void forkSession(sessionId),
 		onDeleteSession: (sessionId) => void deleteSession(sessionId),
 		onRenameSession: (sessionId, title) => void renameSession(sessionId, title),
-		onToggleDirectory: (workDirAbsPath) => {
-			const entry = pagingOf(paging, workDirAbsPath);
+		onToggleDirectory: (cwd) => {
+			const entry = pagingOf(paging, cwd);
 			// 展开落在目录被折叠时读到的那一页；折叠保存它当时所在的页。两个翻页按钮也写保存页 ——
 			// 阅读发生在那里 —— 所以保存的页永远是屏幕上的页。
 			setPaging(
-				workDirAbsPath,
+				cwd,
 				entry.collapsed
 					? { collapsed: false, page: entry.savedPage, savedPage: entry.savedPage }
 					: { collapsed: true, page: entry.page, savedPage: entry.page },
 			);
 		},
-		onPageDirectory: (workDirAbsPath) => {
-			const entry = pagingOf(paging, workDirAbsPath);
-			setPaging(workDirAbsPath, { collapsed: false, page: entry.page + 1, savedPage: entry.page + 1 });
+		onPageDirectory: (cwd) => {
+			const entry = pagingOf(paging, cwd);
+			setPaging(cwd, { collapsed: false, page: entry.page + 1, savedPage: entry.page + 1 });
 		},
-		onCollapseDirectory: (workDirAbsPath) => {
+		onCollapseDirectory: (cwd) => {
 			// 退回上一次「展开其余」添加的那一页 —— 不是重置到第一页，保存页也跟着退：收回展开就是
 			// 收回阅读，所以再次展开标题折叠时落在用户实际读到的页。
-			const entry = pagingOf(paging, workDirAbsPath);
+			const entry = pagingOf(paging, cwd);
 			const page = Math.max(1, entry.page - 1);
-			setPaging(workDirAbsPath, { collapsed: false, page, savedPage: page });
+			setPaging(cwd, { collapsed: false, page, savedPage: page });
 		},
-		onRenameDirectory: (workDirAbsPath, name) => void renameDirectory(workDirAbsPath, name),
-		onDeleteDirectory: (workDirAbsPath) => void deleteDirectory(workDirAbsPath),
+		onRenameDirectory: (cwd, name) => void renameDirectory(cwd, name),
+		onDeleteDirectory: (cwd) => void deleteDirectory(cwd),
 	});
 
 	/**
@@ -659,8 +667,8 @@ function main(): void {
 	 * 本地映射先动，重画就不必等一次写回；映射随后随整个设置写回客户端自己的存储（ADR-0029）。
 	 * {@link saveUi} 是那条路，屏幕是用户做的、文件是幸存的拆分在这里同样成立。
 	 */
-	function setPaging(workDirAbsPath: string, next: DirectoryPaging): void {
-		paging = { ...paging, [workDirAbsPath]: next };
+	function setPaging(cwd: string, next: DirectoryPaging): void {
+		paging = { ...paging, [cwd]: next };
 		uiSettings = applyUiPatch(uiSettings, { appearance: { directories: paging } });
 		renderSidebar();
 		void saveUiSettings(uiSettings).catch(report);
@@ -894,7 +902,7 @@ function main(): void {
 		// 名字在签名里的理由与分页映射相同：改名不动行表的任何东西，忽略标签的签名意味着这次点击
 		// 什么都不重画。
 		const names = uiSettings.directoryNames;
-		const drawn = `${sessionRows.version}|${followed ?? ""}|${draft?.id ?? ""}|${draft?.workDirAbsPath ?? ""}|${draftRowMap.size}|${absPickedDirectory}|${collapsed ? 1 : 0}|${channelState}|${JSON.stringify(paging)}|${JSON.stringify(names ?? {})}`;
+		const drawn = `${sessionRows.version}|${followed ?? ""}|${draft?.id ?? ""}|${draft?.cwd ?? ""}|${draftRowMap.size}|${absPickedDirectory}|${collapsed ? 1 : 0}|${channelState}|${JSON.stringify(paging)}|${JSON.stringify(names ?? {})}`;
 		if (drawn === sidebarDrawn) return;
 		sidebarDrawn = drawn;
 		const activeSessionId = followed ?? draft?.id;
@@ -919,7 +927,7 @@ function main(): void {
 		const groups = [...sessionRows.getSessionGroupList()];
 		const hidden = uiSettings.hiddenDirectories ?? [];
 		if (hidden.length === 0) return groups;
-		return groups.filter((group) => !hidden.some((path) => sameDirectory(path, group.workDirAbsPath)));
+		return groups.filter((group) => !hidden.some((path) => sameDirectory(path, group.cwd)));
 	}
 
 	/**
@@ -939,7 +947,7 @@ function main(): void {
 			// 就随新键归组。真实目录组永远以解析过的路径为键，空键只会由这里产生。
 			rows.push({
 				id: draftSession.id,
-				workDirAbsPath: draftSession.workDirAbsPath ?? "",
+				cwd: draftSession.cwd ?? "",
 				createTime: draftSession.createTime,
 				title: "新会话",
 				modifyTime: draftSession.createTime,
@@ -950,23 +958,35 @@ function main(): void {
 	}
 
 	/**
-	 * 下一个新会话落在哪里，这是选择器为之存在的那个问题的唯一答案。
+	 * 这个窗口正在看哪个项目：页面 `?cwd=` 优先，否则是 health 报的服务器目录。
 	 *
-	 * 显式选择优先，然后是屏幕上会话的目录 —— 阴影标题的承诺所需的顺序，因为那个标题指名的就是
-	 * 这个答案，绝不能与正在阅读的对话矛盾。根目录回落刻意删去（ADR-0021）：没有答案时答案是
-	 * 「未选择」，由 chip 的标签、副标题与空态说出来，而不是悄悄把会话种在服务器根。
+	 * 空字符串表示还什么都不知道（health 未到达且 URL 没写）——那时请求不带 `cwd`，由服务端
+	 * 落回它自己的目录；一旦知道，REST 与 `newSession` 用的都是这一个值。
 	 */
-	function directoryForNewSession(): string | undefined {
-		// 草稿打开时，chip 描写的是草稿自己的落点：无目录草稿没有答案。
-		if (followed === undefined && draft !== undefined) return draft.workDirAbsPath;
-		return absPickedDirectory || viewState.snapshot?.workDirAbsPath || undefined;
+	function currentCwd(): string | undefined {
+		return absCurrentDirectory === "" ? undefined : absCurrentDirectory;
 	}
 
 	/**
-	 * 操作系统文件夹选择器，是新目录进入列表的唯一道路。
+	 * 下一个新会话落在哪里，这是选择器为之存在的那个问题的唯一答案。
 	 *
-	 * 应用从不自己浏览文件系统：系统对话框负责浏览，它回答的路径一瞬间成为选择器的选择和一个会话
-	 * —— 目录靠拥有会话赢得列表里的位置，所以添加一个*就是*开启一个。
+	 * 显式选择优先，然后是屏幕上会话的目录 —— 阴影标题的承诺所需的顺序，因为那个标题指名的就是
+	 * 这个答案，绝不能与正在阅读的对话矛盾。最后的回落是这个窗口的项目（{@link currentCwd}）：
+	 * 它不是服务器根，而是客户端自己说出来的项目，所以窗口与它名下的会话始终在同一个目录里。
+	 */
+	function directoryForNewSession(): string | undefined {
+		// 草稿打开时，chip 描写的是草稿自己的落点：无目录草稿没有答案。
+		if (followed === undefined && draft !== undefined) return draft.cwd;
+		return absPickedDirectory || viewState.snapshot?.cwd || currentCwd();
+	}
+
+	/**
+	 * 操作系统文件夹选择器，是这个窗口切换项目的方式。
+	 *
+	 * 应用从不自己浏览文件系统：系统对话框负责浏览，它回答的路径成为窗口新的 `cwd`——整页重载
+	 * 带着 `?cwd=` 重新开始，让 REST 与 `/mux` 都从同一个事实出发（通道没有运行时换 scope 的
+	 * 动词，重载就是那个动词）。旧行为的"选一个目录 = 立刻开一个草稿"随着侧栏收窄到一个项目而
+	 * 退场：新项目的第一条消息自己会诞生会话。
 	 */
 	async function addDirectory(): Promise<void> {
 		if (window.desktop?.pickFolder === undefined) {
@@ -981,8 +1001,9 @@ function main(): void {
 			return;
 		}
 		if (absPath === undefined) return;
-		absPickedDirectory = absPath;
-		await newSession(absPath);
+		const url = new URL(window.location.href);
+		url.searchParams.set("cwd", absPath);
+		window.location.assign(url.toString());
 	}
 
 	/** 重画状态行，且只在有新的用量可画时。 */
@@ -1076,7 +1097,7 @@ function main(): void {
 	 * 只看连接。
 	 */
 	function composerDisabled(): boolean {
-		return !viewState.reachable || (followed === undefined && draft !== undefined && draft.workDirAbsPath === undefined);
+		return !viewState.reachable || (followed === undefined && draft !== undefined && draft.cwd === undefined);
 	}
 
 	/**
@@ -1191,9 +1212,9 @@ function main(): void {
 			heading.title = headingTip;
 		}
 		const subtitleText =
-			snapshot?.workDirAbsPath ??
+			snapshot?.cwd ??
 			(draft !== undefined
-				? draft.workDirAbsPath ?? "未选择目录"
+				? draft.cwd ?? "未选择目录"
 				: followed !== undefined
 					? followed
 					: viewState.reachable
@@ -1216,7 +1237,7 @@ function main(): void {
 
 		// 空态的问题跟着草稿的状态走：无目录草稿不能开始对话，问题换成先选目录的指引。
 		transcriptView.setWelcomeText(
-			followed === undefined && draft !== undefined && draft.workDirAbsPath === undefined
+			followed === undefined && draft !== undefined && draft.cwd === undefined
 				? "先在下方选一个目录，再开始对话。"
 				: undefined,
 		);
@@ -1510,7 +1531,7 @@ function main(): void {
 
 	/** 经 REST 重读侧栏的行，但只在通道不是权威时。 */
 	async function refreshLists(): Promise<void> {
-		const { directories } = await sessionApi.getSessionGroupList();
+		const { directories } = await sessionApi.getSessionGroupList(currentCwd());
 		reachable();
 		// 通道 live 时被拒绝。一张表两个写入者正是要避免的竞态：从文件算出的列表会落在一次
 		// `running: true` 之后，把行拉回空闲，窗口就会把正在工作的会话显示成没在工作。
@@ -1576,7 +1597,7 @@ function main(): void {
 		// 服务端上什么都没有，重试就是从头再来。
 		if (followed === undefined && draft !== undefined) {
 			const source = draft;
-			if (source.workDirAbsPath === undefined) {
+			if (source.cwd === undefined) {
 				report(new Error("先在下方选一个目录，再开始对话。"));
 				return;
 			}
@@ -1585,7 +1606,7 @@ function main(): void {
 			try {
 				const created = await sessionApi.createSession({
 					text,
-					workDirAbsPath: source.workDirAbsPath,
+					cwd: source.cwd,
 					...(behavior === undefined ? {} : { behavior }),
 					...(source.mode !== undefined && source.mode !== null ? { mode: source.mode } : {}),
 					model: selection.model,
@@ -1594,7 +1615,7 @@ function main(): void {
 				reachable();
 				// 新会话把被藏起的目录领回侧栏——旧世界里这是出生请求服务端的那一拍，如今隐藏
 				// 列表归客户端（ADR-0029），领回也在这里。
-				unhideDirectory(source.workDirAbsPath);
+				unhideDirectory(source.cwd);
 				createdId = created.sessionId;
 			} catch (error) {
 				unreachable(error);
@@ -1659,12 +1680,12 @@ function main(): void {
 	 * 录）。全新目录里的第一个会话就是这样为它的目录组赢得侧栏一席之地的 —— 草稿行先住进那个组，
 	 * 诞生后由真实行接替。
 	 */
-	function newSession(workDirAbsPath?: string): void {
+	function newSession(cwd?: string): void {
 		// 草稿不触碰服务端：id 是本地的，目录此刻解析好 —— 显式指名的优先，然后是选择器的答案，
 		// 再没有别的回落。服务端根不再兜底：没有答案的草稿就是没有目录。
 		const draftSession: DraftSession = {
 			id: crypto.randomUUID(),
-			workDirAbsPath: workDirAbsPath ?? directoryForNewSession(),
+			cwd: cwd ?? directoryForNewSession(),
 			createTime: Date.now(),
 		};
 		draftRowMap.set(draftSession.id, draftSession);
@@ -1712,8 +1733,8 @@ function main(): void {
 	 *
 	 * 空名字收回自定义名，标题落回文件夹自己的名字。
 	 */
-	function renameDirectory(workDirAbsPath: string, name: string): void {
-		saveUi({ directoryNames: { [workDirAbsPath]: name } });
+	function renameDirectory(cwd: string, name: string): void {
+		saveUi({ directoryNames: { [cwd]: name } });
 		// 签名里没有随标签动的东西：行还是那些行，否则戴着新标签的标题会保留旧文字。
 		sidebarDrawn = undefined;
 		renderSidebar();
@@ -1726,10 +1747,10 @@ function main(): void {
 	 * 侧栏消失，会话记录与其命名的目录原地不动——会话仍可按 id 打开，在同一个目录里创建新会话
 	 * 就是把它领回来。
 	 */
-	function deleteDirectory(workDirAbsPath: string): void {
+	function deleteDirectory(cwd: string): void {
 		const hidden = uiSettings.hiddenDirectories ?? [];
-		if (hidden.some((path) => sameDirectory(path, workDirAbsPath))) return;
-		saveUi({ hiddenDirectories: [...hidden, workDirAbsPath] });
+		if (hidden.some((path) => sameDirectory(path, cwd))) return;
+		saveUi({ hiddenDirectories: [...hidden, cwd] });
 		// 门读取的签名里没有随隐藏动的东西：没有这个组任何行的窗口，否则会画出一条和之前一模一样
 		// 的字符串。
 		sidebarDrawn = undefined;
@@ -1742,10 +1763,10 @@ function main(): void {
 	 * 与 `deleteDirectory` 成对，是对「删除」这个单向门的回答——回到它那里正是用户想要它重新
 	 * 出现在列表上的表示。隐藏列表是客户端自己的，所以这一步也只在客户端做（ADR-0029）。
 	 */
-	function unhideDirectory(workDirAbsPath: string | undefined): void {
-		if (workDirAbsPath === undefined) return;
+	function unhideDirectory(cwd: string | undefined): void {
+		if (cwd === undefined) return;
 		const hidden = uiSettings.hiddenDirectories ?? [];
-		const kept = hidden.filter((path) => !sameDirectory(path, workDirAbsPath));
+		const kept = hidden.filter((path) => !sameDirectory(path, cwd));
 		if (kept.length === hidden.length) return;
 		saveUi({ hiddenDirectories: kept });
 	}
@@ -2018,7 +2039,7 @@ function main(): void {
 		muxClient.start();
 		try {
 			const health = await sessionApi.health();
-			absCurrentDirectory = health.workDirAbsPath;
+			absCurrentDirectory = pageCwd || health.cwd;
 			reachable();
 		} catch (error) {
 			unreachable(error);

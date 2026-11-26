@@ -170,7 +170,7 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
 - **tool（工具）** —— `Tool`（根 `agent/types.ts`）：声明（`name` / `description` / `parameters` /
   `constrainedSampling`）与执行（`label` / `prepareArguments` / `outputSchema` / `execute` / `replay` /
   `executionMode`）在**一个**类型里，模型请求只读前一半、引擎只用后一半（ADR-0010）。`Tool` 与目录无关：
-  `execute` 的第三个实参是本轮栈上的 `ToolRunContext`（`workDirAbsPath` + bash 超时），所以六个内置都由
+  `execute` 的第三个实参是本轮栈上的 `ToolRunContext`（`cwd` + bash 超时），所以六个内置都由
   零参工厂造出、一个实例服务所有会话（技能不走工具：清单带路径，模型用 `read` 取正文，ADR-0042）。`ToolManager`（`tool/manager.ts`，
   [ADR-0011](docs/adr/0011-tool-manager-instance-table.md)）是**进程**的那只服务：一张 `Map<name, Tool>`
   装全部实例（首次访问一次填满六个，懒），公开面四法 `names` / `get` / `execute` / `register`——
@@ -204,7 +204,8 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   UI 簇（外观、隐藏目录、目录改名）不归服务端：它是窗口自己的视图决定，随
   [ADR-0029](docs/adr/0029-ui-settings-move-to-client.md) 迁往客户端自己的存储
   （`packages/web/src/ui-settings.ts` 的双路适配器——桌面外壳经 preload 桥写 Electron userData，
-  浏览器回落 `localStorage`），服务端对目录列表也不再过滤。旧的 `settings.json` 只作迁移源：
+  浏览器回落 `localStorage`），服务端不再按设置的隐藏目录过滤列表——它只按客户端指名的 `cwd`
+  收窄（[ADR-0064](docs/adr/0064-cwd-scoped-lists.md)）。旧的 `settings.json` 只作迁移源：
   各持有者首次读取时一次性捡走自己的簇，之后旧文件被忽略（不删除不写入）；
   `SettingManager` 已退场，没有统一设置门面。持有者全部无状态、每次现读，构造收注入的端口
   （单字段 `agentRepository`——infra 的 `AgentFileStore` 一只组合实现满足全部存储域，
@@ -259,8 +260,8 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   住 domain 的 `wire.ts`（ADR-0046；曾住 case 的 `protocol.ts`，ADR-0033），域词汇直接来自
   `@my-agent/domain`——触发面不再经网关，也不再对 domain 盲。
   编排层自己记两张按 owner 键控的表：一张按会话（`Map<sessionId, Map<SubscriptionOwner, …>>`，窗口与
-  侧栏同住一张）与一张全局（`Map<SubscriptionOwner, …>`，这台机器上的列表——首部、行与整表重发都从
-  这里扇出）；被扣住的缓冲是域事件 / 快照 / 行，不是线上帧。agent 的动词不经任何门面：`MuxController`
+  侧栏同住一张）与一张全局（`Map<SubscriptionOwner, …>`，一个 `cwd` 的列表——每条订阅只收它，
+  首部、行与整表重发都从这里扇出）；被扣住的缓冲是域事件 / 快照 / 行，不是线上帧。agent 的动词不经任何门面：`MuxController`
   直接拼 `Agent`（ADR-0046）。**一条常驻连接是一个 `Writable`，所以写侧必须有界**（归 `WebSocketConnection`）：
   `write()` 返回 `false` 之后停写，帧进有界队列（4 MiB / 10 秒），超限用 `1013` 关掉整条连接。
   模型那一侧没有同名物了：曾经同名的 `ChatTransport` 随端口统一消亡（ADR-0053），模型请求走
@@ -353,7 +354,7 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   的三只 manager（显式实参，ADR-0017；设置持有者的现读在其内各来一次，
   [ADR-0028](docs/adr/0028-settings-ownership-per-manager.md)）+ 窄的
   `AssembleAgentStateOptions`（原名 `OpenSessionOptions`；只有会话袋子，
-  工作目录是袋子自己的 `settings.workDirAbsPath`，没有覆盖参数）；激活半（seed 半）内联在
+  工作目录是袋子自己的 `settings.cwd`，没有覆盖参数）；激活半（seed 半）内联在
   `Agent.assembleAgentStateBySession` 里，按会话先、设置后的链
   （`open`（经端口 load 重放出会话视图袋）→ 设置现读 → `createLive`）装配出一份
   `AgentState`——装配产物**就是**状态（ADR-0013），只装配、不激活。**装配的产物是 live 半，不是
@@ -388,10 +389,12 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   装配经 `Agent.assembleAgentStateBySession` 进表、由运行自己的结束路径与
   `deleteSessionBySessionId` 出表（原名 `evict` / `remove`，2026-11-15 改名），进程重启即清空；
   类型不出 domain，trigger 侧只见纯数据窄读（ADR-0012）。
-- **workDirAbsPath（当前工作目录）** —— 一个会话的相对路径基准与命令起点，**按会话**，从会话自己快照的
-  设置半取（`session.settings.workDirAbsPath`，绝对）。它**不是围栏**：绝对路径原样接受，`..` 也能走出去，工具
-  可以碰这台机器上的任何文件——目录只决定一个裸路径是什么意思。
-- **directory（目录）** —— 侧边栏的分组：在同一目录里开过的会话归在一组。它只是列表的组织方式，
+- **cwd（当前工作目录）** —— 一个会话的相对路径基准与命令起点，**按会话**，从会话自己快照的
+  设置半取（`session.settings.cwd`，绝对）。它**不是围栏**：绝对路径原样接受，`..` 也能走出去，工具
+  可以碰这台机器上的任何文件——目录只决定一个裸路径是什么意思。它也是**列表的过滤词**：客户端在
+  `GET /api/directories?cwd=`、`GET /api/sessions?cwd=` 与 `/mux?cwd=` 上说它正在看哪个项目，
+  服务端只答那个目录；缺席时落回服务器自己的目录（`start(options.cwd)`）。
+- **directory（目录）** —— 侧边栏的分组：同一 `cwd` 的会话归在一组。它只是列表的组织方式，
   没有边界含义；组名可改、可「删除」（只从列表移除，磁盘不动），都是存在设置里的视图决定。
 - **event（事件）** —— 一个 `AgentSessionEvent`：`AgentEvent` 与会话自己的成员（`queue_update`、
   `compaction`、`config_changed`、`retry_*` 等）扁平地合在一起。
@@ -416,7 +419,7 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   全树统一。面向人的字符串按用到它的地方写：窗口文案是简体中文（只有一个 locale），诊断日志（服务端
   与客户端，多为 `mux: ` 前缀）也是简体中文，状态行的 `total`、`cache`、`context` 保持英文。
 - 工具失败即抛出：一个抛出的工具会被作为错误结果报告给模型。
-- 每个工具路径都经过 `resolveToolPath(workDirAbsPath, …)`：绝对路径原样、相对路径按 `workDirAbsPath` 解析，没有围栏。
+- 每个工具路径都经过 `resolveToolPath(cwd, …)`：绝对路径原样、相对路径按 `cwd` 解析，没有围栏。
 
 ## 命令
 

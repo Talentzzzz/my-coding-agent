@@ -32,7 +32,7 @@ function snapshotWith(
 ): SessionSnapshot {
 	return {
 		id: "smoke-replay",
-		workDirAbsPath: "/tmp/smoke-replay",
+		cwd: "/tmp/smoke-replay",
 		createTime: 1,
 		title: "重放",
 		model: "faux",

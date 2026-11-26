@@ -66,7 +66,7 @@ export class SessionApi {
 	/**
 	 * 出生证明：会话与它的第一条消息在同一个请求里诞生（ADR-0021）。
 	 *
-	 * `text` 必填 —— 没有第一条消息的会话不存在。`workDirAbsPath` 是新会话落地的目录：目录选择器
+	 * `text` 必填 —— 没有第一条消息的会话不存在。`cwd` 是新会话落地的目录：目录选择器
 	 * 自己的选择，随请求做出，绝不是服务端的"当前目录"。undefined 是服务端的根。`mode` / `model` /
 	 * `thinkingLevel` 是随这条消息出发的选择 —— 模式指针与模型行在出生写入之前落到快照上；
 	 * `behavior` 随消息携带，出生时不可能有在飞的运行。
@@ -76,7 +76,7 @@ export class SessionApi {
 	 */
 	async createSession(input: {
 		text: string;
-		workDirAbsPath?: string;
+		cwd?: string;
 		behavior?: PromptBehavior;
 		mode?: string;
 		model?: string;
@@ -139,16 +139,20 @@ export class SessionApi {
 	/**
 	 * 这个服务端根在何处，以及它此刻握着哪些会话。
 	 *
-	 * 整个响应都有类型，`held` 包括在内，即使这个客户端只读 `workDirAbsPath`。声明一个更窄的形状
+	 * 整个响应都有类型，`held` 包括在内，即使这个客户端只读 `cwd`。声明一个更窄的形状
 	 * 会让本文件描述的不是那个端点 —— 下一个想要 `held` 的读者会发现一个坚称它不存在的类型。
 	 */
-	async health(): Promise<{ ok: boolean; workDirAbsPath: string; held: string[] }> {
+	async health(): Promise<{ ok: boolean; cwd: string; held: string[] }> {
 		return this.send("GET", "/api/health", undefined);
 	}
 
-	/** 这台机器有会话的每个目录，供侧栏的分组。 */
-	async getSessionGroupList(): Promise<{ directories: SessionGroup[] }> {
-		return this.send("GET", "/api/directories", undefined);
+	/**
+	 * `cwd` 目录下有会话的组，供侧栏。缺席时服务端落回自己的目录；客户端说得出一个项目
+	 * （页面的 `?cwd=`、或 health 报的目录）时总是带上它。
+	 */
+	async getSessionGroupList(cwd?: string): Promise<{ directories: SessionGroup[] }> {
+		const query = cwd === undefined || cwd === "" ? "" : `?cwd=${encodeURIComponent(cwd)}`;
+		return this.send("GET", `/api/directories${query}`, undefined);
 	}
 
 	async getModelOptionList(): Promise<{ models: ModelOption[] }> {

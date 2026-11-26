@@ -70,14 +70,14 @@ function generateId(session: Session): string {
 	return randomUUID();
 }
 
-function sessionWorkDirMatches(metaWorkDir: string | undefined, workDirAbsPath: string): boolean {
-	return metaWorkDir !== undefined && metaWorkDir !== "" && resolvePath(metaWorkDir) === workDirAbsPath;
+function sessionCwdMatches(metaCwd: string | undefined, cwd: string): boolean {
+	return metaCwd !== undefined && metaCwd !== "" && resolvePath(metaCwd) === cwd;
 }
 
 /**
  * 一个 session 的行，供选择器用：它是谁、何时动过，以及足以搜索它的文本。
  *
- * 行的全部事实来自两个文件的「表面」：身份字段——id、workDir、createTime、标题、pendingApproval
+ * 行的全部事实来自两个文件的「表面」：身份字段——id、cwd、createTime、标题、pendingApproval
  * 标记——来自 `.json` 快照（标题随首条 user 消息落档，见 {@link SessionManager.appendMessage}）；
  * 活动时间是端口的 `mtimeOf`——账本流自己的文件修改时间，与资源管理器同一问法，不读内容。压缩、
  * 移叶这些非消息行也抬它，这是选定的裁定：文件动过就是活动。
@@ -93,7 +93,7 @@ function buildSessionRow(agentRepository: AgentRepository, absJsonlPath: string,
 			id: state.id,
 			// 路径在这里解析一次（行是分组的键，见 `groupSessionsByDirectory`）：手写的会话文件里那个
 			// 工作目录可能是 `~` 或 shell 风格的盘符路径，两侧的分组都只认这一个值。
-			workDirAbsPath: state.workDir === "" ? "" : resolvePath(state.workDir),
+			cwd: state.cwd === "" ? "" : resolvePath(state.cwd),
 			createTime: new Date(state.timestamp).getTime(),
 			modifyTime: agentRepository.mtimeOf(absJsonlPath),
 			title: state.title ?? "新会话",
@@ -117,7 +117,7 @@ function sortSessionRows(sessions: SessionRow[]): SessionRow[] {
  */
 function sessionSettingOf(state: SessionState): Session["settings"] {
 	return {
-		workDirAbsPath: state.workDir,
+		cwd: state.cwd,
 		...(state.title === undefined ? {} : { title: state.title }),
 		...(state.model === undefined && state.thinkingLevel === undefined
 			? {}
@@ -182,7 +182,7 @@ function stateOf(session: Session): SessionState {
 		version: CURRENT_SESSION_VERSION,
 		id: session.sessionId,
 		timestamp: session.timestamp,
-		workDir: setting.workDirAbsPath,
+		cwd: setting.cwd,
 		...(setting.title === undefined ? {} : { title: setting.title }),
 		...recordedModelOf(setting.model),
 		...(setting.mode === undefined ? {} : { mode: setting.mode }),
@@ -205,14 +205,14 @@ function stateOf(session: Session): SessionState {
  * 配对的 id 在那里找不到。因此把 id 递出去、之后还要为它负责的调用方，会在那个窗口内持有状态
  * （或包着它的 `SessionManager` 外壳）——`SessionHub` 就持有那么久。
  */
-export function createSession(workDirInput: string, storeDir: string): Session {
+export function createSession(cwd: string, storeDir: string): Session {
 	const session: Session = {
 		sessionId: "",
 		timestamp: "",
 		sessionDirAbsPath: normalizePath(storeDir),
 		persist: true,
 		fileCreated: false,
-		settings: { workDirAbsPath: resolvePath(workDirInput), pendingApproval: false },
+		settings: { cwd: resolvePath(cwd), pendingApproval: false },
 		messages: [],
 		messageIds: [],
 		stamps: [],
@@ -225,14 +225,14 @@ export function createSession(workDirInput: string, storeDir: string): Session {
 }
 
 /** 从不落盘的 session 的状态。 */
-export function inMemorySession(workDirInput: string = process.cwd()): Session {
+export function inMemorySession(cwd: string = process.cwd()): Session {
 	const session: Session = {
 		sessionId: "",
 		timestamp: "",
 		sessionDirAbsPath: null,
 		persist: false,
 		fileCreated: false,
-		settings: { workDirAbsPath: resolvePath(workDirInput), pendingApproval: false },
+		settings: { cwd: resolvePath(cwd), pendingApproval: false },
 		messages: [],
 		messageIds: [],
 		stamps: [],
@@ -296,7 +296,7 @@ export function newSession(session: Session): string | undefined {
 	session.sessionId = createSessionId();
 	session.timestamp = new Date().toISOString();
 	session.settings = {
-		workDirAbsPath: session.settings.workDirAbsPath,
+		cwd: session.settings.cwd,
 		pendingApproval: false,
 	};
 	session.messages = [];
@@ -719,9 +719,9 @@ export class SessionManager {
 		const absSourceJsonl = resolvePath(sourcePathInput);
 		const sourceMeta = this.agentRepository.readSnapshot(absSourceJsonl);
 
-		// header 是 workDir 的唯一权威：它为源的各工具指名了工作框架，fork 活在同一段对话里，所以
+		// header 是 cwd 的唯一权威：它为源的各工具指名了工作框架，fork 活在同一段对话里，所以
 		// 保留同一个框架。
-		const absTargetWorkDir = resolvePath(sourceMeta.workDir);
+		const absCwd = resolvePath(sourceMeta.cwd);
 		// store 是扁平的，所以 fork 落在所有其他 session 旁边；它属于哪个项目随它复制的快照走，
 		// 不随它所在的目录走。
 		const absDir = this.agentRepository.storeDir;
@@ -733,7 +733,7 @@ export class SessionManager {
 			version: CURRENT_SESSION_VERSION,
 			id: newSessionId,
 			timestamp,
-			workDir: absTargetWorkDir,
+			cwd: absCwd,
 			...(sourceMeta.title === undefined ? {} : { title: sourceMeta.title }),
 			...(sourceMeta.model === undefined ? {} : { model: sourceMeta.model }),
 			...(sourceMeta.thinkingLevel === undefined ? {} : { thinkingLevel: sourceMeta.thinkingLevel }),
@@ -766,49 +766,53 @@ export class SessionManager {
 	}
 
 	/**
-	 * 为 `workDir` 存储的每个 session，最近活动优先。
+	 * 为 `cwd` 存储的每个 session，最近活动优先。
 	 *
 	 * store 持有所有项目的 session，所以目录是一个过滤器而不是一个位置：每个候选自己的快照说它属于
-	 * 哪个目录，比较的就是那个值——不是它碰巧坐落的文件夹，后者已不再指名一个项目。
+	 * 哪个目录，比较的就是那个值——不是它碰巧坐落的文件夹，后者已不再指名一个项目。扫描范围仍按
+	 * store 的规模走，但回答只含被问的那个目录。
 	 */
-	async getSessionRowList(workDirInput: string, signal?: AbortSignal): Promise<SessionRow[]> {
-		const workDirAbsPath = resolvePath(workDirInput);
+	async getSessionRowList(cwdInput: string, signal?: AbortSignal): Promise<SessionRow[]> {
+		const cwd = resolvePath(cwdInput);
 		const sessions = (await this.listFromStore(signal)).filter((session) =>
-			sessionWorkDirMatches(session.workDirAbsPath, workDirAbsPath),
+			sessionCwdMatches(session.cwd, cwd),
 		);
 		return sortSessionRows(sessions);
 	}
 
 	/**
-	 * 本机器为之存储过 session 的每个目录，各带自己的清单。
+	 * `cwd` 目录下的 session，各带自己的行——侧栏分组用的那一份。
 	 *
-	 * 侧栏按目录分组，而 store 不再摆出这个分组——一个扁平目录装下所有项目的 session——所以分组在
-	 * 这里从每个 session 自己的快照推导：session 启动时的 `workDir` 就是其分组的 key（行在建的时候
-	 * 已把它 resolve 过，见 `buildSessionRow`），同一项目的两个 session 无须相邻存放也能落进同一组。
+	 * store 不再摆出分组（一个扁平目录装下所有项目的 session），所以分组在这里从每个 session 自己
+	 * 的快照推导：session 启动时的 `cwd` 就是其分组的 key（行在建的时候已把它 resolve 过，见
+	 * `buildSessionRow`）。过滤之后至多剩一组——分组形状保留，是因为窗口与 REST 回退共用同一条
+	 * 渲染路径，不需要第二套形状。
 	 *
 	 * 分组的规则本身不住这里：`groupSessionsByDirectory` 是它与窗口共用的那一份。本方法只决定政策
-	 * ——取哪些行（header 没指名目录的 session 被丢弃，而不是显示成一个无头的组）。
+	 * ——取哪些行（不属于 `cwd` 的行被丢弃；header 没指名目录的 session 也被丢弃，而不是显示成一个
+	 * 无头的组）。
 	 */
-	async getSessionGroupList(signal?: AbortSignal): Promise<SessionGroup[]> {
+	async getSessionGroupList(cwdInput: string, signal?: AbortSignal): Promise<SessionGroup[]> {
+		const cwd = resolvePath(cwdInput);
 		const sessions = (await this.listFromStore(signal)).filter(
-			(session): session is SessionRow & { workDirAbsPath: string } =>
-				session.workDirAbsPath !== undefined && session.workDirAbsPath !== "",
+			(session): session is SessionRow & { cwd: string } =>
+				session.cwd !== undefined && session.cwd !== "" && sessionCwdMatches(session.cwd, cwd),
 		);
 		return groupSessionsByDirectory(sessions);
 	}
 
 	/**
-	 * 是否有任何存储的 session 把 `workDirAbsPath` 当作自己的——「这个项目有 session」。
+	 * 是否有任何存储的 session 把 `cwd` 当作自己的——「这个项目有 session」。
 	 *
 	 * 创建路径在复活一个文件系统已丢失的工作目录之前先问这里：store 认识的项目被恢复为空目录，
 	 * 打错的路径被拒绝。一次扫描，并且从快照回答而不是从任何文件夹名回答，因为 store 已经不再
 	 * 保存后者。随 `getSessionPairList` 异步化（spec §4.1 的同步/异步划分），REST 面不变——端点本就异步。
 	 */
-	async hasSessionsFor(workDirAbsPath: string): Promise<boolean> {
-		const absWorkDir = resolvePath(workDirAbsPath);
+	async hasSessionsFor(cwd: string): Promise<boolean> {
+		const absCwd = resolvePath(cwd);
 		try {
 			const pairs = await this.agentRepository.getSessionPairList();
-			return pairs.some((pair) => sessionWorkDirMatches(pair.state.workDir, absWorkDir));
+			return pairs.some((pair) => sessionCwdMatches(pair.state.cwd, absCwd));
 		} catch {
 			return false;
 		}

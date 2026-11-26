@@ -53,8 +53,8 @@ export class SkillManager {
 	 * 无点名——名字与正文无关，正文永远不进这个答案。转发端口的 `collectSkills`（全局根与项目级
 	 * 根的遍历、同名近者赢的去重都在存储实现里），按字母序作答。
 	 */
-	async getSkillNameList(workDirAbsPath: string): Promise<string[]> {
-		const skills = await this.repository.collectSkills(workDirAbsPath);
+	async getSkillNameList(cwd: string): Promise<string[]> {
+		const skills = await this.repository.collectSkills(cwd);
 		return skills.map((skill) => skill.name).sort();
 	}
 
@@ -70,12 +70,12 @@ export class SkillManager {
 	 *   每个请求看见的都是展开版；没有点名时原样返回（同一引用）。未命中技能的 token 原样保留。
 	 */
 	async skillsForRun(
-		workDirAbsPath: string,
+		cwd: string,
 		prompt: Message | undefined,
 	): Promise<{ section: string | undefined; prompt: Message | undefined }> {
-		const skills = await this.repository.collectSkills(workDirAbsPath, this.designatedNamesOf(prompt));
+		const skills = await this.repository.collectSkills(cwd, this.designatedNamesOf(prompt));
 		return {
-			section: this.skillList(skills, workDirAbsPath),
+			section: this.skillList(skills, cwd),
 			prompt: prompt === undefined ? undefined : this.expandPrompt(prompt, skills),
 		};
 	}
@@ -88,14 +88,14 @@ export class SkillManager {
 	 * 更误导——并在末尾留一行说明还有多少条没列出。一条都放不下时返回 `undefined`：那一段连同
 	 * 标题都不出现。
 	 */
-	private skillList(skills: readonly Skill[], workDirAbsPath: string): string | undefined {
+	private skillList(skills: readonly Skill[], cwd: string): string | undefined {
 		if (skills.length === 0) return undefined;
 		const ordered = [...skills].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 		const lines: string[] = [];
 		let budget = MAX_LIST_CHARS;
 		let omitted = 0;
 		for (const skill of ordered) {
-			const block = skillLines(skill, workDirAbsPath);
+			const block = skillLines(skill, cwd);
 			const cost = block.reduce((sum, line) => sum + line.length + 1, 0);
 			if (cost > budget) {
 				omitted += 1;
@@ -170,7 +170,7 @@ const SKILL_INVOCATION = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)/;
  * 相对路径（更短、prompt 里不带盘符）；跨盘之类算不出相对路径的退回绝对路径。Windows 分隔符折
  * 成正斜杠——这是给模型看的路径，不是本机的盘符写法。
  */
-function skillLines(skill: Skill, workDirAbsPath: string): string[] {
+function skillLines(skill: Skill, cwd: string): string[] {
 	const lines = [`- name: ${skill.name}`];
 	const description = skill.description.trim();
 	const shown =
@@ -178,13 +178,13 @@ function skillLines(skill: Skill, workDirAbsPath: string): string[] {
 			? `${description.slice(0, MAX_LISTED_DESCRIPTION_CHARS - 1).trimEnd()}…`
 			: description;
 	if (shown.length > 0) lines.push(`  description: ${shown}`);
-	lines.push(`  path: ${readablePathOf(skill.absPath, workDirAbsPath)}`);
+	lines.push(`  path: ${readablePathOf(skill.absPath, cwd)}`);
 	return lines;
 }
 
 /** 相对工作目录的路径（`read` 直接可用）；跨盘算不出相对路径的退回绝对路径。 */
-function readablePathOf(absPath: string, workDirAbsPath: string): string {
-	const rel = relative(workDirAbsPath, absPath);
+function readablePathOf(absPath: string, cwd: string): string {
+	const rel = relative(cwd, absPath);
 	return rel.length > 0 && !isAbsolute(rel) ? rel.replaceAll("\\", "/") : absPath.replaceAll("\\", "/");
 }
 

@@ -46,13 +46,13 @@ export function createBashTool(): Tool<typeof parameters> {
 		parameters,
 		executionMode: "sequential",
 		async execute(_toolCallId, params, run, signal, onUpdate) {
-			return runBash(run.workDirAbsPath, params, { signal, onUpdate, timeouts: run.bash });
+			return runBash(run.cwd, params, { signal, onUpdate, timeouts: run.bash });
 		},
 	};
 }
 
 export async function runBash(
-	workDirAbsPath: string,
+	cwd: string,
 	params: BashParams,
 	hooks: BashHooks = {},
 ): Promise<ToolResult<unknown>> {
@@ -64,7 +64,7 @@ export async function runBash(
 
 	return new Promise<ToolResult<unknown>>((resolvePromise, rejectPromise) => {
 		const child = spawn(launcher.file, [...launcher.args, params.command], {
-			cwd: workDirAbsPath,
+			cwd: cwd,
 			windowsHide: true,
 			stdio: ["ignore", "pipe", "pipe"],
 		});

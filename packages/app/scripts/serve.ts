@@ -11,14 +11,14 @@
 import { resolve } from "node:path";
 
 interface Args {
-	workDirAbsPath: string;
+	cwd: string;
 	port: number;
 	vite: boolean;
 }
 
 function parseArgs(argv: readonly string[]): Args {
 	const args: Args = {
-		workDirAbsPath: process.cwd(),
+		cwd: process.cwd(),
 		port: 8080,
 		vite: false,
 	};
@@ -34,7 +34,7 @@ function parseArgs(argv: readonly string[]): Args {
 
 		switch (arg) {
 			case "--workDir":
-				args.workDirAbsPath = resolve(value());
+				args.cwd = resolve(value());
 				break;
 			case "--port":
 				args.port = Number.parseInt(value(), 10);
@@ -60,7 +60,7 @@ const args = parseArgs(process.argv.slice(2));
 const { start } = await import("@my-agent/app");
 
 const server = await start({
-	workDirAbsPath: args.workDirAbsPath,
+	cwd: args.cwd,
 	port: args.port,
 	vite: args.vite,
 });
@@ -68,7 +68,7 @@ const server = await start({
 process.stdout.write(
 	[
 		`my-agent listening on ${server.url}`,
-		`  workDir:   ${args.workDirAbsPath}`,
+		`  workDir:   ${args.cwd}`,
 		`  client:    ${args.vite ? "vite (hot reload)" : "packages/web/dist"}`,
 		`  api:       ${server.url}/api/health`,
 		"",

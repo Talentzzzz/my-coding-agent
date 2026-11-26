@@ -1,10 +1,25 @@
 import { sendJson } from "../http/static.ts";
 import { readObjectBody } from "../http/errors.ts";
+import { boundedQueryInteger, optionalQueryString, queryOf, requiredQueryString } from "../http/query.ts";
 import { route, stringParam } from "../http/routing.ts";
 // 路由表形状与 controller 对 transport 的报告词汇住 ../types.ts：接口集中一份，包内消费者与
 // 公开面从那里取；本文件留 createRoutes。
 import type { ApiRoute, Controllers } from "../types.ts";
+import {
+	approvalAnswersRequest,
+	birthRequest,
+	branchRequest,
+	configPatchRequest,
+	forkRequest,
+	modelInputsRequest,
+	promptRequest,
+	settingsPatchRequest,
+	titleRequest,
+} from "./requests.ts";
 import type { SessionController, SystemController } from "./sessions.ts";
+
+/** 历史翻页的缺省条数：客户端不指名 `limit` 时的一页。 */
+const HISTORY_PAGE_DEFAULT_LIMIT = 50;
 
 export function createRoutes(controllers: Controllers): ApiRoute[] {
 	const apiRouteList: ApiRoute[] = [
@@ -31,7 +46,7 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			path: "/api/models",
 			params: {},
 			handle: async (_params, request, response) =>
-				sendJson(response, 200, controllers.systemController.updateModels(await readObjectBody(request))),
+				sendJson(response, 200, controllers.systemController.updateModels(modelInputsRequest(await readObjectBody(request)))),
 		}),
 		route({
 			method: "GET",
@@ -44,44 +59,70 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			path: "/api/settings",
 			params: {},
 			handle: async (_params, request, response) =>
-				sendJson(response, 200, controllers.systemController.updateSettings(await readObjectBody(request))),
+				sendJson(response, 200, controllers.systemController.updateSettings(settingsPatchRequest(await readObjectBody(request)))),
 		}),
 		route({
+			// `cwd` 是过滤器不是路由：客户端说它正在看哪个项目，服务端只答那一份。缺席落回服务器目录。
 			method: "GET",
 			path: "/api/directories",
 			params: {},
-			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.getSessionGroupList()),
+			handle: async (_params, request, response) =>
+				sendJson(
+					response,
+					200,
+					await controllers.systemController.getSessionGroupList(optionalQueryString(queryOf(request), "cwd")),
+				),
 		}),
 		route({
+			// 与 `/api/directories` 同一个 `cwd` 契约：同一台服务器上两个列表读取不再各说各的目录。
 			method: "GET",
 			path: "/api/sessions",
 			params: {},
-			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.getSessionRowListByDirectory()),
+			handle: async (_params, request, response) =>
+				sendJson(
+					response,
+					200,
+					await controllers.systemController.getSessionRowListByDirectory(optionalQueryString(queryOf(request), "cwd")),
+				),
 		}),
 		route({
 			method: "POST",
 			// 出生证明（ADR-0021）：body 必填 `text` —— 会话与它的第一条消息在同一个请求里原子出生，
-			// 服务端在第一条消息之前完全无状态。`workDirAbsPath` / `mode` / `model` / `thinkingLevel`
+			// 服务端在第一条消息之前完全无状态。`cwd` / `mode` / `model` / `thinkingLevel`
 			// 是随这条消息出发的选择；响应 201，id 由服务端铸。
 			path: "/api/sessions",
 			params: {},
 			handle: async (_params, request, response) =>
-				sendJson(response, 201, await controllers.sessionController.birth(await readObjectBody(request))),
+				sendJson(response, 201, await controllers.sessionController.birth(birthRequest(await readObjectBody(request)))),
 		}),
 		route({
 			// 历史的一页，往上游翻（用户滚动到顶时）：游标与页大小住 query——过滤器，不是路由。
+			// query 在这里读成值再交给 controller：解析与 400 都止步于路由表，controller 只收值。
 			method: "GET",
 			path: "/api/sessions/:id/history",
 			params: { id: stringParam },
-			handle: async (params, request, response) =>
-				sendJson(response, 200, await controllers.sessionController.getSessionHistory(params.id, request)),
+			handle: (params, request, response) => {
+				const query = queryOf(request);
+				const before = requiredQueryString(
+					query,
+					"before",
+					"`before` is required: the oldest entry id of the page you already have",
+				);
+				const limit = boundedQueryInteger(query, "limit", {
+					fallback: HISTORY_PAGE_DEFAULT_LIMIT,
+					min: 1,
+					max: 500,
+					message: "`limit` must be an integer between 1 and 500",
+				});
+				sendJson(response, 200, controllers.sessionController.getSessionHistory(params.id, before, limit));
+			},
 		}),
 		route({
 			method: "POST",
 			path: "/api/sessions/:id/messages",
 			params: { id: stringParam },
 			handle: async (params, request, response) =>
-				sendJson(response, 202, await controllers.sessionController.prompt(params.id, await readObjectBody(request))),
+				sendJson(response, 202, await controllers.sessionController.prompt(params.id, promptRequest(await readObjectBody(request)))),
 		}),
 		route({
 			method: "POST",
@@ -95,7 +136,7 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			path: "/api/sessions/:id",
 			params: { id: stringParam },
 			handle: async (params, request, response) =>
-				sendJson(response, 200, await controllers.sessionController.updateConfig(params.id, await readObjectBody(request))),
+				sendJson(response, 200, await controllers.sessionController.updateConfig(params.id, configPatchRequest(await readObjectBody(request)))),
 		}),
 		route({
 			method: "POST",
@@ -104,14 +145,14 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			path: "/api/sessions/:id/approvals",
 			params: { id: stringParam },
 			handle: async (params, request, response) =>
-				sendJson(response, 200, await controllers.sessionController.approve(params.id, await readObjectBody(request))),
+				sendJson(response, 200, await controllers.sessionController.approve(params.id, approvalAnswersRequest(await readObjectBody(request)))),
 		}),
 		route({
 			method: "POST",
 			path: "/api/sessions/:id/forks",
 			params: { id: stringParam },
 			handle: async (params, request, response) =>
-				sendJson(response, 201, await controllers.sessionController.fork(params.id, await readObjectBody(request))),
+				sendJson(response, 201, await controllers.sessionController.fork(params.id, forkRequest(await readObjectBody(request)))),
 		}),
 		route({
 			// 201 而不是 200：改名会重写快照——被接受的请求在会话文件里留下了一个新值可以指认，这正是这个 status 所说的。
@@ -119,7 +160,7 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			path: "/api/sessions/:id/title",
 			params: { id: stringParam },
 			handle: async (params, request, response) =>
-				sendJson(response, 201, await controllers.sessionController.rename(params.id, await readObjectBody(request))),
+				sendJson(response, 201, await controllers.sessionController.rename(params.id, titleRequest(await readObjectBody(request)))),
 		}),
 		route({
 			// 202 而不是 200：删除改否决式（ADR-0023）后不再被「有人在用」拒绝——存在性校验同步通过
@@ -134,8 +175,10 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			method: "POST",
 			path: "/api/sessions/:id/branch",
 			params: { id: stringParam },
-			handle: async (params, request, response) =>
-				sendJson(response, 200, await controllers.sessionController.branch(params.id, await readObjectBody(request))),
+			handle: async (params, request, response) => {
+				const { entryId, descend } = branchRequest(await readObjectBody(request));
+				sendJson(response, 200, await controllers.sessionController.branch(params.id, entryId, descend));
+			},
 		}),
 	];
 	return apiRouteList;

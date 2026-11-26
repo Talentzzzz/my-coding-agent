@@ -106,7 +106,7 @@ async function openRig(): Promise<Rig> {
 	agent.replaceModels(modelConfigList);
 
 	const listeners = sessionListeners(agent);
-	const muxServer = createMuxServer(new MuxController(agent), { heartbeatIntervalMs: 150 });
+	const muxServer = createMuxServer(new MuxController(agent), { heartbeatIntervalMs: 150 }, root);
 	const router = new Router(
 		createRoutes({
 			systemController: new SystemController(agent, root),

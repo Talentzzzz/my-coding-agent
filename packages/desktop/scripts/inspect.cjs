@@ -44,7 +44,7 @@ async function inspect() {
 	if (!existsSync(entry)) throw new Error(`server entry missing at ${entry}`);
 	const module = await import(pathToFileURL(entry).href);
 	server = await module.bootServer({
-		workDirAbsPath: repositoryRoot,
+		cwd: repositoryRoot,
 		host: "127.0.0.1",
 		port: 0,
 		vite: process.env.INSPECT_DEV === "1",

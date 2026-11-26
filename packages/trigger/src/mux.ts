@@ -1,6 +1,7 @@
 import type { MuxOptions, ResolvedMuxOptions } from "./types.ts";
 import type { MuxController } from "./controllers/mux.ts";
 import * as frame from "./frames.ts";
+import { resolvePath } from "@my-agent/domain";
 import {
 	CLOSE_GOING_AWAY,
 	REASON_SHUTTING_DOWN,
@@ -34,10 +35,13 @@ export class MuxServer {
 	private readonly controller: MuxController;
 	/** 解析后的定时器与预算：每条连接按同一份初值造，`muxUpgrade` 也用它做握手。 */
 	readonly options: ResolvedMuxOptions;
+	/** 握手没带 `?cwd=` 时用的目录：服务器自己启动时的目录。 */
+	readonly defaultCwd: string;
 
-	constructor(controller: MuxController, options: ResolvedMuxOptions) {
+	constructor(controller: MuxController, options: ResolvedMuxOptions, defaultCwd: string) {
 		this.controller = controller;
 		this.options = options;
+		this.defaultCwd = defaultCwd;
 		this.pingTimer = setInterval(() => this.pingAll(), options.pingIntervalMs);
 		// 永远不是进程保持存活的理由：一个没有窗口开着的服务器仍然必须退出。
 		this.pingTimer.unref();
@@ -55,7 +59,7 @@ export class MuxServer {
 	 *
 	 * 返回的 promise 在开场完成（或被撤销）时落地；连接对象本身由调用者持有，上行帧交给 `handle`。
 	 */
-	async accept(connection: WebSocketConnection): Promise<void> {
+	async accept(connection: WebSocketConnection, cwd: string): Promise<void> {
 		if (this.shuttingDown) {
 			connection.close(CLOSE_GOING_AWAY, REASON_SHUTTING_DOWN);
 			throw new Error("The server is shutting down");
@@ -67,7 +71,7 @@ export class MuxServer {
 		// 同一条路径；`forget` 幂等。
 		connection.onClose(() => this.forget(connection));
 
-		await this.controller.begin(connection);
+		await this.controller.begin(connection, cwd);
 
 		// `begin` 隔着一次扫盘 await，这期间连接可能已经关闭并从集合里消失：那就不再探测它。
 		if (this.connections.has(connection) && !connection.isClosed) connection.ping();
@@ -130,8 +134,8 @@ export class MuxServer {
 }
 
 /** 构建一个带默认值的服务器，或带上测试驱动它们加速所需的任何选项。 */
-export function createMuxServer(controller: MuxController, options: MuxOptions = {}): MuxServer {
-	return new MuxServer(controller, resolveMuxOptions(options));
+export function createMuxServer(controller: MuxController, options: MuxOptions = {}, defaultCwd: string = process.cwd()): MuxServer {
+	return new MuxServer(controller, resolveMuxOptions(options), resolvePath(defaultCwd));
 }
 
 /** 请求 URL 的路径，不含 query。 */
@@ -159,8 +163,12 @@ export function muxUpgrade(
 		const webSocket = WebSocketConnection.accept(request, socket, muxServer.options);
 		if (webSocket === undefined) return true;
 
+		// 客户端在握手 URL 上说它正在看哪个项目（`/mux?cwd=`）；没说的连接收服务器默认目录。
+		const requestedCwd = new URL(request.url ?? "/", "http://localhost").searchParams.get("cwd")?.trim();
+		const cwd = resolvePath(requestedCwd === undefined || requestedCwd === "" ? muxServer.defaultCwd : requestedCwd);
+
 		void muxServer
-			.accept(webSocket)
+			.accept(webSocket, cwd)
 			.then(() => {
 				// 在（被 await 的）overview 读取期间结束的连接，不能留在服务器的集合里却没有留下任何能关闭它的东西。
 				if (webSocket.isClosed) {

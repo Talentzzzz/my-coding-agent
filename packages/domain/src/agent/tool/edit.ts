@@ -27,13 +27,13 @@ export function createEditTool(): Tool<typeof parameters> {
 		parameters,
 		executionMode: "sequential",
 		async execute(_toolCallId, params, run, signal) {
-			return runEdit(run.workDirAbsPath, { ...params, replace_all: params.replace_all ?? false }, signal);
+			return runEdit(run.cwd, { ...params, replace_all: params.replace_all ?? false }, signal);
 		},
 	};
 }
 
 export async function runEdit(
-	workDirAbsPath: string,
+	cwd: string,
 	params: EditParams,
 	signal?: AbortSignal,
 ): Promise<ReturnType<typeof textResult>> {
@@ -45,8 +45,8 @@ export async function runEdit(
 		throw new Error("old_string must not be empty.");
 	}
 
-	const absPath = resolveToolPath(workDirAbsPath, params.path);
-	const relPath = displayToolPath(workDirAbsPath, absPath);
+	const absPath = resolveToolPath(cwd, params.path);
+	const relPath = displayToolPath(cwd, absPath);
 	const info = await stat(absPath).catch(() => undefined);
 	if (!info) throw new Error(`File not found: ${relPath}`);
 	if (info.isDirectory()) throw new Error(`Not a file (it is a directory): ${relPath}`);

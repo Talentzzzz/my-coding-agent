@@ -34,19 +34,19 @@ export function createReadTool(): Tool<typeof parameters> {
 		parameters,
 		executionMode: "parallel",
 		execute(_toolCallId, params, run, signal, onUpdate) {
-			return runRead(run.workDirAbsPath, params, { signal, onUpdate });
+			return runRead(run.cwd, params, { signal, onUpdate });
 		},
 	};
 }
 
 /** 读取实现，导出以便测试不需要 agent 就能调用。 */
 export async function runRead(
-	workDirAbsPath: string,
+	cwd: string,
 	params: ReadParams,
 	hooks: ReadHooks = {},
 ): Promise<ToolResult<unknown>> {
 	throwIfAborted(hooks.signal);
-	const absPath = resolveToolPath(workDirAbsPath, params.path);
+	const absPath = resolveToolPath(cwd, params.path);
 	const info = await stat(absPath).catch(() => undefined);
 	if (!info) throw new Error(`File not found: ${params.path}`);
 	if (info.isDirectory()) throw new Error(`Not a file (it is a directory): ${params.path}`);
@@ -57,7 +57,7 @@ export async function runRead(
 	const bytes = await readFile(absPath);
 	throwIfAborted(hooks.signal);
 	const mimeType = sniffImageMimeType(bytes);
-	if (mimeType) return imageResult(workDirAbsPath, params.path, absPath, bytes, mimeType, hooks);
+	if (mimeType) return imageResult(cwd, params.path, absPath, bytes, mimeType, hooks);
 	const raw = bytes.toString("utf8");
 	if (looksBinary(raw)) throw new Error(`Binary file, not shown: ${params.path}`);
 
@@ -79,7 +79,7 @@ export async function runRead(
 	const shown = offset - 1 + slice.length;
 	const suffix =
 		shown < lines.length ? `\n\n[${lines.length - shown} more lines; continue with offset=${shown + 1}]` : "";
-	return textResult(`${body}${suffix}`, { path: displayToolPath(workDirAbsPath, absPath), lines: lines.length });
+	return textResult(`${body}${suffix}`, { path: displayToolPath(cwd, absPath), lines: lines.length });
 }
 
 /**
@@ -87,7 +87,7 @@ export async function runRead(
  * 非视觉模型仍然知道文件是什么。
  */
 function imageResult(
-	workDirAbsPath: string,
+	cwd: string,
 	requestedPath: string,
 	absPath: string,
 	bytes: Buffer,
@@ -100,7 +100,7 @@ function imageResult(
 			{ type: "text", text: `Read image file [${mimeType}], ${formatBytes(bytes.length)}.` },
 			{ type: "image", data: bytes.toString("base64"), mimeType },
 		],
-		details: { path: displayToolPath(workDirAbsPath, absPath), mimeType, bytes: bytes.length, requestedPath },
+		details: { path: displayToolPath(cwd, absPath), mimeType, bytes: bytes.length, requestedPath },
 	};
 }
 

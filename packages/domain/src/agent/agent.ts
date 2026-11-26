@@ -145,6 +145,15 @@ type PendingDelivery =
  */
 interface GlobalSubscriptionRecord {
 	sub: GlobalSubscription;
+	/** 这条订阅的目录（已由发起方 `resolvePath`）：首部与增量都按它过滤。 */
+	cwd: string;
+	/**
+	 * 已经见到的、属于 `cwd` 的会话 id。
+	 *
+	 * 增量行不带 `cwd`（缺席字段读作「没动」），所以过滤增量只能靠首部与完整行建立的名单；
+	 * 删除（`gone`）与完整行的目录变更都会把它缩短。
+	 */
+	sessionIds: Set<string>;
 	awaitingBaseline: boolean;
 	pending: PendingRow[];
 	cancelled: boolean;
@@ -346,7 +355,7 @@ export class Agent {
 		return sessionSnapshot({
 			sessionManager: this.sessionManager,
 			session,
-			workDirAbsPath: session.settings.workDirAbsPath,
+			cwd: session.settings.cwd,
 			// run 自己的模型就是请求发出时用的那个，计量测的是答案真正针对的窗口。空闲的 session 没有
 			// run 可问，所以在这里从组合出的行现建——和所有其他读者用的组合相同（ADR-0013），这也是
 			// 没有一份会过期的种子副本的原因。
@@ -664,10 +673,10 @@ export class Agent {
 	 *
 	 * 交付契约（首部-first）：
 	 *
-	 * - **注册即扫盘**：`sub.baseline` 存在时记录进表并立即由编排层发起一次
-	 *   {@link getSessionRowList}；扫盘完成前到达的 `rows` / `gone` 按发生顺序进私有缓冲，完成后先
-	 *   `baseline(rows)`、再按序 flush。`sub.baseline === undefined` 时不扫盘、不扣行，promise
-	 *   立即 resolve——与 `subscribe` 的「没有 baseline 就不读盘」同一条纪律。
+	 * - **注册即扫盘**：记录进表后立即由编排层发起一次 {@link getSessionRowList}（`cwd` 是过滤
+	 *   词）；扫盘完成前到达的 `rows` / `gone` 按发生顺序进私有缓冲，完成后先 `baseline(rows)`、
+	 *   再按序 flush。首部是必填的（`GlobalSubscription.baseline`）：增量不带 `cwd`，没有首部建立
+	 *   的名单就无从判断一条增量属于谁。
 	 * - **重登记**：同一 owner 再次 `subscribeGlobal` 时先作废旧记录（标 `cancelled`、清缓冲、
 	 *   resolve 旧 promise），再按新 `sub` 注册。全局列表没有「在已注册的流上重发首部」的语义，
 	 *   `begin` 也只调用一次。
@@ -697,6 +706,8 @@ export class Agent {
 		});
 		const record: GlobalSubscriptionRecord = {
 			sub,
+			cwd: sub.cwd,
+			sessionIds: new Set(),
 			awaitingBaseline: false,
 			pending: [],
 			cancelled: false,
@@ -704,18 +715,13 @@ export class Agent {
 		};
 		this.globalSubscriberMap.set(owner, record);
 
-		// 没有声明首部：只注册，行直接流，不扫盘。
-		if (sub.baseline === undefined) {
-			settle();
-			return settled;
-		}
-
 		record.awaitingBaseline = true;
-		void this.getSessionRowList().then(
+		void this.getSessionRowList(record.cwd).then(
 			(rows) => {
 				if (record.cancelled) return;
+				for (const row of rows) record.sessionIds.add(row.id);
 				// 首部回调期间若又来了行变化，它进 pending；先放首部，再按序冲刷。
-				record.sub.baseline?.(rows);
+				record.sub.baseline(rows);
 				record.awaitingBaseline = false;
 				this.flushGlobalRecord(record);
 				settle();
@@ -768,10 +774,26 @@ export class Agent {
 
 	private deliverRowNow(record: GlobalSubscriptionRecord, pending: PendingRow): void {
 		switch (pending.kind) {
-			case "row":
-				record.sub.rows?.(pending.row);
+			case "row": {
+				const row = pending.row;
+				// 完整行自带 `cwd`：它到得比增量早，也正是名单增长的地方。增量只带变化的字段，
+				// 所以它是否属于这条订阅由名单回答。
+				if (row.cwd !== undefined) {
+					if (row.cwd !== record.cwd) {
+						record.sessionIds.delete(row.id);
+						return;
+					}
+					record.sessionIds.add(row.id);
+				} else if (!record.sessionIds.has(row.id)) {
+					return;
+				}
+				record.sub.rows?.(row);
 				return;
+			}
 			case "gone":
+				// 只有属于这条订阅的会话才道别：名单外的 id 从未进入这条流（首部之外、别的目录），
+				// 它的删除也不该在这里露面。`delete` 的返回值就是「它在不在名单里」。
+				if (!record.sessionIds.delete(pending.sessionId)) return;
 				record.sub.gone?.(pending.sessionId);
 				return;
 		}
@@ -826,18 +848,18 @@ export class Agent {
 	}
 
 	/**
-	 * 每一行，按目录分组、按侧栏绘制的顺序排列。分组规则在会话服务里（`getSessionGroupList`——
-	 * 组键是 resolvePath 后的工作目录，没有工作目录的会话在那里就被丢了），这里只做一件事：把活半
-	 * 叠上去。同一份分组不在编排层再算一遍。
+	 * `cwd` 目录下的会话，按目录分组、按侧栏绘制的顺序排列。分组规则在会话服务里
+	 * （`getSessionGroupList`——组键是 resolvePath 后的 `cwd`，没有目录的会话在那里就被丢了），
+	 * 这里只做一件事：把活半叠上去。同一份分组不在编排层再算一遍。
 	 *
 	 * 与 {@link SessionSnapshot} 同一个模式（ADR-0027）：冷半是一次目录扫描（身份、title、
 	 * modifyTime、pendingApproval 标记），活半为每个活会话从袋里现叠——这正是让一行
 	 * 能说"运行中"的原因，这个事实只存在于流内，磁盘上没有。
 	 */
-	async getSessionGroupList(signal?: AbortSignal): Promise<SessionGroup[]> {
-		const groups = await this.sessionManager.getSessionGroupList(signal);
+	async getSessionGroupList(cwd: string, signal?: AbortSignal): Promise<SessionGroup[]> {
+		const groups = await this.sessionManager.getSessionGroupList(cwd, signal);
 		return groups.map((group) => ({
-			workDirAbsPath: group.workDirAbsPath,
+			cwd: group.cwd,
 			sessions: group.sessions.map((row) => this.withLiveFields(row)),
 		}));
 	}
@@ -912,7 +934,7 @@ export class Agent {
 	private finalizeToolResult(session: Session, message: Message): Message {
 		if (message.role !== "toolResult") return message;
 		const spilled = this.contextManager.spillIfOversized({
-			workDirAbsPath: session.settings.workDirAbsPath,
+			cwd: session.settings.cwd,
 			sessionId: session.sessionId,
 			toolName: message.toolName,
 			toolCallId: message.toolCallId,
@@ -1048,14 +1070,14 @@ export class Agent {
 	 * 半个会话的袋。运行自身的失败走引擎自己的失败处理（合成错误消息），不在这里。
 	 */
 	async createAndPrompt(
-		workDirAbsPath: string,
+		cwd: string,
 		text: string,
 		options: { behavior?: PromptBehavior; mode?: string; selection?: ModelSelection } = {},
 	): Promise<string> {
 		const trimmed = text.trim();
 		if (trimmed.length === 0) throw new Error("`text` must be a non-empty string");
 
-		const session = createSession(workDirAbsPath, this.sessionManager.storeDir);
+		const session = createSession(cwd, this.sessionManager.storeDir);
 		// 出生请求里的选择在本类唯一的写法里落到会话记录上：模式指针直接校验落定（未知名字在这里抛出
 		// ——调用方把它应答成 409），模型选择走与 `applyModelSelection` 同一条袋级规则。
 		if (options.mode !== undefined) {
@@ -1268,26 +1290,23 @@ export class Agent {
 	// 同义的私有转发。每个都从磁盘上的文件作答，不持有任何东西。
 
 	/**
-	 * `workDirAbsPath` 存储的每个会话，按最近活动排序；不指名目录则是整台机器。
+	 * `cwd` 存储的每个会话，按最近活动排序。
 	 *
-	 * 两种来源合成一个名字：指了目录走 manager 的按目录列表，没指是一次全量目录扫描的扁平化。
-	 * 活字段在出口处统一现叠，所以调用方拿到的「行」只有一种形态。
+	 * 目录是必填的：客户端说它正在看哪个项目，服务端只答那一份。活字段在出口处统一现叠，
+	 * 所以调用方拿到的「行」只有一种形态。
 	 */
-	async getSessionRowList(workDirAbsPath?: string, signal?: AbortSignal): Promise<SessionRow[]> {
-		const scanned =
-			workDirAbsPath === undefined
-				? (await this.sessionManager.getSessionGroupList(signal)).flatMap((group) => group.sessions)
-				: await this.sessionManager.getSessionRowList(workDirAbsPath, signal);
+	async getSessionRowList(cwd: string, signal?: AbortSignal): Promise<SessionRow[]> {
+		const scanned = await this.sessionManager.getSessionRowList(cwd, signal);
 		return scanned.map((sessionRow) => this.withLiveFields(sessionRow));
 	}
 
 	/**
-	 * 是否有任何已存会话把 `workDirAbsPath` 记为自己的——恢复一个文件系统已失去的工作目录时问的就是
+	 * 是否有任何已存会话把 `cwd` 记为自己的——恢复一个文件系统已失去的工作目录时问的就是
 	 * 这个。与其他 store 级读取一样是一次转发：store 的内容是 manager 的知识，在这里点名，让没有
 	 * 调用方越过这门面去够它。随端口的 `getSessionPairList` 异步化（spec §4.1），REST 面不变——端点本就异步。
 	 */
-	async hasSessionsFor(workDirAbsPath: string): Promise<boolean> {
-		return this.sessionManager.hasSessionsFor(workDirAbsPath);
+	async hasSessionsFor(cwd: string): Promise<boolean> {
+		return this.sessionManager.hasSessionsFor(cwd);
 	}
 
 	// ---------------------------------------------------------------------------- 读取面
@@ -1589,10 +1608,10 @@ export class Agent {
 			// 技能的填充在进入循环之前一次做完（不在循环的准备请求里）：点名与展开都只看打开这次
 			// 运行的 prompt，展开后的 prompt 就是进账本与上下文的那一条；清单段由循环里的请求重建
 			// 时从这份准备里带上。循环里的准备请求只剩压缩检查与按请求重建 prompt 的其余部分。
-			const skills = await this.skillManager.skillsForRun(session.settings.workDirAbsPath, start.prompt);
+			const skills = await this.skillManager.skillsForRun(session.settings.cwd, start.prompt);
 			// 项目指示同理：那一族文件是工作目录的事实，进入循环之前读一次、折一次，段落随每个请求
 			// 重建的 prompt 原样带上。一次运行之内固定——磁盘上的编辑在下一次运行生效，与技能同一时刻。
-			const instructionsSection = await this.instructionsManager.instructionsForRun(session.settings.workDirAbsPath);
+			const instructionsSection = await this.instructionsManager.instructionsForRun(session.settings.cwd);
 
 			// 恢复遍（ADR-0005 §5）：context 里没有工具结果回答的调用会让第一个请求非法，所以每次运行
 			// 都在自己的第一轮之前关闭它找到的东西——grant 重跑该调用，deny 与孤儿得到合成的结果。
@@ -1881,9 +1900,9 @@ export class Agent {
 		// 编排层。串起来的这几行只能住在这里，它们不值得一个文件（ADR-0039）。技能的点名展开不在
 		// 这里：它只在进入循环之前做一次，展开后的 prompt 进账本与上下文。
 		const toolFace = this.activeToolsOf(resolved);
-		const workDirAbsPath = session.settings.workDirAbsPath;
+		const cwd = session.settings.cwd;
 		const prompt = buildSystemPrompt({
-			workDirAbsPath,
+			cwd,
 			getToolNameList: toolFace.names,
 			approvalTools: approvalToolsOf(resolved.approval),
 			projectInstructions: instructionsSection,
@@ -1938,7 +1957,7 @@ export class Agent {
 	 */
 	private runContext(session: Session): ToolRunContext {
 		return {
-			workDirAbsPath: session.settings.workDirAbsPath,
+			cwd: session.settings.cwd,
 			// 实时读取，与其他每次设置读取一样：用户挪过的超时抵达下一次运行的调用，无需重开任何东西。
 			bash: this.toolManager.toolDefaults().bash,
 		};
@@ -3999,7 +4018,7 @@ export function sessionSnapshot(snapshotInput: SnapshotInput): SessionSnapshot {
 	}
 	return {
 		id: session.sessionId,
-		workDirAbsPath: snapshotInput.workDirAbsPath,
+		cwd: snapshotInput.cwd,
 		createTime: new Date(state.timestamp).getTime(),
 		title: sessionManager.getTitle(session),
 		model: snapshotInput.model.name,
@@ -4063,7 +4082,7 @@ function branchContextTokens(messages: readonly Message[]): number {
  */
 interface Assembled {
 	/** 工作目录，绝对路径。 */
-	workDirAbsPath: string;
+	cwd: string;
 	/** 模型簇的持有者：装配的模型半从它现读目录与默认 ref。 */
 	modelManager: ModelManager;
 	/** 两半组合出的有效视图：活跃工具集、有效审批、模式座位与完整模型行（ADR-0019）。 */
@@ -4086,10 +4105,10 @@ interface Assembled {
  * 在下面解析一套新的。
  */
 async function assemble(sessionManager: SessionManager, toolManager: ToolManager, modelManager: ModelManager, options: AssembleAgentStateOptions): Promise<Assembled> {
-	// workDirAbsPath 变成绝对路径的唯一一处，让之后每次对该 entry `workDirAbsPath` 的读取——工具的
+	// cwd 变成绝对路径的唯一一处，让之后每次对该 entry `cwd` 的读取——工具的
 	// run context、prompt、快照——都是同一个值。目录是 会话记录 自己的：`createSession` 种下时已
 	// 解析、重放时恢复，所以这里没有覆盖——会话自己决定住在哪里，没有调用方递入第二个答案。
-	const workDirAbsPath = resolvePath(options.session.settings.workDirAbsPath);
+	const cwd = resolvePath(options.session.settings.cwd);
 	// 两半组合出的有效视图（ADR-0019）：两个持有者的现读在这里各来一次，会话侧的选择来自
 	// 袋自己。它是派生的而不是被存下的（ADR-0013），因为会话之后每次读取都得从刚重放的那只袋回答
 	// 同一个问题。没有行的会话照样打开，`Agent` 用一句「该加什么」替它作答：占位行在完全无名的状态
@@ -4103,7 +4122,7 @@ async function assemble(sessionManager: SessionManager, toolManager: ToolManager
 	);
 	// 表的内容是行为而不是目录，所以一张表服务所有会话。这里同样不做任何选择：活跃集与审批已经
 	// 组合在 `resolved` 里，之后的每次读取都重算一次。
-	return { workDirAbsPath, modelManager, resolved, toolManager, sessionManager };
+	return { cwd, modelManager, resolved, toolManager, sessionManager };
 }
 
 /**
@@ -4125,14 +4144,14 @@ export async function readSessionSnapshot(options: OpenAgentOptions): Promise<Se
 	});
 	const toolManager = options.toolManager ?? createToolManager({ agentRepository: options.agentRepository });
 	const modelManager = new ModelManager({ agentRepository: options.agentRepository });
-	const { workDirAbsPath, resolved } = await assemble(sessionManager, toolManager, modelManager, options);
+	const { cwd, resolved } = await assemble(sessionManager, toolManager, modelManager, options);
 	// 与活跃会话完全一样地从账本派生：一次已结束的运行——闸门的或崩溃的——留下的悬空调用，冷读
 	// 也显示它，因为关闭它的答案经 REST 抵达，送给碰巧在运行该会话的那个进程。
 	const pendingApprovals = danglingApprovalsOf(options.session.messages);
 	return sessionSnapshot({
 		sessionManager,
 		session: options.session,
-		workDirAbsPath,
+		cwd,
 		// 快照只从模型上读名字、档位与窗口；请求对象在这里与在一次请求里一样是即抛的。用本次装配
 		// 组合出的行现建，所以一次冷读只花文件一次。
 		model: createModel(resolved.model.config, resolved.model.thinkingLevel),

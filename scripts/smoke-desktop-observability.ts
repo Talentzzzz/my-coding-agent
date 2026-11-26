@@ -42,7 +42,7 @@ const { createObservability, BOOT_BUDGET_MS, LOAD_FAILED_HEADLINE } = nodeRequir
 	createObservability(options: {
 		app: FakeApp;
 		createWindow: () => FakeWindow;
-		boot: (workDirAbsPath: string) => Promise<{ url: string }>;
+		boot: (cwd: string) => Promise<{ url: string }>;
 		bootBudgetMs?: number;
 		log?: (line: string) => void;
 		dialog?: { showErrorBox(title: string, content: string): void };
@@ -50,7 +50,7 @@ const { createObservability, BOOT_BUDGET_MS, LOAD_FAILED_HEADLINE } = nodeRequir
 	}): {
 		watch(): void;
 		report(headline: string, cause: unknown): FakeWindow | null;
-		bootWithinBudget(workDirAbsPath: string): Promise<{ url: string } | null>;
+		bootWithinBudget(cwd: string): Promise<{ url: string } | null>;
 	};
 	BOOT_BUDGET_MS: number;
 	/** 只被命名一次，让外壳里两个 load 失败点不会漂移开。 */

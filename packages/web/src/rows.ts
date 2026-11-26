@@ -134,7 +134,7 @@ export class SessionRows {
  */
 function isCompleteRow(row: SessionRow): boolean {
 	return (
-		row.workDirAbsPath !== undefined &&
+		row.cwd !== undefined &&
 		row.createTime !== undefined &&
 		row.title !== undefined &&
 		row.modifyTime !== undefined &&

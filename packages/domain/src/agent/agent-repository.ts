@@ -243,10 +243,10 @@ export interface AgentRepository {
 	 *
 	 * 认哪些名字由 domain 的 `PROJECT_INSTRUCTION_FILES` 决定（AGENTS.md / CLAUDE.md / GEMINI.md /
 	 * .cursorrules / .github/copilot-instructions.md，ADR-0038）——实现按那份清单逐目录找，不自己
-	 * 发明名字。遍历从 `workDirAbsPath` 向上爬到文件系统根，返回顺序为根先、最近的后——拼装 prompt
+	 * 发明名字。遍历从 `cwd` 向上爬到文件系统根，返回顺序为根先、最近的后——拼装 prompt
 	 * 时后到的条目盖过先前的。单个文件过大或读不出来时静默跳过；内容已 trim，空文件不进结果。
 	 */
-	collect(workDirAbsPath: string): Promise<ProjectInstructionFile[]>;
+	collect(cwd: string): Promise<ProjectInstructionFile[]>;
 
 	// ── skill 的收集（ADR-0042）──两级作用域（全局住 home、项目级沿工作目录向上），位置约定与
 	// 文件名住 `skill/manager.ts` 的约定常量，实现按那两行拼路径。返回的是**已按名字去重**的表——同名时
@@ -256,7 +256,7 @@ export interface AgentRepository {
 	 * 收集对一个工作目录生效的技能，每条带全 {@link Skill} 的所有字段。
 	 *
 	 * 全局技能在 `<agent home>/skills/<name>/SKILL.md`（home 是实现的构造事实，domain 不认识真实
-	 * home）；项目级技能在 `workDirAbsPath` 及其每一层祖先的 `.my-agent/skills/<name>/SKILL.md`。
+	 * home）；项目级技能在 `cwd` 及其每一层祖先的 `.my-agent/skills/<name>/SKILL.md`。
 	 * 顺序是**由近及远、全局最后**，同名只留第一条：近的定义盖过远的。读不出、名字非法或正文为空的
 	 * 目录静默跳过——一个坏技能不该连累清单。
 	 *
@@ -264,5 +264,5 @@ export interface AgentRepository {
 	 * 全文，同一次读取就有，不是第二次读），其余技能没有 `content` 字段——正文仍由模型用 `read`
 	 * 按路径自己取。参数缺席或为空表 = 没有点名，所有技能都不带正文。
 	 */
-	collectSkills(workDirAbsPath: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]>;
+	collectSkills(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]>;
 }

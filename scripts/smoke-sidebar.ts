@@ -56,20 +56,20 @@ function handlers(over: Partial<SidebarHandlers> = {}): SidebarHandlers {
 function pagingDriver(over: Partial<SidebarHandlers> = {}): { handlers: SidebarHandlers; paging: Record<string, DirectoryPaging> } {
 	const paging: Record<string, DirectoryPaging> = {};
 	const driver = handlers({
-		onToggleDirectory: (workDirAbsPath) => {
-			const entry = pagingOf(paging, workDirAbsPath);
-			paging[workDirAbsPath] = entry.collapsed
+		onToggleDirectory: (cwd) => {
+			const entry = pagingOf(paging, cwd);
+			paging[cwd] = entry.collapsed
 				? { collapsed: false, page: entry.savedPage, savedPage: entry.savedPage }
 				: { collapsed: true, page: entry.page, savedPage: entry.page };
 		},
-		onPageDirectory: (workDirAbsPath) => {
-			const entry = pagingOf(paging, workDirAbsPath);
-			paging[workDirAbsPath] = { collapsed: false, page: entry.page + 1, savedPage: entry.page + 1 };
+		onPageDirectory: (cwd) => {
+			const entry = pagingOf(paging, cwd);
+			paging[cwd] = { collapsed: false, page: entry.page + 1, savedPage: entry.page + 1 };
 		},
-		onCollapseDirectory: (workDirAbsPath) => {
-			const entry = pagingOf(paging, workDirAbsPath);
+		onCollapseDirectory: (cwd) => {
+			const entry = pagingOf(paging, cwd);
 			const page = Math.max(1, entry.page - 1);
-			paging[workDirAbsPath] = { collapsed: false, page, savedPage: page };
+			paging[cwd] = { collapsed: false, page, savedPage: page };
 		},
 		...over,
 	});
@@ -116,11 +116,11 @@ function root(sidebar: Sidebar): FakeNode {
 
 /** One row as the channel would send it. */
 function row(id: string, modified: number, extra: Partial<SessionRow> = {}): SessionRow {
-	return { id, workDirAbsPath: "/w", createTime: 1, title: `会话 ${id}`, modifyTime: modified, phase: "idle", ...extra };
+	return { id, cwd: "/w", createTime: 1, title: `会话 ${id}`, modifyTime: modified, phase: "idle", ...extra };
 }
 
 function state(rows: SessionRow[], over: Partial<SidebarState> = {}): SidebarState {
-	return { directories: [{ workDirAbsPath: "/w", sessions: rows }], collapsed: false, paging: {}, channel: "live", ...over };
+	return { directories: [{ cwd: "/w", sessions: rows }], collapsed: false, paging: {}, channel: "live", ...over };
 }
 
 /**
@@ -326,8 +326,8 @@ process.stdout.write("\nsidebar：分组标题在会话行之上\n");
 	// every group and only got more obvious with more of them.
 	sidebar.render({
 		directories: [
-			{ workDirAbsPath: "/one", sessions: [row("a", 300), row("b", 200)] },
-			{ workDirAbsPath: "/two", sessions: [row("c", 100)] },
+			{ cwd: "/one", sessions: [row("a", 300), row("b", 200)] },
+			{ cwd: "/two", sessions: [row("c", 100)] },
 		],
 		collapsed: false,
 		paging: {},
@@ -584,14 +584,14 @@ process.stdout.write("\nsidebar：目录按最近活跃在前\n");
 	// to the top of the sidebar. The store, not the view, owns this sort, so the check drives
 	// `SessionRows` directly: two groups whose newest rows disagree in both directions.
 	const sessionRows = new SessionRows();
-	sessionRows.put(row("a", 100, { workDirAbsPath: "/old" }));
-	sessionRows.put(row("c", 300, { workDirAbsPath: "/new" }));
-	check("初始：最近活跃的在前", sessionRows.getSessionGroupList().map((group) => group.workDirAbsPath).join(",") === "/new,/old", JSON.stringify(sessionRows.getSessionGroupList().map((group) => group.workDirAbsPath)));
+	sessionRows.put(row("a", 100, { cwd: "/old" }));
+	sessionRows.put(row("c", 300, { cwd: "/new" }));
+	check("初始：最近活跃的在前", sessionRows.getSessionGroupList().map((group) => group.cwd).join(",") === "/new,/old", JSON.stringify(sessionRows.getSessionGroupList().map((group) => group.cwd)));
 
 	// A message lands in the older directory: its row's `modifyTime` moves forward and the group order
 	// follows — the one frame the hub sends for every appended message.
-	sessionRows.put(row("a", 400, { workDirAbsPath: "/old" }));
-	check("活跃后：老的反超到第一", sessionRows.getSessionGroupList().map((group) => group.workDirAbsPath).join(",") === "/old,/new", JSON.stringify(sessionRows.getSessionGroupList().map((group) => group.workDirAbsPath)));
+	sessionRows.put(row("a", 400, { cwd: "/old" }));
+	check("活跃后：老的反超到第一", sessionRows.getSessionGroupList().map((group) => group.cwd).join(",") === "/old,/new", JSON.stringify(sessionRows.getSessionGroupList().map((group) => group.cwd)));
 }
 
 // -------- 13. paging: one more page per press, one back per collapse, side by side
@@ -733,19 +733,19 @@ process.stdout.write("\nsidebar：目录表头的右键菜单\n");
 await (async (): Promise<void> => {
 	const started: (string | undefined)[] = [];
 	const deleted: string[] = [];
-	const renamed: { workDirAbsPath: string; name: string }[] = [];
+	const renamed: { cwd: string; name: string }[] = [];
 	const sidebar = new Sidebar(
 		handlers({
-			onNewSession: (workDirAbsPath) => started.push(workDirAbsPath),
-			onDeleteDirectory: (workDirAbsPath) => deleted.push(workDirAbsPath),
-			onRenameDirectory: (workDirAbsPath, name) => renamed.push({ workDirAbsPath, name }),
+			onNewSession: (cwd) => started.push(cwd),
+			onDeleteDirectory: (cwd) => deleted.push(cwd),
+			onRenameDirectory: (cwd, name) => renamed.push({ cwd, name }),
 		}),
 	);
 
 	sidebar.render({
 		directories: [
-			{ workDirAbsPath: "/one", sessions: [row("a", 300)] },
-			{ workDirAbsPath: "/two", sessions: [row("b", 200)] },
+			{ cwd: "/one", sessions: [row("a", 300)] },
+			{ cwd: "/two", sessions: [row("b", 200)] },
 		],
 		collapsed: false,
 		paging: {},
@@ -765,7 +765,7 @@ await (async (): Promise<void> => {
 		.map((fakeNode) => fakeNode.querySelector(".menu-label")?.textContent ?? "");
 	check("三项都在：新建会话、重命名…、删除", labels.join("|") === "新建会话|重命名…|删除", JSON.stringify(labels));
 
-	// 新建会话 carries the workDirAbsPath it was asked on, which is the acceptance criterion of 票 06 in one line:
+	// 新建会话 carries the cwd it was asked on, which is the acceptance criterion of 票 06 in one line:
 	// the new session lands in the directory that was right-clicked, not in whatever is current.
 	const item = (label: string): FakeNode | undefined =>
 		(menu()?.children ?? []).find(
@@ -796,7 +796,7 @@ await (async (): Promise<void> => {
 		input.dispatch("keydown", { key: "Enter", preventDefault() {} });
 	}
 	await settle();
-	check("提交的是原路径加新名字", renamed.length === 1 && renamed[0]!.workDirAbsPath === "/two" && renamed[0]!.name === "renamed", JSON.stringify(renamed));
+	check("提交的是原路径加新名字", renamed.length === 1 && renamed[0]!.cwd === "/two" && renamed[0]!.name === "renamed", JSON.stringify(renamed));
 	check("卡片关上了", bodyChildren().every((fakeNode) => fakeNode.className !== "text-dialog-overlay"));
 
 	// Typing the name the folder already wears is not a change, and a separator is not a name: both are
@@ -825,8 +825,8 @@ process.stdout.write("\nsidebar：重命名后表头跟着新路径走\n");
 
 {
 	const sidebar = new Sidebar(handlers());
-	const two = (workDirAbsPath: string): SidebarState => ({
-		directories: [{ workDirAbsPath, sessions: [row("a", 300, { workDirAbsPath })] }],
+	const two = (cwd: string): SidebarState => ({
+		directories: [{ cwd, sessions: [row("a", 300, { cwd })] }],
 		collapsed: false,
 		paging: {},
 		channel: "live",

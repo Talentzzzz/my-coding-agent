@@ -3,6 +3,7 @@
 // 文件，包内消费者与 src/index.ts 从这里取。
 import type { Server, IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
+import type { PromptBehavior } from "@my-agent/domain";
 import type { Router } from "./http/routing.ts";
 import type { SessionController, SystemController } from "./controllers/sessions.ts";
 
@@ -162,6 +163,28 @@ export interface WebSocketHandlers {
 export interface Controllers {
 	systemController: SystemController;
 	sessionController: SessionController;
+}
+
+/**
+ * 出生请求的已解析形状（`POST /api/sessions`）：路由表把 body 读成它，controller 只收值。
+ *
+ * `text` 是必填的第一条消息；其余是随它出发的选择，缺席即不覆盖会话自己的默认。
+ */
+export interface BirthRequest {
+	text: string;
+	cwd?: string;
+	behavior?: PromptBehavior;
+	mode?: string;
+	model?: string;
+	thinkingLevel?: string;
+}
+
+/** 一条 prompt 的已解析形状（`POST /api/sessions/:id/messages`）。 */
+export interface PromptRequest {
+	text: string;
+	behavior?: PromptBehavior;
+	model?: string;
+	thinkingLevel?: string;
 }
 
 /**

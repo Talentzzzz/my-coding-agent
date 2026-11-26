@@ -112,7 +112,7 @@ function heartbeat(everyMs = 100): string {
 function snapshot(sessionId: string, phase: SessionPhase = "idle"): SessionSnapshot {
 	return {
 		id: sessionId,
-		workDirAbsPath: "/tmp",
+		cwd: "/tmp",
 		createTime: 1,
 		title: sessionId,
 		model: "m/1",
@@ -352,7 +352,7 @@ process.stdout.write("\nmux client: 按 streamId 分派\n");
 process.stdout.write("\n行 store：一个写者\n");
 
 function row(id: string, modified: number, phase: SessionPhase = "idle"): SessionRow {
-	return { id, workDirAbsPath: "/w", createTime: 1, title: id, modifyTime: modified, phase };
+	return { id, cwd: "/w", createTime: 1, title: id, modifyTime: modified, phase };
 }
 
 {
@@ -370,10 +370,10 @@ function row(id: string, modified: number, phase: SessionPhase = "idle"): Sessio
 
 	// The rule that removes the race: while the channel owns the rows, a listing is refused outright
 	// rather than merged, so a file-derived snapshot can never put a working session back to idle.
-	const taken = sessionRows.loadFrom([{ workDirAbsPath: "/w", sessions: [row("a", 100, "idle")] }], true);
+	const taken = sessionRows.loadFrom([{ cwd: "/w", sessions: [row("a", 100, "idle")] }], true);
 	check("通道 live 时 REST 列表被拒收", taken === false && sessionRows.get("a")?.phase === "running", `taken=${taken}`);
 
-	sessionRows.loadFrom([{ workDirAbsPath: "/w", sessions: [row("a", 100, "idle")] }], false);
+	sessionRows.loadFrom([{ cwd: "/w", sessions: [row("a", 100, "idle")] }], false);
 	check("通道不在时 REST 兜底", sessionRows.get("a")?.phase === "idle");
 	check("兜底也是整表替换（删掉的行会消失）", sessionRows.get("b") === undefined, JSON.stringify([...sessionRows.getSessionRowList()].map((r) => r.id)));
 }

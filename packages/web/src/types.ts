@@ -593,11 +593,11 @@ export interface SidebarHandlers {
 	/**
 	 * 开始一段对话。
 	 *
-	 * `workDirAbsPath` 是请求发出*自*的目录，正是它让目录标题自己的「新建会话」落在右键所在处：
+	 * `cwd` 是请求发出*自*的目录，正是它让目录标题自己的「新建会话」落在右键所在处：
 	 * 顶行的按钮要选择器的目录（无参数），标题指名自己的。一扇门而不是两扇，因为新会话无论在
 	 * 哪里被要求都是同一件事。
 	 */
-	onNewSession(workDirAbsPath?: string): void;
+	onNewSession(cwd?: string): void;
 	onSelectSession(sessionId: string): void;
 	onToggleCollapsed(): void;
 	onOpenSettings(): void;
@@ -615,25 +615,25 @@ export interface SidebarHandlers {
 	 */
 	onRenameSession(sessionId: string, title: string): void;
 	/** 目录标题被点击：折叠到标题，或以保存的页重新打开。 */
-	onToggleDirectory(workDirAbsPath: string): void;
+	onToggleDirectory(cwd: string): void;
 	/** 目录的「展开其余」被点击：再显示一页它的对话。 */
-	onPageDirectory(workDirAbsPath: string): void;
+	onPageDirectory(cwd: string): void;
 	/** 目录的「收起」被点击：展开退回一页。 */
-	onCollapseDirectory(workDirAbsPath: string): void;
+	onCollapseDirectory(cwd: string): void;
 	/**
 	 * 给这一标题指名的目录一个新标签（票 06）。
 	 *
-	 * `workDirAbsPath` 是卡片打开其上的组，`name` 是用户输入的。两者都不指名磁盘上的任何东西：
+	 * `cwd` 是卡片打开其上的组，`name` 是用户输入的。两者都不指名磁盘上的任何东西：
 	 * 标签是设置记住的一个视图，所以窗口唯一的职责是存它、并重画戴着它的标题。
 	 */
-	onRenameDirectory(workDirAbsPath: string, name: string): void;
+	onRenameDirectory(cwd: string, name: string): void;
 	/**
 	 * 把这一标题指名的目录从列表移除，磁盘上什么都不碰。
 	 *
 	 * 菜单里叫 `delete`，因为那正是用户从他所坐的位置在做的事；handler 的职责 —— 和端点的名字
 	 * —— 是更窄的「hide」。
 	 */
-	onDeleteDirectory(workDirAbsPath: string): void;
+	onDeleteDirectory(cwd: string): void;
 }
 
 export interface SidebarState {
@@ -660,7 +660,7 @@ export interface SidebarState {
 	/**
 	 * 用户给目录起的名字，按路径，本窗口 UI 设置持有的样子。
 	 *
-	 * 有 `directoryNames[workDirAbsPath]` 时标题戴着它，否则戴文件夹自己的名字。条目是一个
+	 * 有 `directoryNames[cwd]` 时标题戴着它，否则戴文件夹自己的名字。条目是一个
 	 * *视图*：磁盘上的文件夹从不改名，所以这就是一次改名改变的全部 —— 也是它骑客户端自己的
 	 * 设置而不是服务端列出的组的原因。
 	 */

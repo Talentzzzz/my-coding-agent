@@ -365,7 +365,7 @@ try {
 
 	// The sidebar reads the directory groups rather than one directory; the same flat picture has
 	// to survive that path.
-	const groups = await store.getSessionGroupList();
+	const groups = await store.getSessionGroupList(root);
 	const group = groups.find((candidate) => candidate.sessions.some((session) => session.id === forkedId));
 	check("the directory listing carries the fork", group?.sessions.some((session) => session.id === forkedId) === true, JSON.stringify(group?.sessions.map((session) => session.id)));
 	check(
@@ -572,7 +572,7 @@ try {
 	// their snapshot from the same parts.
 	// 起 server 的半改传 settingsHome（分层重构 §7 步 5 的改形表）：store 随它派生，落进本 smoke
 	// 自己的临时目录，不再碰机器真实的 home。
-	const http = await start({ workDirAbsPath: root, port: 0, settingsHome: join(root, "agent-home-server") });
+	const http = await start({ cwd: root, port: 0, settingsHome: join(root, "agent-home-server") });
 	try {
 		const readId = await http.agent.createAndPrompt(root, "read me");
 		sessionsOf(http.agent).appendMessage(bagOf(http.agent, readId), userMessage("and me"));
@@ -639,24 +639,26 @@ try {
 		// never worked in is refused by nothing more than "exists and is a directory".
 		const elsewhere = await mkdtemp(join(tmpdir(), "my-agent-elsewhere-"));
 		try {
-			const created = await call("POST", `${http.url}/api/sessions`, { text: "出生在别处", workDirAbsPath: elsewhere });
+			const created = await call("POST", `${http.url}/api/sessions`, { text: "出生在别处", cwd: elsewhere });
 			check("a new directory is accepted (201)", created.status === 201, `status=${created.status}`);
 			const landed = String(created.payload.sessionId ?? "");
 			const landedRead = await readCold(http.agent, landed);
 			check(
 				"and the session runs where it was told",
-				resolve(landedRead.session?.workDirAbsPath ?? "") === resolve(elsewhere),
-				`${landedRead.session?.workDirAbsPath}`,
+				resolve(landedRead.session?.cwd ?? "") === resolve(elsewhere),
+				`${landedRead.session?.cwd}`,
 			);
 			// Birth's answer is the id alone (ADR-0045): the row reaches the sidebar through the
 			// channel's session_row frame and the directories listing, never through the command's
 			// response. The listing below is that directories path.
 			check("the answer names the session it just born", created.payload.sessionId === landed);
-			const groups = ((await call("GET", `${http.url}/api/directories`)).payload.directories as {
-				workDirAbsPath: string;
+			// Listing is scoped by the `cwd` the client names: ask for the directory the birth landed
+			// in, not the server's own root.
+			const groups = ((await call("GET", `${http.url}/api/directories?cwd=${encodeURIComponent(elsewhere)}`)).payload.directories as {
+				cwd: string;
 				sessions: { id: string }[];
 			}[]) ?? [];
-			const group = groups.find((candidate) => resolve(candidate.workDirAbsPath) === resolve(elsewhere));
+			const group = groups.find((candidate) => resolve(candidate.cwd) === resolve(elsewhere));
 			check(
 				"and the directories listing holds it at birth",
 				(group?.sessions ?? []).some((session) => session.id === landed),
@@ -664,15 +666,15 @@ try {
 			);
 
 			await writeFile(join(elsewhere, "a-file"), "not a directory\n");
-			const missing = await call("POST", `${http.url}/api/sessions`, { text: "x", workDirAbsPath: join(elsewhere, "no-such-dir") });
+			const missing = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: join(elsewhere, "no-such-dir") });
 			check("a directory that does not exist is refused (400)", missing.status === 400, `status=${missing.status}`);
-			const notDir = await call("POST", `${http.url}/api/sessions`, { text: "x", workDirAbsPath: join(elsewhere, "a-file") });
+			const notDir = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: join(elsewhere, "a-file") });
 			check("a path that is not a directory is refused (400)", notDir.status === 400, `status=${notDir.status}`);
-			const wrongType = await call("POST", `${http.url}/api/sessions`, { text: "x", workDirAbsPath: 42 });
-			check("a non-string workDirAbsPath is refused (400)", wrongType.status === 400, `status=${wrongType.status}`);
+			const wrongType = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: 42 });
+			check("a non-string cwd is refused (400)", wrongType.status === 400, `status=${wrongType.status}`);
 			const bodyless = await call("POST", `${http.url}/api/sessions`);
 			check("an empty POST is refused (400)", bodyless.status === 400, `status=${bodyless.status}`);
-			const textless = await call("POST", `${http.url}/api/sessions`, { workDirAbsPath: elsewhere });
+			const textless = await call("POST", `${http.url}/api/sessions`, { cwd: elsewhere });
 			check("a POST with no text is refused (400)", textless.status === 400, `status=${textless.status}`);
 		} finally {
 			await rm(elsewhere, { recursive: true, force: true });
@@ -696,41 +698,44 @@ try {
 		{
 			const home = await mkdtemp(join(tmpdir(), "my-agent-agent-home-"));
 			const host = await mkdtemp(join(tmpdir(), "my-agent-directories-"));
-			const http = await start({ workDirAbsPath: root, port: 0, settingsHome: home });
+			const http = await start({ cwd: root, port: 0, settingsHome: home });
 			// 服务器自己的 store（随 settingsHome 派生）：store 侧的断言读它，不再读全局 store——
 			// 端口化后 store 与 settingsHome 一一对应（分层重构 §5.2）。
 			const rigSessions = new SessionManager({ agentRepository: new AgentFileStore({ home, storeDir: join(home, "sessions") }) });
-			const listed = async (): Promise<string[]> =>
-				(((await call("GET", `${http.url}/api/directories`)).payload.directories as { workDirAbsPath: string }[]) ?? []).map(
-					(group) => resolve(group.workDirAbsPath),
+			const listed = async (cwd: string): Promise<string[]> =>
+				(((await call("GET", `${http.url}/api/directories?cwd=${encodeURIComponent(cwd)}`)).payload.directories as { cwd: string }[]) ?? []).map(
+					(group) => resolve(group.cwd),
 				);
 			const before = join(host, "before");
 			const other = join(host, "other");
 			try {
 				for (const dir of [before, other]) await mkdir(dir, { recursive: true });
 
-			const created = await call("POST", `${http.url}/api/sessions`, { text: "before", workDirAbsPath: before });
+			const created = await call("POST", `${http.url}/api/sessions`, { text: "before", cwd: before });
 			const id = String(created.payload.sessionId ?? "");
-			const elsewhere = await call("POST", `${http.url}/api/sessions`, { text: "other", workDirAbsPath: other });
+			const elsewhere = await call("POST", `${http.url}/api/sessions`, { text: "other", cwd: other });
 			// Birth is the first message (ADR-0021): each of these arrives with its conversation already
-			// spoken, which is what earns the directory its group in the sidebar.
-			check("two new directories are listed as two groups", (await listed()).includes(resolve(before)) && (await listed()).includes(resolve(other)));
+			// spoken, which is what earns the directory its group in the sidebar. The listing is scoped
+			// by the requested cwd, so each answer holds exactly its own directory.
+			check("two new directories each answer their own listing", (await listed(before)).includes(resolve(before)) && (await listed(other)).includes(resolve(other)));
+			check("and neither listing leaks the other", !(await listed(before)).includes(resolve(other)) && !(await listed(other)).includes(resolve(before)));
 
 				// Nothing on disk moves, whichever way the client's own view turns: the directory, the
-				// store keyed by it, and the header's workDirAbsPath all stay put.
+				// store keyed by it, and the header's cwd all stay put.
 				check("the folder is exactly where it was", existsSync(before));
 				const kept = await readCold(http.agent, id);
-				check("the session still names its own directory", resolve(kept.session?.workDirAbsPath ?? "") === resolve(before), kept.session?.workDirAbsPath);
+				check("the session still names its own directory", resolve(kept.session?.cwd ?? "") === resolve(before), kept.session?.cwd);
 				check("and its session is still under that key", (await rigSessions.getSessionRowList(before)).some((session) => session.id === id));
-				check("the listing draws the path, not any label", (await listed()).includes(resolve(before)));
-				check("the other directory is still listed", (await listed()).includes(resolve(other)));
+				check("the listing draws the path, not any label", (await listed(before)).includes(resolve(before)));
+				check("the other directory still answers its own listing", (await listed(other)).includes(resolve(other)));
 
 				// A user can rename a folder behind this process's back. The sessions stay in the store,
-				// so the group is still listed — and a new session there puts the directory back instead of
-				// failing on a path nothing on screen says is gone.
+				// so asking for that cwd still answers its group — and a new session there puts the
+				// directory back instead of failing on a path nothing on screen says is gone.
 				await rm(before, { recursive: true, force: true });
 				check("the directory itself is gone", !existsSync(before));
-				const putBack = await call("POST", `${http.url}/api/sessions`, { text: "放回来", workDirAbsPath: before });
+				check("its historical group still answers when asked for that cwd", (await listed(before)).includes(resolve(before)));
+				const putBack = await call("POST", `${http.url}/api/sessions`, { text: "放回来", cwd: before });
 				check("a new session puts the directory back (201)", putBack.status === 201, `status=${putBack.status}`);
 				check("and the folder exists again", existsSync(before));
 				void elsewhere;

@@ -56,11 +56,11 @@ export function clampContentWidth(value: unknown): number | undefined {
 export function clampDirectoryPaging(value: unknown): Record<string, DirectoryPaging> | undefined {
 	if (!isRecord(value)) return undefined;
 	const out: Record<string, DirectoryPaging> = {};
-	for (const [workDirAbsPath, entry] of Object.entries(value)) {
-		if (workDirAbsPath.trim().length === 0 || !isRecord(entry)) continue;
+	for (const [cwd, entry] of Object.entries(value)) {
+		if (cwd.trim().length === 0 || !isRecord(entry)) continue;
 		const clampPage = (input: unknown): number =>
 			typeof input === "number" && Number.isInteger(input) && input >= 1 ? input : 1;
-		out[workDirAbsPath] = {
+		out[cwd] = {
 			collapsed: entry.collapsed === true,
 			page: clampPage(entry.page),
 			savedPage: clampPage(entry.savedPage),

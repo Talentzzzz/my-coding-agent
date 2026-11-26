@@ -195,7 +195,7 @@ const api: ChatTransport = fake.chatTransport;
 const rows: ModelConfig[] = [{ name: "test", baseUrl: "http://127.0.0.1:1/v1", apiKey: "unused", id: "test-model", contextWindow: 200_000, maxTokens: 8_192 }];
 ```
 
-每次供应商调用一个响应、按顺序，所以一次运行可以按需流式、调工具、失败或卡住。在一个临时目录上构建会话——`session` 由 `createSession(workDir, storeDir)` 交出，存储走自造的 infra 实现注入给 `openAgent`：一只指向临时 home 的 `AgentFileStore`（home JSON 文件族指 home 本身、会话文件对指 `<home>/sessions`；模型行先经 `ModelManager.replaceRows(rows)` 种上）——就像 `scripts/smoke-session.ts` 的 `openSession()` 那样，并抄走它的**坑**：`finally` 里把临时目录和 store 一起删掉，端口永远指向临时 home，否则每次运行都会把会话文件写进本机真正的 agent home。
+每次供应商调用一个响应、按顺序，所以一次运行可以按需流式、调工具、失败或卡住。在一个临时目录上构建会话——`session` 由 `createSession(cwd, storeDir)` 交出，存储走自造的 infra 实现注入给 `openAgent`：一只指向临时 home 的 `AgentFileStore`（home JSON 文件族指 home 本身、会话文件对指 `<home>/sessions`；模型行先经 `ModelManager.replaceRows(rows)` 种上）——就像 `scripts/smoke-session.ts` 的 `openSession()` 那样，并抄走它的**坑**：`finally` 里把临时目录和 store 一起删掉，端口永远指向临时 home，否则每次运行都会把会话文件写进本机真正的 agent home。
 
 看一眼真窗口里客户端到底构建了什么（而不是只看一张图），跑 `packages/desktop/scripts/inspect-app`：它进程内启动服务器、加载真客户端，dump 出侧栏、标题、状态行与设置面板的文本，并演练一次会话切换。`--screenshot` 那条路截不到它——见上面的说明。
 

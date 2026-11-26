@@ -134,12 +134,12 @@ export class AgentFileStore implements AgentRepository {
 	}
 
 	// ── 项目指示收集（project-instructions）──
-	collect(workDirAbsPath: string): Promise<ProjectInstructionFile[]> {
-		return this.projectInstructions.collect(workDirAbsPath);
+	collect(cwd: string): Promise<ProjectInstructionFile[]> {
+		return this.projectInstructions.collect(cwd);
 	}
 
 	// ── 技能收集（skill-store，ADR-0042）──
-	collectSkills(workDirAbsPath: string): Promise<Skill[]> {
-		return this.skills.collectSkills(workDirAbsPath);
+	collectSkills(cwd: string): Promise<Skill[]> {
+		return this.skills.collectSkills(cwd);
 	}
 }

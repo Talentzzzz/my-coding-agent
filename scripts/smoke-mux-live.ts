@@ -1,8 +1,8 @@
 // 一次活体检查：浏览器客户端与服务器真的达成一致——启动真服务器，对 `/mux` 打开真 WebSocket，
 // 并经由生产用的 `MuxClient` 驱动它——正是窗口用的那个类。所以这是桌面外壳运行所依赖的接缝，
 // 不是它的 mock。
-// 最后两节经由剧本化 transport 驱动一次真实的 run，以及一个目录被搁置又被收回——那是任何行帧
-// 都携带不了的唯一一种变化。
+// 最后两节经由剧本化 transport 驱动一次真实的 run，并钉住「一条通道看一个项目」：别的目录出生的
+// 会话不进这条通道，也不进不带 `?cwd=` 的 REST 列表。
 // 无需 provider key——有 run 发生的地方，模型就是剧本化 transport。
 // 运行：node scripts/smoke-mux-live.ts
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -13,7 +13,7 @@ import { MuxClient, browserSocket } from "../packages/web/src/client.ts";
 import type { MuxHandlers } from "../packages/web/src/types.ts";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
-import type { ConnectionItem, ServerMessage } from "@my-agent/domain";
+import type { ConnectionItem, ServerMessage, SessionRow } from "@my-agent/domain";
 import { isBusyPhase } from "@my-agent/domain";
 import type { ModelConfig } from "@my-agent/domain";
 
@@ -84,7 +84,7 @@ const transport = createFakeTransport({ tokensPerSecond: 400 });
 /** 一秒：快到让 smoke 不冗长，慢到 Windows 的调度噪声饿不死客户端的 watchdog（它的容忍是
  * 这个间隔的三次）。 */
 const heartbeatEveryMs = 1_000;
-const server = await start({ workDirAbsPath: root, port: 0, mux: { heartbeatIntervalMs: heartbeatEveryMs }, modelPort: transport.modelPort, settingsHome: home });
+const server = await start({ cwd: root, port: 0, mux: { heartbeatIntervalMs: heartbeatEveryMs }, modelPort: transport.modelPort, settingsHome: home });
 // 启动后、任何 prompt 之前交给 hub：下面那一节 run 需要一个可供运行的模型。
 server.agent.replaceModels(modelConfigList);
 
@@ -154,7 +154,7 @@ try {
 		if (item.type === "session_row") rows.put(item.session);
 	}
 	check("行 store 拿到了这个会话", rows.get(sessionId) !== undefined, JSON.stringify(rows.getSessionRowList().map((r) => r.id)));
-	const refused = rows.loadFrom([{ workDirAbsPath: root, sessions: [] }], true);
+	const refused = rows.loadFrom([{ cwd: root, sessions: [] }], true);
 	check("通道 live 时 REST 列表被拒收", refused === false && rows.get(sessionId) !== undefined, `refused=${refused}`);
 
 	// 取消按设计是沉默的：客户端要求停止接收，所以一个回执会是它刚刚说过不要的那条流上的一帧。
@@ -204,10 +204,12 @@ try {
 	check("第二条 prompt 也必须再次收到帧", await until(() => framesFor() > beforeSecond, 10_000), JSON.stringify(messages.slice(beforeSecond)));
 
 	// ---------------------------------------------------------------------------------------------
-	// 一个被搁置的目录离开*列表*，那是任何行帧都携带不了的唯一一种变化：没有一行变了，所以
-	// server 重发概览——与连接打开时同一帧。两个方向都重要，也都对着窗口实际保有的行表核对。
+	// 一条通道看一个项目（cwd 契约）：握手 URL 上的 `?cwd=` 是它的地名，缺席落回服务器自己的
+	// 目录。别的目录出生的会话不进这条通道的概览，也不进不带 `?cwd=` 的 REST 列表；把问法（或
+	// 通道的地名）指向那个目录，行才出现。这是「客户端传 cwd、服务端筛」在活体上的两半：负的
+	// 一半防泄漏，正的一半证明筛得到。
 	// ---------------------------------------------------------------------------------------------
-	process.stdout.write("被搁置的目录离开概览，回来时也回到概览\n");
+	process.stdout.write("另一个目录的会话不进这条通道，带 cwd 的通道才收它\n");
 
 	const aside = join(root, "aside");
 	await mkdir(aside, { recursive: true });
@@ -221,28 +223,63 @@ try {
 		}
 		return store;
 	};
-	const overviews = (): number => connectionItemList.filter((item) => item.type === "sessions").length;
-	const postSession = (workDirAbsPath: string, text: string): Promise<Response> =>
+	const postSession = (cwd: string, text: string): Promise<Response> =>
 		fetch(`${server.url}/api/sessions`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ workDirAbsPath, text }),
+			body: JSON.stringify({ cwd, text }),
 		});
-	const restDirectories = async (): Promise<string[]> =>
-		((await (await fetch(`${server.url}/api/directories`)).json()) as { directories: { workDirAbsPath: string }[] }).directories.map((group) => group.workDirAbsPath);
+	const querySuffix = (cwd?: string): string => (cwd === undefined ? "" : `?cwd=${encodeURIComponent(cwd)}`);
+	const restDirectories = async (cwd?: string): Promise<string[]> =>
+		((await (await fetch(`${server.url}/api/directories${querySuffix(cwd)}`)).json()) as { directories: { cwd: string }[] }).directories.map((group) => group.cwd);
+	const restSessionIds = async (cwd?: string): Promise<string[]> =>
+		((await (await fetch(`${server.url}/api/sessions${querySuffix(cwd)}`)).json()) as { sessions: SessionRow[] }).sessions.map((row) => row.id);
 
 	// 与上面热身遵循同一条生命周期规则：出生请求带着第一条消息，所以一次请求就让两张表都知道这个
 	// 目录——目录组的出现与那一行是同一件事。
 	transport.setResponses([fakeAssistantMessage("aside answer")]);
 	const firstResponse = await postSession(aside, "让目录落盘");
-	check("新目录里的开场 prompt 被接受 (201)", firstResponse.status === 201, `status=${firstResponse.status}`);
+	check("另一个目录里的开场 prompt 被接受 (201)", firstResponse.status === 201, `status=${firstResponse.status}`);
 	const first = (await firstResponse.json()) as { sessionId: string };
-	check("新目录的行到达了概览", await until(() => rowTable().get(first.sessionId) !== undefined), JSON.stringify(rowTable().getSessionRowList().map((row) => row.workDirAbsPath)));
-	check("它也被 REST 列表列着", (await restDirectories()).includes(aside), JSON.stringify(await restDirectories()));
 
-	// 目录的搁置与领回随 UI 簇迁往客户端存储（ADR-0029）：服务端不再有 hide 端点、不再按设置
-	// 过滤列表，也不再广播整表重发——那个场景随之退场。这里保留的是另一头的承诺：行表与 REST
-	// 列表说的是同一件事，无论客户端把哪些目录藏在它自己那边。
+	// 正面那一半先来：以 `?cwd=aside` 为地名的通道，概览里就有这一行。它同时证明这一行确实被
+	// 发布过——后面那句「这条通道没收到」因此不是在赌一个还没发生的帧。
+	const asideItems: ConnectionItem[] = [];
+	const asideUrl = `${server.url.replace("http", "ws")}/mux?cwd=${encodeURIComponent(aside)}`;
+	const asideClient = new MuxClient(
+		{
+			onChannel: () => {},
+			onConnectionItem: (item) => asideItems.push(item),
+			onStreamMessage: () => {},
+			onStreamEnd: () => {},
+			onStreamError: () => {},
+		} satisfies MuxHandlers,
+		{ url: asideUrl, socket: browserSocket(asideUrl) },
+	);
+	asideClient.start();
+	check(
+		"以那个目录为地名的通道收到它的行",
+		await until(() =>
+			asideItems.some(
+				(item) => item.type === "sessions" && item.sessions.some((row) => row.id === first.sessionId),
+			),
+		),
+		JSON.stringify(asideItems.filter((item) => item.type === "sessions")),
+	);
+	asideClient.close();
+
+	// 负的一半：这条通道（服务器自己的目录）从没见过那一行；不带 `?cwd=` 的 REST 两张表也一样。
+	check("但它不进这条通道的概览", rowTable().get(first.sessionId) === undefined, JSON.stringify(rowTable().getSessionRowList().map((row) => row.cwd)));
+	const defaultDirectories = await restDirectories();
+	const defaultSessionIds = await restSessionIds();
+	check("也不进不带 cwd 的目录表", !defaultDirectories.includes(aside), JSON.stringify(defaultDirectories));
+	check("也不进不带 cwd 的会话表", !defaultSessionIds.includes(first.sessionId), JSON.stringify(defaultSessionIds));
+
+	// 把问法指向那个目录，REST 两张表都答它——筛选不是把行丢掉，只是只答被问的目录。
+	const asideDirectories = await restDirectories(aside);
+	const asideSessionIds = await restSessionIds(aside);
+	check("带 cwd 的目录表答它", asideDirectories.includes(aside), JSON.stringify(asideDirectories));
+	check("带 cwd 的会话表答它的行", asideSessionIds.includes(first.sessionId), JSON.stringify(asideSessionIds));
 
 	muxClient.close();
 	check("关掉之后不再有状态变化", channels.at(-1) !== undefined);

@@ -83,7 +83,7 @@ async function running(sessionId: string): Promise<boolean> {
 // 心跳间隔是本 smoke 的整个时钟：服务器每 50 ms 说一次话，客户端容忍其中三次（它自己的规则，
 // 由 `everyMs` 推得），两个数字都远小于下方的断言窗口。
 const transport = createFakeTransport();
-const server: BootedServer = await start({ workDirAbsPath: root, port: 0, mux: { heartbeatIntervalMs: 50 }, modelPort: transport.modelPort, settingsHome: home });
+const server: BootedServer = await start({ cwd: root, port: 0, mux: { heartbeatIntervalMs: 50 }, modelPort: transport.modelPort, settingsHome: home });
 // 出生请求需要一行模型（ADR-0021：它自带第一条消息，于是那一轮当场开跑）。
 server.agent.replaceModels(modelConfigList);
 const proxy: FaultyProxy = await faultyProxy(new URL(server.url));

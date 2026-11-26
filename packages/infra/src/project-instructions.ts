@@ -12,9 +12,9 @@ const MAX_FILE_BYTES = 64 * 1024;
 
 /** 项目指示收集实现：无状态，一个实例服务所有会话。 */
 export class ProjectInstructionsStore {
-	async collect(workDirAbsPath: string): Promise<ProjectInstructionFile[]> {
+	async collect(cwd: string): Promise<ProjectInstructionFile[]> {
 		const projectInstructionFileList: ProjectInstructionFile[] = [];
-		for (const absDirectory of ancestors(workDirAbsPath)) {
+		for (const absDirectory of ancestors(cwd)) {
 			for (const relativePath of PROJECT_INSTRUCTION_FILES) {
 				const absPath = join(absDirectory, relativePath);
 				const info = await stat(absPath).catch(() => undefined);

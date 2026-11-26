@@ -39,14 +39,14 @@ function safeSegment(value: string): string {
 
 /** 一条 result 的完整正文该写入的文件，按 session 和 call 命名，视图因此可以日后重建。 */
 export function spillPathFor(
-	workDirAbsPath: string,
+	cwd: string,
 	sessionId: string,
 	toolName: string,
 	toolCallId: string,
 ): { absPath: string; relPath: string } {
 	const segments = [...SPILL_DIR_PARTS, safeSegment(sessionId), `${safeSegment(toolCallId)}-${safeSegment(toolName)}.txt`];
 	return {
-		absPath: join(workDirAbsPath, ...segments),
+		absPath: join(cwd, ...segments),
 		relPath: segments.join("/"),
 	};
 }
@@ -103,20 +103,20 @@ export function spillView(content: ToolResultContent, text: string, relPath: str
  * 需要其余部分的模型自己去读回来。文件写不下的结果原样返回，而不是「截断+一个不存在的路径」
  * ——写边界仍会约束它。
  *
- * `workDirAbsPath` 由处理器自己提供：hook 事件只点名会话，归档到哪个目录是处理器闭包里的事。
+ * `cwd` 由处理器自己提供：hook 事件只点名会话，归档到哪个目录是处理器闭包里的事。
  * 归档端口由编排层递入（构造注入，实例归它持有）。
  *
  * ```ts
- * hooks.on("after_tool", (event) => archiveToolResult(event, workDirAbsPath, agentRepository));
+ * hooks.on("after_tool", (event) => archiveToolResult(event, cwd, agentRepository));
  * ```
  */
 export function archiveToolResult(
 	event: { sessionId: string; toolCallId: string; toolName: string; content: ToolResultContent },
-	workDirAbsPath: string,
+	cwd: string,
 	agentRepository: AgentRepository,
 ): { content: ToolResultContent } {
 	const text = spillText(event.content);
-	const { absPath, relPath } = spillPathFor(workDirAbsPath, event.sessionId, event.toolName, event.toolCallId);
+	const { absPath, relPath } = spillPathFor(cwd, event.sessionId, event.toolName, event.toolCallId);
 	if (!agentRepository.writeIfAbsent(absPath, text)) return { content: event.content };
 	return { content: spillView(event.content, text, relPath, SPILL_KEEP_CHARS) };
 }

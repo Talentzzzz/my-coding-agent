@@ -176,12 +176,12 @@ export class Sidebar {
 		// 过滤显示每组里的每个匹配：分页上限限制的是一次扫描能装下多少，正在收窄的列表不是扫描。
 		let matches = 0;
 		for (const group of groups) {
-			const entry = pagingOf(sidebarState.paging, group.workDirAbsPath);
+			const entry = pagingOf(sidebarState.paging, group.cwd);
 			// 空键是草稿的假组（「未选择目录」）：它不是磁盘路径，没有文件夹名可取，标签自己说出来。
 			const label =
-				sidebarState.directoryNames?.[group.workDirAbsPath] ??
-				(group.workDirAbsPath.length === 0 ? "未选择目录" : directoryName(group.workDirAbsPath));
-			const wrapper = this.groupFor(group.workDirAbsPath, entry, label);
+				sidebarState.directoryNames?.[group.cwd] ??
+				(group.cwd.length === 0 ? "未选择目录" : directoryName(group.cwd));
+			const wrapper = this.groupFor(group.cwd, entry, label);
 			const rows = rowsOf(group);
 			for (const row of rows) this.treeRowMapById.set(row.session.id, row);
 			// 按行*戴着*的标签匹配，而不是别的什么：标签是人读到的东西。
@@ -189,7 +189,7 @@ export class Sidebar {
 				filter === ""
 					? rows
 					: rows.filter(
-							(row) => row.label.toLowerCase().includes(filter) || group.workDirAbsPath.toLowerCase().includes(filter),
+							(row) => row.label.toLowerCase().includes(filter) || group.cwd.toLowerCase().includes(filter),
 						);
 			matches += kept.length;
 			const open = filter !== "" || !entry.collapsed;
@@ -223,15 +223,15 @@ export class Sidebar {
 			const more = paged && hidden > 0;
 			const back = paged && entry.page > 1 && conversations > PAGE_SIZE;
 			if (more || back) {
-				wanted.add(`paging:${group.workDirAbsPath}`);
-				const pagingRow = this.pagingRowFor(group.workDirAbsPath);
+				wanted.add(`paging:${group.cwd}`);
+				const pagingRow = this.pagingRowFor(group.cwd);
 				this.paintPagingRow(pagingRow, more, back, hidden);
 				this.place(wrapper, pagingRow.row, previous);
 				previous = pagingRow.row;
 			} else {
-				this.stale(`paging:${group.workDirAbsPath}`);
+				this.stale(`paging:${group.cwd}`);
 			}
-			wanted.add(`head:${group.workDirAbsPath}`);
+			wanted.add(`head:${group.cwd}`);
 		}
 
 		this.noMatch.hidden = !(filter !== "" && matches === 0);
@@ -284,10 +284,10 @@ export class Sidebar {
 	 * 状态。状态像画过的其他节点一样补丁：动了才写。
 	 *
 	 * `label` 是用户给这个目录起的名字，调用者已经从设置解析好：改名改变的只是这个字符串，所以
-	 * 节点以 `workDirAbsPath` 为键 —— 改名不再移动它 —— 只有文本被补丁。
+	 * 节点以 `cwd` 为键 —— 改名不再移动它 —— 只有文本被补丁。
 	 */
-	private groupFor(workDirAbsPath: string, entry: DirectoryPaging, label: string): HTMLElement {
-		const key = `head:${workDirAbsPath}`;
+	private groupFor(cwd: string, entry: DirectoryPaging, label: string): HTMLElement {
+		const key = `head:${cwd}`;
 		const existing = this.drawnNodeMap.get(key);
 		if (existing !== undefined) {
 			// 两个事实都经这个条目构建时用的标题引用写入，谁都不需要搜索。
@@ -295,7 +295,7 @@ export class Sidebar {
 				this.paintExpanded(existing.head, entry.collapsed);
 			}
 			// 标签被补丁的理由与行的标题相同：没有任何东西会重建标题，戴着旧名的节点必须能摘下它。
-			if (existing.head !== undefined && existing.head.title !== workDirAbsPath) existing.head.title = workDirAbsPath;
+			if (existing.head !== undefined && existing.head.title !== cwd) existing.head.title = cwd;
 			if (existing.name !== undefined && existing.name.textContent !== label) {
 				existing.name.textContent = label;
 			}
@@ -304,7 +304,7 @@ export class Sidebar {
 
 		const head = element("button", "directory-head", undefined, {
 			type: "button",
-			title: workDirAbsPath,
+			title: cwd,
 			"aria-expanded": entry.collapsed ? "false" : "true",
 		});
 		// 两个图标都在每个标题上，由悬停 —— 而不是 DOM —— 决定显示哪个：文件夹是内容，chevron 是
@@ -315,12 +315,12 @@ export class Sidebar {
 		chev.append(icon("chevron"));
 		const name = element("span", "directory-name", label);
 		head.append(folder, chev, name);
-		head.addEventListener("click", () => this.handlers.onToggleDirectory(workDirAbsPath));
+		head.addEventListener("click", () => this.handlers.onToggleDirectory(cwd));
 		// 标题的全部菜单住在这里而不是任何常驻控件上：右键指名目录，打开的菜单是"在此新建会话、
 		// 重命名、删除"被提供的唯一地方 —— 会话行菜单走的同一条路。
 		head.addEventListener("contextmenu", (event) => {
 			event.preventDefault();
-			this.openDirectoryMenu(workDirAbsPath, label, event.clientX, event.clientY);
+			this.openDirectoryMenu(cwd, label, event.clientX, event.clientY);
 		});
 
 		const wrapper = element("div", "directory");
@@ -333,16 +333,16 @@ export class Sidebar {
 	/**
 	 * 一个目录标题拥有的唯一菜单：在此新建会话、重命名、删除。
 	 *
-	 * 新建会话指名它被按下的 workDirAbsPath，这正是这项的全部意义 —— 顶行的按钮在选择器指向的
+	 * 新建会话指名它被按下的 cwd，这正是这项的全部意义 —— 顶行的按钮在选择器指向的
 	 * 任何地方开始会话，这一个在*这里*开始。
 	 *
 	 * 删除带着说明它不做什么的 tooltip。菜单用词是用户正在找的那个；它背后的端点和它下面的句子
 	 * 都更窄，从侧栏删除一个项目的人有权知道文件夹哪儿也不会去。
 	 */
-	private openDirectoryMenu(workDirAbsPath: string, label: string, x: number, y: number): void {
+	private openDirectoryMenu(cwd: string, label: string, x: number, y: number): void {
 		// 空键是草稿的假组（「未选择目录」）：它不是磁盘路径，没有「在这里新建」「重命名」「删除」
 		// 可言 —— 它唯一的出口是把打开的草稿在目录芯片上安个目录。菜单因此只留草稿自己的话。
-		if (workDirAbsPath.length === 0) {
+		if (cwd.length === 0) {
 			openMenuAt(x, y, [
 				{ label: "先在输入条上方的目录芯片里选一个目录", title: "无目录草稿在目录选定之前不能开始对话" },
 			]);
@@ -352,17 +352,17 @@ export class Sidebar {
 			{
 				icon: "plus",
 				label: "新建会话",
-				title: `在这个目录里新建：${workDirAbsPath}`,
-				onSelect: () => this.handlers.onNewSession(workDirAbsPath),
+				title: `在这个目录里新建：${cwd}`,
+				onSelect: () => this.handlers.onNewSession(cwd),
 			},
 			{ kind: "separator" },
-			{ label: "重命名…", title: "改它在这个列表里显示的名字，磁盘上的文件夹不动", onSelect: () => void this.renameDirectory(workDirAbsPath, label) },
+			{ label: "重命名…", title: "改它在这个列表里显示的名字，磁盘上的文件夹不动", onSelect: () => void this.renameDirectory(cwd, label) },
 			{
 				icon: "trash",
 				label: "删除",
 				danger: true,
 				title: "只从列表里移除，不碰磁盘：会话文件与文件夹都留在原地",
-				onSelect: () => this.handlers.onDeleteDirectory(workDirAbsPath),
+				onSelect: () => this.handlers.onDeleteDirectory(cwd),
 			},
 		]);
 	}
@@ -372,10 +372,10 @@ export class Sidebar {
 	 * 收集的是一个*标签*，所以它不可能错到付出代价的地步：目录保留自己的名字，没有任何会话记录
 	 * 被改写。读起来像路径的名字仍然被丢弃 —— 标题坐落在一个真实目录名的列表里，一个看起来像
 	 * 目录移动的名字只会被误读。空盒子是共享对话框表达"没被要求"的方式，所以收回自定义名是设置
-	 * 那条路的职责（`directoryNames[workDirAbsPath] = ""`），不是这张卡片的。标题已经戴着的标签
+	 * 那条路的职责（`directoryNames[cwd] = ""`），不是这张卡片的。标题已经戴着的标签
 	 * 被丢弃的理由更简单：那不是变更。
 	 */
-	private async renameDirectory(workDirAbsPath: string, label: string): Promise<void> {
+	private async renameDirectory(cwd: string, label: string): Promise<void> {
 		const typed = await askForText({
 			title: "重命名目录",
 			label: "显示名称",
@@ -387,7 +387,7 @@ export class Sidebar {
 		const name = typed.trim();
 		if (name === label) return;
 		if (name.includes("/") || name.includes("\\") || name === "." || name === "..") return;
-		this.handlers.onRenameDirectory(workDirAbsPath, name);
+		this.handlers.onRenameDirectory(cwd, name);
 	}
 
 	private paintExpanded(head: HTMLElement, collapsed: boolean): void {
@@ -537,7 +537,7 @@ export class Sidebar {
 		// 草稿的 tooltip 是它自己的话：还没有任何记录可谈，目录与"未发送"就是全部。busy 对它
 		// 永远缺席 —— 没说过的会话不可能在运行。busy 行骑在末尾：圆点是扫一眼，文字是细看。
 		const busy = busyOf(treeRow.session);
-		const rowDirectory = treeRow.session.workDirAbsPath ?? "";
+		const rowDirectory = treeRow.session.cwd ?? "";
 		const draftDirectory = rowDirectory.length === 0 ? "未选择目录" : rowDirectory;
 		const tooltip =
 			(isDraft
@@ -611,15 +611,15 @@ export class Sidebar {
 	 * 绝不能落在被重建过的按钮上 —— 两者哪个在屏幕上是补丁的一部分而不是重建：展开在有行被扣住
 	 * 时在，收起在加了一页后在，任意单独一个都是行的普通状态。
 	 */
-	private pagingRowFor(workDirAbsPath: string): PagingRow {
-		const key = `paging:${workDirAbsPath}`;
+	private pagingRowFor(cwd: string): PagingRow {
+		const key = `paging:${cwd}`;
 		const existing = this.drawnNodeMap.get(key);
 		if (existing?.paging !== undefined) return existing.paging;
 
 		const more = element("button", "session-more", undefined, { type: "button" });
-		more.addEventListener("click", () => this.handlers.onPageDirectory(workDirAbsPath));
+		more.addEventListener("click", () => this.handlers.onPageDirectory(cwd));
 		const collapse = element("button", "session-more session-collapse", "收起", { type: "button" });
-		collapse.addEventListener("click", () => this.handlers.onCollapseDirectory(workDirAbsPath));
+		collapse.addEventListener("click", () => this.handlers.onCollapseDirectory(cwd));
 		const row = element("div", "session-paging");
 		row.append(more, collapse);
 		const pagingRow: PagingRow = { row, more, collapse };
@@ -729,8 +729,8 @@ interface RowParts {
  * 缺失的条目是常见情形 —— 用户从未翻页或折叠的目录不保留记录 —— 所以绘制和窗口的三个 handler
  * 都经由这里读，而不是在每个调用点索引加默认。
  */
-export function pagingOf(paging: Record<string, DirectoryPaging>, workDirAbsPath: string): DirectoryPaging {
-	return paging[workDirAbsPath] ?? { collapsed: false, page: 1, savedPage: 1 };
+export function pagingOf(paging: Record<string, DirectoryPaging>, cwd: string): DirectoryPaging {
+	return paging[cwd] ?? { collapsed: false, page: 1, savedPage: 1 };
 }
 
 /**
@@ -790,9 +790,9 @@ function rowsOf(group: SessionGroup): TreeRow[] {
 const PAGE_SIZE = 5;
 
 /** 路径的最后一段，正是人们称呼项目的方式。 */
-export function directoryName(workDirAbsPath: string): string {
-	const parts = workDirAbsPath.split(/[/\\]/).filter((part) => part.length > 0);
-	return parts.at(-1) ?? workDirAbsPath;
+export function directoryName(cwd: string): string {
+	const parts = cwd.split(/[/\\]/).filter((part) => part.length > 0);
+	return parts.at(-1) ?? cwd;
 }
 
 /**

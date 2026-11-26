@@ -37,20 +37,20 @@ export function createGlobTool(): Tool<typeof parameters> {
 		parameters,
 		executionMode: "parallel",
 		async execute(_toolCallId, params, run, signal, onUpdate) {
-			return runGlob(run.workDirAbsPath, params, { signal, onUpdate });
+			return runGlob(run.cwd, params, { signal, onUpdate });
 		},
 	};
 }
 
 export async function runGlob(
-	workDirAbsPath: string,
+	cwd: string,
 	params: GlobParams,
 	hooks: { signal?: AbortSignal; onUpdate?: (partial: ReturnType<typeof textResult>) => void } = {},
 ): Promise<ReturnType<typeof textResult>> {
 	throwIfAborted(hooks.signal);
-	const absRoot = params.path === undefined ? workDirAbsPath : resolveToolPath(workDirAbsPath, params.path);
+	const absRoot = params.path === undefined ? cwd : resolveToolPath(cwd, params.path);
 	const info = await stat(absRoot).catch(() => undefined);
-	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(workDirAbsPath, absRoot)}`);
+	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(cwd, absRoot)}`);
 
 	const matches: string[] = [];
 	for await (const entry of glob(params.pattern, {
@@ -72,7 +72,7 @@ export async function runGlob(
 	withStats.sort((a, b) => b.mtime - a.mtime);
 
 	const { items, dropped } = truncateList(withStats, MAX_RESULTS);
-	const relRoot = displayToolPath(workDirAbsPath, absRoot);
+	const relRoot = displayToolPath(cwd, absRoot);
 	const header = `${withStats.length} file${withStats.length === 1 ? "" : "s"} matching ${params.pattern} in ${relRoot}`;
 	const body = items.map((item) => `${item.relPath} (${item.size} B)`).join("\n");
 	const suffix = dropped > 0 ? `\n[... ${dropped} more matches not shown; narrow the pattern ...]` : "";

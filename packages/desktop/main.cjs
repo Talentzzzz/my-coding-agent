@@ -47,7 +47,7 @@ function statePath() {
 /**
  * agent 可以触碰的目录。
  *
- * `--workDir <dir>` 优先，其次是 `MY_AGENT_WORKDIR`（第二个启动器固定目录的方式），再次是应用自身 checkout 的父目录，最后是用户主目录。应用不是从一个带有效 workDirAbsPath 的 shell 启动的——快捷方式没有——所以显式的答案是唯一可靠的一个。
+ * `--workDir <dir>` 优先，其次是 `MY_AGENT_WORKDIR`（第二个启动器固定目录的方式），再次是应用自身 checkout 的父目录，最后是用户主目录。应用不是从一个带有效 cwd 的 shell 启动的——快捷方式没有——所以显式的答案是唯一可靠的一个。
  */
 function defaultWorkDir() {
 	const flag = process.argv.indexOf("--workDir");
@@ -57,11 +57,23 @@ function defaultWorkDir() {
 }
 
 /**
+ * 页面地址带上窗口的项目目录。
+ *
+ * 客户端从 `?cwd=` 知道"这个窗口在看哪个项目"，并把它带给 REST 与 `/mux`；不写的话两边只能
+ * 各自落回服务器默认值，切换过项目的窗口就会退回启动目录。
+ */
+function pageUrl(base, cwd) {
+	const url = new URL(base);
+	url.searchParams.set("cwd", cwd);
+	return url.toString();
+}
+
+/**
  * 经 Node 的类型剥离加载组合根并启动服务器（`@my-agent/app` 的 `start`）。
  *
  * 子进程需要自己的一套崩溃和 shutdown 监管；在进程内 import 意味着只有一个生命周期要管理，而且 `close()` 与 dev 薄脚本（`serve.ts`）的信号处理调用的是同一个。
  */
-async function bootServer(workDirAbsPath) {
+async function bootServer(cwd) {
 	// 动态 import 走包名正门（CJS 壳 + TypeScript 类型剥离）。import 失败——多半不是从仓库跑，
 	// 或依赖没装——译成一句能行动的话抛出去，由 observability 的既有上报路径接住
 	// （`bootWithinBudget` 的拒绝半会画出报告窗口）；`start()` 自己的失败原样上抛，不在这里改写。
@@ -74,8 +86,8 @@ async function bootServer(workDirAbsPath) {
 		);
 	}
 	return app.start({
-		// 选项名是 `workDirAbsPath`（StartOptions）：新会话起步的目录，绝对路径。
-		workDirAbsPath,
+		// 选项名是 `cwd`（StartOptions）：新会话起步的目录，绝对路径。
+		cwd,
 		host: "127.0.0.1",
 		// 端口 0：由操作系统挑一个空闲的，第二次启动永远不会撞上第一次，也不用预先保留一个固定数字。
 		port: 0,
@@ -306,10 +318,10 @@ app.whenReady().then(async () => {
 		return;
 	}
 
-	const workDirAbsPath = defaultWorkDir();
-	const booted = await observability.bootWithinBudget(workDirAbsPath);
+	const cwd = defaultWorkDir();
+	const booted = await observability.bootWithinBudget(cwd);
 	if (booted === null) return;
-	console.log(`desktop: server on ${booted.url}  workDir ${workDirAbsPath}`);
+	console.log(`desktop: server on ${booted.url}  workDir ${cwd}`);
 	lifecycle.serve(booted);
 
 	mainWindow = createWindow();
@@ -320,7 +332,7 @@ app.whenReady().then(async () => {
 
 	// 这台机器曾注定失败的那次加载：GPU 进程死掉、浏览器进程随之而去、导航以 `ERR_FAILED` 返回——窗口已经创建、却永远没有显示。被捕获后，它变成一份报告，而不是一次什么都没发生的启动。
 	try {
-		await mainWindow.loadURL(booted.url);
+		await mainWindow.loadURL(pageUrl(booted.url, cwd));
 	} catch (error) {
 		observability.report(LOAD_FAILED_HEADLINE, error);
 		return;
@@ -331,7 +343,7 @@ app.whenReady().then(async () => {
 		const live = lifecycle.current;
 		if (BrowserWindow.getAllWindows().length === 0 && live !== null) {
 			mainWindow = createWindow();
-			void mainWindow.loadURL(live.url).catch((error) => {
+			void mainWindow.loadURL(pageUrl(live.url, live.cwd)).catch((error) => {
 				observability.report(LOAD_FAILED_HEADLINE, error);
 			});
 		}

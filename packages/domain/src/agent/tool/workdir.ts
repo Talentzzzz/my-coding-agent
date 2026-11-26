@@ -13,10 +13,10 @@ import { isAbsolute, normalize, relative, resolve, sep } from "node:path";
  *
  * 空路径和内嵌 NUL 被拒绝，因为两者都不指名任何文件——其余形状都交给调用方，包括走出目录的 `..`。
  */
-export function resolveToolPath(workDirAbsPath: string, pathInput: string): string {
+export function resolveToolPath(cwd: string, pathInput: string): string {
 	if (pathInput.length === 0) throw new Error("Path must not be empty");
 	if (pathInput.includes("\0")) throw new Error(`Invalid path: ${pathInput}`);
-	return isAbsolute(pathInput) ? normalize(pathInput) : resolve(workDirAbsPath, pathInput);
+	return isAbsolute(pathInput) ? normalize(pathInput) : resolve(cwd, pathInput);
 }
 
 /**
@@ -26,8 +26,8 @@ export function resolveToolPath(workDirAbsPath: string, pathInput: string): stri
  * 目录之外，绝对路径是唯一诚实的答案：`../../..` 链算起来更短、读起来更差，而且它会暗示目录仍是
  * 参照系。
  */
-export function displayToolPath(workDirAbsPath: string, absPath: string): string {
-	const relPath = relative(workDirAbsPath, absPath);
+export function displayToolPath(cwd: string, absPath: string): string {
+	const relPath = relative(cwd, absPath);
 	if (relPath.length === 0) return ".";
 	if (relPath === ".." || relPath.startsWith(`..${sep}`) || isAbsolute(relPath)) return toSlashes(normalize(absPath));
 	return toSlashes(relPath);

@@ -5,6 +5,10 @@
 跟随集合与播种）；0026 的其余部分（controller 与 mux 只认 hub 一个 service、`publishRows` /
 `publishGone` 私有）继续成立
 
+取代者：[0064](0064-cwd-scoped-lists.md)（部分，2026-11-27——后果里「mux 无法再按目录压制增量……
+依赖客户端的『未知 id 丢弃』」那半：全局订阅现在按客户端指名的 `cwd` 在服务端过滤，首部与增量同
+一个过滤词）；其余后果与决定原样成立。
+
 它满足 `docs/adr/README.md` 的三条：改回去要把 `rowsBySession` / `following` / `probing` /
 `seeded` 四张容器装回 hub、把 `session_row` 帧改回整行、改回客户端的整行替换；下一个人读
 `hub.rows()` 会问「为什么每次都扫盘」，而这一次答案是**故意的**；放弃的是「一次扫描、内存供数」

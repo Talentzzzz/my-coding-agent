@@ -32,7 +32,7 @@ export function buildSystemPrompt(input: SystemPromptInput): string {
 	sections.push(
 		[
 			"## Environment",
-			`- Working directory: ${input.workDirAbsPath}`,
+			`- Working directory: ${input.cwd}`,
 			`- Platform: ${platform()}`,
 			`- Today: ${new Date().toISOString().slice(0, 10)}`,
 		].join("\n"),

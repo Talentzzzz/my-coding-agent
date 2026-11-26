@@ -109,7 +109,7 @@ interface Rig {
 	/** 剧本化 transport：给下一轮排回答。 */
 	transport: FakeTransport;
 	/** 生一个会话，并做生产里 controller 那一拍：让行被重读一遍。 */
-	birth(input: { text: string; workDirAbsPath?: string }): Promise<string>;
+	birth(input: { text: string; cwd?: string }): Promise<string>;
 	/** 建一条新连接并等它收到开场帧。 */
 	connect(): Promise<View>;
 	/**
@@ -139,7 +139,7 @@ async function openRig(): Promise<Rig> {
 		agentRepository: new AgentFileStore({ home: join(root, "agent-home"), storeDir: storeRoot }),
 	});
 	agent.replaceModels([ROW]);
-	const muxServer = createMuxServer(new MuxController(agent), {});
+	const muxServer = createMuxServer(new MuxController(agent), {}, root);
 	// 与 start 的同一套接线：controller 的删除经 sessionListeners 落到事件总线的行发布口上。
 	const sessionController = new SessionController(agent, root, sessionListeners(agent));
 
@@ -147,7 +147,7 @@ async function openRig(): Promise<Rig> {
 		agent,
 		transport,
 		async birth(input): Promise<string> {
-			const id = await agent.createAndPrompt(input.workDirAbsPath ?? root, input.text);
+			const id = await agent.createAndPrompt(input.cwd ?? root, input.text);
 			// 生产中这由 controller 的 onCreated 触发；没有它，出生之后的会话永远进不了行表。
 			await agent.refreshRow(id);
 			return id;
@@ -174,7 +174,7 @@ async function openRig(): Promise<Rig> {
 				},
 			};
 			const connection = new WebSocketConnection(socket, resolveMuxOptions({}));
-			await muxServer.accept(connection);
+			await muxServer.accept(connection, root);
 			return {
 				frames: (streamId) => serverFrameList.filter((frame) => frame.streamId === streamId),
 				sequence: () => [...serverFrameList],
@@ -206,9 +206,9 @@ const rig = await openRig();
 const releases: (() => void | Promise<void>)[] = [];
 
 /** 让会话出生并等它的第一轮落地——落地之后活半散场，会话在任何连接眼里都是冷的。 */
-async function born(text: string, workDirAbsPath?: string): Promise<string> {
+async function born(text: string, cwd?: string): Promise<string> {
 	rig.transport.setResponses([fakeAssistantMessage(`answered: ${text}`)]);
-	const id = await rig.birth({ text, ...(workDirAbsPath === undefined ? {} : { workDirAbsPath }) });
+	const id = await rig.birth({ text, ...(cwd === undefined ? {} : { cwd }) });
 	await until(() => !internalsOf(rig.agent).hasLiveHalf(id));
 	return id;
 }

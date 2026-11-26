@@ -338,7 +338,7 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 		danglingToolCallsOf([dangling]),
 		{ enablePendingToolRecovery: false },
 		{ sessionId: "recovery-smoke", declared, executeTool, ...passGates },
-		{ workDirAbsPath: process.cwd() },
+		{ cwd: process.cwd() },
 		undefined,
 		emitted,
 	);
@@ -357,7 +357,7 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 		danglingToolCallsOf([dangling]),
 		undefined,
 		{ sessionId: "recovery-smoke", declared, executeTool, ...passGates },
-		{ workDirAbsPath: process.cwd() },
+		{ cwd: process.cwd() },
 		undefined,
 		emitted,
 	);
@@ -375,7 +375,7 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 		danglingToolCallsOf([dangling]),
 		{ answers: { call_x: { approved: true } } },
 		{ sessionId: "recovery-smoke", declared, executeTool, ...suspendingGate },
-		{ workDirAbsPath: process.cwd() },
+		{ cwd: process.cwd() },
 		undefined,
 		emitted,
 	);
@@ -397,7 +397,7 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 		danglingToolCallsOf([dangling]),
 		{ answers: { call_x: { approved: true } } },
 		{ sessionId: "recovery-smoke", declared: [], executeTool, ...suspendingGate },
-		{ workDirAbsPath: process.cwd() },
+		{ cwd: process.cwd() },
 		undefined,
 		emitted,
 	);

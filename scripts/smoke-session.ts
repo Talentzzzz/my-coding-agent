@@ -2495,7 +2495,7 @@ async function exerciseLeafDurability(): Promise<void> {
 	// move writes, and a session that never moved has none.
 	const fixtureStem = join(root, "fixture-no-leaf");
 	const fixtureStamp = new Date().toISOString();
-	const fixtureMeta = { version: CURRENT_SESSION_VERSION, id: "fixture-no-leaf", timestamp: fixtureStamp, workDir: root };
+	const fixtureMeta = { version: CURRENT_SESSION_VERSION, id: "fixture-no-leaf", timestamp: fixtureStamp, cwd: root };
 	const fixtureLines = [
 		{ type: "message", id: "fx-u1", parentId: null, timestamp: fixtureStamp, message: { role: "user", content: [{ type: "text", text: "fixture one" }] } },
 		{ type: "message", id: "fx-a1", parentId: "fx-u1", timestamp: fixtureStamp, message: { role: "assistant", content: [{ type: "text", text: "fixture answer" }] } },

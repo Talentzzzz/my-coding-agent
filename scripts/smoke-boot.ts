@@ -118,7 +118,7 @@ const modelPort: ModelPort = {
 		return outer;
 	},
 };
-const server: BootedServer = await start({ workDirAbsPath: workDir, port: 0, modelPort: modelPort });
+const server: BootedServer = await start({ cwd: workDir, port: 0, modelPort: modelPort });
 
 try {
 	process.stdout.write(`booted on ${server.url} (port ${server.port})\n`);

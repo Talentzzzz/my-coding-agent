@@ -703,10 +703,17 @@ export class MuxClient {
 	}
 }
 
-/** 由此服务端服务的页面的通道位置。同源，一条固定路径。 */
-export function muxUrl(location: { protocol: string; host: string }): string {
+/**
+ * 由此服务端服务的页面的通道位置。同源，一条固定路径。
+ *
+ * 页面自己的 `?cwd=` 原样带去握手的 query：服务端按它过滤首部与行增量。没有它就由服务器
+ * 落回自己的目录——浏览器直接打开 dev 页面时就是这种情况。
+ */
+export function muxUrl(location: { protocol: string; host: string; search?: string }): string {
 	const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-	return `${scheme}//${location.host}/mux`;
+	const cwd = new URLSearchParams(location.search ?? "").get("cwd")?.trim();
+	const query = cwd === undefined || cwd === "" ? "" : `?cwd=${encodeURIComponent(cwd)}`;
+	return `${scheme}//${location.host}/mux${query}`;
 }
 
 /** 建立在浏览器自带 `WebSocket` 之上的 socket 工厂。 */

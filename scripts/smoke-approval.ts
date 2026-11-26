@@ -776,7 +776,7 @@ const restartHome = await mkdtemp(join(tmpdir(), "my-agent-approval-restart-home
 // 经 MY_AGENT_HOME 读到的同一布局。
 new ModelManager({ agentRepository: new AgentFileStore({ home: restartHome, storeDir: join(restartHome, "sessions") }) }).replaceRows(modelConfigList);
 const restartFake = createFakeTransport();
-const first = await start({ workDirAbsPath: restartRoot, port: 0, modelPort: restartFake.modelPort, settingsHome: restartHome });
+const first = await start({ cwd: restartRoot, port: 0, modelPort: restartFake.modelPort, settingsHome: restartHome });
 let restartSessionId = "";
 try {
 	// Startup selects nothing — there is no landing question at all — so the session this half drives
@@ -958,13 +958,13 @@ interface Graph {
 	close(): Promise<void>;
 }
 
-async function serve(agent: Agent, workDirAbsPath: string): Promise<Graph> {
-	const muxServer = createMuxServer(new MuxController(agent), { heartbeatIntervalMs: 150 });
+async function serve(agent: Agent, cwd: string): Promise<Graph> {
+	const muxServer = createMuxServer(new MuxController(agent), { heartbeatIntervalMs: 150 }, cwd);
 	const listeners = sessionListeners(agent);
 	const router = new Router(
 		createRoutes({
-			systemController: new SystemController(agent, workDirAbsPath),
-			sessionController: new SessionController(agent, workDirAbsPath, listeners),
+			systemController: new SystemController(agent, cwd),
+			sessionController: new SessionController(agent, cwd, listeners),
 		}),
 	);
 	const httpServerHandle = await createServer({ router, clientDir: "packages/web/dist", onUpgrade: muxUpgrade(muxServer) });

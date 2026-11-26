@@ -31,19 +31,19 @@ export function createWriteTool(): Tool<typeof parameters> {
 		parameters,
 		executionMode: "sequential",
 		async execute(_toolCallId, params, run, signal) {
-			return runWrite(run.workDirAbsPath, params, signal);
+			return runWrite(run.cwd, params, signal);
 		},
 	};
 }
 
 export async function runWrite(
-	workDirAbsPath: string,
+	cwd: string,
 	params: WriteParams,
 	signal?: AbortSignal,
 ): Promise<ReturnType<typeof textResult>> {
 	throwIfAborted(signal);
-	const absPath = resolveToolPath(workDirAbsPath, params.path);
-	const relPath = displayToolPath(workDirAbsPath, absPath);
+	const absPath = resolveToolPath(cwd, params.path);
+	const relPath = displayToolPath(cwd, absPath);
 	const existing = await stat(absPath).catch(() => undefined);
 	if (existing?.isDirectory()) throw new Error(`Not a file (it is a directory): ${relPath}`);
 

@@ -149,19 +149,22 @@ function parseJsonlFile(absFilePath: string): SessionRow[] {
  * 内联，分层重构 §2.3）。
  */
 function readStateFile(absJsonPath: string): SessionState {
-	const raw = JSON.parse(readFileSync(absJsonPath, "utf8")) as SessionState;
+	// 2026-11-27：盘上字段从 `workDir` 改名为 `cwd`，版本号不动。旧快照照旧读取，下一次写快照时
+	// 自然换成新名字——不需要迁移，也不会因为改名丢掉一个会话。
+	const raw = JSON.parse(readFileSync(absJsonPath, "utf8")) as SessionState & { workDir?: unknown };
+	const cwd = raw.cwd ?? raw.workDir;
 	if (
 		typeof raw?.id !== "string" ||
 		typeof raw?.timestamp !== "string" ||
-		typeof raw?.workDir !== "string" ||
-		raw.workDir === ""
+		typeof cwd !== "string" ||
+		cwd === ""
 	) {
 		throw new Error(`Session file is not a valid my-agent session: ${absJsonPath}`);
 	}
 	if (raw.version !== CURRENT_SESSION_VERSION) {
 		throw new Error(`Session version ${String(raw.version)} is not this build's ${CURRENT_SESSION_VERSION}: ${absJsonPath}`);
 	}
-	return raw;
+	return { ...raw, cwd };
 }
 
 // ============================================================================

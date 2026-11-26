@@ -30,7 +30,7 @@ const CLIENT_DIR = fileURLToPath(new URL("../../web/dist", import.meta.url));
  * 整个服务器就是这一次调用，因为嵌入它的宿主——dev 薄脚本（`scripts/serve.ts`）、smoke 脚本、桌面 shell——不应该被迫重建 wiring 描述的对象图。组合根只提供这个程序化入口，自身不拥有任何 CLI。
  */
 export async function start(options: StartOptions): Promise<BootedServer> {
-	const workDirAbsPath = options.workDirAbsPath;
+	const cwd = options.cwd;
 	const host = options.host ?? "127.0.0.1";
 	const port = options.port ?? 8080;
 
@@ -61,17 +61,18 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 	// `agent`，每次调用收「这条连接」与「帧里的参数」（ADR-0061）。顺序之所以重要，仅仅因为每条连接
 	// 的第一帧就是 overview，所以编排层必须能在任何窗口开口之前回答"有哪些会话"——那正是行读取的现算来源。
 	const muxController = new MuxController(agent);
-	const muxServer = createMuxServer(muxController, options.mux ?? {});
-	// 两个 REST controller 与 mux 面对同一件东西：编排层本身；`workDirAbsPath` 是服务器自己的默认值，
+	// 握手没带 `?cwd=` 的连接收服务器自己的目录：与 REST 端点缺席时同一个默认值。
+	const muxServer = createMuxServer(muxController, options.mux ?? {}, cwd);
+	// 两个 REST controller 与 mux 面对同一件东西：编排层本身；`cwd` 是服务器自己的默认值，
 	// 编排层不拥有它——平铺着递过去，没有一只聚合袋。
 	// listener 只接给会话 controller：那四个回调说的都是"某个会话身上发生了什么"，而会改动行的命令
 	// 全在它身上（system controller 只读）。
 	const listeners = sessionListeners(agent);
 	const router = new Router(
 		createRoutes({
-			systemController: new SystemController(agent, workDirAbsPath),
+			systemController: new SystemController(agent, cwd),
 			// run 失败是关于一次运行的事实，而不是关于某个仍开着的请求，且是 transport 的分内事：见 {@link sessionListeners}，那是它唯一的家，smoke 借此可以经由与本服务器相同的函数接线。
-			sessionController: new SessionController(agent, workDirAbsPath, listeners),
+			sessionController: new SessionController(agent, cwd, listeners),
 		}),
 	);
 
@@ -88,7 +89,7 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 	return {
 		url: `http://${host}:${bound}`,
 		port: bound,
-		workDirAbsPath,
+		cwd,
 		agent,
 		muxServer,
 		httpServerHandle,

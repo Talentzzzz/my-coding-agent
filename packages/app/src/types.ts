@@ -6,7 +6,7 @@ import type { HttpServerHandle, MuxOptions, MuxServer } from "@my-agent/trigger"
 
 export interface StartOptions {
 	/** agent 可以触碰的目录。 */
-	workDirAbsPath: string;
+	cwd: string;
 	/** 绑定地址。默认 `127.0.0.1`：这个服务器只服务自己的机器。 */
 	host?: string;
 	/**
@@ -48,7 +48,7 @@ export interface BootedServer {
 	/** client 和 API 可达的地址，端口是实际绑定的那个。 */
 	url: string;
 	port: number;
-	workDirAbsPath: string;
+	cwd: string;
 	/** 本进程唯一的编排层：命令、快照、订阅与行都在它身上，REST 与 mux 面对的是同一个它（ADR-0047）。 */
 	agent: Agent;
 	/** 常驻连接层：每个升级的 socket 一个。 */

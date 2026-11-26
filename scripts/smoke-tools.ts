@@ -130,7 +130,7 @@ function tool(name: string): Tool<any> {
 }
 
 /** This script's run values: the temp directory it writes into, and the settings' default timeouts. */
-const run = { workDirAbsPath: root };
+const run = { cwd: root };
 
 async function call(name: string, args: unknown): Promise<{ text: string; details?: unknown; error?: string }> {
 	try {
@@ -257,10 +257,10 @@ try {
 	const echo = await call("bash", { command: "echo hello-from-bash" });
 	check("runs a command", echo.text.includes("hello-from-bash"), echo.text);
 	check("reports the exit code", echo.text.includes("exited with code 0"), echo.text);
-	const workDirAbsPath = await call("bash", {
+	const cwd = await call("bash", {
 		command: process.platform === "win32" ? "cd" : "pwd",
 	});
-	check("runs in the directory", workDirAbsPath.text.toLowerCase().includes(root.toLowerCase().replace(/\\/g, "\\")), `${workDirAbsPath.text} vs ${root}`);
+	check("runs in the directory", cwd.text.toLowerCase().includes(root.toLowerCase().replace(/\\/g, "\\")), `${cwd.text} vs ${root}`);
 	const failure = await call("bash", { command: "exit 3" });
 	check("reports a non-zero exit", failure.text.includes("exited with code 3"), failure.text);
 	// An hour is the shipped ceiling, so a ten-minute request now runs uncapped and says nothing about
@@ -278,7 +278,7 @@ try {
 	const capped = await cappedTool.execute(
 		"test",
 		{ command: "echo y", timeout_ms: 1_000_000 },
-		{ workDirAbsPath: root, bash: { defaultTimeoutMs: 60_000, maxTimeoutMs: 1_000 } },
+		{ cwd: root, bash: { defaultTimeoutMs: 60_000, maxTimeoutMs: 1_000 } },
 		undefined,
 		undefined,
 	);
@@ -291,7 +291,7 @@ try {
 
 	process.stdout.write("no fence around the working directory\n");
 	// The directory is the frame a relative path is read in, not a boundary: an absolute path is taken
-	// as it stands and `..` walks out of it, which is the whole point of a workDirAbsPath rather than a fence.
+	// as it stands and `..` walks out of it, which is the whole point of a cwd rather than a fence.
 	const outsideRoot = await mkdtemp(join(tmpdir(), "my-agent-tools-outside-"));
 	await writeFile(join(outsideRoot, "outside.txt"), "reachable\n", "utf8");
 	const absoluteOutside = await call("read", { path: join(outsideRoot, "outside.txt") });
@@ -369,7 +369,7 @@ async function exerciseSessionManager(): Promise<void> {
 	const header = sessionManager.getState(session);
 	check("writes a versioned snapshot", header?.version === CURRENT_SESSION_VERSION, String(header?.version));
 	check("stamped with an ISO time", typeof header?.timestamp === "string" && !Number.isNaN(Date.parse(header.timestamp)), header?.timestamp);
-	check("naming the directory it belongs to", header?.workDir === resolvePath(root), header?.workDir);
+	check("naming the directory it belongs to", header?.cwd === resolvePath(root), header?.cwd);
 	// 扁平 store（id 就是地址）：文件名就是 `<id>.jsonl`，没有别的前缀可依。
 	check("the file leads with the creation stamp", (session.sessionFileAbsPath ?? "").endsWith(`${session.sessionId}.jsonl`), String(session.sessionFileAbsPath));
 	check("derives a title from the first user message", sessionManager.getTitle(session) === "first question", sessionManager.getTitle(session));
@@ -564,7 +564,7 @@ async function exerciseFileFormat(): Promise<void> {
 	await writeFile(path, `${lines.join("\n")}\n`, "utf8");
 	await writeFile(
 		sessionStatePath(path),
-		`${JSON.stringify({ version: CURRENT_SESSION_VERSION, id, timestamp: createdAt, workDir: resolvePath(root) }, null, "\t")}\n`,
+		`${JSON.stringify({ version: CURRENT_SESSION_VERSION, id, timestamp: createdAt, cwd: resolvePath(root) }, null, "\t")}\n`,
 		"utf8",
 	);
 
@@ -953,11 +953,11 @@ function answerMessage(text: string, at: number): Message {
 async function writeIdleSession(storeDir: string, workDir: string, sourceFile: string, at: number): Promise<string> {
 	// ADR-0021 之后编排层按 id 现开文件，而 id→路径的唯一规则是扁平 store 里的 `<id>.jsonl`
 	// ——手写的 fixture 因此必须写进 store 本身，`open(id)` 才找得到它；工作目录仍由快照的
-	// `workDir` 指名，与存放位置无关。
+	// `cwd` 指名，与存放位置无关。
 	const file = join(storeDir, "idle-session.jsonl");
 	await writeFile(
 		sessionStatePath(file),
-		`${JSON.stringify({ version: CURRENT_SESSION_VERSION, id: "idle-session", timestamp: new Date(at).toISOString(), workDir: resolvePath(workDir) }, null, "\t")}\n`,
+		`${JSON.stringify({ version: CURRENT_SESSION_VERSION, id: "idle-session", timestamp: new Date(at).toISOString(), cwd: resolvePath(workDir) }, null, "\t")}\n`,
 		"utf8",
 	);
 	const lines: string[] = [];
@@ -1393,18 +1393,18 @@ function exerciseDiffs(): void {
  * head and tail plus the archive's path — so nothing is lost, and the agent can read the rest back.
  */
 function exerciseSpilling(): void {
-	const workDirAbsPath = root;
+	const cwd = root;
 	const middle = Array.from({ length: 10_000 }, (_, index) => `line-${index} ${"y".repeat(8)}`).join("\n");
 	const content = [{ type: "text" as const, text: `BEGIN-OF-OUTPUT\n${middle}\nEND-OF-OUTPUT` }];
 
-	const small = contextManager.spillIfOversized({ workDirAbsPath, sessionId: "spill-session", toolName: "bash", toolCallId: "small-call", content: [{ type: "text", text: "small" }] });
+	const small = contextManager.spillIfOversized({ cwd, sessionId: "spill-session", toolName: "bash", toolCallId: "small-call", content: [{ type: "text", text: "small" }] });
 	check("a small result is not touched", small === undefined);
 
-	const view = contextManager.spillIfOversized({ workDirAbsPath, sessionId: "spill-session", toolName: "bash", toolCallId: "spill/call:1", content });
+	const view = contextManager.spillIfOversized({ cwd, sessionId: "spill-session", toolName: "bash", toolCallId: "spill/call:1", content });
 	check("an oversized result comes back as a view", view !== undefined);
 	if (!view) return;
 	const shown = view.find((block) => block.type === "text");
-	const { absPath, relPath } = spillPathFor(workDirAbsPath, "spill-session", "bash", "spill/call:1");
+	const { absPath, relPath } = spillPathFor(cwd, "spill-session", "bash", "spill/call:1");
 	const archived = existsSync(absPath) ? readFileSync(absPath, "utf8") : "";
 	check("the full text is archived under the directory", archived.startsWith("BEGIN-OF-OUTPUT") && archived.endsWith("END-OF-OUTPUT"), absPath);
 	check("under the path the view names", archived.length > 0 && shown?.type === "text" && shown.text.includes(relPath), relPath);
@@ -1413,7 +1413,7 @@ function exerciseSpilling(): void {
 	check("and drops the middle", shown?.type === "text" && !shown.text.includes("line-5000"));
 	check("and says how to read the rest", shown?.type === "text" && shown.text.includes("use the read tool"));
 
-	const again = contextManager.spillIfOversized({ workDirAbsPath, sessionId: "spill-session", toolName: "bash", toolCallId: "spill/call:1", content });
+	const again = contextManager.spillIfOversized({ cwd, sessionId: "spill-session", toolName: "bash", toolCallId: "spill/call:1", content });
 	check("a second pass reuses the archive without rewriting it", again !== undefined && existsSync(absPath));
 }
 

@@ -281,7 +281,7 @@ async function handleItem(id: string, item: { type: string; [key: string]: unkno
 	if (item.type === "baseline") {
 		const session = item.session as {
 			id: string;
-			workDirAbsPath: string;
+			cwd: string;
 			model: string;
 			thinkingLevel: string;
 			phase: SessionPhase;
@@ -289,7 +289,7 @@ async function handleItem(id: string, item: { type: string; [key: string]: unkno
 			messages: unknown[];
 		};
 		pass(
-			`\nbaseline ${session.id}\n  workDirAbsPath=${session.workDirAbsPath}\n  model=${session.model}\n  thinking=${session.thinkingLevel}\n  phase=${session.phase}\n  approvals=${session.pendingApprovals.length}\n  messages=${session.messages.length}`,
+			`\nbaseline ${session.id}\n  cwd=${session.cwd}\n  model=${session.model}\n  thinking=${session.thinkingLevel}\n  phase=${session.phase}\n  approvals=${session.pendingApprovals.length}\n  messages=${session.messages.length}`,
 		);
 
 		// 第二条流正是要点：服务器指名了一个 session，本脚本像标签页那样经 mux 挂到它上面。
@@ -437,7 +437,7 @@ async function gatedDeletes(): Promise<void> {
 		{
 			const gate = holdGate();
 			await seedModelRow(home);
-			const http = await start({ workDirAbsPath: workDir, port: 0, settingsHome: home, modelPort: gate.modelPort });
+			const http = await start({ cwd: workDir, port: 0, settingsHome: home, modelPort: gate.modelPort });
 			try {
 				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "出生的那条消息" });
 				const id = String(born.payload.sessionId ?? "");
@@ -490,7 +490,7 @@ async function gatedDeletes(): Promise<void> {
 			const fake = createFakeTransport();
 			fake.setResponses([fakeAssistantMessage("出生那轮的普通回答"), fakeAssistantMessage(fakeToolCall("bash", { command: "echo parked" }))]);
 			await seedModelRow(home);
-			const http = await start({ workDirAbsPath: workDir, port: 0, settingsHome: home, modelPort: fake.modelPort });
+			const http = await start({ cwd: workDir, port: 0, settingsHome: home, modelPort: fake.modelPort });
 			try {
 				const quieted = await localCall("PATCH", `${http.url}/api/settings`, { patch: { approval: { bash: true } } });
 				if (quieted.status !== 200) fail(`patching the approval baseline answered ${quieted.status}, expected 200`);
@@ -537,7 +537,7 @@ async function gatedDeletes(): Promise<void> {
 		// 提交标记（`.json`）已走，一切查 state 的新写入方——包括这条 PATCH 路径上的 open——都读到
 		// 「没有这个会话」。不靠 sleep：gate 挂起、轮询到进闸、放行、删除完成，各拍都是事实。
 		{
-			const http = await start({ workDirAbsPath: workDir, port: 0, settingsHome: home });
+			const http = await start({ cwd: workDir, port: 0, settingsHome: home });
 			try {
 				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "删除闸内的会话" });
 				const id = String(born.payload.sessionId ?? "");
@@ -641,7 +641,7 @@ async function main(): Promise<void> {
 	const bodyless = await request("POST", "/api/sessions");
 	if (bodyless.status !== 400) fail(`a bodyless birth answered ${bodyless.status}, expected 400`);
 	else pass("a bodyless birth is refused (400)");
-	const textless = await request("POST", "/api/sessions", { workDirAbsPath: base });
+	const textless = await request("POST", "/api/sessions", { cwd: base });
 	if (textless.status !== 400) fail(`a birth with no text answered ${textless.status}, expected 400`);
 	else pass("a birth with no text is refused (400)");
 

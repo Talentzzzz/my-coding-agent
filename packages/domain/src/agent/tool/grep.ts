@@ -30,20 +30,20 @@ export function createGrepTool(): Tool<typeof parameters> {
 		parameters,
 		executionMode: "parallel",
 		async execute(_toolCallId, params, run, signal, onUpdate) {
-			return runGrep(run.workDirAbsPath, params, { signal, onUpdate });
+			return runGrep(run.cwd, params, { signal, onUpdate });
 		},
 	};
 }
 
 export async function runGrep(
-	workDirAbsPath: string,
+	cwd: string,
 	params: GrepParams,
 	hooks: { signal?: AbortSignal; onUpdate?: (partial: ToolResult<unknown>) => void } = {},
 ): Promise<ToolResult<unknown>> {
 	throwIfAborted(hooks.signal);
-	const absRoot = params.path === undefined ? workDirAbsPath : resolveToolPath(workDirAbsPath, params.path);
+	const absRoot = params.path === undefined ? cwd : resolveToolPath(cwd, params.path);
 	const info = await stat(absRoot).catch(() => undefined);
-	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(workDirAbsPath, absRoot)}`);
+	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(cwd, absRoot)}`);
 
 	let regExp: RegExp;
 	try {
@@ -81,7 +81,7 @@ export async function runGrep(
 			if (!regExp.test(line)) continue;
 			matchCount += 1;
 			if (hits.length < MAX_MATCHES) {
-				hits.push(`${displayToolPath(workDirAbsPath, absPath)}:${index + 1}: ${line.trim().slice(0, MAX_LINE_LENGTH)}`);
+				hits.push(`${displayToolPath(cwd, absPath)}:${index + 1}: ${line.trim().slice(0, MAX_LINE_LENGTH)}`);
 			}
 			hooks.onUpdate?.(textResult(`${matchCount} matches`));
 		}
