@@ -1,7 +1,7 @@
 # 05 - review 修复：过期注释、死公开面、ADR 取代注记、smoke 契约补钉
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 Blocked-by: 04（代码与文档票都已合入）
 
 ## 背景与指针
@@ -127,3 +127,32 @@ node scripts/smoke-stream.ts
 
 `Status: resolved` + `## Answer`（逐条修了什么、验证结果、明确不修的四条与理由），提交并合并
 `integration/subscriptions-into-domain` 的最新 tip，向合并者报告。
+
+## Answer
+
+- **过期注释**：`SessionSubscription` 的文档改为「窗口与侧栏是同一会话 map 里的两条 owner 记录」，
+  分发按 owner 键控、撤销也走 owner；`GlobalSubscription` 改为按 owner（连接）键控，baseline 顺序引
+  ADR-0062。trigger 三处（`controllers/mux.ts` 类头、`types.ts` 的 `MuxConnection`、`mux.ts` 的
+  `MuxServer`）同步为「`MuxConnection` 只有 `socket`、订阅状态与顺序归编排层、连接集合是存活的唯一来源
+  但不参与帧分发」。
+- **`SubscriptionSink` 退役**：全树消费者只有 `agent.ts` 的私有 `deliverBaseline`；该 interface 移成
+  `agent.ts` 内的非导出类型，`types.ts` 与 `index.ts` 的导出删除。`npm run check` 绿证明没有漏网消费者。
+- **`smoke-session.ts` 英文 docblock**：`onSessionEvent` 的注释翻成中文，语义不变（订阅表住编排层、
+  `Agent.subscribe` 收 owner 与 sub、每次调用用新 owner 保持独立监听者语义）。
+- **ADR 注记（只增不改）**：0061 顶部加「取代者：0062」一行；0047 状态段追加「交付顺序半由 0062 补齐：
+  订阅表形状、`GlobalSubscription.baseline` 与 `snapshotFor` 退场」；0062 背景末尾补一句「0047 把
+  baseline 的交付放进 `Agent`，本篇把交付顺序也放进去，承诺由此补齐」。README 的 0062 行原本已有
+  「注记见各篇」，加注后仍为真。
+- **`smoke-subscribe.ts`**：删掉直接驱动 domain `subscribeGlobal` 的守卫块（连同不再使用的 `SessionRow`
+  import），保留帧面的 overview 先于行增量断言；分支移动处新增两条帧面断言——`branch_changed` 事件索引
+  小于本次重发的 baseline 索引，且 `settle` 之后 baseline 总数恰好是 `branchBaselinesBefore + 1`。
+- **红证**：临时交换 `emitEvent` 里 event / baseline 的交付顺序，`smoke-subscribe` 在
+  「branch_changed 事件先于这次重发的 baseline」处红（`event@2 newBaseline@1`，exit 1）；还原后绿。
+- **验证**：`npm run check` exit 0；`smoke-subscribe` exit 0；`smoke-session` exit 0；
+  `smoke-mux` exit 0；`smoke-stream` exit 0。本机 `smoke-session` 出现过与本票无关的时序抖动
+  （并行运行时 before_tool / compaction 断言失败），单独重跑通过。
+- **明确不修（judgement calls）**：session / global 两半的 `Pending*` 记录与投递 / 撤销小方法不抽共享层；
+  `removeSessionRecord` 保持按记录身份扫描 owner map；`GlobalSubscriptionRecord.finish` 与局部 `settle`
+  的命名不动；`smoke-subscribe` 旧行的内联三元不做机械替换；`frames.ts` 的函数与文件头不动；
+  `smoke-api` 的 `parentId` 与 `smoke-projection` 的根名两条既有红不追。
+

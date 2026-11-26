@@ -271,12 +271,11 @@ function homeOf(agent: Agent): string {
 }
 
 /**
- * Subscribe to the session's own event stream.
+ * 订阅这个会话自己的事件流。
  *
- * Dispatch lives on the orchestrator itself now (ADR-0047): subscriptions are addressed by an
- * owner (ticket 01), and nothing has to be captured at construction to hear a session's events.
- * Each call gets a fresh owner, preserving the old semantics of "every subscription is its own
- * independent listener"; no call site takes an unsubscribe handle.
+ * 分发现在住在编排层自己身上（ADR-0047）：订阅以 owner 为地址（票 01），构造时不必捕获任何东西
+ * 就能听到会话的事件。`Agent.subscribe` 收 owner 与 sub；每次调用用一个新 owner，保持「每次订阅
+ * 都是独立监听者」的旧语义；没有调用点拿退订句柄。
  */
 function onSessionEvent(agent: Agent, listener: SessionEventListener): void {
 	agent.subscribe({}, sidOf(agent), { event: listener });

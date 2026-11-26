@@ -37,7 +37,6 @@ export type {
 	SessionSubscription,
 	GlobalSubscription,
 	SubscriptionOwner,
-	SubscriptionSink,
 	Settings,
 	UsageTotals,
 } from "./agent/types.ts";

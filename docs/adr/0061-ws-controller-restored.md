@@ -7,6 +7,9 @@ backpressure 五个 smoke 全绿，协议零变化）
 `MuxServer` 收 `(agent, options)`），实质上是恢复 [0058](0058-ws-controller-and-connection-record.md) 的决定
 1、2、3，只换掉 0058 里已经被 0059 赢下的那一半。
 
+取代者：[0062](0062-subscriptions-own-delivery-order.md)——决定 2 与「保留的不变量」第 2、3 条
+（交付契约与连接字段）自此归订阅契约。
+
 ## 背景
 
 0058 为「两条入口同形」立了 `MuxController`（每进程一份、方法收 `connection`），并把 `MuxConnection`
