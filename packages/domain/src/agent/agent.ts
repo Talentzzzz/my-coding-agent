@@ -60,7 +60,6 @@ import type {
 	Hooks,
 	SessionRow,
 	SubscriptionOwner,
-	SubscriptionSink,
 	SnapshotInput,
 	ThinkingLevel,
 	Tool,
@@ -157,6 +156,20 @@ interface GlobalSubscriptionRecord {
 type PendingRow =
 	| { kind: "row"; row: SessionRow }
 	| { kind: "gone"; sessionId: string };
+
+/**
+ * `deliverBaseline` 交付 baseline 的两口：拿到状态，或者拿到失败。
+ *
+ * 刻意只有两个成员：订阅方对「baseline 从哪来」没有发言权——活半还是冷半是编排层内部的决策，
+ * sink 只收结果。错误归因的措辞（用户可读的帧文案）不归编排层，交的是原始 error 对象。
+ * 它只是本文件的私有形状，不属于 `Agent` 的公开面。
+ */
+interface SubscriptionSink {
+	/** baseline，恰好一次：活半同步到达，冷半在盘上重放完成后异步到达。 */
+	onBaseline(snapshot: SessionSnapshot): void;
+	/** 冷读取失败（含未知会话），恰好一次；活半不存在失败。此后不再有任何交付。 */
+	onError(error: unknown): void;
+}
 
 /**
  * 本进程跑的每一段对话共有的编排服务。

@@ -32,8 +32,9 @@ export function createMuxConnection(socket: WebSocketConnection): MuxConnection 
  * 只在构造和三个委派点（`accept` / `handle` / `forget`）相遇，自己不认识 `Agent`。
  *
  * 整个进程各一个定时器，而不是每条连接一个：一百个空闲窗口不应该是一百个 interval，而按连接计
- * 的定时器会让"这个服务器多久 ping 一次"变成一个有一百个答案的问题。连接集合只用于存活探测与
- * 关停——它不参与任何分发；一条上行帧直接进它所属的连接。
+ * 的定时器会让"这个服务器多久 ping 一次"变成一个有一百个答案的问题。连接集合是存活的唯一来源：
+ * `handle` 先查成员资格，`pingAll` / `heartbeatAll` / 关停遍历它；它不参与帧的分发——一条上行帧
+ * 直接进它所属的连接。
  */
 export class MuxServer {
 	private readonly connections = new Set<MuxConnection>();

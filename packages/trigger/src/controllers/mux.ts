@@ -6,17 +6,18 @@ import type { MuxConnection } from "../types.ts";
  * ws 面的 controller：与 `SystemController` / `SessionController` 平级，方法收「这条连接」与
  * 「帧里的参数」两样东西（ADR-0058、ADR-0061）。
  *
- * 它只持 `agent`，没有任何连接级字段——连接的全部状态住 {@link MuxConnection} 那份记录里，随调用
- * 递进来，在那儿现读现写，调用结束就丢。这与 ADR-0006 对服务的纪律是同一条：状态在用到它的那一行
- * 现取，服务本身无属性。于是「一条连接现在在看什么」只有一个答案，而 controller 每进程一份。
+ * 它只持 `agent`，没有任何连接级字段——`MuxConnection` 只有 `socket`，随调用递进来。这与 ADR-0006
+ * 对服务的纪律是同一条：状态在用到它的那一行现取，服务本身无属性；订阅状态住编排层的订阅契约，
+ * owner 就是这条连接（ADR-0062）。所以 controller 每进程一份，方法收连接与帧参数，自己不留连接级
+ * 字段。
  *
  * 分工（票 01 起）：**顺序归订阅契约（domain）**——baseline 之前到达的域事件 / 状态由编排层扣住，
  * baseline 交付之后按原序放；**帧的措辞归 `frames.ts`**；controller 只决定**何时发**，把连接自己的
  * 回调挂到 `Agent.subscribe` 上。第二个 `open` 的幂等与 `branch_changed` 的重发也在编排层，所以这里
  * 只剩四个动词、没有私有步骤。
  *
- * 它懂会话语义（会话 id、baseline 时机、哪些帧归哪条流），不认识 socket 的机械（握手、帧编解码、
- * 队列、背压、`1013`、存活探测）——那些是 `WebSocketConnection` 的。
+ * 它懂会话 id 与哪些帧归哪条流，不认识 baseline 的时机与顺序（归编排层），也不认识 socket 的机械
+ * （握手、帧编解码、队列、背压、`1013`、存活探测）——后者是 `WebSocketConnection` 的。
  */
 export class MuxController {
 	private readonly agent: Agent;

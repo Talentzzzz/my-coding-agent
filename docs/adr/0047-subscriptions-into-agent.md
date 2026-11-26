@@ -2,7 +2,9 @@
 
 日期：2026-11-23 · 状态：已接受，**已落地**（决定 2 的公开面清单由
 [0056](0056-failure-reported-by-orchestrator.md) **部分调整**：`publishFailure` 已私有化，订阅表与
-`subscribe` / `snapshotFor` / `subscribeGlobal` 不动）
+`subscribe` / `snapshotFor` / `subscribeGlobal` 不动）。交付顺序半由
+[0062](0062-subscriptions-own-delivery-order.md) 补齐：订阅表形状、`GlobalSubscription.baseline` 与
+`snapshotFor` 退场。
 取代：[0046](0046-case-layer-retired.md) 的决定 2、3（订阅表与行折算住 trigger 的 `SessionEvents`；组合根调 `bind`）；
 [0015](0015-snapshot-suspended-marker.md) 族「per-session 的分发表归宿主」那一半，
 [0017](0017-fanout-folded-into-agent.md) 只把 fanout 收进编排层、订阅者表仍留宿主的边界

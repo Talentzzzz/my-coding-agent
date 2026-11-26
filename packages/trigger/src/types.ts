@@ -37,8 +37,9 @@ export type ResolvedMuxOptions = Required<MuxOptions>;
  * 一条常驻连接的记录，纯数据——自票 02 起只剩 `socket`。
  *
  * 它仍是 ws 面的「请求自己」：controller 每次调用都收它当一级参数，自己不留任何连接级字段——
- * 与 REST 的 `(params, request, response)` 同一个形状（ADR-0058、ADR-0061）。它没有方法：写它的
- * 动词住 `MuxController`，协议机械住 `WebSocketConnection`。
+ * 与 REST 的 `(params, request, response)` 同一个形状（ADR-0058、ADR-0061）。它没有可写状态：
+ * controller 只读它的 `socket`，会话订阅的写动词在编排层（ADR-0062），协议机械住
+ * `WebSocketConnection`。
  *
  * 曾经挂在这里的会话观看表、全局开场暂存、退订句柄与死亡栓都已收进编排层的订阅契约：订阅的地址
  * 就是这条记录（`Agent.subscribe` / `subscribeGlobal` 的 owner），首部之前的域事件与行由编排层

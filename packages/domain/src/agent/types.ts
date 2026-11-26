@@ -1009,11 +1009,12 @@ export type SubscriptionOwner = object;
  * 一个会话的一个订阅者：要什么由实现了哪几个可选方法说，不要由某个标志位说（ADR-0047）。
  *
  * 一张按会话的表装下了此前两张表（观看者与分发表）的同一批消费者——窗口要 baseline、事件、
- * 状态与告别，侧栏只要事件与状态，两者同住一个 Set。没有实现的成员就是没有兴趣：没有 `baseline`
- * 就不读盘、不交初始状态。
+ * 状态与告别，侧栏只要事件与状态；它们不再是同一个 `Set` 里的两个元素，而是同一会话 map 里的
+ * 两条 owner 记录（ADR-0062）。没有实现的成员就是没有兴趣：没有 `baseline` 就不读盘、不交初始状态。
  *
  * 它是 `Agent` 的公开词汇，因为订阅表住在编排层上（hub 退场后，ADR-0046/0047）：编排层发布事件、
- * 折算行、按 id 分发；「有几条连接、哪条断线了」仍只有传输面知道，它只是把自己的元素挂上来。
+ * 折算行、按 owner 键控分发——owner 就是那条连接，所以「这个 owner 订了什么」由编排层作答，
+ * 撤销也走 owner（ADR-0062），它只是把自己的元素挂上来。
  */
 export interface SessionSubscription {
 	event?(event: AgentSessionEvent): void;
@@ -1028,32 +1029,19 @@ export interface SessionSubscription {
 	failure?(message: string): void;
 }
 
-/** 这台机器上的列表：无键，所以不是按会话的订阅。 */
+/** 这台机器上的列表：按 owner（连接）键控，不是按会话的订阅。 */
 export interface GlobalSubscription {
 	/**
 	 * 首部（整表）：声明它 = 要初始列表；没有这个方法就不扫盘、不交首部。
 	 *
 	 * 它与 `SessionSubscription.baseline` 同一条纪律：首部恰好一次，且先于该订阅此后的任何 `rows` /
 	 * `gone`。首部扫盘期间到达的行变化由编排层扣住，交付后按原序放——顺序是订阅契约的一半，所以
-	 * 它住编排层，不住传输面（ADR-0047）。
+	 * 它住编排层，不住传输面（ADR-0062）。
 	 */
 	baseline?(rows: SessionRow[]): void;
 	/** 一行变了：整行与增量同一个形状（`SessionRow`），缺席字段读作「没动」；完整行出现在出生与存储型改名上。 */
 	rows?(row: SessionRow): void;
 	gone?(sessionId: string): void;
-}
-
-/**
- * `subscribe` 交付 baseline 的两口：拿到状态，或者拿到失败。
- *
- * 刻意只有两个成员：订阅方对「baseline 从哪来」没有发言权——活半还是冷半是编排层内部的决策，
- * sink 只收结果。错误归因的措辞（用户可读的帧文案）不归编排层，交的是原始 error 对象。
- */
-export interface SubscriptionSink {
-	/** baseline，恰好一次：活半同步到达，冷半在盘上重放完成后异步到达。 */
-	onBaseline(snapshot: SessionSnapshot): void;
-	/** 冷读取失败（含未知会话），恰好一次；活半不存在失败。此后不再有任何交付。 */
-	onError(error: unknown): void;
 }
 
 // hooks 的形状半（`HookMap` / `HookName` / `HookEvent` / `HookResult` / `Hooks`）随 2026-11-24 的
