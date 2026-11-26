@@ -1,7 +1,7 @@
 # 04 - 文档：ADR-0062 + AGENTS.md 三条术语 + architecture.md 对应段落
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 Blocked-by: 02
 
 ## 背景与指针
@@ -152,3 +152,51 @@ Blocked-by: 02
 ## 完成后
 
 在文件底部追加 `## Answer`（改了哪些文件/段落、验证结果），`Status:` 改 `resolved`，向合并者报告。
+
+## Answer
+
+### 改了哪些文件 / 段落
+
+- **新增 `docs/adr/0062-subscriptions-own-delivery-order.md`**：七节齐全——背景（同日第三次改形状
+  0058 → 0059 → 0061 → 0062，以及契约劈两半的四个后果）、决定（8 条：owner-first、baseline-first、
+  幂等、编排层重发、全局首部、连接只剩 socket、`snapshotFor` 退场、`frames.ts` 不动）、被取代的是
+  什么（逐条对 0061 / 0047）、为什么「帧序归传输层」被推翻一半（顺序归订阅契约、帧的措辞仍归
+  `frames.ts`）、后果（含 `pending` 三态联合与 `subscribeGlobal` 返回 `Promise<void>` 两处对 spec
+  字面的补充）、不可逆性与代价、没有被取代的，末尾加「落地」一节记验证。
+- **`docs/adr/README.md`**：清单加 0062 行；0061 行末尾追加「交付契约与连接字段由 0062 取代」；
+  0047 行末尾追加「交付顺序半与订阅表形状由 0062 补齐」。旧 ADR 正文一字未改。
+- **`AGENTS.md`**：布局的 `packages/trigger` 行；术语 `transport`（owner 键控、baseline-first 与
+  重发住编排层、`snapshotFor` 退场、controller 四动词）、`mux`（`MuxConnection` 只剩 `socket`、
+  `MuxWatcher` / 观看表 / 两个暂存 / 退订句柄 / 死亡栓全部退场、`MuxServer` 集合判活）、`frames`
+  （「已经看到哪儿」归编排层私有订阅记录）；顺手修正 `AgentState` 条里已随 ADR-0047 退场的
+  `SessionSink` 句。
+- **`docs/architecture.md`**：trigger 职责段（L32）、mux 三个对象段（L34）、「谁拥有一个会话」的
+  订阅表 / 订阅不拥有会话 / no-gap 三半（L387-395，含删掉 `snapshotFor` 重发路径与
+  `pendingFrameList` 扣帧叙述）、分支移动的重发（L444）、wire 上线路径（L516）、`baseline` 保证
+  （L529）、审批段的 `MuxWatcher` 提及（L556）、请求流程两行（L566 / L572）、目录布局的
+  `controllers/mux.ts` / `mux.ts` / `frames.ts` 三行（L100-103）。
+
+### 验证
+
+- `npm.cmd run check`（`NODE_OPTIONS=--experimental-strip-types`）：**绿**——`tsc -p tsconfig.json`、
+  `tsc -p packages/web/tsconfig.json`、`check-tokens`（137 defined / 111 referenced）、
+  `check-layering`（`layering ok`）。
+- `node scripts/smoke-subscribe.ts`：`subscribe ok`，EXIT=0（含活半 / 冷半 baseline、冷读在途幂等、
+  重复 open、删除顺序、分支重发、审批整批、断线、全局首部顺序）。
+- `smoke-mux` / `smoke-stream` / `smoke-approval` / `smoke-backpressure` / `smoke-boot`：全部 EXIT=0。
+- `smoke-projection`：仍有一条既有红 `a new root is named from the message it started with`
+  （ADR-0047 末尾与票 01/02 Answer 记录的同一处），与本票无关。
+- `Select-String` 自查：`AGENTS.md` 与 `docs/architecture.md` 只剩「`snapshotFor` 已退场」这类
+  **缺席陈述**；`pendingFrameList` / `muxWatcherMap` / `cancelGlobalSubscription` / `MuxWatcher` /
+  `pendingRowList` / `pushBaseline` / `baselineSink` 已无现状陈述。ADR 索引链接与文件名一致。
+- 未改生产代码、测试或 `frames.ts`。
+
+### 判断 / 说明
+
+- ADR 比「六节」多出「为什么 0059/0061 的『帧序归传输层』被推翻一半」与「落地」两节；前者是票明确
+  要求的内容，后者是仓库里 0052/0061 等篇的既有写法。
+- `smoke-session` 在本 worktree 复跑时出现时序 flake（3 次里 2 次红，失败断言如「5000 ms 内未到达
+  provider」「批量调用未先全部宣告」，同一脚本在 integration tip 的 worktree 绿）；本票只改文档，
+  不涉及这些断言。
+- 本 worktree 初始没有 `node_modules`；为跑 `check` / smoke，按票 02 的做法在本地用 junction 链上
+  主仓依赖并把 `@my-agent/*` 指到本 worktree 的 `packages/*`。这些是未跟踪的本地装配，不在提交里。
