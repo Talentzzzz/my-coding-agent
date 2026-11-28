@@ -101,6 +101,7 @@
 | [0077](0077-session-state-named-and-born-on-write.md) | `SessionState` 归活的会话、盘上那份改名 `SessionRecord`；状态在第一次写入时出生，观察不创建（`sessionStateOf` 的临时值） | 已接受，已落地（2026-11-29；`npm run check` 绿，七个核心 smoke 全绿）；更名 0075 / 0076 正文里的 `Live`，行为零变化，驻留规则第一次写成决定 |
 | [0078](0078-runinput-carries-no-live-half.md) | `RunInput` 不装会话状态——四槽 `sessionId` / `cwd` / `context` / `start`，循环开头按 id 从表里现取会话状态；`prepareRequest` 多收一个 `sessionState` 实参；删掉 `appendMessageEntry` / `drainTranscribed` 从不读的 `sessionState` 参数 | 已接受，已落地（2026-11-29；`npm run check` 绿，八个核心 smoke 全绿，`smoke-projection` 一条与 `smoke-stream` 三条为票前既有失败）；取代 0071 决定 1 的第一个槽，0071 决定 2 与 0074 / 0076 的「入参只带值」不变 |
 | [0079](0079-start-fenced-off-from-the-loop.md) | 起点在循环之外兑现——恢复遍搬出 `runLoop` 进 `runFromStart`，`RunInput.start` 换成 `prompt`（只有被提示的运行有），`executeToolCalls` 一族不再收永远为空的 `answers` | 已接受，已落地（2026-11-29；`npm run check` 绿，恢复遍相关的十二个 smoke 全绿，`smoke-projection` 一条与 `smoke-stream` 三条为票前既有失败）；取代 0071 的 `start` 槽与 0070 的投递方式，三变体、`resumableOf`、abort 只停不弃不变 |
+| [0080](0080-runinput-frozen-half.md) | 循环的入参只剩作用域值与请求窗口的冻结半——`RunInput` 三槽（`sessionId` / `cwd` / `context: Omit<Context, "messages">`），起点消息的写与回显搬进 `runFromStart`，`runLoop` 只跑循环 | 已接受，已落地（2026-11-29；`npm run check` 绿，`smoke-session` 含新顺序断言全绿，approval-recovery / approval-queue / resume / tools / subscribe / replay / prompt-content 全绿；`smoke-projection` 一条与 `smoke-stream` 三条为票前既有失败）；取代 0071 的 `context.messages`、0079 的 `prompt` 槽与 0066 的写盘位置半，0002 的排队消息落盘点不变 |
 
 ## 写法
 

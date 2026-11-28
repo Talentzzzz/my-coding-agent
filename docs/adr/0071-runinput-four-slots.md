@@ -14,6 +14,8 @@
 `context` / `start`），决定 2 的派生住址与冻结语义不变。
 注记（2026-11-29）：`start` 槽随后也退场——起点在入口被兑现，循环只收 `prompt`
 （[0079](0079-start-fenced-off-from-the-loop.md)）；决定 2 与冻结语义仍不变。
+注记（2026-11-29）：`context` 槽只剩 system + tools（`messages` 每轮由 `prepareRequest` 从账本重放），
+`prompt` 槽退场——入参自此只剩三槽，见 [0080](0080-runinput-frozen-half.md)。
 
 ## 背景
 
