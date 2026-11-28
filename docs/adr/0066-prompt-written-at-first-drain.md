@@ -10,6 +10,10 @@ smoke-session / sessions / subscribe / approval-queue / approval-recovery 绿。
 落盘」（第二段决定与 2026-11-03 修订）。排队消息的落盘点、取走即落盘、回显不落盘 user 消息、即发即弃
 全部保留。
 
+注记（2026-11-29）：写的**位置**由 [0080](0080-runinput-frozen-half.md) 从「引擎的第一个取走点」改为
+「交棒之前、入口的 `runFromStart`」；「先写后回显」、`InputWriteError`、202 的措辞与「失败不把出生写成
+会话」全部不变；本篇「第一条 user 消息在第一次 drain 时让文件出现」的说法改为「在进入循环之前」。
+
 ## 背景
 
 ADR-0002 把「运行中接受的 prompt」从「接受即落盘」改到「取走点落盘」，但给启动运行的那条 prompt 留了
