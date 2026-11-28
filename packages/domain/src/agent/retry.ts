@@ -168,7 +168,7 @@ export async function retryAssistantCall(
 	produce: () => Promise<AssistantMessage>,
 	policy: RetryPolicy | undefined,
 	signal: AbortSignal | undefined,
-	callbacks?: RetryCallbacks,
+	retryCallbacks?: RetryCallbacks,
 ): Promise<AssistantMessage> {
 	const maxAttempts = policy?.enabled ? policy.maxRetries : 0;
 
@@ -179,40 +179,40 @@ export async function retryAssistantCall(
 
 		// abort：终态但不算成功。绝不重试 aborted 的消息。
 		if (response.stopReason === "aborted") {
-			if (lastRetry) await callbacks?.onRetryFinished?.(false, lastRetry.attempt);
+			if (lastRetry) await retryCallbacks?.onRetryFinished?.(false, lastRetry.attempt);
 			return response;
 		}
 
 		// 成功：非 error、非 abort 的响应原样返回。
 		if (response.stopReason !== "error") {
-			if (lastRetry) await callbacks?.onRetryFinished?.(true, lastRetry.attempt);
+			if (lastRetry) await retryCallbacks?.onRetryFinished?.(true, lastRetry.attempt);
 			return response;
 		}
 
 		// 不可重试，或预算耗尽：返回最终错误消息。
 		if (attempt >= maxAttempts || !isRetryableAssistantError(response)) {
-			if (lastRetry) await callbacks?.onRetryFinished?.(false, lastRetry.attempt, response.errorMessage);
+			if (lastRetry) await retryCallbacks?.onRetryFinished?.(false, lastRetry.attempt, response.errorMessage);
 			return response;
 		}
 
 		attempt++;
 		lastRetry = { attempt, errorMessage: response.errorMessage || "Unknown error" };
 		const delayMs = retryDelayMs(policy!, attempt);
-		await callbacks?.onRetryScheduled?.(attempt, maxAttempts, delayMs, lastRetry.errorMessage);
+		await retryCallbacks?.onRetryScheduled?.(attempt, maxAttempts, delayMs, lastRetry.errorMessage);
 
 		// 把重试退避期间的 abort 归一化成与 provider 流 abort 相同的 AssistantMessage 形状，调用方
 		// 无需关心取消发生的时刻。
 		try {
 			await sleep(delayMs, signal);
 		} catch (error) {
-			await callbacks?.onRetryFinished?.(false, attempt, lastRetry.errorMessage);
+			await retryCallbacks?.onRetryFinished?.(false, attempt, lastRetry.errorMessage);
 			if (error instanceof RetrySleepAbortError) {
 				const { errorMessage: _errorMessage, ...rest } = response;
 				return { ...rest, stopReason: "aborted" };
 			}
 			throw error;
 		}
-		await callbacks?.onRetryAttemptStart?.();
+		await retryCallbacks?.onRetryAttemptStart?.();
 	}
 }
 
@@ -223,9 +223,9 @@ export async function retryAssistantCall(
  * 这里不实现重试策略。调用方应先单独处理 context 溢出，再在重启 assistant turn 之前应用自己的
  * 重试预算、退避和上报。
  */
-export function isRetryableAssistantError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error" || !message.errorMessage) return false;
-	const errorMessage = message.errorMessage;
+export function isRetryableAssistantError(assistantMessage: AssistantMessage): boolean {
+	if (assistantMessage.stopReason !== "error" || !assistantMessage.errorMessage) return false;
+	const errorMessage = assistantMessage.errorMessage;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }

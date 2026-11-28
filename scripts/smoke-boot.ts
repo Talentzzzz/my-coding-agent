@@ -118,38 +118,42 @@ const modelPort: ModelPort = {
 		return outer;
 	},
 };
-const server: BootedServer = await start({ cwd: workDir, port: 0, modelPort: modelPort });
+const bootedServer: BootedServer = await start({ cwd: workDir, port: 0, modelPort: modelPort });
 
 try {
-	process.stdout.write(`booted on ${server.url} (port ${server.port})\n`);
+	process.stdout.write(`booted on ${bootedServer.url} (port ${bootedServer.port})\n`);
 
-	const health = await fetch(`${server.url}/api/health`);
+	const health = await fetch(`${bootedServer.url}/api/health`);
 	console.log(`health ${health.status} ${await health.text()}`);
 
-	const index = await fetch(server.url);
+	const index = await fetch(bootedServer.url);
 	const html = await index.text();
 	console.log(
 		`index ${index.status} ${index.headers.get("content-type")} ${html.length} bytes, has #app: ${html.includes('id="app"')}`,
 	);
 
-	const models = await fetch(`${server.url}/api/models`);
+	const models = await fetch(`${bootedServer.url}/api/models`);
 	const body = (await models.json()) as { models?: unknown[] };
 	console.log(`models ${models.status} count=${body.models?.length ?? 0}`);
 
 	// 落地这件事不存在：窗口永远停在欢迎态，第一次导航是人的手势。`GET /api/sessions/current` 随
 	// `--session` 钉住一起退场，所以那个路径如今只是另一个不存在的会话 id —— 404 是它唯一的回答，
 	// 也不再有任何东西替窗口记住"该开哪一个"。本节驱动的 session 是显式创建返回的那个。
-	const landing = await fetch(`${server.url}/api/sessions/current`);
+	const landing = await fetch(`${bootedServer.url}/api/sessions/current`);
 	console.log(`current ${landing.status} (no landing endpoint)`);
 	check("there is no landing question", landing.status === 404, String(landing.status));
 
-	const created = await request(server.url, "POST", "/api/sessions", { text: "the boot conversation" });
+	const created = await request(bootedServer.url, "POST", "/api/sessions", {
+		text: "the boot conversation",
+		model: "boot-fake",
+		modelId: "boot-fake",
+	});
 	check("the creation landed", created.status === 201, String(created.status));
 	const sessionId = ((created.payload ?? {}) as { sessionId?: string }).sessionId ?? "";
 
 	// modes 面（ADR-0004）：patch 整表替换列表，snapshot 整份带回，与内置默认名——或与另一行
 	// ——撞名的请求被拒绝而不是被改得唯一。这里的一切都骑在临时 home 上，不会泄进机器的设置。
-	const saved = await request(server.url, "PATCH", "/api/settings", {
+	const saved = await request(bootedServer.url, "PATCH", "/api/settings", {
 		patch: { modes: [{ name: "smoke-readonly", tools: ["read", "glob", "grep"], approval: { bash: false } }] },
 	});
 	check("modes saved through the settings patch", saved.status === 200, JSON.stringify(saved.payload));
@@ -159,19 +163,19 @@ try {
 		carried?.length === 1 && carried[0]!.name === "smoke-readonly" && carried[0]!.tools.join(",") === "read,glob,grep",
 		JSON.stringify(carried),
 	);
-	const reserved = await request(server.url, "PATCH", "/api/settings", {
+	const reserved = await request(bootedServer.url, "PATCH", "/api/settings", {
 		patch: { modes: [{ name: "默认", tools: [], approval: {} }] },
 	});
 	check("the built-in default's name is reserved", reserved.status === 400, String(reserved.status));
-	const duplicate = await request(server.url, "PATCH", "/api/settings", {
+	const duplicate = await request(bootedServer.url, "PATCH", "/api/settings", {
 		patch: { modes: [{ name: "a", tools: [], approval: {} }, { name: "a", tools: [], approval: {} }] },
 	});
 	check("a duplicate mode name is refused", duplicate.status === 400, String(duplicate.status));
-	const cleared = await request(server.url, "PATCH", "/api/settings", { patch: { modes: [] } });
+	const cleared = await request(bootedServer.url, "PATCH", "/api/settings", { patch: { modes: [] } });
 	check("an empty list is a choice the patch accepts", cleared.status === 200, String(cleared.status));
 
-	const wire: WireClient = await connect(`${server.url.replace("http", "ws")}/mux`);
-	const baseline = await wire.open(sessionId);
+	const wireClient: WireClient = await connect(`${bootedServer.url.replace("http", "ws")}/mux`);
+	const baseline = await wireClient.open(sessionId);
 	check("the lane serves the created session", baseline.id === sessionId, `baseline=${baseline.id} opened=${sessionId}`);
 	// birth 即第一条消息（ADR-0021）：快照不再为空，它带着出生那次往返写下的一切——
 	// 出生消息、模型的回答、以及这个剧本下工具调用与其结果。
@@ -183,33 +187,33 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("shutdown with the worst case in residence\n");
 
-	const accepted = await request(server.url, "POST", `/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+	const accepted = await request(bootedServer.url, "POST", `/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
 		text: "read the notes",
 	});
 	check("the prompt was accepted", accepted.status === 202, String(accepted.status));
 	check(
 		"the run is in residence, waiting on a provider that never answers",
 		await until(
-			() => wire.items(sessionId).some((message) => message.type === "status" && isBusyPhase(message.phase)),
+			() => wireClient.items(sessionId).some((message) => message.type === "status" && isBusyPhase(message.phase)),
 			10_000,
 		),
-		JSON.stringify(wire.items(sessionId).map((message) => message.type)),
+		JSON.stringify(wireClient.items(sessionId).map((message) => message.type)),
 	);
 
 	const started = Date.now();
-	await server.close();
+	await bootedServer.close();
 	check("close() returned with the worst case in residence", Date.now() - started < 5_000, `${Date.now() - started} ms`);
 	// 那个无人能应答的 run 在下落途中被 abort：没有东西留在等待里。
-	check("nothing is left running", !internalsOf(server.agent).hasLiveHalf(sessionId), String(internalsOf(server.agent).hasLiveHalf(sessionId)));
+	check("nothing is left running", !internalsOf(bootedServer.agent).hasLiveHalf(sessionId), String(internalsOf(bootedServer.agent).hasLiveHalf(sessionId)));
 
 	// 关闭的 listener 必须拒绝连接，否则外壳每次重启都会泄漏一台服务器。
 	try {
-		await fetch(server.url);
+		await fetch(bootedServer.url);
 		check("the listener refuses connections after close", false, "still answering");
 	} catch {
 		check("the listener refuses connections after close", true);
 	}
-	await wire.close().catch(() => {});
+	await wireClient.close().catch(() => {});
 
 	// ---------------------------------------------------------------------------------------------
 	// 子进程那一半：真的 `serve.ts`、一条对它开着的常驻连接、一次必须到达的终止。这一半证明什么、

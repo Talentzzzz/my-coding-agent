@@ -42,8 +42,13 @@ export function internalError(error: unknown): { status: number; message: string
 	return { status: 500, message: error instanceof Error ? error.message : String(error) };
 }
 
-/** 本服务器愿意读多少 body：一个 prompt 加几个名字，绝不是文件上传。 */
-const MAX_BODY_BYTES = 1_000_000;
+/**
+ * 本服务器愿意读多少 body：一个 prompt、它随身的几张图、加几个名字，绝不是文件上传。
+ *
+ * 图片让这个数从「一条消息的大小」变成了「一条消息加附件」：单张与张数的上限在 `requests.ts`
+ * 里另有限制，这里是它们的总闸（6 × 1.95 MiB base64 + JSON 开销）。
+ */
+const MAX_BODY_BYTES = 16_000_000;
 
 /**
  * 请求 body 的文本形式，已 trim，受大小上限约束。

@@ -328,16 +328,16 @@ class FakeNode {
 	 * smoke-sidebar 靠这条把"移动"和"重建"分开：把移动标成 `detached` 会让一次正确的重排看起来像
 	 * 重建，断言量的就成了 shim 而不是产品代码。
 	 */
-	insertBefore(node: FakeNode, reference: FakeNode | null | undefined): void {
-		const fakeNode = node.fakeNode;
-		if (fakeNode !== undefined) {
-			const at = fakeNode.children.indexOf(node);
-			if (at >= 0) fakeNode.children.splice(at, 1);
+	insertBefore(fakeNode: FakeNode, reference: FakeNode | null | undefined): void {
+		const parent = fakeNode.fakeNode;
+		if (parent !== undefined) {
+			const at = parent.children.indexOf(fakeNode);
+			if (at >= 0) parent.children.splice(at, 1);
 		}
-		node.fakeNode = this;
-		node.detached = false;
+		fakeNode.fakeNode = this;
+		fakeNode.detached = false;
 		const at = reference === null || reference === undefined ? this.children.length : this.children.indexOf(reference);
-		this.children.splice(at < 0 ? this.children.length : at, 0, node);
+		this.children.splice(at < 0 ? this.children.length : at, 0, fakeNode);
 		work.appends += 1;
 	}
 	/** 就地换人，`sidebar` 的改名编辑器用它把标题换成输入框再换回来。 */
@@ -484,14 +484,14 @@ class FakeNode {
 	querySelector(selector: string): FakeNode | null {
 		work.qs += 1;
 		let found: FakeNode | undefined;
-		const walk = (node: FakeNode): void => {
+		const walk = (fakeNode: FakeNode): void => {
 			work.qsNodes += 1;
 			if (found !== undefined) return;
-			if (matches(node, selector)) {
-				found = node;
+			if (matches(fakeNode, selector)) {
+				found = fakeNode;
 				return;
 			}
-			for (const child of node.children) walk(child);
+			for (const child of fakeNode.children) walk(child);
 		};
 		walk(this);
 		return found ?? null;
@@ -528,8 +528,8 @@ function matches(fakeNode: FakeNode, selector: string): boolean {
  * **它只管元素。** `document` 与 `window` 是普通对象，不代理：那里少几个成员通常是"这条路没走到"，
  * 而不是"用错了"。所以量具跑得完，等于**它走过的那条路上**要的元素成员齐了——不等于整棵 DOM 面齐了。
  */
-function guard(node: FakeNode): FakeNode {
-	return new Proxy(node, {
+function guard(fakeNode: FakeNode): FakeNode {
+	return new Proxy(fakeNode, {
 		get(target, member, receiver) {
 			if (member in target) return Reflect.get(target, member, receiver) as unknown;
 			return missing(target, String(member), undefined);
@@ -666,8 +666,8 @@ export class FakeHTMLElement extends FakeElement {}
  * 量一个 `calc()` 令牌的方式因此必须是量元素的盒子（`branch-view.ts` 的探针），而不是 `parseFloat`
  * 那个令牌串——真浏览器把未注册的自定义属性算回来时 `calc()` 还在，`parseFloat` 得到 `NaN`。
  */
-export function installDom(options: InstallOptions = {}): DomShim {
-	if (options.strict !== undefined) strict = options.strict;
+export function installDom(installOptions: InstallOptions = {}): DomShim {
+	if (installOptions.strict !== undefined) strict = installOptions.strict;
 	const g = globalThis as unknown as Record<string, unknown>;
 
 	const root = guard(new FakeNode("html"));
@@ -688,19 +688,19 @@ export function installDom(options: InstallOptions = {}): DomShim {
 	 */
 	const byId = (id: string): FakeNode | null => {
 		let found: FakeNode | null = null;
-		const walk = (node: FakeNode): void => {
+		const walk = (fakeNode: FakeNode): void => {
 			if (found !== null) return;
-			if (node.id === id) {
-				found = node;
+			if (fakeNode.id === id) {
+				found = fakeNode;
 				return;
 			}
-			for (const child of node.children) walk(child);
+			for (const child of fakeNode.children) walk(child);
 		};
 		walk(root);
 		return found;
 	};
 
-	const document: FakeDocument = {
+	const fakeDocument: FakeDocument = {
 		createElement,
 		// SVG 元素在 shim 里就是一个普通元素：`branch-view.ts` 造出来的那些只用 `setAttribute`，
 		// 而属性表本来就与标签名无关。
@@ -755,8 +755,8 @@ export function installDom(options: InstallOptions = {}): DomShim {
 		matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
 		...listenerBag(),
 		getComputedStyle: () => ({ getPropertyValue: () => "" }),
-		innerWidth: options.viewport?.width ?? 1280,
-		innerHeight: options.viewport?.height ?? 800,
+		innerWidth: installOptions.viewport?.width ?? 1280,
+		innerHeight: installOptions.viewport?.height ?? 800,
 		setTimeout: () => 0,
 		clearTimeout: () => {},
 		// The session view's ticking line starts an interval while a run streams and clears it when the
@@ -785,7 +785,7 @@ export function installDom(options: InstallOptions = {}): DomShim {
 		return batch.length;
 	};
 
-	g.document = document;
+	g.document = fakeDocument;
 	g.window = windowObject;
 	// 生产代码直接调全局的这两个（`drain.ts`），不是 `window.requestAnimationFrame`。
 	g.requestAnimationFrame = windowObject.requestAnimationFrame;
@@ -810,7 +810,7 @@ export function installDom(options: InstallOptions = {}): DomShim {
 		writable: true,
 	});
 
-	return { document, body, root, window: windowObject, frames };
+	return { document: fakeDocument, body, root, window: windowObject, frames };
 }
 
 /**

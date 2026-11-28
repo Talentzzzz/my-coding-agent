@@ -202,8 +202,8 @@ export function getInitialSystemMessage(messages: readonly Message[]): SystemMes
 }
 
 /** 把 system message 渲染成它携带的 prompt 文本（原 `llm/utils/text.ts`——词汇半随票 02 归根）。 */
-export function getSystemMessageText(message: SystemMessage): string {
-	return contentText(message.content);
+export function getSystemMessageText(systemMessage: SystemMessage): string {
+	return contentText(systemMessage.content);
 }
 
 /** 在做会话记录比较或持久化之前，剥掉工具上的可执行字段和纯展示字段。 */
@@ -313,19 +313,19 @@ const DEFAULT_INPUT: ("text" | "image")[] = ["text"];
  * 每个请求重建自己模型的事实，是字段可写而不是 readonly 的原因：模型*就是*一次请求的配置，每个
  * 请求现建一个，让修正过的 key 离需要它的请求只差两行。
  */
-export function createModel(config: ModelConfig, thinkingLevel?: string): Model {
+export function createModel(modelConfig: ModelConfig, thinkingLevel?: string): Model {
 	const f = {
-		id: config.id,
-		name: config.name,
-		api: config.api ?? DEFAULT_API,
-		baseUrl: config.baseUrl,
-		apiKey: config.apiKey,
-		input: [...(config.input ?? DEFAULT_INPUT)],
-		inputLimits: config.inputLimits,
-		thinkingLevel: config.thinkingLevel,
-		contextWindow: config.contextWindow,
-		maxTokens: config.maxTokens,
-		compat: config.compat,
+		id: modelConfig.id,
+		name: modelConfig.name,
+		api: modelConfig.api ?? DEFAULT_API,
+		baseUrl: modelConfig.baseUrl,
+		apiKey: modelConfig.apiKey,
+		input: [...(modelConfig.input ?? DEFAULT_INPUT)],
+		inputLimits: modelConfig.inputLimits,
+		thinkingLevel: modelConfig.thinkingLevel,
+		contextWindow: modelConfig.contextWindow,
+		maxTokens: modelConfig.maxTokens,
+		compat: modelConfig.compat,
 	};
 	const model: Model = { ...f };
 	if (thinkingLevel !== undefined) model.thinkingLevel = normalizeThinkingLevel(thinkingLevel);
@@ -344,8 +344,8 @@ export function createModel(config: ModelConfig, thinkingLevel?: string): Model 
  * ——属于名字指向的那一行，在构造模型的时刻从目录现读（model 子包的 {@link modelFor}，ADR-0054），
  * 从不复制进来。副本是第二件要跟着文件编辑保持同步的东西；名字不是。
  *
- * 形状与输入框自己的（`ModelSelection`）相同，字段按其本相命名：wire 叫它 `model`，因为
- * 窗口是在从列表里挑一个名字，而包内的一切都按名字称呼行。
+ * 形状与输入框自己的（`ModelSelection`）相近——后者还会带上名字对应的 wire id，这里只认名字。字段按
+ * 其本相命名：wire 叫它 `model`，因为窗口是在从列表里挑一个名字，而包内的一切都按名字称呼行。
  */
 export type ModelChoice = {
 	/** 行的名字——面板显示、会话记录记录的身份。 */

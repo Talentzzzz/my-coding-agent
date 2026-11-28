@@ -52,22 +52,22 @@ export function spillPathFor(
 }
 
 /** result 的各 text block 的文字，按顺序拼接。图片和其他 block 不在其中。 */
-export function spillText(content: ToolResultContent): string {
-	return content
+export function spillText(toolResultContent: ToolResultContent): string {
+	return toolResultContent
 		.filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
 		.map((block) => block.text)
 		.join("\n");
 }
 
 /** 这条 result 的文字总量若超过门槛，返回它的全文；否则 `undefined`（不过大）。 */
-export function oversizedText(content: ToolResultContent): string | undefined {
+export function oversizedText(toolResultContent: ToolResultContent): string | undefined {
 	let total = 0;
-	for (const block of content) {
+	for (const block of toolResultContent) {
 		if (block.type !== "text") continue;
 		total += block.text.length;
 	}
 	if (total <= SPILL_RESULT_CHARS) return undefined;
-	return spillText(content);
+	return spillText(toolResultContent);
 }
 
 /**
@@ -76,18 +76,18 @@ export function oversizedText(content: ToolResultContent): string | undefined {
  * 非 text 的东西——图片 block——在通知之后原样通过。text 短到头尾会重叠时整体保留：归档里已经
  * 存着它，为了省字符而让视图重复相同文字是荒谬的。
  */
-export function spillView(content: ToolResultContent, text: string, relPath: string, keepChars: number): ToolResultContent {
+export function spillView(toolResultContent: ToolResultContent, text: string, relPath: string, keepChars: number): ToolResultContent {
 	const notice =
 		`\n\n[... the full output was saved to ${relPath}; ` +
 		`use the read tool on that file if you need the rest ...]\n\n`;
 	if (text.length <= keepChars * 2) {
-		return [{ type: "text", text: `${text}${notice}` }, ...content.filter((block) => block.type !== "text")];
+		return [{ type: "text", text: `${text}${notice}` }, ...toolResultContent.filter((block) => block.type !== "text")];
 	}
 	const head = text.slice(0, keepChars);
 	const tail = text.slice(text.length - keepChars);
 	const omitted = `\n\n[... ${text.length - head.length - tail.length} characters omitted — the full output was saved to ${relPath}; ` +
 		`use the read tool on that file if you need the rest ...]\n\n`;
-	return [{ type: "text", text: `${head}${omitted}${tail}` }, ...content.filter((block) => block.type !== "text")];
+	return [{ type: "text", text: `${head}${omitted}${tail}` }, ...toolResultContent.filter((block) => block.type !== "text")];
 }
 
 /**

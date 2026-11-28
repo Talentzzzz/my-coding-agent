@@ -18,7 +18,7 @@ import type { IconName, MenuItem, MenuPlacement } from "../types.ts";
  * 放在指针所在处 —— `contextmenu` 要的形状，因为它被按下的那一行可能在菜单画出来之前就被
  * 重建。
  */
-export function openMenu(anchor: HTMLElement, items: readonly MenuItem[], where: MenuPlacement = {}): void {
+export function openMenu(anchor: HTMLElement, items: readonly MenuItem[], menuPlacement: MenuPlacement = {}): void {
 	closeMenu();
 	const menu = build(items);
 	// 对视口 `position: fixed` 让菜单跟着锚点而无需测量页面：锚点自己的 rect 在菜单打开时测一次。
@@ -30,15 +30,15 @@ export function openMenu(anchor: HTMLElement, items: readonly MenuItem[], where:
 	const gap = 4;
 	const inset = 8;
 
-	const left = where.align === "end" ? rect.right - width : rect.left;
+	const left = menuPlacement.align === "end" ? rect.right - width : rect.left;
 	menu.style.left = `${clamp(left, inset, window.innerWidth - width - inset)}px`;
 
 	const above = rect.top - gap - height;
 	const below = rect.bottom + gap;
 	const fits = { above: above >= inset, below: below + height <= window.innerHeight - inset };
 	const top =
-		where.placement === "above" ? (fits.above ? above : below)
-		: where.placement === "below" ? (fits.below ? below : above)
+		menuPlacement.placement === "above" ? (fits.above ? above : below)
+		: menuPlacement.placement === "below" ? (fits.below ? below : above)
 		: fits.below ? below
 		: above;
 	menu.style.top = `${clamp(top, inset, window.innerHeight - height - inset)}px`;

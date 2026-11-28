@@ -9,8 +9,8 @@ import type { ApiRoute, Method, ParamParser, RouteEntry, RouteHandler } from "..
  *
  * `params` 是被提取片段的类型，由 parser 推导，所以 handler 声明的参数不会偏离它挂载的路径——`{ id: stringParam }` 才让 `params.id` 在 handler 内是 `string`。
  */
-export function route<P extends Record<string, unknown>>(entry: RouteEntry<P>): RouteEntry<P> {
-	return entry;
+export function route<P extends Record<string, unknown>>(routeEntry: RouteEntry<P>): RouteEntry<P> {
+	return routeEntry;
 }
 
 export const stringParam: ParamParser<string> = (raw) => (raw.length === 0 ? undefined : raw);
@@ -120,23 +120,23 @@ function splitPath(path: string): string[] {
  *
  * parser 拒绝一个值意味着该路由不适用——`/api/sessions/health` 是 404，因为 "health" 不是会话 id；不是 400，更绝不是以错误类型调用的 controller。
  */
-function match(entry: CompiledRoute, pathname: string): Record<string, unknown> | undefined {
+function match(compiledRoute: CompiledRoute, pathname: string): Record<string, unknown> | undefined {
 	const segments = splitPath(pathname);
-	if (segments.length !== entry.segments.length) return undefined;
+	if (segments.length !== compiledRoute.segments.length) return undefined;
 
 	const params: Record<string, unknown> = {};
-	for (let index = 0; index < entry.segments.length; index += 1) {
+	for (let index = 0; index < compiledRoute.segments.length; index += 1) {
 		// 逐片段做百分号解码，而不是对整个路径：会话 id 或 tool call id 是不透明的，可能含冒号或相当于斜杠的标点，`decodeURI` 对 `%3A` 置之不理，而原始的 `%2F` 绝不能把一个片段劈成两个。
 		const segment = decodeSegment(segments[index] ?? "");
 		if (segment === undefined) return undefined;
-		const pattern = entry.segments[index] ?? "";
+		const pattern = compiledRoute.segments[index] ?? "";
 		if (!pattern.startsWith(":")) {
 			if (pattern !== segment) return undefined;
 			continue;
 		}
 
 		const name = pattern.slice(1);
-		const parse = entry.params[name];
+		const parse = compiledRoute.params[name];
 		if (parse === undefined) return undefined;
 		const value = parse(segment);
 		if (value === undefined) return undefined;

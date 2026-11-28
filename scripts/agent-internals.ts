@@ -6,6 +6,7 @@
 // 耦合点：测试缝只有一个地方需要跟着改。
 import type {
 	Agent,
+	AgentEvent,
 	AgentState,
 	Hooks,
 	Message,
@@ -13,6 +14,9 @@ import type {
 	Session,
 	SessionManager,
 	SessionRow,
+	Tool,
+	ToolCall,
+	ToolResultMessage,
 } from "@my-agent/domain";
 
 /** `Agent` 里生产不用、只有冒烟要看的那一面。字段名与类里的 private 成员逐字对应。 */
@@ -26,13 +30,29 @@ interface AgentInternals {
 	/** 编排层此刻为这个 id 持有活半吗（运行中、排队中、或停在审批闸门上）。 */
 	hasLiveHalf(id: string): boolean;
 	isRunning(id: string): boolean;
-	applyModelSelection(id: string, selection: ModelSelection): void;
-	denyAllApprovals(id: string, reason: string): void;
+	applyModelSelection(id: string, modelSelection: ModelSelection): void;
 	approvalsOf(session: Session): Record<string, boolean>;
-	withLiveFields(row: SessionRow): SessionRow;
+	withLiveFields(sessionRow: SessionRow): SessionRow;
 	agentStateMap: Map<string, AgentState>;
 	liveHalfOf(session: Session): AgentState;
 	compact(agentState: AgentState, session: Session, now: number, signal?: AbortSignal): Promise<Message[]>;
+	/**
+	 * 在第一个请求之前关闭悬空调用的恢复机件（ADR-0072 起是私有方法，不再从 domain 导出）。
+	 *
+	 * 冒烟用它直接驱动恢复趟——不经过编排层、也不开一次运行。参数形状在此内联：这几个类型不出
+	 * domain 的公开面，结构相同即可。
+	 */
+	recoverPendingToolCalls(
+		dangling: readonly { toolCall: ToolCall }[],
+		recovery:
+			| { answers?: Record<string, { approved: boolean; reason?: string }>; resume?: boolean }
+			| undefined,
+		declared: readonly Tool<any>[],
+		sessionId: string,
+		cwd: string,
+		signal: AbortSignal | undefined,
+		agentEventSink: (agentEvent: AgentEvent) => Promise<void> | void,
+	): Promise<{ messages: ToolResultMessage[]; terminate: boolean; suspended?: boolean }>;
 }
 
 export function internalsOf(agent: Agent): AgentInternals {

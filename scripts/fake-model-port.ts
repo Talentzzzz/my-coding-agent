@@ -76,7 +76,7 @@ export function createFakeModelPort(): FakeModelPort {
 	return {
 		requests: recordedRequestList,
 		port: {
-			request: (model: Model, context: Context, options?: ModelPortRequestOptions) => {
+			request: (model: Model, context: Context, modelPortRequestOptions?: ModelPortRequestOptions) => {
 				const assistantMessageEventStream = createAssistantMessageEventStream();
 				recordedRequestList.push({
 					model,
@@ -85,8 +85,8 @@ export function createFakeModelPort(): FakeModelPort {
 					// 是 string，折成文本统一回答）。
 					systemPrompt: context.system === undefined ? undefined : contentText(context.system.content),
 					prompt: (context.messages[0]?.content[0] as { text?: string } | undefined)?.text ?? "",
-					maxTokens: options?.maxTokens,
-					signal: options?.signal,
+					maxTokens: modelPortRequestOptions?.maxTokens,
+					signal: modelPortRequestOptions?.signal,
 				});
 				const step = pendingCannedResponseList.shift();
 				queueMicrotask(() => {

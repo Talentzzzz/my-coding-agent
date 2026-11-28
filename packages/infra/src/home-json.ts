@@ -22,8 +22,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class HomeJsonStore {
 	private readonly home: string;
 
-	constructor(options: HomeJsonStoreOptions) {
-		this.home = options.home;
+	constructor(homeJsonStoreOptions: HomeJsonStoreOptions) {
+		this.home = homeJsonStoreOptions.home;
 	}
 
 	read(file: string): Record<string, unknown> | undefined {

@@ -12,7 +12,6 @@ import {
 	ContextManager,
 	compactionThresholdFor,
 	CURRENT_SESSION_VERSION,
-	createSession,
 	createToolManager,
 	deriveTitle,
 	DIFF_MAX_ROWS,
@@ -129,12 +128,13 @@ function tool(name: string): Tool<any> {
 	return found;
 }
 
-/** This script's run values: the temp directory it writes into, and the settings' default timeouts. */
-const run = { cwd: root };
+/** This script's run value: the temp directory it writes into. Tool config comes from the settings owner. */
+const cwd = root;
 
 async function call(name: string, args: unknown): Promise<{ text: string; details?: unknown; error?: string }> {
 	try {
-		const result = await tool(name).execute("test", args, run, undefined, undefined);
+		// No config: tools without a `settingsKey` ignore it, and `bash` falls back to its shipped defaults.
+		const result = await tool(name).execute("test", args, cwd, undefined, undefined, undefined);
 		const text = result.content
 			.map((block) => (block.type === "text" ? block.text : ""))
 			.join("");
@@ -170,7 +170,7 @@ try {
 		"base64",
 	);
 	await writeFile(join(root, "dot.png"), png);
-	const image = await tool("read").execute("test", { path: "dot.png" }, run, undefined, undefined);
+	const image = await tool("read").execute("test", { path: "dot.png" }, cwd, undefined, undefined, undefined);
 	const second = image.content[1];
 	const isPng = second?.type === "image" && second.mimeType === "image/png" && Buffer.from(second.data, "base64").equals(png);
 	check(
@@ -257,10 +257,10 @@ try {
 	const echo = await call("bash", { command: "echo hello-from-bash" });
 	check("runs a command", echo.text.includes("hello-from-bash"), echo.text);
 	check("reports the exit code", echo.text.includes("exited with code 0"), echo.text);
-	const cwd = await call("bash", {
+	const printedDir = await call("bash", {
 		command: process.platform === "win32" ? "cd" : "pwd",
 	});
-	check("runs in the directory", cwd.text.toLowerCase().includes(root.toLowerCase().replace(/\\/g, "\\")), `${cwd.text} vs ${root}`);
+	check("runs in the directory", printedDir.text.toLowerCase().includes(root.toLowerCase().replace(/\\/g, "\\")), `${printedDir.text} vs ${root}`);
 	const failure = await call("bash", { command: "exit 3" });
 	check("reports a non-zero exit", failure.text.includes("exited with code 3"), failure.text);
 	// An hour is the shipped ceiling, so a ten-minute request now runs uncapped and says nothing about
@@ -271,17 +271,13 @@ try {
 		long.error === undefined && long.text.includes("x") && !long.text.includes("capped"),
 		long.error ?? long.text,
 	);
-	// The timeouts are the run context's, not constants: a request built with a lower ceiling caps the
-	// call at it and names the cap in the result, so the model can plan around it.
-	const cappedTool = toolManager.get("bash");
-	if (!cappedTool) throw new Error("no tool named bash");
-	const capped = await cappedTool.execute(
-		"test",
-		{ command: "echo y", timeout_ms: 1_000_000 },
-		{ cwd: root, bash: { defaultTimeoutMs: 60_000, maxTimeoutMs: 1_000 } },
-		undefined,
-		undefined,
-	);
+	// The timeouts come from the tool cluster's owner, read fresh on every call: push the ceiling down
+	// through the settings and the manager's next call is capped and says so — the value never sits on
+	// the tool instance, so no rebuild is needed for the change to land.
+	const originalBash = toolManager.toolDefaults().bash;
+	toolManager.applyToolDefaults({ bash: { defaultTimeoutMs: 60_000, maxTimeoutMs: 1_000 } });
+	const capped = await toolManager.execute("bash", "test", { command: "echo y", timeout_ms: 1_000_000 }, cwd);
+	toolManager.applyToolDefaults({ bash: originalBash });
 	const cappedText = capped.content.map((block) => (block.type === "text" ? block.text : "")).join("");
 	check(
 		"caps at the configured ceiling and says so",
@@ -352,7 +348,7 @@ process.exit(failures === 0 ? 0 : 1);
 
 /** A session must survive a restart with the same session record, and compaction must not delete lines. */
 async function exerciseSessionManager(): Promise<void> {
-	const session = createSession(root, storeRoot);
+	const session = sessionManager.createSession(root);
 	const first: Message = { role: "user", content: [{ type: "text", text: "first question" }], timestamp: 1 };
 	const reply: Message = {
 		role: "assistant",
@@ -429,7 +425,7 @@ async function exerciseSessionManager(): Promise<void> {
  * user messages the active chain runs through, and where one of the ways off it ends.
  */
 function exerciseBranchPoints(): void {
-	const session = createSession(root, storeRoot);
+	const session = sessionManager.createSession(root);
 	const question = (text: string, at: number): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: at });
 	const graphOf = (): ReturnType<SessionManager["getBranchGraph"]> => sessionManager.getBranchGraph(session);
 
@@ -478,7 +474,7 @@ function exerciseBranchPoints(): void {
 
 	// The gesture this window now offers: rewind to an *assistant answer* and ask again. The fork is
 	// on that answer, so the way that left the main line hangs off the question above it.
-	const assistantSession = createSession(root, storeRoot);
+	const assistantSession = sessionManager.createSession(root);
 	const q1Id = sessionManager.appendMessage(assistantSession, question("q1", 10)).id;
 	const firstAnswer = sessionManager.appendMessage(assistantSession, answerMessage("a1", 11)).id;
 	sessionManager.appendMessage(assistantSession, question("q2", 12));
@@ -504,7 +500,7 @@ function exerciseBranchPoints(): void {
  * future tightening of that bound from silently shortening every card in the branch graph.
  */
 function exerciseBranchLabelPreview(): void {
-	const session = createSession(root, storeRoot);
+	const session = sessionManager.createSession(root);
 	const question = (text: string, at: number): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: at });
 
 	const firstId = sessionManager.appendMessage(session, question("first", 1)).id;
@@ -621,7 +617,7 @@ async function exerciseSettings(): Promise<void> {
 		"utf8",
 	);
 	// ADR-0021：出生消息让会话落地，编排层按 id 现开文件。
-	const state = createSession(root, storeRoot);
+	const state = sessionManager.createSession(root);
 	sessionManager.appendMessage(state, { role: "user", content: [{ type: "text", text: "settings route birth" }], timestamp: 1 });
 	const agent = await openAgent({
 		session: state,
@@ -696,7 +692,7 @@ async function exerciseSettings(): Promise<void> {
  * from the old one. These assertions pin the "settles rather than hangs" half of it.
  */
 async function exerciseSessionLifecycle(): Promise<void> {
-	const state = createSession(root, storeRoot);
+	const state = sessionManager.createSession(root);
 	const message: Message = { role: "user", content: [{ type: "text", text: "lifecycle question" }], timestamp: 1 };
 	sessionManager.appendMessage(state, message);
 
@@ -772,7 +768,7 @@ async function exerciseSessionLifecycle(): Promise<void> {
 		...portsOf(lifecycleHome),
 	});
 	check("reopening opens on the settings defaults", approvalsOf(reopened, reloaded.sessionId).bash === false, JSON.stringify(approvalsOf(reopened, reloaded.sessionId)));
-	const otherState = createSession(root, storeRoot);
+	const otherState = sessionManager.createSession(root);
 	// ADR-0021：会话随第一条消息出生，编排层的读取按 id 现开文件——先落一条首消息再打开。
 	sessionManager.appendMessage(otherState, { role: "user", content: [{ type: "text", text: "another session's first words" }], timestamp: 1 });
 	const other = await openAgent({
@@ -842,7 +838,7 @@ function exerciseFillTools(): void {
 
 function exerciseCompaction(): void {
 	// ADR-0021 后不再用内存会话：追加循环本身就会让文件随第一条消息出生，其余操作与从前相同。
-	const session = createSession(root, storeRoot);
+	const session = sessionManager.createSession(root);
 	for (let index = 0; index < 10; index += 1) {
 		sessionManager.appendMessage(session, { role: "user", content: [{ type: "text", text: `question ${index} ${"x".repeat(50)}` }], timestamp: index * 2 + 1 });
 		sessionManager.appendMessage(session, {
@@ -986,7 +982,7 @@ async function exercisePruning(): Promise<void> {
 	// five newest are small and survive, which is the "keep the newest five" half of the rule.
 	const bodyOf = (index: number): string => (index < 3 ? `body ${index} ${"x".repeat(20_000)}` : `body ${index}`);
 
-	const session = createSession(root, storeRoot);
+	const session = sessionManager.createSession(root);
 	sessionManager.appendMessage(session, { role: "user", content: [{ type: "text", text: "look through the package" }], timestamp: longAgo });
 	const resultEntryIds: string[] = [];
 	for (let index = 0; index < 8; index += 1) {
@@ -1153,7 +1149,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 	const goldenRefinementPrompt = "<conversation>\n[User]: 第二问 zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n</conversation>\n\n<previous-summary>\n第一版摘要\n</previous-summary>\n\nThe messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\nUpdate the existing structured summary with new information. RULES:\n- PRESERVE all existing information from the previous summary\n- ADD new progress, decisions, and context from the new messages\n- UPDATE \"Progress\" section: move items from \"In Progress\" to \"Done\" when completed\n- UPDATE \"Next Steps\" based on what was accomplished\n- PRESERVE exact file paths, function names, and error messages\n- If something is no longer relevant, you may remove it\n\nUse this EXACT format:\n\n## Goal\n[Preserve existing goals, add new ones if the task expanded]\n\n## Constraints & Preferences\n- [Preserve existing, add new ones discovered]\n\n## Progress\n### Done\n- [x] [Include previously done items AND newly completed items]\n\n### In Progress\n- [ ] [Current work - update based on progress]\n\n### Blocked\n- [Current blockers - remove if resolved]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale] (preserve all previous, add new)\n\n## Next Steps\n1. [Update based on current state]\n\n## Critical Context\n- [Preserve important context, add new if needed]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
 
 	/** 一只 canned 假端口的编排层：临时 home 种一行模型（窗口 33_500 → 触发线 500），账本落 storeRoot。 */
-	async function cannedAgent(fake: FakeModelPort, maxTokens: number): Promise<{
+	async function cannedAgent(fakeModelPort: FakeModelPort, maxTokens: number): Promise<{
 		agent: ReturnType<typeof createSessionAgent>;
 		session: Session;
 		id: string;
@@ -1166,10 +1162,10 @@ async function exerciseCannedCompaction(): Promise<void> {
 		new ModelManager({ agentRepository: store }).replaceRows([
 			{ name: "canned", baseUrl: "http://127.0.0.1:1/v1", apiKey: "unused", id: "canned-model", contextWindow: 33_500, maxTokens },
 		]);
-		const session = createSession(root, storeRoot);
+		const session = sessionManager.createSession(root);
 		// 票 01 的注入点按它的文档注释服役：「smoke 要注入假端口时递它」。既有调用点零改形，
 		// 这一處是 canned 断言的新调用点。
-		const agent = createSessionAgent({ agentRepository: store, modelPort: fake.port });
+		const agent = createSessionAgent({ agentRepository: store, modelPort: fakeModelPort.port });
 		const agentSessionEventList: AgentSessionEvent[] = [];
 		agent.subscribe({}, session.sessionId, { event: (event) => agentSessionEventList.push(event) });
 		return { agent, session, id: session.sessionId, fixture: session.sessionFileAbsPath ?? "", announced: agentSessionEventList };
@@ -1262,7 +1258,7 @@ async function exerciseCannedCompaction(): Promise<void> {
  * recorded view, so the file keeps the full body while every reader of the context sees the marker.
  */
 function exerciseTrimToolCallArgs(): void {
-	const session = createSession(root, storeRoot);
+	const session = sessionManager.createSession(root);
 	const body = Array.from({ length: 500 }, (_, index) => `line-${index} ${"x".repeat(10)}`).join("\n");
 	sessionManager.appendMessage(session, { role: "user", content: [{ type: "text", text: "write a big file" }], timestamp: 1 });
 	const answeredWrite = sessionManager.appendMessage(session, {

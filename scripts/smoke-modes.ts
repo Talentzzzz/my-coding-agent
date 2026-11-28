@@ -20,18 +20,18 @@ function check(label: string, condition: boolean, detail = ""): void {
 /** 让同步派发的 handler 的 promise 在下一条断言读取之前落定。 */
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-function all(root: FakeNode, className: string): FakeNode[] {
+function all(fakeNode: FakeNode, className: string): FakeNode[] {
 	const fakeNodeList: FakeNode[] = [];
-	const walk = (node: FakeNode): void => {
-		if (node.classList.contains(className)) fakeNodeList.push(node);
-		for (const child of node.children) walk(child);
+	const walk = (fakeNode: FakeNode): void => {
+		if (fakeNode.classList.contains(className)) fakeNodeList.push(fakeNode);
+		for (const child of fakeNode.children) walk(child);
 	};
-	walk(root);
+	walk(fakeNode);
 	return fakeNodeList;
 }
 
-function byTitle(root: FakeNode, title: string): FakeNode | undefined {
-	return all(root, "icon-button").find((node) => node.getAttribute("title") === title);
+function byTitle(fakeNode: FakeNode, title: string): FakeNode | undefined {
+	return all(fakeNode, "icon-button").find((node) => node.getAttribute("title") === title);
 }
 
 const ALL_TOOLS = ["read", "write", "edit", "glob", "grep", "bash"];

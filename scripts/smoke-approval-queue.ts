@@ -4,8 +4,8 @@
 //   1. 被 suspend 的 run 保留自己的队列——消息仍然计数在册，`settle` 照常返回（停在门口的
 //      session 是一个问题，不是活儿），grant 启动的恢复 run 会在它的取用点把队列排干，消息
 //      因此在工具结果之后而非之前到达会话记录；
-//   2. 遗弃清扫把它丢掉——不会有恢复 run，没有任何东西会取用它，一个没人降低的深度会让
-//      session 的 `settle` 永远等下去。这正是 hub 的 reap 与 `abort` 走的路径。
+//   2. 停止（abort）只停不弃（ADR-0070）：队列随被停的运行丢掉，悬空调用留在账本里并标记可
+//      继续；点「继续」后它重新过闸门，审批再次出现。
 //
 //   node scripts/smoke-approval-queue.ts
 //
@@ -17,13 +17,12 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, type ModelPort, type Message } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import {
-	createSession,
+	SessionManager,
 	createToolManager,
 	ModelManager,
 	openAgent,
 	type Agent,
 	type ModelConfig,
-	type ModelSelection,
 	type Session,
 } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
@@ -54,7 +53,7 @@ const modelConfigList: ModelConfig[] = [
 	},
 ];
 const modelName = "anthropic";
-const selection: ModelSelection = { model: modelName };
+const promptOptions = { model: modelName };
 
 const fake = createFakeTransport();
 
@@ -132,9 +131,9 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 	// 与模型行先种进临时 home 的真实文件（tools.json / models.json），一只 AgentRepository
 	// （ADR-0036）就地造好、注入给 openAgent——与生产同一条构造路，只是实现指到了无人问津的
 	// 目录（会话文件对仍指 storeRoot）。
-	const session = createSession(root, storeRoot);
 	const home = join(root, `agent-home-${homeSeq++}`);
 	const agentStore = new AgentFileStore({ home, storeDir: storeRoot });
+	const session = new SessionManager({ agentRepository: agentStore }).createSession(root);
 	const toolManager = createToolManager({ agentRepository: agentStore });
 	if (overrides.approval !== undefined) toolManager.applyToolDefaults({ approval: overrides.approval });
 	const modelManager = new ModelManager({ agentRepository: agentStore });
@@ -145,7 +144,7 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 		agentRepository: agentStore,
 	});
 	// 会话随第一条消息出生（ADR-0021），而编排层按 id 现开文件：这里直接对袋追加一条 user
-	// 消息让文件落地——不跑引擎、不耗剧本。模型选择随每条 prompt 的 selection 抵达，与生产一致。
+	// 消息让文件落地——不跑引擎、不耗剧本。模型选择随每条 prompt 的 model 字段抵达，与生产一致。
 	internalsOf(agent).sessionManager.appendMessage(session, {
 		role: "user",
 		content: [{ type: "text", text: BIRTH_TEXT }],
@@ -153,6 +152,12 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 	});
 	opened.set(agent, { id: session.sessionId, session });
 	return agent;
+}
+
+/** 轮询到条件成立为止；调用方给出的都是「某个帧/某次派生落地」的事实，不是猜测。 */
+async function until(predicate: () => boolean, ms = 5_000): Promise<void> {
+	const end = Date.now() + ms;
+	while (!predicate() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
 /** 轮询到被持住的调用就是手里那次为止，"run 中"因此是事实而不是猜测。 */
@@ -179,10 +184,10 @@ process.stdout.write("\na message queued before the gate survives the park and i
 
 	// 不 await：prompt 的 promise 在 run 结束时落定，而 run 必须在途，第二条 prompt 才会入队
 	// 而不是自己开一个 run。
-	void agent.prompt(sidOf(agent), "read the notes", { selection });
+	void agent.prompt(sidOf(agent), "read the notes", promptOptions);
 	await untilHeld(gate, 1);
 
-	await agent.prompt(sidOf(agent), "and also this", { selection });
+	await agent.prompt(sidOf(agent), "and also this", promptOptions);
 	check("the second message was queued, not turned into a run", agent.snapshot(sidOf(agent)).queued.length === 1, String(agent.snapshot(sidOf(agent)).queued.length));
 
 	// 放行被持住的请求：模型要那个被门住的工具，run 停在那里。
@@ -236,31 +241,41 @@ process.stdout.write("\nan abandoned approval drops what was queued, and settle 
 	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("never reached")]);
 
-	void agent.prompt(sidOf(agent), "read the notes", { selection });
+	void agent.prompt(sidOf(agent), "read the notes", promptOptions);
 	await untilHeld(gate, 1);
-	await agent.prompt(sidOf(agent), "and also this", { selection });
+	await agent.prompt(sidOf(agent), "and also this", promptOptions);
 	gate.release(1);
 	await internalsOf(agent).settle(sidOf(agent));
 	check("the run parked with a message queued behind it", agent.snapshot(sidOf(agent)).queued.length === 1, String(agent.snapshot(sidOf(agent)).queued.length));
 
-	// 清扫，按一次退出或 reap 执行它的方式。`abort` 是刻意的停止，它进入同一函数的路径正是
-	// 这里钉住的。
+	// 停止只停不弃（ADR-0070）：悬空调用留在账本里，队列照丢，审批列表先空着——直到「继续」
+	// 让它重新过闸门才再次出现。
 	await agent.abort(sidOf(agent));
 	await internalsOf(agent).settle(sidOf(agent));
 
-	check("the unanswered call was closed with the sweep's sentence", agent.snapshot(sidOf(agent)).pendingApprovals.length === 0);
+	check("the stop no longer closes the call", agent.snapshot(sidOf(agent)).pendingApprovals.length === 0);
+	check("the ledger keeps it as resumable", agent.snapshot(sidOf(agent)).resumable === true);
 	check("the queued message went with the run nobody resumed", agent.snapshot(sidOf(agent)).queued.length === 0, String(agent.snapshot(sidOf(agent)).queued.length));
 	check(
 		"and nothing was written for it",
 		indexOfText(agent, "user", "and also this") === -1,
 		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
-	// session 仍然可用：丢掉队列不得把它楔死。
+
+	// 「继续」不发用户消息，让尾部的悬空调用重新过闸门：审批再次出现，拒绝之后会话照常可用。
+	agent.resume(sidOf(agent));
+	await until(() => agent.snapshot(sidOf(agent)).pendingApprovals.length === 1);
+	check("continue re-gates the dangling call", agent.snapshot(sidOf(agent)).pendingApprovals.length === 1, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
+	const regated = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
+	await agent.respondApproval(sidOf(agent), regated, false);
+	await internalsOf(agent).settle(sidOf(agent));
+
+	check("the deny after continue closes it", agent.snapshot(sidOf(agent)).pendingApprovals.length === 0);
 	fake.setResponses([fakeAssistantMessage("still works")]);
-	await agent.prompt(sidOf(agent), "carry on", { selection });
+	await agent.prompt(sidOf(agent), "carry on", promptOptions);
 	await internalsOf(agent).settle(sidOf(agent));
 	check(
-		"the session still runs after the sweep",
+		"the session still runs after the stop",
 		indexOfText(agent, "assistant", "still works") !== -1,
 		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);

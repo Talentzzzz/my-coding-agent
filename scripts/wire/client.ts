@@ -41,9 +41,9 @@ export interface WireClient {
 	/** 连接级载荷（heartbeat / sessions / session_row），一栏都不属于它们。 */
 	connection(): readonly ConnectionEnvelope[];
 	/** 等到这条流上第一个满足 `match` 的帧；超时回 undefined——"什么没到"要用它断言。 */
-	waitFor(sessionId: string, match: (message: ServerMessage) => boolean, ms?: number): Promise<ServerMessage | undefined>;
+	waitFor(sessionId: string, match: (serverMessage: ServerMessage) => boolean, ms?: number): Promise<ServerMessage | undefined>;
 	/** 等到连接级上第一个满足 `match` 的信封；超时回 undefined。 */
-	waitForConnection(match: (envelope: ConnectionEnvelope) => boolean, ms?: number): Promise<ConnectionEnvelope | undefined>;
+	waitForConnection(match: (connectionEnvelope: ConnectionEnvelope) => boolean, ms?: number): Promise<ConnectionEnvelope | undefined>;
 	/** 这条流的终帧与错帧：`{ ended, errors, ends }`。`ended` 是"曾经终过"，`ends` 是次数——
 	 * 一条流可以被取消再重开，跨订阅的断言要用次数比，不能用布尔。 */
 	endOf(sessionId: string): { ended: boolean; errors: readonly string[]; ends: number };
@@ -162,7 +162,7 @@ function wireOver(webSocket: WebSocket): WireClient {
 
 	async function waitFor(
 		sessionId: string,
-		match: (message: ServerMessage) => boolean,
+		match: (serverMessage: ServerMessage) => boolean,
 		ms = 5_000,
 	): Promise<ServerMessage | undefined> {
 		const deadline = Date.now() + ms;

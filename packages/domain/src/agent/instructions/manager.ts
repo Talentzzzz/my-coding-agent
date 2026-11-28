@@ -53,8 +53,8 @@ export class InstructionsManager {
 	/** domain 对存储的唯一端口（ADR-0036）：收集转发它的 `collect`（infra 的 `ProjectInstructionsStore` 实现）。 */
 	private readonly repository: AgentRepository;
 
-	constructor(repository: AgentRepository) {
-		this.repository = repository;
+	constructor(agentRepository: AgentRepository) {
+		this.repository = agentRepository;
 	}
 
 	/**

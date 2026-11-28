@@ -13,7 +13,6 @@ export {
 	WebSocketConnection,
 	resolveMuxOptions,
 } from "./http/websocket.ts";
-export { cwdForCreate, cwdOrThrow } from "./paths.ts";
 export { createRoutes } from "./controllers/routes.ts";
 export {
 	SessionController,

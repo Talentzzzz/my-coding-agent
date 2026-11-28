@@ -70,6 +70,23 @@ async function request(method: string, path: string, body?: unknown): Promise<{ 
 	return { status: response.status, payload: text.length === 0 ? undefined : (JSON.parse(text) as unknown) };
 }
 
+/** 本脚本自己起的服务器都种着这一行（`seedModelRow`）。 */
+const LOCAL_SELECTION = { model: "scripted", modelId: "scripted-model" };
+
+/** 出生必须点名模型；外部服务器上的行从 `/api/models` 现取第一行（`GET /api/models` 答裸数组）。 */
+let targetSelection: { model: string; modelId: string } | undefined;
+async function birthSelection(): Promise<{ model: string; modelId: string }> {
+	if (targetSelection !== undefined) return targetSelection;
+	const list = await request("GET", "/api/models");
+	const rows = Array.isArray(list.payload) ? (list.payload as { name?: string; id?: string }[]) : [];
+	const row = rows.find((candidate) => candidate.name !== undefined && candidate.id !== undefined);
+	if (row?.name === undefined || row.id === undefined) {
+		throw new Error("the target server has no model row to birth on");
+	}
+	targetSelection = { model: row.name, modelId: row.id };
+	return targetSelection;
+}
+
 // --- The mux ------------------------------------------------------------------------------------
 
 /**
@@ -354,7 +371,7 @@ async function handleItem(id: string, item: { type: string; [key: string]: unkno
 		// 现在像标签页那样换 session：要一个替代，然后读它的流。birth 即第一条消息（ADR-0021），
 		// 请求体带着它——这次 birth 自己的那轮 run 在 201 应答之前就已落定。
 		pass("requesting a replacement session");
-		const replacement = await request("POST", "/api/sessions", { text: "the replacement conversation" });
+		const replacement = await request("POST", "/api/sessions", { text: "the replacement conversation", ...(await birthSelection()) });
 		if (replacement.status !== 201) {
 			fail(`new session answered ${replacement.status}, expected 201`);
 			return true;
@@ -439,7 +456,7 @@ async function gatedDeletes(): Promise<void> {
 			await seedModelRow(home);
 			const http = await start({ cwd: workDir, port: 0, settingsHome: home, modelPort: gate.modelPort });
 			try {
-				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "出生的那条消息" });
+				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "出生的那条消息", ...LOCAL_SELECTION });
 				const id = String(born.payload.sessionId ?? "");
 				if (born.status !== 201 || id === "") fail(`the gated birth answered ${born.status}, expected 201 with an id`);
 				else {
@@ -496,7 +513,7 @@ async function gatedDeletes(): Promise<void> {
 				if (quieted.status !== 200) fail(`patching the approval baseline answered ${quieted.status}, expected 200`);
 				else pass("the approval baseline now asks before bash");
 
-				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "出生即停泊的会话" });
+				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "出生即停泊的会话", ...LOCAL_SELECTION });
 				const parkedId = String(born.payload.sessionId ?? "");
 				if (born.status !== 201 || parkedId === "") fail(`the parked birth answered ${born.status}, expected 201 with an id`);
 				else {
@@ -539,7 +556,7 @@ async function gatedDeletes(): Promise<void> {
 		{
 			const http = await start({ cwd: workDir, port: 0, settingsHome: home });
 			try {
-				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "删除闸内的会话" });
+				const born = await localCall("POST", `${http.url}/api/sessions`, { text: "删除闸内的会话", ...LOCAL_SELECTION });
 				const id = String(born.payload.sessionId ?? "");
 				if (born.status !== 201 || id === "") fail(`the in-gate birth answered ${born.status}, expected 201 with an id`);
 				else {
@@ -614,7 +631,7 @@ async function main(): Promise<void> {
 	// 一行的名字就是它的身份，所以列表端点是唯一能在撞名抵达磁盘之前抓住它的地方：两行同名会让
 		// 每一份指名该名字的会话变得含混。这个名字被刻意取得不会与运行本脚本的人导入的任何
 	// 东西相撞。结尾的检查把它找到的放回去，因为这是这里唯一会持久化的请求。
-	const existing = (models.payload as { models?: unknown[] }).models ?? [];
+	const existing = Array.isArray(models.payload) ? (models.payload as unknown[]) : [];
 	const probe = `smoke-api-${Date.now()}`;
 	const row = { name: probe, baseUrl: "http://127.0.0.1:1/v1", id: "smoke-api-model" };
 	const saved = await request("PUT", "/api/models", { models: [...existing, row] });
@@ -645,7 +662,7 @@ async function main(): Promise<void> {
 	if (textless.status !== 400) fail(`a birth with no text answered ${textless.status}, expected 400`);
 	else pass("a birth with no text is refused (400)");
 
-	const first = await request("POST", "/api/sessions", { text: "the first conversation" });
+	const first = await request("POST", "/api/sessions", { text: "the first conversation", ...(await birthSelection()) });
 	if (first.status !== 201) throw new Error(`could not create a session: ${first.status}`);
 	pass(`created ${(first.payload as { sessionId: string }).sessionId}`);
 
@@ -657,7 +674,7 @@ async function main(): Promise<void> {
 	// run 之后的 reap——不需要任何流握着 session 的手，而下面的 run 顺带充当了"发送不依赖先
 	// 挂上"这条验收边：它的帧无处可去，却照样被记录。birth 的 body 带着自己的第一条消息
 	// （ADR-0021），这次 birth run 也照样落定。
-	const tree = await request("POST", "/api/sessions", { text: "the conversation to branch" });
+	const tree = await request("POST", "/api/sessions", { text: "the conversation to branch", ...(await birthSelection()) });
 	const treeId = (tree.payload as { sessionId: string }).sessionId;
 
 	// prompt 在它的 run 失败之前就被持久化，而失败也确实记录了一条 assistant 消息，所以这里要

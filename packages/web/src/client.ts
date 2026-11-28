@@ -84,7 +84,7 @@ interface PendingOpen {
 		 * 因为哪次点击最新是窗口自己的计数器的事。
 		 */
 		series: number;
-		resolve(session: SessionSnapshot): void;
+		resolve(sessionSnapshot: SessionSnapshot): void;
 		reject(error: Error): void;
 	}[];
 	/**
@@ -181,23 +181,23 @@ export class MuxClient {
 	 */
 	private readonly pendingOpens = new Map<string, PendingOpen>();
 
-	constructor(handlers: MuxHandlers, options: MuxOptions) {
-		this.handlers = handlers;
+	constructor(muxHandlers: MuxHandlers, muxOptions: MuxOptions) {
+		this.handlers = muxHandlers;
 		this.options = {
-			url: options.url,
-			socket: options.socket,
-			readyTimeoutMs: options.readyTimeoutMs ?? READY_TIMEOUT_MS,
-			watchdogTimeoutMs: options.watchdogTimeoutMs ?? WATCHDOG_TIMEOUT_MS,
-			openTimeoutMs: options.openTimeoutMs ?? OPEN_TIMEOUT_MS,
-			log: options.log ?? ((line) => console.warn(line)),
+			url: muxOptions.url,
+			socket: muxOptions.socket,
+			readyTimeoutMs: muxOptions.readyTimeoutMs ?? READY_TIMEOUT_MS,
+			watchdogTimeoutMs: muxOptions.watchdogTimeoutMs ?? WATCHDOG_TIMEOUT_MS,
+			openTimeoutMs: muxOptions.openTimeoutMs ?? OPEN_TIMEOUT_MS,
+			log: muxOptions.log ?? ((line) => console.warn(line)),
 		};
-		this.timers = options.timers ?? {
+		this.timers = muxOptions.timers ?? {
 			setTimeout: (fn, ms) => setTimeout(fn, ms),
 			clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 		};
-		this.random = options.random ?? Math.random;
+		this.random = muxOptions.random ?? Math.random;
 		this.log = this.options.log;
-		if (options.network !== undefined) this.watchNetwork(options.network);
+		if (muxOptions.network !== undefined) this.watchNetwork(muxOptions.network);
 	}
 
 	/** 打开通道。第一次尝试立即进行；只有失败才退避。 */
@@ -243,16 +243,16 @@ export class MuxClient {
 	 * 两个签名是解析了联合后的同一次调用：不带导航的引用没有要完成的（`undefined`），而导航总有
 	 * 一个 promise —— 包括答案是一次拒绝的情形，那是拒绝而不是缺失的值。
 	 */
-	retain(sessionId: string, source: SubscriptionSource): undefined;
-	retain(sessionId: string, source: SubscriptionSource, series: number): Promise<SessionSnapshot>;
-	retain(sessionId: string, source: SubscriptionSource, series?: number): Promise<SessionSnapshot> | undefined {
+	retain(sessionId: string, subscriptionSource: SubscriptionSource): undefined;
+	retain(sessionId: string, subscriptionSource: SubscriptionSource, series: number): Promise<SessionSnapshot>;
+	retain(sessionId: string, subscriptionSource: SubscriptionSource, series?: number): Promise<SessionSnapshot> | undefined {
 		// 已关闭的通道选择应答而不是排队：导航是一个问题，"这个窗口正在离去"就是它得到的答案。
 		// 默默返回空会让调用者 await 一个它从未收到过的 promise。
 		if (this.stopped) return this.refuse(series, "通道已关闭。");
 
 		const existing = this.subscriptions.get(sessionId);
 		if (existing !== undefined) {
-			existing.sources.add(source);
+			existing.sources.add(subscriptionSource);
 			// 新的需求会复活服务端已结束的流，这就是为什么它无条件写而不藏在 `if` 后面：`ended`
 			// 标记的存在是为了让*重连*路径 —— {@link replaySubscriptions} —— 不再为一个服务端已
 			// 宣告结束的会话重复要求，它不是一个比一次新的意图手势更长寿的判决。没有这一行，一个
@@ -260,7 +260,7 @@ export class MuxClient {
 			// 仍指着会话的窗格恰恰阻止了这一点。
 			existing.status = "subscribed";
 		} else {
-			this.subscriptions.set(sessionId, { sources: new Set([source]), status: "subscribed" });
+			this.subscriptions.set(sessionId, { sources: new Set([subscriptionSource]), status: "subscribed" });
 		}
 
 		// 通道不是 live 时不发送：无处可发，而且 live 迁移本来就会重放每个条目 —— 记录意图刚才
@@ -279,12 +279,12 @@ export class MuxClient {
 	 * 最后离开的人发送 `cancel` 并删除条目，这同时也是释放窗口持有的那个会话的副本 —— 没有第二处
 	 * 要清理，所以"没人在看它"和"我们没为它持有任何东西"按构造就是同一个事件。
 	 */
-	release(sessionId: string, source: SubscriptionSource): void {
+	release(sessionId: string, subscriptionSource: SubscriptionSource): void {
 		const subscription = this.subscriptions.get(sessionId);
 		if (subscription === undefined) return;
 		// 布尔返回值是旧代码缺的那道防线：从未持有的来源绝不能被释放，否则下面的最后引用逻辑会在
 		// 一次调用并未真正改变的集合上触发。
-		if (!subscription.sources.delete(source)) return;
+		if (!subscription.sources.delete(subscriptionSource)) return;
 		if (subscription.sources.size > 0) return;
 
 		this.subscriptions.delete(sessionId);
@@ -407,42 +407,42 @@ export class MuxClient {
 		this.onStreamFrame(record.streamId, frame as StreamFrame);
 	}
 
-	private onConnectionFrame(frame: ConnectionFrame): void {
+	private onConnectionFrame(connectionFrame: ConnectionFrame): void {
 		// 用 `in` 而不是 `!== undefined`，与流分支同样的理由：这是靠哪个键存在来区分的三种形状，
 		// 对一个其中两个都缺的键做查找，问的就是错误的问题。
-		if ("item" in frame) {
+		if ("item" in connectionFrame) {
 			// 心跳自己的消费者是看门狗，它携带的间隔正是容忍度计算所依据的 —— 所以这个数字在这里
 			// 被读取，而不是在这里被猜测。
-			if (frame.item.type === "heartbeat") this.heartbeatMs = frame.item.everyMs;
-			this.handlers.onConnectionItem(frame.item);
+			if (connectionFrame.item.type === "heartbeat") this.heartbeatMs = connectionFrame.item.everyMs;
+			this.handlers.onConnectionItem(connectionFrame.item);
 			return;
 		}
 		// 信封级的失败不属于任何会话，所以没有列可以归档它。空 id 就是本层说"不属于任何一个"的
 		// 方式，这让窗口不会把一个连接问题归进碰巧在屏幕上的那个对话里。
-		this.handlers.onStreamError("", frame.error.message);
+		this.handlers.onStreamError("", connectionFrame.error.message);
 	}
 
-	private onStreamFrame(sessionId: string, frame: StreamFrame): void {
+	private onStreamFrame(sessionId: string, streamFrame: StreamFrame): void {
 		// `in` 而不是 `!== undefined`：三种形状靠哪个键携带载荷来区分，其中两个根本没有 `item`
 		// 键 —— 所以对它发问是类型错误，而不是碰巧没命中的查找。
-		if ("item" in frame) {
+		if ("item" in streamFrame) {
 			// 基线是对最后一次 `open` 所问的答案，所以它在被交给绘制之前先结算一次导航。无论是否
 			// 有导航它都会被交下去：同一个帧也是流自己的锚，没有在导航的调用者照样折叠它。
-			if (frame.item.type === "baseline") this.settleOpen(sessionId, frame.item.session);
-			this.handlers.onStreamMessage(sessionId, frame.item);
+			if (streamFrame.item.type === "baseline") this.settleOpen(sessionId, streamFrame.item.session);
+			this.handlers.onStreamMessage(sessionId, streamFrame.item);
 			return;
 		}
-		if ("error" in frame) {
+		if ("error" in streamFrame) {
 			// 流级失败本身不是终点：无法启动的运行在这里上报，流保持打开。决定这条订阅是否结束的
 			// 是服务端是否跟了一个 `end`，在下面处理。
 			//
 			// 不过进行中的导航是被它*回答*的：被拒绝的流不是一份稍后会到达的基线，窗口应该听到
 			// 这一点，而不是等完自己的超时。
-			this.settleOpen(sessionId, new Error(frame.error.message));
-			this.handlers.onStreamError(sessionId, frame.error.message);
+			this.settleOpen(sessionId, new Error(streamFrame.error.message));
+			this.handlers.onStreamError(sessionId, streamFrame.error.message);
 			return;
 		}
-		if (frame.end === true) this.endStream(sessionId);
+		if (streamFrame.end === true) this.endStream(sessionId);
 	}
 
 	/**
@@ -593,8 +593,8 @@ export class MuxClient {
 	 * "网络回来了"和"服务器回来了"是两个事实，第二个只能由一次尝试确立。睡一次能防止一条抖动的
 	 * 链路变成紧密的重连循环，又不让真正的恢复等得更久。
 	 */
-	private watchNetwork(network: NetworkEvents): void {
-		network.addEventListener("offline", () => {
+	private watchNetwork(networkEvents: NetworkEvents): void {
+		networkEvents.addEventListener("offline", () => {
 			this.offline = true;
 			if (this.retryTimer !== null) {
 				this.timers.clearTimeout(this.retryTimer);
@@ -608,7 +608,7 @@ export class MuxClient {
 			this.setChannel("down");
 		});
 
-		network.addEventListener("online", () => {
+		networkEvents.addEventListener("online", () => {
 			this.offline = false;
 			if (this.stopped || this.channelState === "live") return;
 			if (this.retryTimer !== null) {

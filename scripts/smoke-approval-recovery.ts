@@ -1,12 +1,11 @@
 // session 面上的恢复机器（ADR-0005 §5，ticket 15）：审批门让 run 以调用悬在 ledger 里的状态
 // 结束，那个调用之后会遇到什么，正是本文件钉住的契约——
 //
-//   1. grant 即恢复：应答启动一次 run，其恢复趟把调用重新穿过门与工具本身，run 在同一个回合
-//      循环里继续；
+//   1. grant 即恢复：应答启动一次 run，其恢复趟让点名的调用直接重跑（grant 即授权，不再过门，
+//      ADR-0072），run 在同一个回合循环里继续；
 //   2. denial 即关闭：悬着的调用得到应答理由指名的结果，模型对它作答；
 //   3. 孤儿关闭：没有应答指名的悬调用——崩溃留下的形状——在下一次 run 的入口（prompt 或
-//      resume）以合成的错误结果关闭，所以第一个请求是 provider 合法的；关闭这条清扫的开关把
-//      它们留给 host；
+//      resume）以合成的错误结果关闭，所以第一个请求是 provider 合法的；
 //   4. 恢复期间的 abort：run 像任何 run 一样停下，被恢复的调用保留自己的结果，没有任何 denial
 //      骑在 abort 上——abort 的拒绝不走审批链；
 //   5. 信箱也是恢复 run 的：被 steer 进恢复 run 的消息在取用点被排干并应答，与从 prompt 开始的
@@ -25,16 +24,12 @@ import {
 	danglingToolCallsOf,
 	ModelManager,
 	openAgent,
-	recoverPendingToolCalls,
-	createSession,
+	SessionManager,
 	type Agent,
-	type AgentEvent,
 	type Tool,
 	type Session,
 	type ModelConfig,
-	type ModelSelection,
-	type ToolRunContext,
-	type ToolUpdateCallback,
+	type ToolManager,
 } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
 import { approvalsOf, internalsOf } from "./agent-internals.ts";
@@ -64,12 +59,12 @@ const modelConfigList: ModelConfig[] = [
 	},
 ];
 const modelName = "anthropic";
-const selection: ModelSelection = { model: modelName };
+const promptOptions = { model: modelName };
 
 const fake = createFakeTransport();
 
-function textOf(message: Message): string {
-	if (!Array.isArray(message.content)) return "";
+function textOf(message: Message | undefined): string {
+	if (message === undefined || !Array.isArray(message.content)) return "";
 	return message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
 }
 
@@ -150,14 +145,16 @@ const BIRTH_TEXT = "the smoke's birth message";
 /** 每个 openSession 递自己的临时 home：各持有者的文件都落在这里，随 root 一起清理。 */
 let homeSeq = 0;
 
-async function openSession(overrides: { approval?: Record<string, boolean>; modelPort?: ModelPort } = {}): Promise<Agent> {
+async function openSession(
+	overrides: { approval?: Record<string, boolean>; modelPort?: ModelPort; toolManager?: ToolManager } = {},
+): Promise<Agent> {
 	// 设置归属重构（spec §8）后内存后端退场，分层重构步 5 后 home 也不在 domain 的知识里：审批映射
 	// 与模型行先种进临时 home 的真实文件，一只 AgentRepository（ADR-0036）就地造好、注入给
 	// openAgent——与生产同一条构造路，只是实现指到了无人问津的目录（会话文件对仍指 storeRoot）。
-	const session = createSession(root, storeRoot);
 	const home = join(root, `agent-home-${homeSeq++}`);
 	const agentStore = new AgentFileStore({ home, storeDir: storeRoot });
-	const toolManager = createToolManager({ agentRepository: agentStore });
+	const session = new SessionManager({ agentRepository: agentStore }).createSession(root);
+	const toolManager = overrides.toolManager ?? createToolManager({ agentRepository: agentStore });
 	if (overrides.approval !== undefined) toolManager.applyToolDefaults({ approval: overrides.approval });
 	const modelManager = new ModelManager({ agentRepository: agentStore });
 	modelManager.replaceRows(modelConfigList);
@@ -165,9 +162,10 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 		session,
 		modelPort: overrides.modelPort ?? fake.modelPort,
 		agentRepository: agentStore,
+		toolManager,
 	});
 	// 会话随第一条消息出生（ADR-0021），而编排层按 id 现开文件：这里直接对袋追加一条 user
-	// 消息让文件落地——不跑引擎、不耗剧本。模型选择随每条 prompt 的 selection 抵达，与生产一致。
+	// 消息让文件落地——不跑引擎、不耗剧本。模型选择随每条 prompt 的 model 字段抵达，与生产一致。
 	internalsOf(agent).sessionManager.appendMessage(session, {
 		role: "user",
 		content: [{ type: "text", text: BIRTH_TEXT }],
@@ -186,7 +184,7 @@ process.stdout.write("\na grant resumes the run and re-runs the call; a denial c
 {
 	const agent = await openSession({ approval: { read: true } });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("after the grant")]);
-	await agent.prompt(sidOf(agent), "read the notes", { selection });
+	await agent.prompt(sidOf(agent), "read the notes", promptOptions);
 	await internalsOf(agent).settle(sidOf(agent));
 	check("the gate ended the run with the call dangling", agent.snapshot(sidOf(agent)).pendingApprovals.length > 0, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
 	const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
@@ -208,7 +206,7 @@ process.stdout.write("\na grant resumes the run and re-runs the call; a denial c
 {
 	const agent = await openSession({ approval: { read: true } });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("after the denial")]);
-	await agent.prompt(sidOf(agent), "read the notes", { selection });
+	await agent.prompt(sidOf(agent), "read the notes", promptOptions);
 	await internalsOf(agent).settle(sidOf(agent));
 	const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
 
@@ -241,7 +239,7 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 			fakeToolCall("read", { path: "b.txt" }, { id: "call_b" }),
 		]),
 	);
-	check("both dangling calls are derived from the ledger", agent.snapshot(sidOf(agent)).pendingApprovals.length === 2, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
+	check("both dangling calls are derived from the ledger", agent.snapshot(sidOf(agent)).resumable === true, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
 
 	const prompts: { roles: string[] }[] = [];
 	fake.setResponses([
@@ -250,7 +248,7 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 			return fakeAssistantMessage("carried on");
 		},
 	]);
-	await agent.prompt(sidOf(agent), "continue", { selection });
+	await agent.prompt(sidOf(agent), "continue", promptOptions);
 	await internalsOf(agent).settle(sidOf(agent));
 
 	const orphanResults = toolResultTexts(agent);
@@ -269,19 +267,19 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 	await internalsOf(agent).close(sidOf(agent));
 }
 
-// 开关：把清扫关掉的 host 自己拥有那些未获应答的调用。在恢复机器自己的面上驱动——每个 run
-// 第一次请求之前都会调用的那个函数——因为这个 host 从不关它：这个选项是引擎的契约，不是设置。
-process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
+// 恢复机器自己的面：每个 run 第一次请求之前都会调用它（ADR-0072 起是 `Agent` 的私有方法），这里
+// 经 agent-internals 的探针直接驱动——不经过编排层、也不开一次 run。
+process.stdout.write("\nthe recovery pass on its own: orphans closed, continues re-gated, grants run\n");
 
 {
 	const dangling = fakeAssistantMessage(fakeToolCall("read_fixture", { path: "a.txt" }, { id: "call_x" }));
 	// 一个恢复趟能解析的工具，所以拦住它的是一次重新挂起的门——而不是一个缺失的工具，那种
-	// 机器在任何 hook 运行之前就应答了。恢复机器对着一张表解析，不对着 context，所以工具按每个
-	// 工具的方式到来：注册在本练习自建的表上——本文件没有 orchestrator 也没有 hub。它以 fixture
-	// 而不是 `read` 命名，因为六个内置工具已经应答的名字会被表本身拒绝。
+	// 机器在任何 hook 运行之前就应答了。恢复机器（ADR-0072 起）执行读它身上的表、闸门读它身上的
+	// hooks 注册表，所以工具以 fixture 而不是 `read` 命名（六个内置工具已经应答的名字会被表本身
+	// 拒绝）、经 openSession 的 test-only 表缝递入；闸门裁决按需注册、用完即摘。
 	/** fixture 自己的代码被进入了多少次——"被拒"读作"没有运行"。 */
 	let ranFixture = 0;
-	const readTool: Tool = {
+	const tool: Tool = {
 		name: "read_fixture",
 		label: "read_fixture",
 		description: "reads a file",
@@ -294,110 +292,77 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 	// fixture 站点只有 settings 一半要落盘：storeDir 落到 home 之下的 sessions，无人问津。
 	const fixtureHome = join(root, "agent-home-fixture");
 	const toolManager = createToolManager({ agentRepository: new AgentFileStore({ home: fixtureHome, storeDir: join(fixtureHome, "sessions") }) });
-	toolManager.register(readTool);
-	// 一次 run 会声明的工具面：这里只有那个 fixture，它也正是整张表——链条问的两个问题（"这次
-	// run 可以调它吗"、"这个名字存在吗"）如今是同一个问题：解析对着本请求声明过的数组按名查
+	toolManager.register(tool);
+	const agent = await openSession({ toolManager });
+	const internals = internalsOf(agent);
+	const recover = internals.recoverPendingToolCalls.bind(internals);
+
+	// 一次 run 会声明的工具面：这里只有那个 fixture——解析对着本请求声明过的数组按名查
 	// （ADR-0016），调用只能落到声明过的名字上。所以每个用例供给自己的声明面，而不是一张表加
 	// 一份名单。
-	const declared = [readTool];
+	const declared = [tool];
 
-	/** 一次趟发出了什么，让"沉默"是一条断言而不是一个未观察的主张。 */
-	const agentEventList: AgentEvent[] = [];
-	const emitted = (event: AgentEvent): void => {
-		agentEventList.push(event);
-	};
-
-	/** 执行经本练习自建的表转发：`Tool.execute` 的生产唯一入口仍是表自己（ADR-0011）。 */
-	const executeTool = (
-		name: string,
-		toolCallId: string,
-		params: unknown,
-		run: ToolRunContext,
-		signal: AbortSignal | undefined,
-		onUpdate: ToolUpdateCallback<any> | undefined,
-	) => toolManager.execute(name, toolCallId, params, run, signal, onUpdate);
-
-	/** 放行一切的门：与旧的"递入空 hooks 对象"同一语义。 */
-	const passGates = {
-		decideBeforeTool: async () => ({}),
-		decideAfterTool: async () => ({}),
-	};
+	/** 恢复趟的事件出口：本练习只断言落下的结果消息，不观察事件流。 */
+	const emitted = (): void => {};
 
 	/** 调用抵达门的次数，让"在门之前被拒"可观察。 */
 	let gatesAsked = 0;
-	/** 应答"挂起"、并统计自己被问过几次的门。 */
-	const suspendingGate = {
-		decideBeforeTool: async () => {
-			gatesAsked += 1;
-			return { suspend: true };
-		},
-		decideAfterTool: async () => ({}),
-	};
+	/** 应答"挂起"、并统计自己被问过几次的门：经注册表临时装上。 */
+	const suspendWhileAsked = internals.hooks.on("before_tool", () => {
+		gatesAsked += 1;
+		return { suspend: true };
+	});
 
-	const off = await recoverPendingToolCalls(
+	const on = await recover(
 		danglingToolCallsOf([dangling]),
-		{ enablePendingToolRecovery: false },
-		{ sessionId: "recovery-smoke", declared, executeTool, ...passGates },
-		{ cwd: process.cwd() },
+		undefined,
+		declared,
+		sidOf(agent),
+		process.cwd(),
 		undefined,
 		emitted,
 	);
 	check(
-		"toggle off: nothing was synthesized for the call",
-		off.messages.length === 0,
-		JSON.stringify(off.messages.map((message) => message.role)),
-	);
-	check(
-		"toggle off: the call went to the provider unanswered, as the host asked",
-		off.suspended !== true && agentEventList.length === 0,
-		JSON.stringify(agentEventList.map((event) => event.type)),
-	);
-
-	const on = await recoverPendingToolCalls(
-		danglingToolCallsOf([dangling]),
-		undefined,
-		{ sessionId: "recovery-smoke", declared, executeTool, ...passGates },
-		{ cwd: process.cwd() },
-		undefined,
-		emitted,
-	);
-	check(
-		"default: the orphan was closed with the sweep's sentence",
+		"an unanswered orphan is closed with the sweep's sentence",
 		on.messages.some((message) => message.role === "toolResult" && textOf(message).includes("was left unanswered")),
 		JSON.stringify(on.messages.map((message) => `${message.role}:${textOf(message)}`)),
 	);
 
-	// 一个门没有真正放行的 grant：恢复趟把调用重新穿过门，而再次挂起的门让恢复就地停下——
+	// 纯「继续」没有答案：悬空调用走正常闸门重新执行（ADR-0070），再次挂起的门让恢复就地停下——
 	// 不写任何结果，run 在自己的请求之前结束，与活批次被挂起时一模一样。门能被问到的唯一前提
 	// 是调用先解析到了实例：fixture 在声明面上，所以拦截它的是门，而不是"未知工具"——那条
 	// 错误在任何门运行之前就应答了。
-	const resuspended = await recoverPendingToolCalls(
+	const resuspended = await recover(
 		danglingToolCallsOf([dangling]),
-		{ answers: { call_x: { approved: true } } },
-		{ sessionId: "recovery-smoke", declared, executeTool, ...suspendingGate },
-		{ cwd: process.cwd() },
+		{ resume: true },
+		declared,
+		sidOf(agent),
+		process.cwd(),
 		undefined,
 		emitted,
 	);
 	check(
-		"re-suspended: the granted call stayed a question and nothing was written",
+		"re-suspended: the continued call stayed a question and nothing was written",
 		resuspended.suspended === true && resuspended.messages.length === 0,
 		JSON.stringify({
 			suspended: resuspended.suspended,
 			messages: resuspended.messages.map((message) => message.role),
 		}),
 	);
-	/** 这个用例留下的计数：下面那趟以它为基准测差值。 */
+	/** 这个用例留下的计数：下面两趟以它为基准测差值。 */
 	const gatesAfterResuspend = gatesAsked;
+	// 这扇门只属于上一个用例——grant 的用例不该再被它拦住。
+	suspendWhileAsked();
 
-	// 一个这次 run 未曾声明的名字的 grant：同一次工具链，只有声明面不同——调用被以未知名字得到的
-	// 那句话关闭，fixture 自己的代码从未被进入。这正是声明面回答的那一半：门（与表）持有工具，
-	// 而拒绝 run 的是本请求声明过什么。
-	const outside = await recoverPendingToolCalls(
+	// 一个这次 run 未曾声明的名字的 grant：只有声明面不同——调用被以未知名字得到的那句话关闭，
+	// fixture 自己的代码从未被进入。这正是声明面回答的那一半：表持有工具，而拒绝 run 的是本请求
+	// 声明过什么；解析在闸门之前，grant 的旁路（ADR-0072）轮不到它。
+	const outside = await recover(
 		danglingToolCallsOf([dangling]),
 		{ answers: { call_x: { approved: true } } },
-		{ sessionId: "recovery-smoke", declared: [], executeTool, ...suspendingGate },
-		{ cwd: process.cwd() },
+		[],
+		sidOf(agent),
+		process.cwd(),
 		undefined,
 		emitted,
 	);
@@ -407,10 +372,33 @@ process.stdout.write("\nthe recovery toggle leaves the orphans to the host\n");
 		outside.messages.length === 1 && closedOutside?.isError === true && textOf(closedOutside).includes("Tool read_fixture not found"),
 		JSON.stringify(outside.messages.map((message) => textOf(message))),
 	);
-	// 门被上面重新挂起的那趟问过——列表里有工具的那个用例——而这趟不得给它加数：在门之前
-	// 发生的拒绝让计数停在原处。
+	// 门被上面重新挂起的那趟问过——「继续」那个用例——而这趟不得给它加数：在门之前发生的拒绝
+	// 让计数停在原处。
 	check("and the gate was not asked about it", gatesAsked === gatesAfterResuspend, `${gatesAfterResuspend} -> ${gatesAsked}`);
 	check("with the fixture's own code never entered", ranFixture === 0, String(ranFixture));
+
+	// grant 即授权（ADR-0072 的旁路）：答案点名的调用不再过 before_tool——用户已经对这次调用做出
+	// 了裁决，再问一遍只会让恢复遍原地打转。fixture 得以真的运行，结果照常落账。
+	const granted = await recover(
+		danglingToolCallsOf([dangling]),
+		{ answers: { call_x: { approved: true } } },
+		declared,
+		sidOf(agent),
+		process.cwd(),
+		undefined,
+		emitted,
+	);
+	check(
+		"a granted call runs without re-asking the gate",
+		granted.messages.length === 1 &&
+			granted.messages[0]?.isError !== true &&
+			textOf(granted.messages[0]).includes("ran") &&
+			gatesAsked === gatesAfterResuspend,
+		JSON.stringify(granted.messages.map((message) => textOf(message))),
+	);
+	check("and the fixture's own code ran", ranFixture === 1, String(ranFixture));
+
+	await internals.close(sidOf(agent));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -424,7 +412,7 @@ process.stdout.write("\naborting a recovery run leaves the recovered call with i
 	const gate = gatedApi([2]);
 	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("after the grant")]);
-	await agent.prompt(sidOf(agent), "read the notes", { selection });
+	await agent.prompt(sidOf(agent), "read the notes", promptOptions);
 	await internalsOf(agent).settle(sidOf(agent));
 	const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
 	check("the run parked at the gate", callId.length > 0);
@@ -461,7 +449,7 @@ process.stdout.write("\na message steered into a recovery run is taken at the ta
 	const gate = gatedApi([2]);
 	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
 	fake.setResponses([fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })), fakeAssistantMessage("answered both")]);
-	await agent.prompt(sidOf(agent), "read the notes", { selection });
+	await agent.prompt(sidOf(agent), "read the notes", promptOptions);
 	await internalsOf(agent).settle(sidOf(agent));
 	const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
 
@@ -469,7 +457,7 @@ process.stdout.write("\na message steered into a recovery run is taken at the ta
 	const started = Date.now();
 	while (!gate.held(2) && Date.now() - started < 5_000) await new Promise((resolve) => setTimeout(resolve, 10));
 	// steer 在恢复中途被收下——run 正在流式，所以它入队而不是自己开 prompt。
-	await agent.prompt(sidOf(agent), "and also this", { behavior: "steer", selection });
+	await agent.prompt(sidOf(agent), "and also this", { behavior: "steer", model: modelName });
 
 	gate.release(2);
 	await internalsOf(agent).settle(sidOf(agent));

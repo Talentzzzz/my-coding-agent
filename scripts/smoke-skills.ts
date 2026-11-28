@@ -143,7 +143,7 @@ try {
 	check("跨盘退回绝对路径", otherDrive.includes("D:/elsewhere/SKILL.md"), JSON.stringify(otherDrive));
 
 	// 点名展开：prompt 开头的 /deploy 被替换成技能的全部；stub 模拟存储的点名语义——没点名不带正文。
-	const deploySkill: Skill = {
+	const skill: Skill = {
 		name: "deploy",
 		description: "Deploy the service",
 		absPath: join(home, "skills", "deploy", "SKILL.md"),
@@ -151,7 +151,7 @@ try {
 	};
 	const deployManager = new SkillManager({
 		collectSkills: async (_abs: string, names?: ReadonlySet<string>) =>
-			names?.has("deploy") === true ? [deploySkill] : [{ ...deploySkill, content: undefined }],
+			names?.has("deploy") === true ? [skill] : [{ ...skill, content: undefined }],
 	} as unknown as AgentRepository);
 	const prompt: Message = { role: "user", content: "/deploy 帮我部署", timestamp: 0 };
 	const expanded = await deployManager.skillsForRun(workDir, prompt);

@@ -12,8 +12,9 @@ export type {
 	StreamId,
 } from "./wire.ts";
 export { Agent } from "./agent/agent.ts";
-// 恢复机器随 ADR-0016 住进 `agent.ts`；re-export 源直指它，包对外的名字不变。
-export { danglingToolCallsOf, recoverPendingToolCalls } from "./agent/agent.ts";
+// 恢复机件随 ADR-0016 住进 `agent.ts`、随 ADR-0072 收成私有方法（smoke 经 agent-internals 探针驱动）；
+// 这里只出账本词汇的纯函数。
+export { danglingToolCallsOf } from "./agent/agent.ts";
 // 编排的类型之家（2026-11-22 类型归拢）：AgentConfig、运行契约、live 半、事件面、hooks、快照族、
 // 设置组合与工厂 options 一起住根 `agent/types.ts` 的编排节；Agent 类仍住 `agent.ts`，包对外的
 // 名字不变。
@@ -82,6 +83,7 @@ export {
 	type ImageContent,
 	type TextContent,
 	type ThinkingContent,
+	type UserContent,
 	type Tool,
 	type ToolCall,
 	type ToolExecutionMode,
@@ -116,6 +118,7 @@ export type { RetrySettings } from "./agent/model-wire.ts";
 // 端口声明（分层重构 spec §4；ADR-0034 起归一成 agent 根的一份 agent-repository.ts，ADR-0036 起
 // 只剩一个接口）：domain 对存储只认自己声明的端口，infra 实现、组合根注入。
 export {
+	InvalidDirectoryError,
 	UnknownSessionError,
 	type AgentRepository,
 } from "./agent/agent-repository.ts";
@@ -227,7 +230,7 @@ export {
 } from "./agent/model-wire.ts";
 export { unconfiguredStream } from "./agent/agent.ts";
 // 设置组合的四个纯函数自 2026-11-22 起住编排层（原 settings.ts，ADR-0040）：调用方只有
-// `Agent.resolvedSettings` 与装配的 `assemble`，但 smoke-settings / smoke-sessions 也直接驱动这条
+// `Agent` 各方法里的现算与装配的 `assemble`，但 smoke-settings / smoke-sessions 也直接驱动这条
 // 解析链，所以公开面照旧从本文件出。
 // 快照的构造半（`sessionSnapshot` 一生只此一处）与用法加法也在这里（原 snapshot.ts，2026-11-22
 // 并入，docs/notes.md 第九节）；`addUsage` / `EMPTY_USAGE` 出门面只为一件事——窗口客户端按同一个
@@ -253,7 +256,6 @@ export {
 export {
 	CURRENT_SESSION_VERSION,
 	SessionManager,
-	createSession,
 	deriveTitle,
 	fillSession,
 	inMemorySession,
@@ -300,7 +302,6 @@ export {
 	ToolManager,
 	type ToolDefaults,
 	type ToolDefaultsPatch,
-	type ToolRunContext,
 } from "./agent/tool/index.ts";
 // 工具自用的形状住 agent 根的 types.ts（2026-11-24 自 tool 子包迁入）——包对外的名字不变。
 export { type ToolManagerOptions, type ToolState } from "./agent/types.ts";

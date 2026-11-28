@@ -29,10 +29,10 @@ const CLIENT_DIR = fileURLToPath(new URL("../../web/dist", import.meta.url));
  *
  * 整个服务器就是这一次调用，因为嵌入它的宿主——dev 薄脚本（`scripts/serve.ts`）、smoke 脚本、桌面 shell——不应该被迫重建 wiring 描述的对象图。组合根只提供这个程序化入口，自身不拥有任何 CLI。
  */
-export async function start(options: StartOptions): Promise<BootedServer> {
-	const cwd = options.cwd;
-	const host = options.host ?? "127.0.0.1";
-	const port = options.port ?? 8080;
+export async function start(startOptions: StartOptions): Promise<BootedServer> {
+	const cwd = startOptions.cwd;
+	const host = startOptions.host ?? "127.0.0.1";
+	const port = startOptions.port ?? 8080;
 
 	if (!Number.isInteger(port) || port < 0 || port > 65_535) {
 		throw new Error(`Invalid port: ${port}`);
@@ -43,7 +43,7 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 	// ——同一份 home 服务 sessions.json、tools.json 与 models.json。五个存储域装进一只
 	// AgentFileStore（ADR-0036、ADR-0042）：会话文件对、home JSON 文件族、tool-results 归档、
 	// 项目指示收集与技能收集。
-	const settingsHome = options.settingsHome ?? AGENT_HOME;
+	const settingsHome = startOptions.settingsHome ?? AGENT_HOME;
 	const agentRepository = new AgentFileStore({
 		home: settingsHome,
 		storeDir: join(settingsHome, "sessions"),
@@ -54,7 +54,7 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 	// 从 @my-agent/infra 来），与 domain 级缺省不同性质——smoke 递假端口时透传。
 	const agent = createSessionAgent({
 		agentRepository,
-		modelPort: options.modelPort ?? createModelPort(),
+		modelPort: startOptions.modelPort ?? createModelPort(),
 	});
 
 	// REST 面的 controller 由这里造、进路由表；ws 面同形：`MuxController` 每进程一份、构造只收
@@ -62,7 +62,7 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 	// 的第一帧就是 overview，所以编排层必须能在任何窗口开口之前回答"有哪些会话"——那正是行读取的现算来源。
 	const muxController = new MuxController(agent);
 	// 握手没带 `?cwd=` 的连接收服务器自己的目录：与 REST 端点缺席时同一个默认值。
-	const muxServer = createMuxServer(muxController, options.mux ?? {}, cwd);
+	const muxServer = createMuxServer(muxController, startOptions.mux ?? {}, cwd);
 	// 两个 REST controller 与 mux 面对同一件东西：编排层本身；`cwd` 是服务器自己的默认值，
 	// 编排层不拥有它——平铺着递过去，没有一只聚合袋。
 	// listener 只接给会话 controller：那四个回调说的都是"某个会话身上发生了什么"，而会改动行的命令
@@ -78,8 +78,8 @@ export async function start(options: StartOptions): Promise<BootedServer> {
 
 	const httpServerHandle = await createServer({
 		router,
-		clientDir: options.vite === true ? WEB_DIR : CLIENT_DIR,
-		useVite: options.vite ?? false,
+		clientDir: startOptions.vite === true ? WEB_DIR : CLIENT_DIR,
+		useVite: startOptions.vite ?? false,
 		onUpgrade: muxUpgrade(muxServer),
 	});
 

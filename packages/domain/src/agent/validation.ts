@@ -19,12 +19,12 @@ interface JsonSchemaObject {
 	oneOf?: JsonSchemaObject[];
 }
 
-function getSchemaTypes(schema: JsonSchemaObject): string[] {
-	if (typeof schema.type === "string") {
-		return [schema.type];
+function getSchemaTypes(jsonSchemaObject: JsonSchemaObject): string[] {
+	if (typeof jsonSchemaObject.type === "string") {
+		return [jsonSchemaObject.type];
 	}
-	if (Array.isArray(schema.type)) {
-		return schema.type.filter((type): type is string => typeof type === "string");
+	if (Array.isArray(jsonSchemaObject.type)) {
+		return jsonSchemaObject.type.filter((type): type is string => typeof type === "string");
 	}
 	return [];
 }
@@ -50,9 +50,9 @@ function matchesJsonType(value: unknown, type: string): boolean {
 	}
 }
 
-function getSubSchemaValidator(schema: JsonSchemaObject): ReturnType<typeof Compile> | undefined {
+function getSubSchemaValidator(jsonSchemaObject: JsonSchemaObject): ReturnType<typeof Compile> | undefined {
 	try {
-		return getValidator(schema as Tool["parameters"]);
+		return getValidator(jsonSchemaObject as Tool["parameters"]);
 	} catch {
 		return undefined;
 	}
@@ -132,8 +132,8 @@ function coercePrimitiveByType(value: unknown, type: string): unknown {
 	}
 }
 
-function applySchemaObjectCoercion(value: Record<string, unknown>, schema: JsonSchemaObject): void {
-	const properties = schema.properties;
+function applySchemaObjectCoercion(value: Record<string, unknown>, jsonSchemaObject: JsonSchemaObject): void {
+	const properties = jsonSchemaObject.properties;
 	const definedKeys = new Set<string>(properties ? Object.keys(properties) : []);
 
 	if (properties) {
@@ -145,20 +145,20 @@ function applySchemaObjectCoercion(value: Record<string, unknown>, schema: JsonS
 		}
 	}
 
-	if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+	if (jsonSchemaObject.additionalProperties && typeof jsonSchemaObject.additionalProperties === "object") {
 		for (const [key, propertyValue] of Object.entries(value)) {
 			if (definedKeys.has(key)) {
 				continue;
 			}
-			value[key] = coerceWithJsonSchema(propertyValue, schema.additionalProperties);
+			value[key] = coerceWithJsonSchema(propertyValue, jsonSchemaObject.additionalProperties);
 		}
 	}
 }
 
-function applySchemaArrayCoercion(value: unknown[], schema: JsonSchemaObject): void {
-	if (Array.isArray(schema.items)) {
+function applySchemaArrayCoercion(value: unknown[], jsonSchemaObject: JsonSchemaObject): void {
+	if (Array.isArray(jsonSchemaObject.items)) {
 		for (let index = 0; index < value.length; index++) {
-			const itemSchema = schema.items[index];
+			const itemSchema = jsonSchemaObject.items[index];
 			if (!itemSchema) {
 				continue;
 			}
@@ -167,9 +167,9 @@ function applySchemaArrayCoercion(value: unknown[], schema: JsonSchemaObject): v
 		return;
 	}
 
-	if (schema.items && typeof schema.items === "object") {
+	if (jsonSchemaObject.items && typeof jsonSchemaObject.items === "object") {
 		for (let index = 0; index < value.length; index++) {
-			value[index] = coerceWithJsonSchema(value[index], schema.items);
+			value[index] = coerceWithJsonSchema(value[index], jsonSchemaObject.items);
 		}
 	}
 }
@@ -193,24 +193,24 @@ function coerceWithUnionSchema(value: unknown, schemas: JsonSchemaObject[]): unk
 	return value;
 }
 
-function coerceWithJsonSchema(value: unknown, schema: JsonSchemaObject): unknown {
+function coerceWithJsonSchema(value: unknown, jsonSchemaObject: JsonSchemaObject): unknown {
 	let nextValue = value;
 
-	if (Array.isArray(schema.allOf)) {
-		for (const nested of schema.allOf) {
+	if (Array.isArray(jsonSchemaObject.allOf)) {
+		for (const nested of jsonSchemaObject.allOf) {
 			nextValue = coerceWithJsonSchema(nextValue, nested);
 		}
 	}
 
-	if (Array.isArray(schema.anyOf)) {
-		nextValue = coerceWithUnionSchema(nextValue, schema.anyOf);
+	if (Array.isArray(jsonSchemaObject.anyOf)) {
+		nextValue = coerceWithUnionSchema(nextValue, jsonSchemaObject.anyOf);
 	}
 
-	if (Array.isArray(schema.oneOf)) {
-		nextValue = coerceWithUnionSchema(nextValue, schema.oneOf);
+	if (Array.isArray(jsonSchemaObject.oneOf)) {
+		nextValue = coerceWithUnionSchema(nextValue, jsonSchemaObject.oneOf);
 	}
 
-	const schemaTypes = getSchemaTypes(schema);
+	const schemaTypes = getSchemaTypes(jsonSchemaObject);
 	const matchesUnionMember =
 		schemaTypes.length > 1 && schemaTypes.some((schemaType) => matchesJsonType(nextValue, schemaType));
 	if (schemaTypes.length > 0 && !matchesUnionMember) {
@@ -229,33 +229,33 @@ function coerceWithJsonSchema(value: unknown, schema: JsonSchemaObject): unknown
 		nextValue !== null &&
 		!Array.isArray(nextValue)
 	) {
-		applySchemaObjectCoercion(nextValue as Record<string, unknown>, schema);
+		applySchemaObjectCoercion(nextValue as Record<string, unknown>, jsonSchemaObject);
 	}
 
 	if (schemaTypes.includes("array") && Array.isArray(nextValue)) {
-		applySchemaArrayCoercion(nextValue, schema);
+		applySchemaArrayCoercion(nextValue, jsonSchemaObject);
 	}
 
 	return nextValue;
 }
 
-function normalizeOptionalNulls(value: unknown, schema: JsonSchemaObject): void {
+function normalizeOptionalNulls(value: unknown, jsonSchemaObject: JsonSchemaObject): void {
 	if (Array.isArray(value)) {
-		if (Array.isArray(schema.items)) {
+		if (Array.isArray(jsonSchemaObject.items)) {
 			for (let index = 0; index < value.length; index++) {
-				const itemSchema = schema.items[index];
+				const itemSchema = jsonSchemaObject.items[index];
 				if (itemSchema) normalizeOptionalNulls(value[index], itemSchema);
 			}
-		} else if (schema.items) {
-			for (const item of value) normalizeOptionalNulls(item, schema.items);
+		} else if (jsonSchemaObject.items) {
+			for (const item of value) normalizeOptionalNulls(item, jsonSchemaObject.items);
 		}
 		return;
 	}
-	if (typeof value !== "object" || value === null || !schema.properties) return;
+	if (typeof value !== "object" || value === null || !jsonSchemaObject.properties) return;
 
 	const object = value as Record<string, unknown>;
-	const required = new Set(schema.required ?? []);
-	for (const [key, propertySchema] of Object.entries(schema.properties)) {
+	const required = new Set(jsonSchemaObject.required ?? []);
+	for (const [key, propertySchema] of Object.entries(jsonSchemaObject.properties)) {
 		if (!(key in object)) continue;
 		if (
 			object[key] === null &&

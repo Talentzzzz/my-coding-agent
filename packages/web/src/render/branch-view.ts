@@ -84,8 +84,8 @@ export class BranchView {
 	private drag: { x: number; y: number; atX: number; atY: number } | undefined;
 	private dragged = false;
 
-	constructor(options: BranchViewOptions) {
-		this.options = options;
+	constructor(branchViewOptions: BranchViewOptions) {
+		this.options = branchViewOptions;
 		this.viewport.append(this.zoomLayer);
 		this.element = element("div", "branch-view");
 		this.element.append(this.viewport);
@@ -484,19 +484,19 @@ function cardMetrics(host: HTMLElement): CardMetrics {
  * 的节点上）落在那一行的下面，与任何其他路一样向右一列。挂载点不在图上的 list 被丢弃 —— 数据
  * 保证它先到，这一条只是手改文件的兜底。
  */
-function layout(graph: BranchGraph, metrics: CardMetrics): Layout {
+function layout(branchGraph: BranchGraph, cardMetrics: CardMetrics): Layout {
 	const laidNodeList: LaidNode[] = [];
 	const byId = new Map<string, LaidNode>();
 	const laidListList: LaidList[] = [];
 	let lane = 1;
 
-	graph.main.forEach((node, depth) => {
+	branchGraph.main.forEach((node, depth) => {
 		const laidNode: LaidNode = { node, depth, lane: 0, onMain: true };
 		laidNodeList.push(laidNode);
 		byId.set(node.entryId, laidNode);
 	});
 
-	for (const list of graph.branches) {
+	for (const list of branchGraph.branches) {
 		const attach = byId.get(list.attachTo);
 		if (attach === undefined) continue;
 		const row = lane++;
@@ -521,7 +521,7 @@ function layout(graph: BranchGraph, metrics: CardMetrics): Layout {
 		byId,
 		lists: laidListList,
 		width: (depths - 1) * STEP_X + DOT_X + NODE_W,
-		height: lanes * metrics.lane,
+		height: lanes * cardMetrics.lane,
 	};
 }
 

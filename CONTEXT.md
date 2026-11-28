@@ -35,8 +35,11 @@ _Avoid_: 压缩管理器、session 包的压缩半、prompt builder
 _Avoid_: 压缩管理器、ContextManager（那是阶梯与记录的**服务**名，不是算法半）
 
 **RunInput**：
-一次运行的三件值（`agentState` / `session` / `start`），没有依赖面；运行要用的服务是 `Agent` 自己。
-_Avoid_: LoopOptions、参数袋、loopOptions
+一次运行的全部入参，四个槽位（ADR-0071）：`agentState`（live 半，模型走 `live.model` 槽位）、
+`session`（运行袋）、`context`（请求窗口：messages + system + tools 三样）、`start`（`RunStart`
+三变体整体）。没有依赖面；运行要用的服务是 `Agent` 自己。清零、登记、收尾与 prompt 折叠在运行
+入口（`startRun`），其余派生由循环开头从 `this` 与两只半上现取一次、整轮冻结（ADR-0069 语义不变）。
+_Avoid_: LoopOptions、参数袋、loopOptions、把派生产物当参数递
 
 **run bag（运行袋）**：
 一次运行开跑时重放一次盘得到的会话记录，整条运行只带这一只；落选择的写经 `Agent.recordSelection`

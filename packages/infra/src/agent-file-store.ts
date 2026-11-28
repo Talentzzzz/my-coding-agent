@@ -14,6 +14,7 @@ import type {
 	Skill,
 	Usage,
 } from "@my-agent/domain";
+import { directoryStatus } from "./directories.ts";
 import { ProjectInstructionsStore } from "./project-instructions.ts";
 import { HomeJsonStore } from "./home-json.ts";
 import { SessionFileStore } from "./session-store.ts";
@@ -30,13 +31,13 @@ export class AgentFileStore implements AgentRepository {
 	private readonly projectInstructions: ProjectInstructionsStore;
 	private readonly skills: SkillStore;
 
-	constructor(options: AgentFileStoreOptions) {
-		this.sessions = new SessionFileStore({ storeDir: options.storeDir });
-		this.homeJson = new HomeJsonStore({ home: options.home });
+	constructor(agentFileStoreOptions: AgentFileStoreOptions) {
+		this.sessions = new SessionFileStore({ storeDir: agentFileStoreOptions.storeDir });
+		this.homeJson = new HomeJsonStore({ home: agentFileStoreOptions.home });
 		this.toolResults = new ToolResultsArchive();
 		this.projectInstructions = new ProjectInstructionsStore();
 		// 技能的全局根是 `<home>/skills`：home 只到这里，domain 与工具都经端口问技能。
-		this.skills = new SkillStore({ home: options.home });
+		this.skills = new SkillStore({ home: agentFileStoreOptions.home });
 	}
 
 	// ── 会话文件对（session-store）──
@@ -60,8 +61,8 @@ export class AgentFileStore implements AgentRepository {
 		return this.sessions.readSnapshot(absPath);
 	}
 
-	writeSnapshot(absJsonl: string, state: SessionState): void {
-		this.sessions.writeSnapshot(absJsonl, state);
+	writeSnapshot(absJsonl: string, sessionState: SessionState): void {
+		this.sessions.writeSnapshot(absJsonl, sessionState);
 	}
 
 	remove(id: string): Promise<void> {
@@ -111,8 +112,8 @@ export class AgentFileStore implements AgentRepository {
 		return this.sessions.loadHistoryPage(absJsonl, options);
 	}
 
-	forkLedger(source: string, target: string, atId: string | null, state: SessionState): void {
-		this.sessions.forkLedger(source, target, atId, state);
+	forkLedger(source: string, target: string, atId: string | null, sessionState: SessionState): void {
+		this.sessions.forkLedger(source, target, atId, sessionState);
 	}
 
 	mtimeOf(absJsonl: string): number {
@@ -139,7 +140,12 @@ export class AgentFileStore implements AgentRepository {
 	}
 
 	// ── 技能收集（skill-store，ADR-0042）──
-	collectSkills(cwd: string): Promise<Skill[]> {
-		return this.skills.collectSkills(cwd);
+	collectSkills(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]> {
+		return this.skills.collectSkills(cwd, designatedNames);
+	}
+
+	// ── 出生落点的目录校验（directories，ADR-0065、ADR-0068）──
+	directoryStatus(absPath: string): Promise<"directory" | "missing" | "not-a-directory"> {
+		return directoryStatus(absPath);
 	}
 }

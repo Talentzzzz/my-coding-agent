@@ -35,12 +35,12 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
  * ——与浏览器相同的三个事件、两个方法。
  */
 function nodeSocket(url: string): MuxSocketFactory {
-	return (handlers: MuxSocketHandlers): MuxSocket => {
+	return (muxSocketHandlers: MuxSocketHandlers): MuxSocket => {
 		const webSocket = new WebSocket(url);
-		webSocket.addEventListener("open", () => handlers.onOpen());
-		webSocket.addEventListener("message", (event) => handlers.onMessage(String(event.data)));
-		webSocket.addEventListener("close", () => handlers.onClose());
-		webSocket.addEventListener("error", () => handlers.onError());
+		webSocket.addEventListener("open", () => muxSocketHandlers.onOpen());
+		webSocket.addEventListener("message", (event) => muxSocketHandlers.onMessage(String(event.data)));
+		webSocket.addEventListener("close", () => muxSocketHandlers.onClose());
+		webSocket.addEventListener("error", () => muxSocketHandlers.onError());
 		return {
 			send: (text) => webSocket.send(text),
 			close: (code, reason) => webSocket.close(code, reason),
@@ -76,17 +76,17 @@ const modelConfigList: ModelConfig[] = [
 
 /** session 自己的快照是否说有一次 run 在途——判断出生那一轮何时落定用。 */
 async function running(sessionId: string): Promise<boolean> {
-	const snapshot = await server.agent.snapshotOf(sessionId);
+	const snapshot = await bootedServer.agent.snapshotOf(sessionId);
 	return isBusyPhase(snapshot.phase);
 }
 
 // 心跳间隔是本 smoke 的整个时钟：服务器每 50 ms 说一次话，客户端容忍其中三次（它自己的规则，
 // 由 `everyMs` 推得），两个数字都远小于下方的断言窗口。
 const transport = createFakeTransport();
-const server: BootedServer = await start({ cwd: root, port: 0, mux: { heartbeatIntervalMs: 50 }, modelPort: transport.modelPort, settingsHome: home });
+const bootedServer: BootedServer = await start({ cwd: root, port: 0, mux: { heartbeatIntervalMs: 50 }, modelPort: transport.modelPort, settingsHome: home });
 // 出生请求需要一行模型（ADR-0021：它自带第一条消息，于是那一轮当场开跑）。
-server.agent.replaceModels(modelConfigList);
-const proxy: FaultyProxy = await faultyProxy(new URL(server.url));
+bootedServer.agent.replaceModels(modelConfigList);
+const proxy: FaultyProxy = await faultyProxy(new URL(bootedServer.url));
 
 const observed: Observed = { channels: [], heartbeats: 0, baselines: [], ended: [], errors: [] };
 /** 窗格监视的 session，服务器指名它的落地 session 后设置。 */
@@ -119,7 +119,7 @@ try {
 	// 消息（ADR-0021），所以它当场跑一轮；等那一轮落定，它此后一整场都安静——本节要看的是心跳，
 	// 不是运行。
 	transport.setResponses([fakeAssistantMessage("warm-up answer")]);
-	const created = await fetch(`${server.url}/api/sessions`, {
+	const created = await fetch(`${bootedServer.url}/api/sessions`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ text: "开场" }),
@@ -183,7 +183,7 @@ try {
 	muxClient.close();
 } finally {
 	await proxy.close();
-	await server.close();
+	await bootedServer.close();
 	await rm(root, { recursive: true, force: true });
 	await rm(home, { recursive: true, force: true });
 	process.stdout.write(failures === 0 ? "\nliveness ok\n" : `\n${failures} failure(s)\n`);

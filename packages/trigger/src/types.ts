@@ -3,7 +3,7 @@
 // 文件，包内消费者与 src/index.ts 从这里取。
 import type { Server, IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
-import type { PromptBehavior } from "@my-agent/domain";
+import type { PromptBehavior, UserContent } from "@my-agent/domain";
 import type { Router } from "./http/routing.ts";
 import type { SessionController, SystemController } from "./controllers/sessions.ts";
 
@@ -168,22 +168,24 @@ export interface Controllers {
 /**
  * 出生请求的已解析形状（`POST /api/sessions`）：路由表把 body 读成它，controller 只收值。
  *
- * `text` 是必填的第一条消息；其余是随它出发的选择，缺席即不覆盖会话自己的默认。
+ * `content` 是第一条消息的内容（文本，或文本与图片块——body 里的 `text` 与 `images` 由解析器
+ * 合成）；其余是随它出发的选择，缺席即不覆盖会话自己的默认。
  */
 export interface BirthRequest {
-	text: string;
+	content: UserContent;
 	cwd?: string;
-	behavior?: PromptBehavior;
 	mode?: string;
 	model?: string;
+	modelId?: string;
 	thinkingLevel?: string;
 }
 
-/** 一条 prompt 的已解析形状（`POST /api/sessions/:id/messages`）。 */
+/** 一条 prompt 的已解析形状（`POST /api/sessions/:id/messages`）：内容同上，另有运行的排法与选择。 */
 export interface PromptRequest {
-	text: string;
+	content: UserContent;
 	behavior?: PromptBehavior;
 	model?: string;
+	modelId?: string;
 	thinkingLevel?: string;
 }
 

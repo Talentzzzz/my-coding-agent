@@ -135,7 +135,7 @@ try {
 		// 请求在出门的路上被截住，这也是能说出*哪个* key 在上面的原因。
 		const attempt = async (
 			model: ReturnType<typeof createModel>,
-			options: SimpleStreamOptions = {},
+			simpleStreamOptions: SimpleStreamOptions = {},
 		): Promise<{ key: string | undefined; authorization: string | undefined; message: string }> => {
 			let key: string | undefined;
 			let authorization: string | undefined;
@@ -148,7 +148,7 @@ try {
 			const messages = [{ role: "user" as const, content: [{ type: "text" as const, text: "hi" }], timestamp: Date.now() }];
 			try {
 				const assistantMessageEventStream = anthropicMessages.stream(model, { messages, tools: [] }, {
-					...options,
+					...simpleStreamOptions,
 					fetch: capture,
 				});
 				const answer = await assistantMessageEventStream.result();
@@ -240,7 +240,7 @@ try {
 		// 等级不是 option：它骑在请求所用的模型上，与指名端点的是同一个对象。所以这里按 session
 		// 构建模型的方式构建它——从行与等级——然后在出门的路上读 body。
 		const sent = async (
-			row: ModelConfig,
+			modelConfig: ModelConfig,
 			level?: "low" | "high" | "max",
 		): Promise<{ body: Record<string, unknown>; headers: Headers }> => {
 			let body: Record<string, unknown> = {};
@@ -252,7 +252,7 @@ try {
 			}) as typeof fetch;
 			const messages = [{ role: "user" as const, content: [{ type: "text" as const, text: "hi" }], timestamp: Date.now() }];
 			await anthropicMessages
-				.stream(createModel(row, level), { messages, tools: [] }, {
+				.stream(createModel(modelConfig, level), { messages, tools: [] }, {
 					apiKey: "secret",
 					fetch: capture,
 				} satisfies SimpleStreamOptions)
@@ -326,15 +326,15 @@ try {
 	heading("the client is never sent a key");
 	{
 		// 客户端视图就地摊开（读形状已不在 domain 出口上）：剥密钥、补档位，与 trigger 的 models() 同一形状。
-	const toOption = (config: ModelConfig) => ({
-		id: config.id,
-		name: config.name,
-		api: createModel(config).api,
-		baseUrl: config.baseUrl,
-		contextWindow: config.contextWindow,
-		maxTokens: config.maxTokens,
+	const toOption = (modelConfig: ModelConfig) => ({
+		id: modelConfig.id,
+		name: modelConfig.name,
+		api: createModel(modelConfig).api,
+		baseUrl: modelConfig.baseUrl,
+		contextWindow: modelConfig.contextWindow,
+		maxTokens: modelConfig.maxTokens,
 		thinkingLevels: [...getSupportedThinkingLevelList()],
-		hasApiKey: (config.apiKey ?? "").length > 0,
+		hasApiKey: (modelConfig.apiKey ?? "").length > 0,
 	});
 	const options = [row({ apiKey: "secret" })].map(toOption);
 		check("the key is absent from the wire shape", !Object.hasOwn(options[0] ?? {}, "apiKey"));

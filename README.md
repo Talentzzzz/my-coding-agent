@@ -140,6 +140,7 @@ npm run check                  # 对五模块与 web 客户端跑 tsc，加设�
 node scripts/smoke-tools.ts    # 工具、会话存储、压缩，不需要供应商密钥
 node scripts/smoke-ledger-view.ts # 会话视图的不变量：袋就是重放（ADR-0035），记录动词的返回视图与 load 逐字段一致；不需要密钥
 node scripts/smoke-sessions.ts # 会话注册表，不需要供应商密钥
+node scripts/smoke-prompt-content.ts # 用户输入的内容口径：文本 + 图片进得了账本与请求，REST 的 text / images 解析；不需要密钥
 node scripts/smoke-models.ts   # 导入的模型与无模型占位，不需要密钥
 node scripts/smoke-model-manager.ts # 模型目录对真实 models.json 的往返：读时迁移、写前重读、未知键保留；不需要密钥
 node scripts/smoke-model-settings.ts # 模型簇（行、默认模型、retry）的读写与按键迁移；不需要密钥
@@ -164,10 +165,11 @@ node scripts/smoke-modes.ts    # 设置面板的模式页、输入框的模式�
 node scripts/smoke-session-view.ts # 会话视图的分批绘制与流式代价：两条路画出同一个、流式一帧只碰尾部、脚注跟着轮与运行走、中途来的帧说了算；不需要密钥
 node scripts/smoke-branch.ts   # 分支页：一条线上一张卡（任意长的消息都是同一固定高度、单行截断、没有悬停提示）、走法挂在下面一行、走法自己的岔照样画、画布能拖能缩、两个出口两种落地；不需要密钥
 node scripts/smoke-model-form.ts # 设置 → 模型表单的八个标签；不需要密钥
-node scripts/smoke-approval.ts # 经 API 与 wire 的审批往返、宽限与重启继承，不需要密钥
+node scripts/smoke-approval.ts # 经 API 与 wire 的审批往返、宽限、中断只停不弃与冷启动「继续」，不需要密钥
 node scripts/smoke-approval-endpoint.ts # 审批端点契约：409、答案表与恢复运行，不需要密钥
 node scripts/smoke-approval-queue.ts # 停在审批上的运行横跨的队列：恢复 run 在取走点排干、遗弃清扫丢弃；不需要密钥
 node scripts/smoke-approval-recovery.ts # 恢复机器：grant 续跑、deny 合成、孤儿收尾、恢复中 abort，不需要密钥
+node scripts/smoke-resume.ts   # 「继续」入口：冷闸门 resume→再挂起→grant、非闸门悬空、abort 后 resume、自然收尾 409 / 未知 404 / REST 202；不需要密钥
 npm run smoke:boot             # 进程内服务器启动、落地会话、以及关闭；自带封闭的 agent home，不读机器上的用户配置
 node scripts/smoke-desktop-close.ts # 外壳退出顺序：先关服务器再走，含预算与二次退出；不需要密钥
 node scripts/smoke-desktop-observability.ts # 外壳的失败面：子进程与渲染进程死亡、未捕获异常、启动超时；不需要密钥
@@ -206,7 +208,7 @@ env -u ELECTRON_RUN_AS_NODE packages/desktop/node_modules/electron/dist/electron
 
 ## 状态
 
-运行引擎（`Agent.run`：多轮循环、steering、工具执行与恢复）、六个工具、会话持久化与恢复、压缩、审批闸门、会话替换、REST API 加一条常驻 WebSocket 通道（`/mux`，同时订阅多个会话、断线判活与重连、写侧背压都有界）、桌面外壳、窗口客户端、以及会话树——会话内部分支和侧边栏里嵌套的 fork——全部可用；类型检查与 smoke 脚本通过（清单见上，均不需要供应商密钥；`smoke:boot` 另自带封闭的 agent home，不读机器上的用户配置）。
+运行引擎（`Agent.runLoop`：多轮循环、steering、工具执行与恢复）、六个工具、会话持久化与恢复、压缩、审批闸门、会话替换、REST API 加一条常驻 WebSocket 通道（`/mux`，同时订阅多个会话、断线判活与重连、写侧背压都有界）、桌面外壳、窗口客户端、以及会话树——会话内部分支和侧边栏里嵌套的 fork——全部可用；类型检查与 smoke 脚本通过（清单见上，均不需要供应商密钥；`smoke:boot` 另自带封闭的 agent home，不读机器上的用户配置）。
 
 **未验证**：第一次真实的模型往返，以及因此只有真实供应商才会走到的部分——token 流式、一次重试退避、压缩的摘要调用。这台机器上没有配置供应商密钥；它们周围的一切由脚本化模型覆盖，而指向一个死端点的一行已经被驱动到一次真实的连接错误。
 

@@ -93,28 +93,28 @@ export interface UsageRow extends SessionRowBase {
  */
 export type SessionRow = MessageRow | CompactionRow | ClearToolResultRow | TrimToolCallArgRow | LeafRow | UsageRow | SessionRowBase;
 
-export function isMessageRow(row: SessionRow): row is MessageRow {
-	return row.type === "message";
+export function isMessageRow(sessionRow: SessionRow): sessionRow is MessageRow {
+	return sessionRow.type === "message";
 }
 
-export function isCompactionRow(row: SessionRow): row is CompactionRow {
-	return row.type === "compaction";
+export function isCompactionRow(sessionRow: SessionRow): sessionRow is CompactionRow {
+	return sessionRow.type === "compaction";
 }
 
-export function isClearToolResultRow(row: SessionRow): row is ClearToolResultRow {
-	return row.type === "clear_tool_result";
+export function isClearToolResultRow(sessionRow: SessionRow): sessionRow is ClearToolResultRow {
+	return sessionRow.type === "clear_tool_result";
 }
 
-export function isTrimToolCallArgRow(row: SessionRow): row is TrimToolCallArgRow {
-	return row.type === "trim_tool_call_arg";
+export function isTrimToolCallArgRow(sessionRow: SessionRow): sessionRow is TrimToolCallArgRow {
+	return sessionRow.type === "trim_tool_call_arg";
 }
 
-export function isLeafRow(row: SessionRow): row is LeafRow {
-	return row.type === "leaf";
+export function isLeafRow(sessionRow: SessionRow): sessionRow is LeafRow {
+	return sessionRow.type === "leaf";
 }
 
-export function isUsageRow(row: SessionRow): row is UsageRow {
-	return row.type === "usage";
+export function isUsageRow(sessionRow: SessionRow): sessionRow is UsageRow {
+	return sessionRow.type === "usage";
 }
 
 /** 解析一行 JSONL，失败返回 null：一行读不了不能让 session 其余部分也读不了。 */

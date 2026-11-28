@@ -3,11 +3,11 @@
 // （manager.ts——记账经 AgentRepository 落 entry）与 Agent 的事件出口；施加半（记录施加到视图上
 // 长什么样）随账本下沉 infra——记录动词返回重投影后的视图，施加只有一个家。检查点标签
 // `compactionSummaryOf` 住根 types.ts 共享内核（infra、context、session 三处消费）。
-import { compactionSummaryOf, contentText, type AssistantMessage, type Message, type ModelConfig, type ThinkingLevel, type Usage } from "../types.ts";
+import { compactionSummaryOf, contentText, type AssistantMessage, type Message, type Usage } from "../types.ts";
 import type { ModelPort } from "../model-port.ts";
 // 摘要调用的新形状（票 01：端口统一——`complete` 的一次性契约消亡，收干事件流降为消费方自己的
 // 用法）：`Model` 纯记录、`Context` 与 system 消息构造器随词汇半归根共享内核（R2 清单收它）。
-import { createModel, createSystemMessage, type Context } from "../model-wire.ts";
+import { createSystemMessage, type Context, type Model } from "../model-wire.ts";
 
 /**
  * 一次压缩的产物，随时可用 `ContextManager.recordCompaction` 写入。
@@ -33,6 +33,14 @@ interface CompactionPreparation {
 	/** 上一次压缩写的摘要，当本次是在其上精修而不是从头再来。 */
 	previousSummary?: string;
 }
+
+/**
+ * 一张图在这个估算尺子上的字符数（4800 字符 ≈ 1.2k token）。
+ *
+ * 图片没有可数的文本，但它在窗口里确实占位：按固定占位计，与 infra 估算里的同名常量同一量级。
+ * 忽略它会让塞满图的会话永远估成零、压缩永不触发。
+ */
+const ESTIMATED_IMAGE_CHARS = 4800;
 
 /**
  * 粗略 token 估算：约四个字符一个 token。
@@ -154,19 +162,17 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
 export async function compact(
 	messages: readonly Message[],
 	messageIds: readonly (string | null)[],
-	maxTokens: number,
-	model: ModelConfig,
-	thinkingLevel: ThinkingLevel | undefined,
+	model: Model,
 	signal: AbortSignal | undefined,
 	modelPort: ModelPort,
 ): Promise<CompactionResult | undefined> {
 	const preparation = prepareCompaction(messages, messageIds);
 	if (!preparation) return undefined;
 
-	// 端口收模型纯记录：一次性的摘要在用到它的这一行从配置行现造（「一行 → 一个模型」的
-	// `createModel` 纪律），密钥、端点、窗口与档位随这次请求的值走。
-	const summaryModel = createModel(model, thinkingLevel);
-	const summaryContext: Context = {
+	// 端口收模型纯记录：一次请求的配置就是模型本身（`createModel` 的纪律，ADR-0071）——编排层
+	// 递入的是运行冻结的那只，密钥、端点、窗口与档位已随它旅行，这里不再从配置行现造。
+	const summaryModel = model;
+	const context: Context = {
 		messages: [
 			{ role: "user", content: [{ type: "text", text: summarizationPrompt(preparation) }], timestamp: Date.now() },
 		],
@@ -174,11 +180,11 @@ export async function compact(
 		tools: [],
 	};
 	const response = await modelPort
-		.request(summaryModel, summaryContext, {
+		.request(summaryModel, context, {
 			// 行的密钥，在这里说出而不是只由模型携带：这是唯一不经引擎的一次调用——压缩摘要
 			// 直接对着端口发——密钥由这里的摘要调用方从模型行抄进 options。
 			apiKey: summaryModel.apiKey,
-			maxTokens: summarizationMaxTokens(maxTokens),
+			maxTokens: summarizationMaxTokens(model.maxTokens),
 			// 一次性的补全不会再发第二次，为它付缓存的费用买不到任何东西——由调用方实参说出，
 			// 不再固定在实现内（票 01）。
 			cacheRetention: "none",
@@ -225,20 +231,20 @@ function summarizationMaxTokens(modelMaxTokens: number): number {
  * `length` 和 `error` 同等重要：文字是不完整的，被截断的摘要无声地丢失它声称代表的历史。abort 是
  * 同一问题的另一面——文字只是 run 结束前流出来的部分——所以同样在这里拒绝而不是写下来。
  */
-function summarizationFailure(response: AssistantMessage): string | undefined {
-	if (response.stopReason === "error") return `Summarization failed: ${response.errorMessage || "Unknown error"}`;
-	if (response.stopReason === "length") return "Summarization failed: generation hit the token cap and the summary is incomplete";
-	if (response.stopReason === "aborted") return "Summarization aborted";
+function summarizationFailure(assistantMessage: AssistantMessage): string | undefined {
+	if (assistantMessage.stopReason === "error") return `Summarization failed: ${assistantMessage.errorMessage || "Unknown error"}`;
+	if (assistantMessage.stopReason === "length") return "Summarization failed: generation hit the token cap and the summary is incomplete";
+	if (assistantMessage.stopReason === "aborted") return "Summarization aborted";
 	return undefined;
 }
 
-function summarizationPrompt(preparation: CompactionPreparation): string {
-	const conversation = serializeConversation(preparation.messagesToSummarize);
+function summarizationPrompt(compactionPreparation: CompactionPreparation): string {
+	const conversation = serializeConversation(compactionPreparation.messagesToSummarize);
 	let prompt = `<conversation>\n${conversation}\n</conversation>\n\n`;
-	if (preparation.previousSummary !== undefined) {
-		prompt += `<previous-summary>\n${preparation.previousSummary}\n</previous-summary>\n\n`;
+	if (compactionPreparation.previousSummary !== undefined) {
+		prompt += `<previous-summary>\n${compactionPreparation.previousSummary}\n</previous-summary>\n\n`;
 	}
-	return prompt + (preparation.previousSummary === undefined ? SUMMARIZATION_PROMPT : UPDATE_SUMMARIZATION_PROMPT);
+	return prompt + (compactionPreparation.previousSummary === undefined ? SUMMARIZATION_PROMPT : UPDATE_SUMMARIZATION_PROMPT);
 }
 
 export const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
@@ -376,7 +382,11 @@ function messageCharacters(message: Message): number {
 	let total = 0;
 	for (const block of content) {
 		if (typeof block !== "object" || block === null) continue;
-		const typed = block as { text?: unknown; thinking?: unknown; arguments?: unknown };
+		const typed = block as { type?: unknown; text?: unknown; thinking?: unknown; arguments?: unknown };
+		if (typed.type === "image") {
+			total += ESTIMATED_IMAGE_CHARS;
+			continue;
+		}
 		if (typeof typed.text === "string") total += typed.text.length;
 		if (typeof typed.thinking === "string") total += typed.thinking.length;
 		if (typed.arguments !== undefined) total += JSON.stringify(typed.arguments).length;

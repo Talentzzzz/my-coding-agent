@@ -53,13 +53,13 @@ function makeSessionView(onBranch: (entryId: string) => void = () => {}): { fake
  * 视图的 DOM 不是这里的被测对象；被测的是*哪些*节点在屏幕上、它们是否只建过一次。用一次遍历
 // 读它让本文件不依赖 shim 里 `querySelector` 的属性语法。
  */
-function nodesOfClass(root: FakeNode, className: string): FakeNode[] {
+function nodesOfClass(fakeNode: FakeNode, className: string): FakeNode[] {
 	const fakeNodeList: FakeNode[] = [];
-	const walk = (node: FakeNode): void => {
-		if (node.className.split(/\s+/).includes(className)) fakeNodeList.push(node);
-		for (const child of node.children) walk(child);
+	const walk = (fakeNode: FakeNode): void => {
+		if (fakeNode.className.split(/\s+/).includes(className)) fakeNodeList.push(fakeNode);
+		for (const child of fakeNode.children) walk(child);
 	};
-	walk(root);
+	walk(fakeNode);
 	return fakeNodeList;
 }
 
@@ -74,20 +74,20 @@ function footOf(fakeNode: FakeNode): FakeNode | undefined {
 }
 
 /** 会话视图的文本，按截图会读的方式：屏幕上的一切，深度优先。 */
-function textOf(host: FakeNode): string {
+function textOf(fakeNode: FakeNode): string {
 	let text = "";
-	const walk = (node: FakeNode): void => {
-		if (node.children.length === 0) text += node.textContent;
-		for (const child of node.children) walk(child);
+	const walk = (fakeNode: FakeNode): void => {
+		if (fakeNode.children.length === 0) text += fakeNode.textContent;
+		for (const child of fakeNode.children) walk(child);
 	};
-	walk(host);
+	walk(fakeNode);
 	return text;
 }
 
 /** 宿主当前持有多少节点，整棵树，OOM 回归需要看到的样子。 */
-function countNodes(host: FakeNode): number {
+function countNodes(fakeNode: FakeNode): number {
 	let count = 1;
-	for (const child of host.children) count += countNodes(child);
+	for (const child of fakeNode.children) count += countNodes(child);
 	return count;
 }
 

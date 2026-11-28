@@ -84,14 +84,14 @@ const REASON_STOPPED_READING = "subscription client stopped reading";
 export const REASON_SHUTTING_DOWN = "server is shutting down";
 
 /** 把选项补成完整形态。默认值只在这里写一次，服务器与连接因此不可能各说各话。 */
-export function resolveMuxOptions(options: MuxOptions = {}): ResolvedMuxOptions {
+export function resolveMuxOptions(muxOptions: MuxOptions = {}): ResolvedMuxOptions {
 	return {
-		pingIntervalMs: options.pingIntervalMs ?? PING_INTERVAL_MS,
-		maxMissedPongs: options.maxMissedPongs ?? MAX_MISSED_PONGS,
-		heartbeatIntervalMs: options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS,
-		stallBudgetBytes: options.stallBudgetBytes ?? STALL_BUDGET_BYTES,
-		stallDeadlineMs: options.stallDeadlineMs ?? STALL_DEADLINE_MS,
-		log: options.log ?? ((line) => console.warn(line)),
+		pingIntervalMs: muxOptions.pingIntervalMs ?? PING_INTERVAL_MS,
+		maxMissedPongs: muxOptions.maxMissedPongs ?? MAX_MISSED_PONGS,
+		heartbeatIntervalMs: muxOptions.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS,
+		stallBudgetBytes: muxOptions.stallBudgetBytes ?? STALL_BUDGET_BYTES,
+		stallDeadlineMs: muxOptions.stallDeadlineMs ?? STALL_DEADLINE_MS,
+		log: muxOptions.log ?? ((line) => console.warn(line)),
 	};
 }
 
@@ -156,9 +156,9 @@ export class WebSocketConnection {
 	private readonly socket: SocketLike;
 	private readonly options: ResolvedMuxOptions;
 
-	constructor(socket: SocketLike, options: ResolvedMuxOptions) {
-		this.socket = socket;
-		this.options = options;
+	constructor(socketLike: SocketLike, resolvedMuxOptions: ResolvedMuxOptions) {
+		this.socket = socketLike;
+		this.options = resolvedMuxOptions;
 	}
 
 	/**
@@ -169,7 +169,7 @@ export class WebSocketConnection {
 	static accept(
 		request: { headers: Record<string, unknown> },
 		socket: Duplex,
-		options: ResolvedMuxOptions,
+		resolvedMuxOptions: ResolvedMuxOptions,
 	): WebSocketConnection | undefined {
 		const key = request.headers["sec-websocket-key"];
 		const version = request.headers["sec-websocket-version"];
@@ -196,7 +196,7 @@ export class WebSocketConnection {
 				"Connection: Upgrade\r\n" +
 				`Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
 		);
-		return new WebSocketConnection(socket, options);
+		return new WebSocketConnection(socket, resolvedMuxOptions);
 	}
 
 	/**
@@ -206,10 +206,10 @@ export class WebSocketConnection {
 	 *
 	 * 正常路径就是一次 `write()` 加一个返回：没有拷贝、没有 promise、没有定时器。编码只做一次，队列里存的是字节——重试时不再重新序列化。
 	 */
-	send(frame: ServerFrame): void {
+	send(serverFrame: ServerFrame): void {
 		if (this.closed) return;
 
-		const encoded = encode(OPCODE.text, Buffer.from(JSON.stringify(frame), "utf8"));
+		const encoded = encode(OPCODE.text, Buffer.from(JSON.stringify(serverFrame), "utf8"));
 
 		// 停滞的连接在新帧加入前先泵一次，让队列保持有序，也让中途恢复的连接不必排在一个本可以立刻吃下的突发后面。
 		if (this.stalled) this.pump();
@@ -290,8 +290,8 @@ export class WebSocketConnection {
 	 *
 	 * 与构造分离，让调用者能在任何东西到达之前先持有连接——构造函数里挂的 `data` 监听器可能在所有者还没拿到引用去存放第一个 frame 之前就触发。握手与本调用之间到达的字节仍在 Node 的缓冲里，监听器一挂上就会送达。
 	 */
-	start(handlers: WebSocketHandlers): void {
-		this.handlers = handlers;
+	start(webSocketHandlers: WebSocketHandlers): void {
+		this.handlers = webSocketHandlers;
 		// 握手与本调用之间 socket 可能已经消失；没有这一下，`close` 事件已经发过而监听器还没挂上。
 		if (this.socket.destroyed) {
 			this.finish();

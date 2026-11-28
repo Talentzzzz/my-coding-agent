@@ -15,7 +15,6 @@ import {
 	CURRENT_SESSION_VERSION,
 	type Agent,
 	type AgentState,
-	createSession,
 	createSessionAgent,
 	createToolManager,
 	fillSession,
@@ -161,10 +160,10 @@ function bagOf(agent: Agent, id: string): Session {
 }
 
 /** The id of a session's first user entry — the birth message's entry under ADR-0021. */
-function birthEntryId(bag: Session): string {
-	const index = bag.messages.findIndex((message) => message.role === "user");
+function birthEntryId(session: Session): string {
+	const index = session.messages.findIndex((message) => message.role === "user");
 	if (index < 0) throw new Error("no user entry in the ledger");
-	return bag.messageIds[index] ?? "";
+	return session.messageIds[index] ?? "";
 }
 
 /** Poll until `ready` holds, and report whether it did, so no test guesses at a reap's timing. */
@@ -188,6 +187,17 @@ const vetoModelConfigList: ModelConfig[] = [
 		maxTokens: 8_192,
 	},
 ];
+
+/** 出生必带的选择所点名的行；这些会话的出生不必真的发请求，行只需与选择一致。 */
+const BIRTH_ROW: ModelConfig = {
+	name: "faux",
+	baseUrl: "http://127.0.0.1:1/v1",
+	apiKey: "unused-by-the-scripted-transport",
+	id: "faux-1",
+	contextWindow: 128_000,
+	maxTokens: 16_384,
+};
+const BIRTH_SELECTION = { model: BIRTH_ROW.name, modelId: BIRTH_ROW.id };
 
 /**
  * 把第一次供应商请求钉在流式半空的可控 gate（仿 smoke-approval-queue 的 gatedApi）：删除动手时
@@ -242,6 +252,7 @@ function vetoGate(): { modelPort: ModelPort; held(): boolean; sawAbort(): boolea
 // 意外的请求以一条错误消息完成，而不是向真实端点出发。
 const spareModelPort = createFakeModelPort().port;
 const agent = createSessionAgent({ agentRepository: settingsDefaults, modelPort: spareModelPort });
+agent.replaceModels([BIRTH_ROW]);
 
 try {
 	process.stdout.write("one session per id\n");
@@ -249,7 +260,7 @@ try {
 	// request never omits the id. There is no "which session is current" question and no landing at
 	// all — startup selects nothing, and the session this half drives is the one an explicit
 	// creation returned (smoke-boot asserts the endpoint is gone).
-	const landing = await agent.createAndPrompt(root, "出生的第一条消息");
+	const landing = await agent.createAndPrompt(root, "出生的第一条消息", undefined, BIRTH_SELECTION);
 	// hold 簿记已迁入 SessionManager（票 03）：表面之外不再有计数表可断言，外部行为是出生自己留下
 	// 的状态——失败的出生运行散了自己的袋，文件已在盘上，没有多出来的活半。
 	check("the birth leaves the session idle", !internalsOf(agent).hasLiveHalf(landing), String(internalsOf(agent).hasLiveHalf(landing)));
@@ -266,13 +277,13 @@ try {
 	await agent.closeAll();
 
 	// 出生就是出生：没有"落点"可供它移动，这条 id 只在下一次 prompt 里被用一次。
-	const created = await agent.createAndPrompt(root, "another birth");
+	const created = await agent.createAndPrompt(root, "another birth", undefined, BIRTH_SELECTION);
 
 	process.stdout.write("a fork is the branch up to one entry\n");
 	// Birth is the first message (ADR-0021), so the parent is born with its fork point on the ledger:
 	// the birth message's own entry is the one the fork below hangs from, and everything after it is
 	// seeded the ordinary way.
-	const parentId = await agent.createAndPrompt(root, "first");
+	const parentId = await agent.createAndPrompt(root, "first", undefined, BIRTH_SELECTION);
 	const parentFile = agent.fileAbsPathOf(parentId) ?? "";
 	const entryOne = birthEntryId(bagOf(agent, parentId));
 	sessionsOf(agent).appendMessage(bagOf(agent, parentId), userMessage("second"));
@@ -378,7 +389,7 @@ try {
 	// The rename is the title on the session's `.json` snapshot, read back by every path
 	// that names a session — the live manager, the scan, and the fork that copies the whole log.
 	{
-		const renamedId = await agent.createAndPrompt(root, "改名的会话");
+		const renamedId = await agent.createAndPrompt(root, "改名的会话", undefined, BIRTH_SELECTION);
 		agent.setTitle(renamedId, "新名字");
 		check("a live session reports the stored name", agent.snapshot(renamedId).title === "新名字", agent.snapshot(renamedId).title);
 
@@ -405,7 +416,7 @@ try {
 	// pin is its observable half: the log untouched, no half-written temp left behind, and a choice
 	// that changes nothing leaving the file exactly as it was.
 	{
-		const metaId = await agent.createAndPrompt(root, "重写的会话");
+		const metaId = await agent.createAndPrompt(root, "重写的会话", undefined, BIRTH_SELECTION);
 		const jsonlPath = bagOf(agent, metaId).sessionFileAbsPath!;
 		const jsonPath = snapshotPathOf(jsonlPath);
 		const logBefore = await readFile(jsonlPath, "utf8");
@@ -502,7 +513,8 @@ try {
 			modes: [{ name: "reader", tools: ["read"], approval: {} }],
 		});
 		new ModelManager({ agentRepository: settingsStore }).replaceRows([]);
-		const session = createSession(settingsRoot, join(settingsRoot, "sessions"));
+		const settingsSessions = new SessionManager({ agentRepository: settingsStore });
+		const session = settingsSessions.createSession(settingsRoot);
 		const sessionId = session.sessionId;
 		const options = { session, agentRepository: settingsStore, modelPort: spareModelPort };
 		const known = ["read", "write", "edit", "glob", "grep", "bash"];
@@ -512,7 +524,6 @@ try {
 			const path = settingsStore.locate(sessionId);
 			return path === undefined ? session : fillSession(path, settingsStore);
 		};
-		const settingsSessions = new SessionManager({ agentRepository: settingsStore });
 		const resolvedOf = (): string[] =>
 			resolveSettings(
 				replayed(),
@@ -573,8 +584,9 @@ try {
 	// 起 server 的半改传 settingsHome（分层重构 §7 步 5 的改形表）：store 随它派生，落进本 smoke
 	// 自己的临时目录，不再碰机器真实的 home。
 	const http = await start({ cwd: root, port: 0, settingsHome: join(root, "agent-home-server") });
+	http.agent.replaceModels([BIRTH_ROW]);
 	try {
-		const readId = await http.agent.createAndPrompt(root, "read me");
+		const readId = await http.agent.createAndPrompt(root, "read me", undefined, BIRTH_SELECTION);
 		sessionsOf(http.agent).appendMessage(bagOf(http.agent, readId), userMessage("and me"));
 		check("the session is idle before the read", !internalsOf(http.agent).hasLiveHalf(readId), String(internalsOf(http.agent).hasLiveHalf(readId)));
 
@@ -639,7 +651,7 @@ try {
 		// never worked in is refused by nothing more than "exists and is a directory".
 		const elsewhere = await mkdtemp(join(tmpdir(), "my-agent-elsewhere-"));
 		try {
-			const created = await call("POST", `${http.url}/api/sessions`, { text: "出生在别处", cwd: elsewhere });
+			const created = await call("POST", `${http.url}/api/sessions`, { text: "出生在别处", cwd: elsewhere, ...BIRTH_SELECTION });
 			check("a new directory is accepted (201)", created.status === 201, `status=${created.status}`);
 			const landed = String(created.payload.sessionId ?? "");
 			const landedRead = await readCold(http.agent, landed);
@@ -665,12 +677,20 @@ try {
 				JSON.stringify(group?.sessions),
 			);
 
+			// 用户在我们背后删掉了项目文件夹：程序从不替用户创建目录——哪怕本机已有会话把它当工作
+			// 目录，缺席的落点也一律拒绝（ADR-0068 撤掉 ADR-0065 的重建分支），用户把文件夹放回来即可。
+			await rm(elsewhere, { recursive: true, force: true });
+			const vanished = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: elsewhere, ...BIRTH_SELECTION });
+			check("a vanished project directory is refused (400)", vanished.status === 400, `status=${vanished.status}`);
+			check("and the folder is not created behind the user's back", !existsSync(elsewhere));
+			await mkdir(elsewhere, { recursive: true });
+
 			await writeFile(join(elsewhere, "a-file"), "not a directory\n");
-			const missing = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: join(elsewhere, "no-such-dir") });
+			const missing = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: join(elsewhere, "no-such-dir"), ...BIRTH_SELECTION });
 			check("a directory that does not exist is refused (400)", missing.status === 400, `status=${missing.status}`);
-			const notDir = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: join(elsewhere, "a-file") });
+			const notDir = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: join(elsewhere, "a-file"), ...BIRTH_SELECTION });
 			check("a path that is not a directory is refused (400)", notDir.status === 400, `status=${notDir.status}`);
-			const wrongType = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: 42 });
+			const wrongType = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: 42, ...BIRTH_SELECTION });
 			check("a non-string cwd is refused (400)", wrongType.status === 400, `status=${wrongType.status}`);
 			const bodyless = await call("POST", `${http.url}/api/sessions`);
 			check("an empty POST is refused (400)", bodyless.status === 400, `status=${bodyless.status}`);
@@ -711,9 +731,9 @@ try {
 			try {
 				for (const dir of [before, other]) await mkdir(dir, { recursive: true });
 
-			const created = await call("POST", `${http.url}/api/sessions`, { text: "before", cwd: before });
-			const id = String(created.payload.sessionId ?? "");
-			const elsewhere = await call("POST", `${http.url}/api/sessions`, { text: "other", cwd: other });
+				const created = await call("POST", `${http.url}/api/sessions`, { text: "before", cwd: before, ...BIRTH_SELECTION });
+				const id = String(created.payload.sessionId ?? "");
+				const elsewhere = await call("POST", `${http.url}/api/sessions`, { text: "other", cwd: other, ...BIRTH_SELECTION });
 			// Birth is the first message (ADR-0021): each of these arrives with its conversation already
 			// spoken, which is what earns the directory its group in the sidebar. The listing is scoped
 			// by the requested cwd, so each answer holds exactly its own directory.
@@ -730,14 +750,15 @@ try {
 				check("the other directory still answers its own listing", (await listed(other)).includes(resolve(other)));
 
 				// A user can rename a folder behind this process's back. The sessions stay in the store,
-				// so asking for that cwd still answers its group — and a new session there puts the
-				// directory back instead of failing on a path nothing on screen says is gone.
+				// so asking for that cwd still answers its group — but the program never creates a
+				// directory on the user's behalf: a vanished project folder is refused until the user
+				// puts it back (ADR-0068).
 				await rm(before, { recursive: true, force: true });
 				check("the directory itself is gone", !existsSync(before));
 				check("its historical group still answers when asked for that cwd", (await listed(before)).includes(resolve(before)));
-				const putBack = await call("POST", `${http.url}/api/sessions`, { text: "放回来", cwd: before });
-				check("a new session puts the directory back (201)", putBack.status === 201, `status=${putBack.status}`);
-				check("and the folder exists again", existsSync(before));
+				const refused = await call("POST", `${http.url}/api/sessions`, { text: "x", cwd: before, ...BIRTH_SELECTION });
+				check("a new session on the vanished directory is refused (400)", refused.status === 400, `status=${refused.status}`);
+				check("and the folder is still gone", !existsSync(before));
 				void elsewhere;
 			} finally {
 				for (const dir of [before, other]) await rm(dir, { recursive: true, force: true });
@@ -752,7 +773,7 @@ try {
 		// entry and answers 201, a blank one is refused before anything is written, and a delete takes
 		// the file with it — answered 202 and accepted no matter who was using the session, veto-style.
 		{
-			const victim = await http.agent.createAndPrompt(root, "要删的会话");
+			const victim = await http.agent.createAndPrompt(root, "要删的会话", undefined, BIRTH_SELECTION);
 			const blank = await call("POST", `${http.url}/api/sessions/${victim}/title`, { title: "   " });
 			check("a blank name is refused (400)", blank.status === 400, `status=${blank.status}`);
 			const wrongType = await call("POST", `${http.url}/api/sessions/${victim}/title`, { title: 42 });
@@ -787,7 +808,7 @@ try {
 	{
 		const statelessRoot = await mkdtemp(join(tmpdir(), "my-agent-stateless-"));
 		try {
-			const s = createSession(statelessRoot, storeRoot);
+			const s = store.createSession(statelessRoot);
 			check("a fresh state has a path but no file yet", s.sessionFileAbsPath !== undefined && !existsSync(s.sessionFileAbsPath));
 			const one = store.appendMessage(s, userMessage("stateless first")).id;
 			store.appendMessage(s, userMessage("stateless second"));
@@ -845,7 +866,7 @@ try {
 	// await 的持有者。断言全部走外部可观察面——开出来的袋、盘上的文件——不偷看 Manager 内部的计数
 	// 表。会话直接经 bare service（store）驱动，文件落在 storeRoot，不起 HTTP。
 	{
-		const gateSession = createSession(root, storeRoot);
+		const gateSession = store.createSession(root);
 		store.appendMessage(gateSession, userMessage("born under the gate"));
 		const gateId = gateSession.sessionId;
 
@@ -941,7 +962,7 @@ try {
 		// setTitle 会把 `.json` 造回去，被删的会话无声诈尸成半个会话。放行后删除完成——无孤儿文件，
 		// 扫描也清不出任何诈尸的行。
 		{
-			const collideSession = createSession(root, storeRoot);
+			const collideSession = store.createSession(root);
 			store.appendMessage(collideSession, userMessage("撞车的会话"));
 			const collideId = collideSession.sessionId;
 			const stale = store.open(collideId);
@@ -1023,7 +1044,7 @@ try {
 		// 宽容释放不随搬家消失：同一 id 先以未诞生的袋多次在闸外做选择（表上无条目、无进出），再以
 		// 诞生袋连续多轮进/出闸，交错之后一切照常——没有泄漏的计数让任何一步失败。
 		{
-			const lenient = createSession(root, storeRoot);
+			const lenient = store.createSession(root);
 			store.setTitle(lenient, "闸外的名字");
 			store.setModel(lenient, "row-a", "model-a");
 			check("an unborn bag takes choices with no file to protect", !existsSync(lenient.sessionFileAbsPath!));
@@ -1053,7 +1074,7 @@ try {
 		// 设置归属重构（spec §8）：门面接缝退场；单端口之下模型目录与设置同住一只 AgentFileStore，
 		// home 里从未写过 models.json，模型目录就是空的。
 		const agent = createSessionAgent({ agentRepository: settingsDefaults, modelPort: spareModelPort });
-		const session = createSession(tmpdir(), storeRoot);
+		const session = store.createSession(tmpdir());
 		// The door is class-private (`hold` / `createAndPrompt` are the verbs a caller spells);
 		// this block exercises the table itself — first-come-wins, membership, the delete exit — so it
 		// reaches in the same way `entryOf` does, the cast the one road across.
@@ -1074,7 +1095,7 @@ try {
 	// 半空，直接调 deleteSessionBySessionId，看删除赢。
 	{
 		const gate = vetoGate();
-		const session = createSession(root, storeRoot);
+		const session = store.createSession(root);
 		// 会话随第一条消息出生（ADR-0021）：对袋直接追加让文件落地，不跑引擎、不耗剧本。
 		store.appendMessage(session, userMessage("删除动手时还在跑的会话"));
 		const id = session.sessionId;
@@ -1089,7 +1110,7 @@ try {
 			agentRepository: vetoStore,
 		});
 
-		const running = agent.prompt(id, "删除动手时我还在流式", { selection: { model: "anthropic" } });
+		const running = agent.prompt(id, "删除动手时我还在流式", { model: "anthropic" });
 		check("the run reaches the transport gate", await until(() => gate.held()));
 		check("and the file pair exists while it streams", store.getSessionFilePathById(id) !== undefined);
 

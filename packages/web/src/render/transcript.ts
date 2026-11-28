@@ -197,9 +197,9 @@ export class TranscriptView {
 	/** 被观看运行花的时长，以回合的用户消息为键。 */
 	private readonly observed = new Map<string, { lastId: string; ms: number }>();
 
-	constructor(container: HTMLElement, options: TranscriptOptions) {
+	constructor(container: HTMLElement, transcriptOptions: TranscriptOptions) {
 		this.container = container;
-		this.options = options;
+		this.options = transcriptOptions;
 		// 消息菜单是调用者的；这一侧只决定指针下*是*哪条消息，把那条消息代表的条目交给调用者。
 		container.addEventListener("contextmenu", (event) => {
 			if (!(event.target instanceof Element)) return;
@@ -289,12 +289,12 @@ export class TranscriptView {
 	private *producer(
 		items: readonly Item[],
 		streaming: boolean,
-		rounds: RoundIndex,
+		roundIndex: RoundIndex,
 		wanted: ReadonlySet<string>,
 	): Generator<undefined> {
 		yield;
 		for (let index = BATCH_ITEMS; index < items.length; index += BATCH_ITEMS) {
-			this.batch(items, streaming, rounds, wanted, index, Math.min(items.length, index + BATCH_ITEMS));
+			this.batch(items, streaming, roundIndex, wanted, index, Math.min(items.length, index + BATCH_ITEMS));
 			yield;
 		}
 		// 一切都已上屏，最后一句交给即时路径运行的同一个完整趟 —— 它也是退掉新快照丢弃的东西的
@@ -312,7 +312,7 @@ export class TranscriptView {
 	private batch(
 		items: readonly Item[],
 		streaming: boolean,
-		rounds: RoundIndex,
+		roundIndex: RoundIndex,
 		wanted: ReadonlySet<string>,
 		from: number,
 		to: number,
@@ -321,12 +321,12 @@ export class TranscriptView {
 		for (let index = from; index < to; index += 1) {
 			const item = items[index]!;
 			drawn[index] = item;
-			this.renderItem(item, rounds);
+			this.renderItem(item, roundIndex);
 		}
 		this.drawnItems = drawn;
 		this.reconcile(wanted);
 		this.setWelcome(items.length === 0 && !streaming);
-		this.setRuntime(streaming, rounds, items);
+		this.setRuntime(streaming, roundIndex, items);
 		this.setSticky(true);
 		this.placeAll(items, to);
 		this.pin();
@@ -382,8 +382,8 @@ export class TranscriptView {
 	}
 
 	/** 画一个 item：消息的回合，或工具组的卡片。 */
-	private renderItem(item: Item, rounds: RoundIndex): void {
-		if (item.kind === "message") this.renderMessage(item, rounds);
+	private renderItem(item: Item, roundIndex: RoundIndex): void {
+		if (item.kind === "message") this.renderMessage(item, roundIndex);
 		else this.renderTools(item);
 	}
 
@@ -469,7 +469,7 @@ export class TranscriptView {
 	 * 只有帧真正改变过的 item 才被交到这里 —— {@link draw} 的 delta 循环过滤了它们 —— 所以这一侧
 	 * 可以把写入花在动了的东西上：流式光标、条目 id、meta 行、底部。
 	 */
-	private renderMessage(item: Extract<Item, { kind: "message" }>, rounds: RoundIndex): void {
+	private renderMessage(item: Extract<Item, { kind: "message" }>, roundIndex: RoundIndex): void {
 		const known = this.turnMap.get(item.id);
 		const turn = known ?? this.createTurn(item);
 		if (known === undefined) {
@@ -482,7 +482,7 @@ export class TranscriptView {
 			return;
 		}
 		turn.item = item;
-		turn.roundLast = rounds.last.has(item.id);
+		turn.roundLast = roundIndex.last.has(item.id);
 		// *本*消息是否仍在到达，这正是样式表流式光标的键：光标属于正在写的那条消息，不属于运行
 		// 进行中碰巧排最后的任何回合（16）—— 一条回答的结束与下一条的首个 delta 之间，最后的回合
 		// 往往是用户自己的气泡。
@@ -492,7 +492,7 @@ export class TranscriptView {
 		}
 		this.applyEntry(turn);
 		this.patchMeta(turn);
-		this.patchFoot(turn, turn.roundLast, rounds.users.get(item.id), rounds.lastAssistant === item.id);
+		this.patchFoot(turn, turn.roundLast, roundIndex.users.get(item.id), roundIndex.lastAssistant === item.id);
 
 		// 注释是纯文本且从不流式，所以写一次就不管了。
 		if (item.notice) {
@@ -768,7 +768,7 @@ export class TranscriptView {
 	 * 时间戳是它请求的起点。记录同时以回合的用户消息和回答的 id 为键，所以同一回合上一次运行的
 	 * 过期观察 —— 分支被再次走过 —— 读作缺席，时间戳作答。
 	 */
-	private setRuntime(streaming: boolean, rounds: RoundIndex, items: readonly Item[]): void {
+	private setRuntime(streaming: boolean, roundIndex: RoundIndex, items: readonly Item[]): void {
 		if (!streaming) {
 			if (this.wasStreaming) {
 				this.wasStreaming = false;
@@ -789,7 +789,7 @@ export class TranscriptView {
 		}
 
 		this.wasStreaming = true;
-		const user = rounds.user;
+		const user = roundIndex.user;
 		this.runtimeFrom = user === undefined ? undefined : { id: user.id, at: user.timestamp ?? Date.now() };
 		if (this.runtime === undefined) {
 			const text = element("span", "runtime-time", "00:00");
@@ -904,8 +904,8 @@ export class TranscriptView {
  * 不同的键意味着卡片自己的绘制会不同，节点重做；相同的键意味着屏幕上的节点说的还是对的，不碰。
  * id 是映射键，不在这里。
  */
-function shapeOf(card: ToolCard): string {
-	return `${card.waiting ? "w" : card.running ? "r" : "d"}:${card.isError ? "e" : "o"}:${card.output.length}:${card.diff ? "D" : "-"}`;
+function shapeOf(toolCard: ToolCard): string {
+	return `${toolCard.waiting ? "w" : toolCard.running ? "r" : "d"}:${toolCard.isError ? "e" : "o"}:${toolCard.output.length}:${toolCard.diff ? "D" : "-"}`;
 }
 
 /**
@@ -1020,20 +1020,20 @@ function copyButton(getText: () => string): HTMLButtonElement {
 }
 
 /** 一个底部 chip：小图标和它下面的数字，有东西可说之前隐藏。 */
-function footChip(name: IconName): FootChip {
+function footChip(iconName: IconName): FootChip {
 	const root = element("span", "foot-chip");
 	root.hidden = true;
 	const text = element("span");
-	root.append(icon(name), text);
+	root.append(icon(iconName), text);
 	return { root, text };
 }
 
 /** 写一个 chip 的文本，空文本时藏起；没变的 chip 不动。 */
-function setChip(chip: FootChip, text: string): void {
-	if (chip.shown === text) return;
-	chip.shown = text;
-	chip.root.hidden = text === "";
-	chip.text.textContent = text;
+function setChip(footChip: FootChip, text: string): void {
+	if (footChip.shown === text) return;
+	footChip.shown = text;
+	footChip.root.hidden = text === "";
+	footChip.text.textContent = text;
 }
 
 /** 消息时间戳的钟面：小时和分钟，meta 行读取的方式。 */
@@ -1089,13 +1089,13 @@ const TAIL_CHARS = 240;
  * "思考一卡一卡"。所以头部显示尾部：行在右缘生长，起点被遮罩裁掉，这就是没有被滚动的 ticker
  * 该有的样子。
  */
-function patchTail(view: ReasoningView, text: string): void {
-	if (view.tailText === text) return;
-	view.tailText = text;
+function patchTail(reasoningView: ReasoningView, text: string): void {
+	if (reasoningView.tailText === text) return;
+	reasoningView.tailText = text;
 	const tail = text.length > TAIL_CHARS ? text.slice(-TAIL_CHARS) : text;
 	// 无论思考做过什么都是一行：头部是一行，`nowrap` 条里的换行就是一个丢失的字符。
 	const line = tail.replace(/\s+/g, " ").trimStart();
-	if (view.tail.textContent !== line) view.tail.textContent = line;
+	if (reasoningView.tail.textContent !== line) reasoningView.tail.textContent = line;
 }
 
 /**
@@ -1108,40 +1108,40 @@ function patchTail(view: ReasoningView, text: string): void {
  *
  * 参数里没有任何认得出的东西的卡片只显示名字 —— 不会为调用没带的东西发明占位符。
  */
-function renderTool(card: ToolCard): HTMLElement {
+function renderTool(toolCard: ToolCard): HTMLElement {
 	const details = element(
 		"details",
-		`tool${card.isError ? " error" : ""}${card.running ? " running" : ""}${card.waiting ? " waiting" : ""}`,
+		`tool${toolCard.isError ? " error" : ""}${toolCard.running ? " running" : ""}${toolCard.waiting ? " waiting" : ""}`,
 	);
 	// 等待中的卡片像运行中的一样打开：它要说的话就是运行停下的理由，读者不该为了找到答案去哪了
 	// 而展开这一行。
-	if (card.isError || card.running || card.waiting) details.open = true;
+	if (toolCard.isError || toolCard.running || toolCard.waiting) details.open = true;
 
 	const summary = element("summary");
 	const chevron = element("span", "tool-chevron");
 	chevron.append(icon("chevron"));
 	summary.append(
 		chevron,
-		element("span", "tool-name", card.toolName),
-		element("span", "tool-path", previewOf(card.args) || (card.diff?.relPath ?? "")),
+		element("span", "tool-name", toolCard.toolName),
+		element("span", "tool-path", previewOf(toolCard.args) || (toolCard.diff?.relPath ?? "")),
 	);
-	if (card.diff) summary.append(diffStat(card.diff));
+	if (toolCard.diff) summary.append(diffStat(toolCard.diff));
 	// 行右端的标记就是阶段：调用执行时脉冲，等待让它运行的答案时静止。两个标记都不与 diffstat
 	// 共享一行，理由相同。
-	if (card.running) summary.append(element("span", "tool-spin"));
-	if (card.waiting) summary.append(element("span", "tool-wait"));
+	if (toolCard.running) summary.append(element("span", "tool-spin"));
+	if (toolCard.waiting) summary.append(element("span", "tool-wait"));
 
-	details.append(summary, card.diff ? renderFileDiff(card.diff) : outputOf(card));
+	details.append(summary, toolCard.diff ? renderFileDiff(toolCard.diff) : outputOf(toolCard));
 	return details;
 }
 
-function outputOf(card: ToolCard): HTMLElement {
+function outputOf(toolCard: ToolCard): HTMLElement {
 	const output = element("pre", "tool-output");
-	output.textContent = card.output.length > 0
-		? card.output
-		: card.running
+	output.textContent = toolCard.output.length > 0
+		? toolCard.output
+		: toolCard.running
 			? "运行中…"
-			: card.waiting
+			: toolCard.waiting
 				? "等待审批——本轮运行在此调用前暂停，答案到达后继续。"
 				: "无输出";
 	return output;

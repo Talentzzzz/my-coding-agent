@@ -9,7 +9,7 @@
 // 设置的 smoke——自己的 gate、自己的行——要在装配之前把配置种到它注入的 agentRepository
 // （ADR-0036 的唯一存储端口）背后的文件里，它挂载的每个 session 都会经由那里读取。模型行同理：
 // 会话打开在哪一行是「记录的选择 → 设置默认行 → 第一行」的现算答案，这里的出生消息不点名任何一行。
-import { type Agent, type Session, createSession } from "@my-agent/domain";
+import { type Agent, type Session } from "@my-agent/domain";
 import { internalsOf } from "./agent-internals.ts";
 
 export interface MountOptions {
@@ -29,10 +29,10 @@ export interface MountedSession {
  * session 处于 idle——正如 `createAndPrompt` 只返回 id 而不持有它，需要会话被运行着的调用方
  * 以自己的运行把它带进表。
  */
-export async function mountSession(agent: Agent, options: MountOptions): Promise<MountedSession> {
+export async function mountSession(agent: Agent, mountOptions: MountOptions): Promise<MountedSession> {
 	// store 目录是 agent 背后那份 agentRepository 自己的（分层重构 §4.1 的布局契约半）——挂载落进
 	// 与它的其他会话同一个 store，袋的诞生命名从那里拼出。
-	const session = createSession(options.root, internalsOf(agent).sessionManager.storeDir);
+	const session = internalsOf(agent).sessionManager.createSession(mountOptions.root);
 	// 出生（ADR-0021）：一条 user 消息落盘，`.json` 与 `.jsonl` 同时诞生——编排层按 id 现开
 	// 文件，不经此步，挂载后的第一次 prompt / snapshot 都会被拒绝。
 	internalsOf(agent).sessionManager.appendMessage(session, {

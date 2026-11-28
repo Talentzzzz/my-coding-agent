@@ -12,12 +12,12 @@ const DEFAULT_MODE_NAME = "默认";
  * 有三种处在列表之外的情形，只有其中一种是损失：什么都没配置、什么都还没选（空名字 —— 席位是
  * 下一段对话开始的地方）、以及名字所指的行已不在。只有最后一种说出了丢了什么。
  */
-function modelLabel(selection: ComposerSelection): string {
-	const modelOption = selection.models.find((model) => model.name === selection.model);
+function modelLabel(composerSelection: ComposerSelection): string {
+	const modelOption = composerSelection.models.find((model) => model.name === composerSelection.model);
 	if (modelOption !== undefined) return modelOption.name;
-	if (selection.models.length === 0) return "未配置模型";
-	if (selection.model.length === 0) return "选择模型";
-	return `${selection.model}（已丢失）`;
+	if (composerSelection.models.length === 0) return "未配置模型";
+	if (composerSelection.model.length === 0) return "选择模型";
+	return `${composerSelection.model}（已丢失）`;
 }
 
 /**
@@ -62,7 +62,7 @@ export class Composer {
 	private streaming = false;
 	private disabled = false;
 
-	constructor(handlers: ComposerHandlers) {
+	constructor(composerHandlers: ComposerHandlers) {
 		this.element = element("form", "composer");
 
 		this.textarea = element("textarea", undefined, undefined, {
@@ -86,7 +86,7 @@ export class Composer {
 		});
 		this.modeLabel = element("span", "composer-mode-label", "默认");
 		this.modeButton.append(icon("sliders"), this.modeLabel, icon("chevron"));
-		this.modeButton.addEventListener("click", () => handlers.onModes(this.modeButton));
+		this.modeButton.addEventListener("click", () => composerHandlers.onModes(this.modeButton));
 
 		// 模型席位：模式席位语法里的两个 chip —— 一个标签和一个 chevron —— 各自在自己上方打开
 		// 窗口的菜单。它们是按钮而不是原生 select，因为打开的菜单由本窗口的 token 绘制；见类注释。
@@ -104,7 +104,7 @@ export class Composer {
 				models.map((row) => ({
 					label: row.name,
 					active: row.name === model,
-					onSelect: () => handlers.onSelectModel(row.name),
+					onSelect: () => composerHandlers.onSelectModel(row.name),
 				})),
 				{ placement: "above", align: "end" },
 			);
@@ -124,7 +124,7 @@ export class Composer {
 				levels.map((name) => ({
 					label: name,
 					active: name === level,
-					onSelect: () => handlers.onSelectLevel(name),
+					onSelect: () => composerHandlers.onSelectLevel(name),
 				})),
 				{ placement: "above", align: "end" },
 			);
@@ -136,7 +136,7 @@ export class Composer {
 
 		this.stop = element("button", "button danger", undefined, { type: "button", hidden: true });
 		this.stop.append(icon("stop"), element("span", undefined, "停止"));
-		this.stop.addEventListener("click", () => handlers.onAbort());
+		this.stop.addEventListener("click", () => composerHandlers.onAbort());
 
 		this.send = element("button", "button primary", undefined, { type: "submit" });
 		this.send.append(element("span", undefined, "发送"), icon("send"));
@@ -146,7 +146,7 @@ export class Composer {
 
 		this.element.addEventListener("submit", (event) => {
 			event.preventDefault();
-			this.submit(handlers, "followUp");
+			this.submit(composerHandlers, "followUp");
 		});
 
 		this.textarea.addEventListener("keydown", (event) => {
@@ -154,12 +154,12 @@ export class Composer {
 				event.preventDefault();
 			// 两种情形都是空闲：会话开启一次运行而不是排队。这个区分只在流式进行中才有意义，
 			// Ctrl/Cmd+Enter 正是在那时插话。
-				this.submit(handlers, this.streaming && (event.ctrlKey || event.metaKey) ? "steer" : "followUp");
+				this.submit(composerHandlers, this.streaming && (event.ctrlKey || event.metaKey) ? "steer" : "followUp");
 				return;
 			}
 			if (event.key === "Escape" && this.streaming) {
 				event.preventDefault();
-				handlers.onAbort();
+				composerHandlers.onAbort();
 			}
 		});
 
@@ -215,26 +215,26 @@ export class Composer {
 	 * 会话自己的 ref 永远被计入：行可能被删除、对什么都没配置的会话而言从未存在过、或者根本还没选
 	 * —— 席位必须显示选择实际所处的位置，而不是默默附和一份不再提到它的列表。
 	 */
-	setSelection(selection: ComposerSelection): void {
-		this.selection = selection;
+	setSelection(composerSelection: ComposerSelection): void {
+		this.selection = composerSelection;
 
-		const modelSignature = `${selection.model}\n${selection.models.map((row) => row.name).join("\n")}`;
+		const modelSignature = `${composerSelection.model}\n${composerSelection.models.map((row) => row.name).join("\n")}`;
 		if (modelSignature !== this.modelSignature) {
 			this.modelSignature = modelSignature;
-			const label = modelLabel(selection);
+			const label = modelLabel(composerSelection);
 			this.modelLabelText.textContent = label;
 			// chip 只有一行，所以放不下的长名在屏幕上被截短 —— tooltip 是它保持完整的地方。
 			this.modelButton.title = label;
-			this.modelButton.disabled = selection.models.length === 0;
+			this.modelButton.disabled = composerSelection.models.length === 0;
 		}
 
-		const levelSignature = `${selection.level}\n${selection.levels.join(",")}`;
+		const levelSignature = `${composerSelection.level}\n${composerSelection.levels.join(",")}`;
 		if (levelSignature !== this.levelSignature) {
 			this.levelSignature = levelSignature;
-			this.levelLabelText.textContent = selection.level.length === 0 ? "思考档位" : selection.level;
+			this.levelLabelText.textContent = composerSelection.level.length === 0 ? "思考档位" : composerSelection.level;
 		}
 		// 只有一个档位不算选择：不能思考的模型没有可在其间挑选的东西。
-		this.levelButton.hidden = selection.levels.length <= 1;
+		this.levelButton.hidden = composerSelection.levels.length <= 1;
 	}
 
 	/**
@@ -267,12 +267,12 @@ export class Composer {
 		this.textarea.style.height = `${this.textarea.scrollHeight}px`;
 	}
 
-	private submit(handlers: ComposerHandlers, behavior: PromptBehavior): void {
+	private submit(composerHandlers: ComposerHandlers, promptBehavior: PromptBehavior): void {
 		const text = this.textarea.value.trim();
 		if (text.length === 0 || this.disabled) return;
 		this.textarea.value = "";
 		this.resize();
-		handlers.onSubmit(text, behavior);
+		composerHandlers.onSubmit(text, promptBehavior);
 	}
 }
 

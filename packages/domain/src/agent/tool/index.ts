@@ -3,7 +3,6 @@ export {
 	type ModeSettings,
 	type ToolDefaults,
 	type ToolDefaultsPatch,
-	type ToolRunContext,
 	createToolManager,
 	DEFAULT_MODE_NAME,
 	fillTools,

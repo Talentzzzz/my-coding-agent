@@ -80,13 +80,13 @@ function rowOf(envelope: unknown): SessionRow | undefined {
 }
 
 /** 一条车道带过多少份 baseline：一条流可以携带不止它打开时的那一份。 */
-function baselinesOn(wire: WireClient, sessionId: string): number {
-	return wire.items(sessionId).filter((message) => message.type === "baseline").length;
+function baselinesOn(wireClient: WireClient, sessionId: string): number {
+	return wireClient.items(sessionId).filter((message) => message.type === "baseline").length;
 }
 
 /** 一条车道上最新的 baseline——客户端被最后指到的那个状态。 */
-function lastBaselineOn(wire: WireClient, sessionId: string): { session: SessionSnapshot } | undefined {
-	return wire.items(sessionId).filter((message) => message.type === "baseline").at(-1) as { session: SessionSnapshot } | undefined;
+function lastBaselineOn(wireClient: WireClient, sessionId: string): { session: SessionSnapshot } | undefined {
+	return wireClient.items(sessionId).filter((message) => message.type === "baseline").at(-1) as { session: SessionSnapshot } | undefined;
 }
 
 const modelConfigList: ModelConfig[] = [
@@ -99,6 +99,9 @@ const modelConfigList: ModelConfig[] = [
 		maxTokens: 8_192,
 	},
 ];
+
+/** 出生必带的选择：名字与 wire id 两半都由调用方给全（出生不替它挑默认行）。 */
+const SELECTION = { model: "scripted", modelId: "claude-sonnet-4-5" };
 
 interface Rig {
 	url: string;
@@ -174,7 +177,7 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("one session, one lane, one baseline\n");
 
-	const created = await request(rig.url, "POST", "/api/sessions", { text: "the lane conversation" });
+	const created = await request(rig.url, "POST", "/api/sessions", { text: "the lane conversation", ...SELECTION });
 	const laneId = (created.payload as { sessionId: string }).sessionId;
 	const lane = await wireClient.open(laneId);
 	check("the first frame on the stream is the session's baseline", lane.id === laneId);
@@ -227,7 +230,7 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("one connection subscribes to two sessions at once\n");
 
-	const second = await request(rig.url, "POST", "/api/sessions", { text: "the other conversation" });
+	const second = await request(rig.url, "POST", "/api/sessions", { text: "the other conversation", ...SELECTION });
 	const otherId = (second.payload as { sessionId: string }).sessionId;
 	const other = await wireClient.open(otherId);
 	check("the second stream opened with its own baseline", other.id === otherId && otherId !== laneId);
@@ -355,7 +358,7 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("a run nobody watches still moves its sidebar row\n");
 
-	const unwatched = await request(rig.url, "POST", "/api/sessions", { text: "the unwatched conversation" });
+	const unwatched = await request(rig.url, "POST", "/api/sessions", { text: "the unwatched conversation", ...SELECTION });
 	const unwatchedId = (unwatched.payload as { sessionId: string }).sessionId;
 	const rowsForSession = (): SessionRow[] =>
 		wireClient
@@ -372,7 +375,7 @@ try {
 	// `running`/`retrying` 的行是锚点：下面的"结束"指的是在它*之后*到达的行，不是随便哪行说 idle 的
 	// ——run 前的那行也是 idle，而且这个装置的剧本化回答带着比 prompt 更老的时间戳，它的条目
 	// 永远不推进 `modifyTime`，两行共享同一个戳。到达顺序是这里唯一诚实的"之后"。
-	const inFlight = (row: SessionRow): boolean => row.phase !== undefined && isBusyPhase(row.phase);
+	const inFlight = (sessionRow: SessionRow): boolean => sessionRow.phase !== undefined && isBusyPhase(sessionRow.phase);
 	check("the run announced itself on its row", await until(() => rowsForSession().some(inFlight), 5_000), JSON.stringify(rowsForSession()));
 	const runningIndex = rowsForSession().findIndex(inFlight);
 	check("it settled", await settleRun(rig.agent, unwatchedId));

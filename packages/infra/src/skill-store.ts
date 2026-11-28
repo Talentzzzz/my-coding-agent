@@ -20,8 +20,8 @@ const MAX_SKILL_FILE_BYTES = 64 * 1024;
 export class SkillStore {
 	private readonly globalDir: string;
 
-	constructor(options: SkillStoreOptions) {
-		this.globalDir = join(options.home, GLOBAL_SKILLS_DIR);
+	constructor(skillStoreOptions: SkillStoreOptions) {
+		this.globalDir = join(skillStoreOptions.home, GLOBAL_SKILLS_DIR);
 	}
 
 	async collectSkills(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]> {

@@ -10,7 +10,6 @@ import {
 	createAssistantMessageEventStream,
 	compactionThresholdFor,
 	CURRENT_SESSION_VERSION,
-	createSession,
 	createToolManager,
 	fillSession,
 	MAX_TOOL_RESULT_BYTES,
@@ -277,8 +276,8 @@ function homeOf(agent: Agent): string {
  * 就能听到会话的事件。`Agent.subscribe` 收 owner 与 sub；每次调用用一个新 owner，保持「每次订阅
  * 都是独立监听者」的旧语义；没有调用点拿退订句柄。
  */
-function onSessionEvent(agent: Agent, listener: SessionEventListener): void {
-	agent.subscribe({}, sidOf(agent), { event: listener });
+function onSessionEvent(agent: Agent, sessionEventListener: SessionEventListener): void {
+	agent.subscribe({}, sidOf(agent), { event: sessionEventListener });
 }
 
 /**
@@ -292,10 +291,10 @@ let homeSeq = 0;
 
 async function openSession(
 	overrides: Partial<GlobalSettings> = {},
-	run: RunOptions = {},
+	runOptions: RunOptions = {},
 	customToolManager?: ToolManager,
 ): Promise<Agent> {
-	const session = createSession(root, storeRoot);
+	const session = sessionManager.createSession(root);
 	// 出生（ADR-0021）：一条 user 消息落盘，文件与快照同时诞生。经本脚本自己的 store 追加——
 	// 文件是共享状态，编排层随后按 id 重放的就是它。不跑引擎、不耗剧本回答。
 	const birthEntryId = sessionManager.appendMessage(session, userMessage(BIRTH_TEXT)).id;
@@ -317,7 +316,7 @@ async function openSession(
 	sessionsManager.applySessionDefaults({ steeringMode: desired.steeringMode, followUpMode: desired.followUpMode });
 	const modelManager = new ModelManager({ agentRepository: homeJson });
 	modelManager.applyRetry(desired.retry);
-	modelManager.replaceRows(run.models ?? modelConfigList);
+	modelManager.replaceRows(runOptions.models ?? modelConfigList);
 	// ADR-0044：默认模型归会话簇（sessions.json 的 model 键），seeded 标记留在模型簇。
 	if (desired.model !== undefined) sessionsManager.applySessionDefaults({ model: desired.model });
 	if (desired.defaultModelSeeded !== undefined) {
@@ -325,7 +324,7 @@ async function openSession(
 	}
 	const agent = await openAgent({
 		session,
-		modelPort: run.modelPort ?? fake.modelPort,
+		modelPort: runOptions.modelPort ?? fake.modelPort,
 		agentRepository: homeJson,
 		toolManager,
 	});
@@ -420,7 +419,7 @@ function recordRequests(seen: SentRequest[], responses: AssistantMessage[]): voi
 	fake.setResponses(
 		responses.map((response) => (
 			context: Context,
-			options?: SimpleStreamOptions,
+			simpleStreamOptions?: SimpleStreamOptions,
 		) => {
 			seen.push({
 				prompt: context.messages
@@ -431,7 +430,7 @@ function recordRequests(seen: SentRequest[], responses: AssistantMessage[]): voi
 				instances: context.tools,
 				texts: context.messages.map((message) => textOf(message as Message)),
 				roles: context.messages.map((message) => String((message as { role?: string }).role ?? "")),
-				apiKey: options?.apiKey,
+				apiKey: simpleStreamOptions?.apiKey,
 			});
 			return response;
 		}),
@@ -732,20 +731,21 @@ async function exerciseLiveStates(): Promise<void> {
 }
 
 /** A short name for an event, for the failure details when an order assertion breaks. */
-function labelOf(event: AgentSessionEvent): string {
-	if (event.type === "message_start" || event.type === "message_end") return `${event.type}:${event.message.role}`;
-	return event.type;
+function labelOf(agentSessionEvent: AgentSessionEvent): string {
+	if (agentSessionEvent.type === "message_start" || agentSessionEvent.type === "message_end") return `${agentSessionEvent.type}:${agentSessionEvent.message.role}`;
+	return agentSessionEvent.type;
 }
 
 /**
- * One listener sees the whole session vocabulary: the write `prompt` made, the loop's own
- * message_start/message_end, the queue depth, and every entry as it lands.
+ * One listener sees the whole session vocabulary: the loop's own agent_start and
+ * message_start/message_end, the entry writes (the run's prompt and every drained message land at
+ * their drain), the queue depth, and every entry as it lands.
  *
  * Flattening is what makes this readable from one subscription: the loop's events and the session's
  * own members arrive in one stream, ordered by what actually happened. For the message that started
- * the run that means the write comes first; for a drained one it means the queue reports the
- * acceptance, the entry lands at the drain — ahead of the loop's own echo of it — and the echo
- * follows.
+ * the run that means the entry lands at the first drain, ahead of the loop's own echo of it; for a
+ * drained one it means the queue reports the acceptance, the entry lands at the drain — ahead of the
+ * loop's own echo of it — and the echo follows.
  */
 async function exerciseEventStream(): Promise<void> {
 	process.stdout.write("session events\n");
@@ -774,8 +774,8 @@ async function exerciseEventStream(): Promise<void> {
 
 	const first = agentSessionEventList[0];
 	check(
-		"the optimistic write is the first event, before the loop starts",
-		first !== undefined && first.type === "entry_appended" && first.entryId === persisted[0],
+		"the run announces agent_start before anything is written",
+		first !== undefined && first.type === "agent_start",
 		trace,
 	);
 	check(
@@ -785,6 +785,14 @@ async function exerciseEventStream(): Promise<void> {
 	);
 
 	const asked = agentSessionEventList.findIndex((event) => event.type === "message_start" && event.message.role === "user");
+	const promptWrite = agentSessionEventList.findIndex(
+		(event) => event.type === "entry_appended" && event.entryId === persisted[0],
+	);
+	check(
+		"the prompt is written at the first drain, ahead of the echo it precedes",
+		promptWrite > 0 && asked > promptWrite,
+		`write=${promptWrite} start=${asked}`,
+	);
 	const answered = agentSessionEventList.findIndex((event) => event.type === "message_end" && event.message.role === "assistant");
 	check("the loop's own message_start reaches the same listener", asked > 0, trace);
 	check("and so does its message_end", answered > asked, trace);
@@ -1213,8 +1221,6 @@ async function exerciseApprovalPrompt(): Promise<void> {
  * what the banner is derived from — and the answer arrives over REST to start the recovery run,
  * whose first act is to pair the answer with the call and continue. A denial closes the call with
  * the sentence a pressed deny writes; a grant re-runs the call through the gate and the tool itself.
- * The abandonment half — a call nobody answered — is exercised on a call that dangles the way a
- * crash leaves one, which `denyAllApprovals` closes with its own reason.
  */
 async function exerciseApprovalDenial(): Promise<void> {
 	process.stdout.write("approval denial reason\n");
@@ -1273,32 +1279,6 @@ async function exerciseApprovalDenial(): Promise<void> {
 	check("and the model carried on after the granted call", granted.snapshot(sidOf(granted)).messages.some((message) => message.role === "assistant" && textOf(message) === "done"));
 
 	await internalsOf(granted).close(sidOf(granted));
-
-	// A call that dangles the way a crash leaves one: the tool_use is in the session, the result is
-	// not, and the ledger is where the waiting shows. An abandonment keeps its own reason.
-	const abandoned = await openSession();
-	internalsOf(abandoned).sessionManager.appendMessage(bagOf(abandoned), fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })));
-	check("the dangling call is derived from the ledger", abandoned.snapshot(sidOf(abandoned)).pendingApprovals.length > 0);
-	const waiting = abandoned.snapshot(sidOf(abandoned)).pendingApprovals[0]?.toolCallId ?? "";
-	check("the predicate names the waiting call", abandoned.hasPendingApproval(sidOf(abandoned), waiting), waiting);
-	check("an id nothing waits on is not pending", !abandoned.hasPendingApproval(sidOf(abandoned), "no-such-call"));
-
-	internalsOf(abandoned).denyAllApprovals(sidOf(abandoned), "No window answered this approval.");
-	check("the predicate cleared once the answer arrived", !abandoned.hasPendingApproval(sidOf(abandoned), waiting));
-
-	const denialResults = toolResultTexts(abandoned);
-	check(
-		"the tool result carries the denial's own reason",
-		denialResults.some((text) => text.includes("No window answered this approval.")),
-		JSON.stringify(denialResults),
-	);
-	check(
-		"and not the sentence a pressed deny writes",
-		denialResults.every((text) => !text.includes("The user denied permission to run")),
-		JSON.stringify(denialResults),
-	);
-
-	await internalsOf(abandoned).close(sidOf(abandoned));
 }
 
 /**
@@ -2142,7 +2122,7 @@ async function exerciseModelSelection(): Promise<void> {
 	internalsOf(agent).applyModelSelection(sidOf(agent), { thinkingLevel: "high" });
 	check("choosing a level moves the session", agent.snapshot(sidOf(agent)).thinkingLevel === "high", agent.snapshot(sidOf(agent)).thinkingLevel);
 
-	await within("the run", 10_000, agent.prompt(sidOf(agent), "hello", { selection: { thinkingLevel: "high" } }));
+	await within("the run", 10_000, agent.prompt(sidOf(agent), "hello", { thinkingLevel: "high" }));
 	check("the request is asked at that level", scripted.fakeState.thinkingLevels.at(-1) === "high", String(scripted.fakeState.thinkingLevels.at(-1)));
 	check("and the session records it once", levelsOf() === "high", String(levelsOf()));
 

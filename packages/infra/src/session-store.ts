@@ -429,11 +429,11 @@ function trimmedRowIds(chain: SessionRow[]): Set<string> {
 }
 
 /** 同一行但记录的 tool call 参数被截短，或行原样返回。 */
-function trimRow(row: SessionRow): SessionRow {
-	if (!isMessageRow(row) || row.message.role !== "assistant") return row;
+function trimRow(sessionRow: SessionRow): SessionRow {
+	if (!isMessageRow(sessionRow) || sessionRow.message.role !== "assistant") return sessionRow;
 
 	let changed = false;
-	const content = row.message.content.map((block) => {
+	const content = sessionRow.message.content.map((block) => {
 		if (block.type !== "toolCall" || !ARG_TRIM_TOOLS.has(block.name)) return block;
 		const args = block.arguments;
 		if (typeof args !== "object" || args === null || Array.isArray(args)) return block;
@@ -455,15 +455,15 @@ function trimRow(row: SessionRow): SessionRow {
 		return { ...block, arguments: trimmed as typeof block.arguments };
 	});
 
-	return changed ? { ...row, message: { ...row.message, content } } : row;
+	return changed ? { ...sessionRow, message: { ...sessionRow.message, content } } : sessionRow;
 }
 
 /** 同一行但 result 正文被替换。图片和其他 block 一起被替换：它们同样是可重取的。 */
-function clearRow(row: SessionRow): SessionRow {
-	if (!isMessageRow(row) || row.message.role !== "toolResult") return row;
+function clearRow(sessionRow: SessionRow): SessionRow {
+	if (!isMessageRow(sessionRow) || sessionRow.message.role !== "toolResult") return sessionRow;
 	return {
-		...row,
-		message: { ...row.message, content: [{ type: "text", text: clearedToolResultText(row.message.toolName) }] },
+		...sessionRow,
+		message: { ...sessionRow.message, content: [{ type: "text", text: clearedToolResultText(sessionRow.message.toolName) }] },
 	};
 }
 
@@ -518,9 +518,9 @@ function projectedRows(chain: SessionRow[]): SessionRow[] {
  * 状态而非对话，不贡献任何东西。system prompt 不在其中：它每次请求都从设置和活的工具集重建，所以
  * 没有行需要携带它。
  */
-function rowToMessages(row: SessionRow): Message[] {
-	if (isMessageRow(row)) {
-		const message = row.message;
+function rowToMessages(sessionRow: SessionRow): Message[] {
+	if (isMessageRow(sessionRow)) {
+		const message = sessionRow.message;
 		// session 文件解析时不做校验，所以手改过的或更旧的文件可能装着 content 为 null 或缺失的
 		// 消息。在这里修复它，而不是把 provider 读不了的形状递出去。
 		if (message.role === "system" && message.content == null) return [{ ...message, content: "" }];
@@ -532,16 +532,16 @@ function rowToMessages(row: SessionRow): Message[] {
 		}
 		return [message];
 	}
-	if (isCompactionRow(row)) {
+	if (isCompactionRow(sessionRow)) {
 		const message: Message = {
 			role: "user",
 			content: [
 				{
 					type: "text",
-					text: `${COMPACTION_SUMMARY_PREFIX}${row.summary}${COMPACTION_SUMMARY_SUFFIX}`,
+					text: `${COMPACTION_SUMMARY_PREFIX}${sessionRow.summary}${COMPACTION_SUMMARY_SUFFIX}`,
 				},
 			],
-			timestamp: new Date(row.timestamp).getTime(),
+			timestamp: new Date(sessionRow.timestamp).getTime(),
 		};
 		return [message];
 	}
@@ -549,13 +549,13 @@ function rowToMessages(row: SessionRow): Message[] {
 }
 
 /** 一行携带的 usage，无论由哪种行持有。 */
-function rowUsage(row: SessionRow): Usage | undefined {
-	if (isMessageRow(row)) {
-		const message = row.message;
+function rowUsage(sessionRow: SessionRow): Usage | undefined {
+	if (isMessageRow(sessionRow)) {
+		const message = sessionRow.message;
 		if (message.role !== "assistant") return undefined;
 		return (message as { usage?: Usage }).usage;
 	}
-	if (isCompactionRow(row) || isUsageRow(row)) return row.usage;
+	if (isCompactionRow(sessionRow) || isUsageRow(sessionRow)) return sessionRow.usage;
 	return undefined;
 }
 
@@ -731,8 +731,8 @@ function branchGraphOf(rows: SessionRow[], leafId: string | null): BranchGraph {
 	const memo = new Map<string, SubtreeDescription>();
 
 	/** 这行之下的孩子里可达消息的那些：唯一的延续直接走下去，多于一个即分叉。 */
-	const reachingChildren = (row: SessionRow): SessionRow[] =>
-		(children.get(row.id) ?? []).filter(
+	const reachingChildren = (sessionRow: SessionRow): SessionRow[] =>
+		(children.get(sessionRow.id) ?? []).filter(
 			(child) => subtreeDescription(byId, child.id, children, memo).message,
 		);
 
@@ -748,13 +748,13 @@ function branchGraphOf(rows: SessionRow[], leafId: string | null): BranchGraph {
 	for (let i = 0; i < chain.length; i += 1) {
 		const row = chain[i]!;
 		if (isMessageRow(row) && row.message.role === "user") {
-			const node: BranchNode = { entryId: row.id, preview: previewOfMessage(row.message) };
+			const branchNode: BranchNode = { entryId: row.id, preview: previewOfMessage(row.message) };
 			// 结算上一个节点的落点：紧邻（中间没有行）时缺席，叶子落在问题自己身上。
 			if (lastUserNode !== undefined && i - 1 > lastUserAt) lastUserNode.tail = chain[i - 1]!.id;
-			branchNodeList.push(node);
+			branchNodeList.push(branchNode);
 			lastUser = row.id;
 			lastUserAt = i;
-			lastUserNode = node;
+			lastUserNode = branchNode;
 		}
 		// 链上的分叉：被走的孩子就是主 list 自己的延续，其余的各起一条路。挂载点在第一个问题
 		// 之前（对话以 assistant 开场的分叉）没有节点可挂，同样被丢弃。
@@ -772,22 +772,22 @@ function branchGraphOf(rows: SessionRow[], leafId: string | null): BranchGraph {
 	return { main: branchNodeList, branches: branchListList };
 
 	/** 沿一条链外的路收集 user 节点：唯一的延续走下去，分叉处把孩子们另起成路。 */
-	function emitPath(start: SessionRow, attachTo: string): void {
+	function emitPath(sessionRow: SessionRow, attachTo: string): void {
 		const branchNodeList: BranchNode[] = [];
 		let attach = attachTo;
 		const seen = new Set<string>();
-		let current: SessionRow | undefined = start;
+		let current: SessionRow | undefined = sessionRow;
 		let lastVisited: SessionRow | undefined;
 		while (current !== undefined && !seen.has(current.id)) {
 			seen.add(current.id);
 			if (isMessageRow(current) && current.message.role === "user") {
-				const node: BranchNode = { entryId: current.id, preview: previewOfMessage(current.message) };
+				const branchNode: BranchNode = { entryId: current.id, preview: previewOfMessage(current.message) };
 				// 上一个节点的落点：走到本节点之前的那一行——紧邻则缺席。
 				const previous = branchNodeList.at(-1);
 				if (previous !== undefined && lastVisited !== undefined && lastVisited.id !== previous.entryId) {
 					previous.tail = lastVisited.id;
 				}
-				branchNodeList.push(node);
+				branchNodeList.push(branchNode);
 				attach = current.id;
 			}
 			lastVisited = current;
@@ -839,8 +839,8 @@ export class SessionFileStore {
 	 */
 	private readonly rowIndex = new Map<string, RowIndex>();
 
-	constructor(options: SessionFileStoreOptions) {
-		this.storeDir = options.storeDir;
+	constructor(sessionFileStoreOptions: SessionFileStoreOptions) {
+		this.storeDir = sessionFileStoreOptions.storeDir;
 	}
 
 	/** 旧布局迁移的惰性触发点：locate 与 getSessionPairList——两个否则会错过遗留配对的读取。 */
@@ -933,17 +933,17 @@ export class SessionFileStore {
 	}
 
 	/** 写路径的原地增量：一行落账后把索引推进一步，再补一次 stat 让 mtime+size 回到当前。 */
-	private pushRow(absJsonl: string, row: SessionRow): void {
+	private pushRow(absJsonl: string, sessionRow: SessionRow): void {
 		const index = this.rowIndex.get(absPathKey(absJsonl));
 		if (index === undefined) return;
-		index.rows.push(row);
-		index.byId.set(row.id, row);
-		if (row.parentId !== null) {
-			index.childCounts.set(row.parentId, (index.childCounts.get(row.parentId) ?? 0) + 1);
+		index.rows.push(sessionRow);
+		index.byId.set(sessionRow.id, sessionRow);
+		if (sessionRow.parentId !== null) {
+			index.childCounts.set(sessionRow.parentId, (index.childCounts.get(sessionRow.parentId) ?? 0) + 1);
 		}
-		index.leafId = isLeafRow(row)
-			? (row.leafId === null || index.byId.has(row.leafId) ? row.leafId : (row.parentId ?? null))
-			: row.id;
+		index.leafId = isLeafRow(sessionRow)
+			? (sessionRow.leafId === null || index.byId.has(sessionRow.leafId) ? sessionRow.leafId : (sessionRow.parentId ?? null))
+			: sessionRow.id;
 		const stats = statSync(absJsonl);
 		index.mtimeMs = stats.mtimeMs;
 		index.size = stats.size;
@@ -953,7 +953,7 @@ export class SessionFileStore {
 	 * 诞生写入：两文件 `wx`、快照最后写（提交标记）——`appendMessage` 的诞生半与 `forkLedger` 的写
 	 * 目标半共用。目录不存在时创建；流写失败不留半对。写完种下行索引，让同一进程的下一次读免于重析。
 	 */
-	private createPairFiles(absJsonl: string, rows: readonly SessionRow[], state: SessionState): void {
+	private createPairFiles(absJsonl: string, rows: readonly SessionRow[], sessionState: SessionState): void {
 		mkdirSync(dirname(absJsonl), { recursive: true });
 		const fd = openSync(absJsonl, "wx");
 		try {
@@ -968,7 +968,7 @@ export class SessionFileStore {
 		const absTemp = `${sessionStatePath(absJsonl)}.${process.pid}.tmp`;
 		const metaFd = openSync(absTemp, "wx");
 		try {
-			writeFileSync(metaFd, `${JSON.stringify(state, null, "\t")}\n`);
+			writeFileSync(metaFd, `${JSON.stringify(sessionState, null, "\t")}\n`);
 		} finally {
 			closeSync(metaFd);
 		}
@@ -1058,7 +1058,7 @@ export class SessionFileStore {
 		return readStateFile(resolved.endsWith(".jsonl") ? sessionStatePath(resolved) : resolved);
 	}
 
-	writeSnapshot(absJsonl: string, state: SessionState): void {
+	writeSnapshot(absJsonl: string, sessionState: SessionState): void {
 		const resolved = resolvePath(absJsonl);
 		this.reviveGuard(resolved);
 		this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
@@ -1068,7 +1068,7 @@ export class SessionFileStore {
 			const absTemp = `${absJson}.${process.pid}.tmp`;
 			const fd = openSync(absTemp, "wx");
 			try {
-				writeFileSync(fd, `${JSON.stringify(state, null, "\t")}\n`);
+				writeFileSync(fd, `${JSON.stringify(sessionState, null, "\t")}\n`);
 			} finally {
 				closeSync(fd);
 			}
@@ -1286,7 +1286,7 @@ export class SessionFileStore {
 		};
 	}
 
-	forkLedger(source: string, target: string, atId: string | null, state: SessionState): void {
+	forkLedger(source: string, target: string, atId: string | null, sessionState: SessionState): void {
 		const absSourceJsonl = resolvePath(source);
 		const absTargetJsonl = resolvePath(target);
 		// 源半是哑读（不走 prune 编排——今天 fork 不 prune，复用它会是行为变化）：快照读不了以普通
@@ -1306,7 +1306,7 @@ export class SessionFileStore {
 		const targetId = basename(absTargetJsonl, ".jsonl");
 		// 写目标半在闸内：两文件 `wx`、快照最后写（提交标记）。
 		this.holdingFileKey(absPathKey(absTargetJsonl), targetId, () => {
-			this.createPairFiles(absTargetJsonl, branch, state);
+			this.createPairFiles(absTargetJsonl, branch, sessionState);
 		});
 	}
 

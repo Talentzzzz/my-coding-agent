@@ -16,6 +16,8 @@ import type { ChannelState, DirectoryPaging, SidebarHandlers, SidebarState } fro
 function busyOf(sessionRow: SessionRow): string | undefined {
 	if (sessionRow.phase === "awaiting_approval") return "待审批";
 	if (sessionRow.phase === "running" || sessionRow.phase === "retrying") return "运行中";
+	// 审批优先显示：一个停在本进程闸门上的会话既「待审批」又可继续，但前者才是此刻要人做的动作。
+	if (sessionRow.resumable === true) return "可继续";
 	return undefined;
 }
 
@@ -68,8 +70,8 @@ export class Sidebar {
 	/** 进行中的重命名编辑器，若有。一次一个，与这里每个弹窗一样。 */
 	private editing: Editing | undefined;
 
-	constructor(handlers: SidebarHandlers) {
-		this.handlers = handlers;
+	constructor(sidebarHandlers: SidebarHandlers) {
+		this.handlers = sidebarHandlers;
 		this.element = element("aside", "sidebar");
 
 		// 顶行是拖动条、也仅仅是拖动条：窗口从这里移动，所以这一行只放列开场用的两个控件、没有
@@ -286,13 +288,13 @@ export class Sidebar {
 	 * `label` 是用户给这个目录起的名字，调用者已经从设置解析好：改名改变的只是这个字符串，所以
 	 * 节点以 `cwd` 为键 —— 改名不再移动它 —— 只有文本被补丁。
 	 */
-	private groupFor(cwd: string, entry: DirectoryPaging, label: string): HTMLElement {
+	private groupFor(cwd: string, directoryPaging: DirectoryPaging, label: string): HTMLElement {
 		const key = `head:${cwd}`;
 		const existing = this.drawnNodeMap.get(key);
 		if (existing !== undefined) {
 			// 两个事实都经这个条目构建时用的标题引用写入，谁都不需要搜索。
 			if (existing.head !== undefined) {
-				this.paintExpanded(existing.head, entry.collapsed);
+				this.paintExpanded(existing.head, directoryPaging.collapsed);
 			}
 			// 标签被补丁的理由与行的标题相同：没有任何东西会重建标题，戴着旧名的节点必须能摘下它。
 			if (existing.head !== undefined && existing.head.title !== cwd) existing.head.title = cwd;
@@ -305,7 +307,7 @@ export class Sidebar {
 		const head = element("button", "directory-head", undefined, {
 			type: "button",
 			title: cwd,
-			"aria-expanded": entry.collapsed ? "false" : "true",
+			"aria-expanded": directoryPaging.collapsed ? "false" : "true",
 		});
 		// 两个图标都在每个标题上，由悬停 —— 而不是 DOM —— 决定显示哪个：文件夹是内容，chevron 是
 		// 交互提示，交换让一个位置承载两个含义。
@@ -519,20 +521,20 @@ export class Sidebar {
 	 * 写入已经存在的值都被跳过：无条件赋 `textContent` 会在每次心跳时替换文本节点，恰是这个设计
 	 * 要避免的抖动。
 	 */
-	private patchRow(parts: RowParts, button: HTMLElement, treeRow: TreeRow, sidebarState: SidebarState): void {
+	private patchRow(rowParts: RowParts, button: HTMLElement, treeRow: TreeRow, sidebarState: SidebarState): void {
 		const isActive = treeRow.session.id === sidebarState.activeSessionId;
 		const isDraft = sidebarState.drafts?.has(treeRow.session.id) === true;
 
 		// tooltip 只由可能变化的东西构成，创建日期 —— 唯一要花一次真 `toLocaleString` 的部分 ——
 		// 每个时间戳格式化一次并保存。每帧重组字符串是廉价的；为从不变的日期每帧调 `Intl` 不是，
 		// 而且它按行、按帧、对屏幕上每行都在跑。
-		let created = parts.created;
+		let created = rowParts.created;
 		if (
 			treeRow.session.createTime !== undefined &&
 			(created === undefined || created.at !== treeRow.session.createTime)
 		) {
 			created = { at: treeRow.session.createTime, text: formatDate(treeRow.session.createTime) };
-			parts.created = created;
+			rowParts.created = created;
 		}
 		// 草稿的 tooltip 是它自己的话：还没有任何记录可谈，目录与"未发送"就是全部。busy 对它
 		// 永远缺席 —— 没说过的会话不可能在运行。busy 行骑在末尾：圆点是扫一眼，文字是细看。
@@ -544,14 +546,14 @@ export class Sidebar {
 				? `${treeRow.label}\n${draftDirectory}\n未发送 —— 发出第一条消息时才创建`
 				: `${treeRow.label}\n${rowDirectory}${created === undefined ? "" : `\n创建于 ${created.text}`}`) +
 			(busy === undefined ? "" : `\n${busy}`);
-		if (parts.tooltip !== tooltip) {
-			parts.tooltip = tooltip;
+		if (rowParts.tooltip !== tooltip) {
+			rowParts.tooltip = tooltip;
 			button.title = tooltip;
 		}
 
-		if (parts.title.textContent !== treeRow.label) parts.title.textContent = treeRow.label;
-		this.paintTime(parts, treeRow.session.modifyTime ?? treeRow.session.createTime ?? 0);
-		this.paintSlot(parts, busy);
+		if (rowParts.title.textContent !== treeRow.label) rowParts.title.textContent = treeRow.label;
+		this.paintTime(rowParts, treeRow.session.modifyTime ?? treeRow.session.createTime ?? 0);
+		this.paintSlot(rowParts, busy);
 
 		// 草稿的灰显是属性开关，与其他一切一样原地补丁：行从草稿转正（create 完成、真实行到达）
 		// 时摘下标记，CSS 规则接手其余。
@@ -583,10 +585,10 @@ export class Sidebar {
 	 * 时间戳被保存，让 {@link tick} 能在不再拿到行的情况下重新计算文本 —— 心跳不携带会话 id，
 	 * 从文本重新推导时间戳意味着把"3小时"解析回日期。
 	 */
-	private paintTime(parts: RowParts, modified: number): void {
+	private paintTime(rowParts: RowParts, modified: number): void {
 		const text = relativeTime(modified);
-		if (parts.time.textContent !== text) parts.time.textContent = text;
-		parts.modified = modified;
+		if (rowParts.time.textContent !== text) rowParts.time.textContent = text;
+		rowParts.modified = modified;
 	}
 
 	/**
@@ -596,11 +598,11 @@ export class Sidebar {
 	 * 类 —— 是开关，圆点离两种状态都只差一条 CSS 规则，元素本身保留：它是行的，逐变更重建它正是
 	 * 这个全部设计要避免的抖动。
 	 */
-	private paintSlot(parts: RowParts, busy: string | undefined): void {
-		if (parts.busy === busy) return;
-		parts.busy = busy;
-		if (busy === undefined) parts.slot.removeAttribute("data-state");
-		else parts.slot.dataset.state = "warn";
+	private paintSlot(rowParts: RowParts, busy: string | undefined): void {
+		if (rowParts.busy === busy) return;
+		rowParts.busy = busy;
+		if (busy === undefined) rowParts.slot.removeAttribute("data-state");
+		else rowParts.slot.dataset.state = "warn";
 	}
 
 	/**
@@ -628,13 +630,13 @@ export class Sidebar {
 	}
 
 	/** 写一条分页行的当前状态，且只写动了的。 */
-	private paintPagingRow(paging: PagingRow, more: boolean, back: boolean, hidden: number): void {
-		paging.more.hidden = !more;
+	private paintPagingRow(pagingRow: PagingRow, more: boolean, back: boolean, hidden: number): void {
+		pagingRow.more.hidden = !more;
 		if (more) {
 			const label = `展开其余 ${hidden} 个会话`;
-			if (paging.more.textContent !== label) paging.more.textContent = label;
+			if (pagingRow.more.textContent !== label) pagingRow.more.textContent = label;
 		}
-		paging.collapse.hidden = !back;
+		pagingRow.collapse.hidden = !back;
 	}
 
 	/** 按键丢掉一个画过的节点，无论它在哪。 */
@@ -651,11 +653,11 @@ export class Sidebar {
 	 * live 时没有字。指示器的职责是那个让人注意到"出问题了"的东西，只在出问题时才出现的文字
 	 * 正是让它成为那个的东西 —— 永久写着"已连接"的标签只是又一件和对话抢注意力的 chrome。
 	 */
-	private renderIndicator(channel: ChannelState): void {
-		this.indicator.dataset.state = channel;
-		const text = channel === "live" ? "" : channel === "connecting" ? "连接中…" : "已断开，重连中…";
+	private renderIndicator(channelState: ChannelState): void {
+		this.indicator.dataset.state = channelState;
+		const text = channelState === "live" ? "" : channelState === "connecting" ? "连接中…" : "已断开，重连中…";
 		this.indicator.title =
-			channel === "live" ? "连接正常" : channel === "connecting" ? "正在连接服务端" : "连接已断开，正在重试";
+			channelState === "live" ? "连接正常" : channelState === "connecting" ? "正在连接服务端" : "连接已断开，正在重试";
 		if (this.indicatorText.textContent !== text) this.indicatorText.textContent = text;
 	}
 }
@@ -774,8 +776,8 @@ interface TreeRow {
  * 函数，所以顺序必须每次渲染从行重新计算 —— 继承它意味着两个来源分歧的那一刻，列表悄悄违背
  * 规则，而这恰是人正在读顺序的时候。它只花一次排序。
  */
-function rowsOf(group: SessionGroup): TreeRow[] {
-		return [...group.sessions]
+function rowsOf(sessionGroup: SessionGroup): TreeRow[] {
+		return [...sessionGroup.sessions]
 			.sort((a, b) => (b.modifyTime ?? 0) - (a.modifyTime ?? 0))
 			.map((session) => ({ session, base: session.title ?? "", label: session.title ?? "" }));
 }

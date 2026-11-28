@@ -19,6 +19,7 @@ import {
 import type {
 	BranchGraph,
 	Message,
+	ModelSelection,
 	Session,
 	SessionAppendResult,
 	SessionDefaultSetting,
@@ -77,27 +78,29 @@ function sessionCwdMatches(metaCwd: string | undefined, cwd: string): boolean {
 /**
  * 一个 session 的行，供选择器用：它是谁、何时动过，以及足以搜索它的文本。
  *
- * 行的全部事实来自两个文件的「表面」：身份字段——id、cwd、createTime、标题、pendingApproval
+ * 行的全部事实来自两个文件的「表面」：身份字段——id、cwd、createTime、标题、resumable
  * 标记——来自 `.json` 快照（标题随首条 user 消息落档，见 {@link SessionManager.appendMessage}）；
  * 活动时间是端口的 `mtimeOf`——账本流自己的文件修改时间，与资源管理器同一问法，不读内容。压缩、
  * 移叶这些非消息行也抬它，这是选定的裁定：文件动过就是活动。
  *
  * 扫描的调用方（`getSessionPairList`）已配好文件并清除了打不开的，所以这里拿到 state 就意味着这是本构建能
  * 打开的 session；stat 拒绝（文件在扫描与读行之间消失）让这一行缺席。运行/重试阶段在结构上就是
- * 不可能的——它们没有存储形态；活值由持有 host 的调用方从进程内快照覆盖。冷行只把闸门标记说成
- * `awaiting_approval`。
+ * 不可能的——它们没有存储形态；活值由持有 host 的调用方从进程内快照覆盖。冷行一律报 `idle`，
+ * 审批只属于活进程，快照上的 `resumable` 标记点亮的是「可继续」（ADR-0070）。
  */
-function buildSessionRow(agentRepository: AgentRepository, absJsonlPath: string, state: SessionState): SessionRow | null {
+function buildSessionRow(agentRepository: AgentRepository, absJsonlPath: string, sessionState: SessionState): SessionRow | null {
 	try {
+		const resumable = sessionState.resumable === true || sessionState.pendingApproval === true;
 		return {
-			id: state.id,
+			id: sessionState.id,
 			// 路径在这里解析一次（行是分组的键，见 `groupSessionsByDirectory`）：手写的会话文件里那个
 			// 工作目录可能是 `~` 或 shell 风格的盘符路径，两侧的分组都只认这一个值。
-			cwd: state.cwd === "" ? "" : resolvePath(state.cwd),
-			createTime: new Date(state.timestamp).getTime(),
+			cwd: sessionState.cwd === "" ? "" : resolvePath(sessionState.cwd),
+			createTime: new Date(sessionState.timestamp).getTime(),
 			modifyTime: agentRepository.mtimeOf(absJsonlPath),
-			title: state.title ?? "新会话",
-			phase: state.pendingApproval === true ? "awaiting_approval" : "idle",
+			title: sessionState.title ?? "新会话",
+			phase: "idle",
+			...(resumable ? { resumable: true } : {}),
 		};
 	} catch {
 		return null;
@@ -113,17 +116,18 @@ function sortSessionRows(sessions: SessionRow[]): SessionRow[] {
  *
  * 盘↔内存翻译中读文件的那个方向：thinking level 折进 `model`，其余按新名字原样移过去。缺席就是
  * 缺席——从未选择的 session 不在对象上放任何字段，于是「从未选择」和「选了默认」保持可区分。
- * `pendingApproval` 缓存是唯一始终存在的字段：盘上缺席按 false 读。
+ * `resumable` 缓存是唯一始终存在的字段：盘上缺席按 false 读，旧版的 `pendingApproval` 标记也按
+ * 可继续读（ADR-0070）。
  */
-function sessionSettingOf(state: SessionState): Session["settings"] {
+function sessionSettingOf(sessionState: SessionState): Session["settings"] {
 	return {
-		cwd: state.cwd,
-		...(state.title === undefined ? {} : { title: state.title }),
-		...(state.model === undefined && state.thinkingLevel === undefined
+		cwd: sessionState.cwd,
+		...(sessionState.title === undefined ? {} : { title: sessionState.title }),
+		...(sessionState.model === undefined && sessionState.thinkingLevel === undefined
 			? {}
-			: { model: { ...state.model, ...(state.thinkingLevel === undefined ? {} : { thinkingLevel: state.thinkingLevel }) } }),
-		...(state.mode === undefined ? {} : { mode: state.mode }),
-		pendingApproval: state.pendingApproval === true,
+			: { model: { ...sessionState.model, ...(sessionState.thinkingLevel === undefined ? {} : { thinkingLevel: sessionState.thinkingLevel }) } }),
+		...(sessionState.mode === undefined ? {} : { mode: sessionState.mode }),
+		resumable: sessionState.resumable === true || sessionState.pendingApproval === true,
 	};
 }
 
@@ -186,42 +190,8 @@ function stateOf(session: Session): SessionState {
 		...(setting.title === undefined ? {} : { title: setting.title }),
 		...recordedModelOf(setting.model),
 		...(setting.mode === undefined ? {} : { mode: setting.mode }),
-		...(setting.pendingApproval ? { pendingApproval: true } : {}),
+		...(setting.resumable ? { resumable: true } : {}),
 	};
-}
-
-/**
- * 一个新 session 的状态，等待第一次追加。
- *
- * 不会创建任何文件，也不再创建 store 目录：文件随第一条值得保留的消息出现——诞生的唯一地点是
- * 端口的 `appendMessage`（诞生闸：首条 user/assistant 消息才建对、快照最后写），而目录由存储实现
- * 按需创建，所以没人说过的 session 不在盘上留下任何东西，也不在侧栏留下一行。这就是构建状态而不
- * 写快照的全部意义：store 是对话的记录，没有消息的对话还不是对话。
- *
- * `storeDir` 是这次诞生要落进的 store（端口布局契约的 `storeDir` 半）；全参必填——「默认真实
- * home」不再是 domain 的知识（分层重构 §5.2）。
- *
- * 代价是在那条首条消息之前 id 无法按址找到：`getSessionFilePathById` 向 store 要一个配对，还没有
- * 配对的 id 在那里找不到。因此把 id 递出去、之后还要为它负责的调用方，会在那个窗口内持有状态
- * （或包着它的 `SessionManager` 外壳）——`SessionHub` 就持有那么久。
- */
-export function createSession(cwd: string, storeDir: string): Session {
-	const session: Session = {
-		sessionId: "",
-		timestamp: "",
-		sessionDirAbsPath: normalizePath(storeDir),
-		persist: true,
-		fileCreated: false,
-		settings: { cwd: resolvePath(cwd), pendingApproval: false },
-		messages: [],
-		messageIds: [],
-		stamps: [],
-		leafId: null,
-		usageRecords: [],
-		lastStamp: 0,
-	};
-	newSession(session);
-	return session;
 }
 
 /** 从不落盘的 session 的状态。 */
@@ -232,7 +202,7 @@ export function inMemorySession(cwd: string = process.cwd()): Session {
 		sessionDirAbsPath: null,
 		persist: false,
 		fileCreated: false,
-		settings: { cwd: resolvePath(cwd), pendingApproval: false },
+		settings: { cwd: resolvePath(cwd), resumable: false },
 		messages: [],
 		messageIds: [],
 		stamps: [],
@@ -297,7 +267,7 @@ export function newSession(session: Session): string | undefined {
 	session.timestamp = new Date().toISOString();
 	session.settings = {
 		cwd: session.settings.cwd,
-		pendingApproval: false,
+		resumable: false,
 	};
 	session.messages = [];
 	session.messageIds = [];
@@ -329,10 +299,10 @@ function recordMeta(session: Session, agentRepository: AgentRepository, change: 
 }
 
 /** 追加的消息推进袋：对齐数组 push、usage 事实入账、lastStamp 抬升、firstUserText 补写、leaf 推进。 */
-function adoptAppend(session: Session, message: Message, receipt: SessionAppendResult): void {
+function adoptAppend(session: Session, message: Message, sessionAppendResult: SessionAppendResult): void {
 	session.messages.push(message);
-	session.messageIds.push(receipt.id);
-	session.stamps.push(receipt.at);
+	session.messageIds.push(sessionAppendResult.id);
+	session.stamps.push(sessionAppendResult.at);
 	if (typeof message.timestamp === "number" && message.timestamp > session.lastStamp) {
 		session.lastStamp = message.timestamp;
 	}
@@ -345,7 +315,7 @@ function adoptAppend(session: Session, message: Message, receipt: SessionAppendR
 		const text = textOf(message.content);
 		if (text.length > 0 && shortenTitle(text).length > 0) session.firstUserText = text;
 	}
-	session.leafId = receipt.id;
+	session.leafId = sessionAppendResult.id;
 }
 
 /**
@@ -369,13 +339,62 @@ export class SessionManager {
 	/** domain 对存储的唯一端口（ADR-0036；唯一消费者是编排层自己的服务——本类）。 */
 	private readonly agentRepository: AgentRepository;
 
-	constructor(options: SessionManagerOptions) {
-		this.agentRepository = options.agentRepository;
+	constructor(sessionManagerOptions: SessionManagerOptions) {
+		this.agentRepository = sessionManagerOptions.agentRepository;
 	}
 
 	/** 会话文件对所在的 store 目录（端口的布局契约半）：诞生命名与 fork 的写目标从这里拼出。 */
 	get storeDir(): string {
 		return this.agentRepository.storeDir;
+	}
+
+	/**
+	 * 一个新 session 的状态，等待第一次追加。
+	 *
+	 * 不会创建任何文件，也不再创建 store 目录：文件随第一条值得保留的消息出现——诞生的唯一地点是
+	 * 端口的 `appendMessage`（诞生闸：首条 user/assistant 消息才建对、快照最后写），而目录由存储实现
+	 * 按需创建，所以没人说过的 session 不在盘上留下任何东西，也不在侧栏留下一行。这就是构建状态而不
+	 * 写快照的全部意义：store 是对话的记录，没有消息的对话还不是对话。
+	 *
+	 * `storeDir` 是这次诞生要落进的 store，从本类的端口现取（布局契约的 `storeDir` 半）——「默认真实
+	 * home」不再是 domain 的知识（分层重构 §5.2）。`mode` / `selection` 是出生要带的选择（模式指针、
+	 * 随消息出发的模型选择）——铸造时一次写上袋：调用方在铸造之前备齐它们，袋出生时就是完整的，没有
+	 * 「铸完再改」。选择里的 `model` 是行名，落的快照字段叫 `name`；`thinkingLevel` 缺席落 "off"。
+	 *
+	 * 代价是在那条首条消息之前 id 无法按址找到：`getSessionFilePathById` 向 store 要一个配对，还没有
+	 * 配对的 id 在那里找不到。因此把 id 递出去、之后还要为它负责的调用方，会在那个窗口内持有状态
+	 * ——编排层在 `createAndPrompt` 里就持有那么久。
+	 */
+	createSession(cwd: string, mode?: string, modelSelection?: ModelSelection): Session {
+		const session: Session = {
+			sessionId: "",
+			timestamp: "",
+			sessionDirAbsPath: normalizePath(this.storeDir),
+			persist: true,
+			fileCreated: false,
+			settings: {
+				cwd: resolvePath(cwd),
+				resumable: false,
+				...(mode === undefined ? {} : { mode }),
+				...(modelSelection === undefined
+					? {}
+					: {
+							model: {
+								name: modelSelection.model,
+								modelId: modelSelection.modelId,
+								thinkingLevel: modelSelection.thinkingLevel ?? "off",
+							},
+						}),
+			},
+			messages: [],
+			messageIds: [],
+			stamps: [],
+			leafId: null,
+			usageRecords: [],
+			lastStamp: 0,
+		};
+		newSession(session);
+		return session;
 	}
 
 	/**
@@ -502,16 +521,16 @@ export class SessionManager {
 	}
 
 	/**
-	 * 记录 session 是否需要审批（有 tool call 停在审批闸门处），作为快照的展示缓存。
+	 * 记录账本尾部有没有没跑完的事，作为快照的展示缓存（ADR-0070）。
 	 *
-	 * 不是选择也不是账本行：账本的悬空 call 才是权威，这个字段只是给列表的冷扫描省一次完整重放。
-	 * run 的结束清扫和放弃清扫写它——回答从不写，因为 call 在恢复 run 收尾它之前一直悬空。只有翻转
-	 * 才付一次重写，且只有 true 才会到盘上（{@link stateOf}）。
+	 * 不是选择也不是账本行：`resumableOf` 才是权威，这个字段只是给列表的冷扫描省一次完整重放。
+	 * run 的结束清扫写它——挂起、中断与失败写 true，正常收尾写 false；回答从不写，因为 call 在
+	 * 恢复 run 收尾它之前一直悬空。只有翻转才付一次重写，且只有 true 才会到盘上（{@link stateOf}）。
 	 */
-	setPendingApproval(session: Session, pendingApproval: boolean): void {
+	setResumable(session: Session, resumable: boolean): void {
 		recordMeta(session, this.agentRepository, (setting) => {
-			if (setting.pendingApproval === pendingApproval) return false;
-			setting.pendingApproval = pendingApproval;
+			if (setting.resumable === resumable) return false;
+			setting.resumable = resumable;
 			return true;
 		});
 	}
@@ -538,17 +557,17 @@ export class SessionManager {
 	 * 公开是给编排层的接缝：`ContextManager.prepare` 交回的视图由它收进袋（ADR-0037），上下文
 	 * 收缩的记录动词不再经过本类。
 	 */
-	adoptView(session: Session, view: SessionLedgerView): void {
-		session.messages = view.messages;
-		session.messageIds = view.messageIds;
-		if (view.checkpointRowId === undefined) delete session.checkpointRowId;
-		else session.checkpointRowId = view.checkpointRowId;
-		session.stamps = view.stamps;
-		session.leafId = view.leafId;
-		session.usageRecords = view.usageRecords;
-		if (view.firstUserText === undefined) delete session.firstUserText;
-		else session.firstUserText = view.firstUserText;
-		session.lastStamp = view.lastStamp;
+	adoptView(session: Session, sessionLedgerView: SessionLedgerView): void {
+		session.messages = sessionLedgerView.messages;
+		session.messageIds = sessionLedgerView.messageIds;
+		if (sessionLedgerView.checkpointRowId === undefined) delete session.checkpointRowId;
+		else session.checkpointRowId = sessionLedgerView.checkpointRowId;
+		session.stamps = sessionLedgerView.stamps;
+		session.leafId = sessionLedgerView.leafId;
+		session.usageRecords = sessionLedgerView.usageRecords;
+		if (sessionLedgerView.firstUserText === undefined) delete session.firstUserText;
+		else session.firstUserText = sessionLedgerView.firstUserText;
+		session.lastStamp = sessionLedgerView.lastStamp;
 	}
 
 	/**
@@ -706,9 +725,9 @@ export class SessionManager {
 	 *
 	 * `entryId` 是分支结束的条目，null 表示整份日志。被复制
 	 * 的条目保留源写入的 id 和 parent 链接，这让 fork 能追溯回它来的地方。快照的当前值整体随行——
-	 * title、model、level、tool config 和 pendingApproval 标记，因为停在闸门处的 session 的 fork 也复制
-	 * 悬空 call——因为那些现在是 session 自己的值，不是分支重放能恢复的条目。工作目录取源 header
-	 * 自己的：fork 写在它的源住的地方，也不要求调用方重放文件去了解那里是哪。
+	 * title、model、level、tool config 和 resumable 标记，因为停在闸门处或中断的 session 的 fork 也
+	 * 复制账本尾部的尾巴——因为那些现在是 session 自己的值，不是分支重放能恢复的条目。工作目录取源
+	 * header 自己的：fork 写在它的源住的地方，也不要求调用方重放文件去了解那里是哪。
 	 *
 	 * 源半是**哑读**（不走 `load` 的 prune 编排——今天 fork 不 prune，复用它会是行为变化），链复制
 	 * 与两文件诞生都住端口的 `forkLedger`。fork 不填充任何东西也不注册任何东西——文件就是它返回的
@@ -738,7 +757,7 @@ export class SessionManager {
 			...(sourceMeta.model === undefined ? {} : { model: sourceMeta.model }),
 			...(sourceMeta.thinkingLevel === undefined ? {} : { thinkingLevel: sourceMeta.thinkingLevel }),
 			...(sourceMeta.mode === undefined ? {} : { mode: sourceMeta.mode }),
-			...(sourceMeta.pendingApproval === undefined ? {} : { pendingApproval: sourceMeta.pendingApproval }),
+			...(sourceMeta.resumable === true || sourceMeta.pendingApproval === true ? { resumable: true } : {}),
 		};
 		this.agentRepository.forkLedger(absSourceJsonl, absNewSessionFile, entryId, sessionState);
 
@@ -799,23 +818,6 @@ export class SessionManager {
 				session.cwd !== undefined && session.cwd !== "" && sessionCwdMatches(session.cwd, cwd),
 		);
 		return groupSessionsByDirectory(sessions);
-	}
-
-	/**
-	 * 是否有任何存储的 session 把 `cwd` 当作自己的——「这个项目有 session」。
-	 *
-	 * 创建路径在复活一个文件系统已丢失的工作目录之前先问这里：store 认识的项目被恢复为空目录，
-	 * 打错的路径被拒绝。一次扫描，并且从快照回答而不是从任何文件夹名回答，因为 store 已经不再
-	 * 保存后者。随 `getSessionPairList` 异步化（spec §4.1 的同步/异步划分），REST 面不变——端点本就异步。
-	 */
-	async hasSessionsFor(cwd: string): Promise<boolean> {
-		const absCwd = resolvePath(cwd);
-		try {
-			const pairs = await this.agentRepository.getSessionPairList();
-			return pairs.some((pair) => sessionCwdMatches(pair.state.cwd, absCwd));
-		} catch {
-			return false;
-		}
 	}
 
 	/**
@@ -990,8 +992,8 @@ function stringOrUndefined(value: unknown): string | undefined {
  * 随会话簇搬进本文件（spec §5：类型与规范化函数随簇搬迁）。默认值本身留守
  * `types.ts` 的 `DEFAULT_GLOBAL_SETTINGS`。
  */
-export function queueModeOr(value: unknown, fallback: QueueMode): QueueMode {
-	return value === "all" || value === "one-at-a-time" ? value : fallback;
+export function queueModeOr(value: unknown, queueMode: QueueMode): QueueMode {
+	return value === "all" || value === "one-at-a-time" ? value : queueMode;
 }
 
 /** 最近活动优先，在副本上排，两个调用方不会互相重排对方的视图。 */

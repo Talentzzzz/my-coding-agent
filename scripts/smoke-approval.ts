@@ -15,9 +15,11 @@
 //   3. one id, two sessions — an answer reaches only the session it was given on (ticket 19);
 //   4. a parked approval — it outlives its host: the reap closes the host once the last hold lets
 //      go, and the question survives unanswered and undenied until someone answers it or the process
-//      ends (issue 04); the snapshot's suspended marker follows the question through its endings;
-//   5. a restart — the cold overview lights the parked row from the snapshot marker, and the
-//      session keeps the call answerable.
+//      ends (issue 04); an abort only stops (ADR-0070) — the call stays in the ledger and the
+//      snapshot's `resumable` marker follows the tail through its endings;
+//   5. a restart — the cold overview offers continue from the snapshot marker; approval belongs to
+//      the live process, so the new process shows a continue banner, and resuming re-runs the pass
+//      so the call goes through the gate again before the question appears (ADR-0070).
 //
 // Two things pinned by `docs/notes.md` §一 and §二 are load-bearing here. The first section's
 // `createSessionAgent(...)` names the composition root's storage port: that section
@@ -86,25 +88,25 @@ function muxUrl(base: string): string {
 }
 
 /** 有运行在飞；`retrying` 是 `running` 的子状态。 */
-function busy(phase: SessionPhase): boolean {
-	return phase === "running" || phase === "retrying";
+function busy(sessionPhase: SessionPhase): boolean {
+	return sessionPhase === "running" || sessionPhase === "retrying";
 }
 
 /** 一条通道上的 status 帧，按到达顺序。 */
-function statusesOf(wire: WireClient, sessionId: string): Extract<ServerMessage, { type: "status" }>[] {
-	return wire.items(sessionId).filter(
+function statusesOf(wireClient: WireClient, sessionId: string): Extract<ServerMessage, { type: "status" }>[] {
+	return wireClient.items(sessionId).filter(
 		(message): message is Extract<ServerMessage, { type: "status" }> => message.type === "status",
 	);
 }
 
 /** 等到这条通道的 status 帧把待审批名单说成 `wanted` 个。 */
 async function waitForApprovalCount(
-	wire: WireClient,
+	wireClient: WireClient,
 	sessionId: string,
 	wanted: number,
 	ms = 10_000,
 ): Promise<Extract<ServerMessage, { type: "status" }> | undefined> {
-	return (await wire.waitFor(
+	return (await wireClient.waitFor(
 		sessionId,
 		(message) => message.type === "status" && message.pendingApprovals.length === wanted,
 		ms,
@@ -118,47 +120,24 @@ async function waitForApprovalCount(
  * 那条空闲状态，断言就落在答案到达之前了。
  */
 async function waitForNewStatus(
-	wire: WireClient,
+	wireClient: WireClient,
 	sessionId: string,
 	wanted: (message: Extract<ServerMessage, { type: "status" }>) => boolean,
 	ms = 10_000,
 ): Promise<Extract<ServerMessage, { type: "status" }> | undefined> {
-	const from = statusesOf(wire, sessionId).length;
-	const matched = await until(() => statusesOf(wire, sessionId).slice(from).some(wanted), ms);
-	return matched ? statusesOf(wire, sessionId).slice(from).find(wanted) : undefined;
+	const from = statusesOf(wireClient, sessionId).length;
+	const matched = await until(() => statusesOf(wireClient, sessionId).slice(from).some(wanted), ms);
+	return matched ? statusesOf(wireClient, sessionId).slice(from).find(wanted) : undefined;
 }
 
 /** 从此刻起，等到一条新的 status 帧把待审批名单说成 `wanted` 个。 */
 function waitForNewApprovalCount(
-	wire: WireClient,
+	wireClient: WireClient,
 	sessionId: string,
 	wanted: number,
 	ms = 10_000,
 ): Promise<Extract<ServerMessage, { type: "status" }> | undefined> {
-	return waitForNewStatus(wire, sessionId, (message) => message.pendingApprovals.length === wanted, ms);
-}
-
-/** The parts of a snapshot these checks read. */
-interface ReadSession {
-	messages: unknown[];
-	pendingApprovals: PendingApproval[];
-	phase: SessionPhase;
-}
-
-async function readSession(base: string, sessionId: string): Promise<ReadSession | undefined> {
-	const read = await request(base, "GET", `/api/sessions/${encodeURIComponent(sessionId)}`);
-	return (read.payload as { session?: ReadSession } | undefined)?.session;
-}
-
-/** Poll a read until the session parks at an approval, the way a person waiting for a banner would. */
-async function waitParked(base: string, sessionId: string, ms = 15_000): Promise<ReadSession | undefined> {
-	const end = Date.now() + ms;
-	for (;;) {
-		const read = await readSession(base, sessionId);
-		if ((read?.pendingApprovals.length ?? 0) > 0) return read;
-		if (Date.now() > end) return read;
-		await sleep(50);
-	}
+	return waitForNewStatus(wireClient, sessionId, (message) => message.pendingApprovals.length === wanted, ms);
 }
 
 /** The `.json` snapshot a session id names, read straight off the store — the marker's disk half. */
@@ -333,9 +312,10 @@ try {
 		await until(() => statusesOf(wire, sessionId).slice(answeredFrom).some((message) => !busy(message.phase)), 10_000),
 		JSON.stringify(wire.items(sessionId).map((message) => message.type)),
 	);
-	const sessionView = await readSession(roundTrip.url, sessionId);
-	check("the tool ran and its result is in the session", JSON.stringify(sessionView?.messages ?? []).includes("notes.txt"));
-	check("the model's closing answer is in the session", JSON.stringify(sessionView?.messages ?? []).includes("done"));
+	// The run continues, so the answer really did reach the waiting tool call.
+	const sessionView = agent.snapshot(sessionId);
+	check("the tool ran and its result is in the session", JSON.stringify(sessionView.messages).includes("notes.txt"));
+	check("the model's closing answer is in the session", JSON.stringify(sessionView.messages).includes("done"));
 
 	await wire.close();
 } finally {
@@ -480,9 +460,10 @@ try {
 	}
 
 	// The first session's answer is a grant; the second session's identical id leaves by a different
-	// road — an abort denies it — and each lane tells its own ending: the grant's tool execution on
-	// one, the abandonment sweep's denial on the other. The banner-taking-down frame is identical on
-	// both; the outcomes are what must not cross.
+	// road — a stop, which no longer denies anything (ADR-0070). Each lane tells its own ending: the
+	// grant's tool execution on one, and nothing at all on the other; the stop leaves the call in the
+	// ledger as a resumable tail. The banner-taking-down frame is identical on both; the outcomes are
+	// what must not cross.
 	const granted = await request(cross.url, "POST", `/api/sessions/${first.id}/approvals`, {
 		answers: [{ toolCallId: firstId, approved: true }],
 	});
@@ -496,11 +477,12 @@ try {
 		waitForNewApprovalCount(secondWire, second.id, 0),
 	]);
 
-	// The verdict is not on the settled frame — each session's lane tells its own story through the
-	// execution events of whatever closed the call: the grant ran the tool; the abort's abandonment
-	// sweep wrote the denial. Same id, two lanes, two different endings, each on its own side.
-	const eventsOf = (wire: WireClient, sessionId: string) =>
-		wire.items(sessionId).filter((message): message is Extract<typeof message, { type: "event" }> => message.type === "event");
+	// The verdict is not on the settled frame — each session's lane tells its own story: the grant ran
+	// the tool and wrote its execution events; the stop wrote nothing for the call at all, because
+	// the call stays in the ledger for a later continue. Same id, two lanes, two different endings,
+	// each on its own side.
+	const eventsOf = (wireClient: WireClient, sessionId: string) =>
+		wireClient.items(sessionId).filter((message): message is Extract<typeof message, { type: "event" }> => message.type === "event");
 	const firstEnd = eventsOf(firstWire, first.id).find(
 		(message) => message.event.type === "tool_execution_end" && message.event.toolCallId === firstId,
 	);
@@ -513,9 +495,14 @@ try {
 		JSON.stringify(firstEnd),
 	);
 	check(
-		"the aborted session's lane heard its own abandonment, not the other session's grant",
-		secondEnd?.event.type === "tool_execution_end" && resultTextOf(secondEnd).includes("aborted"),
+		"the stopped session's lane heard no denial for the other session's grant",
+		secondEnd === undefined || !resultTextOf(secondEnd).includes("aborted"),
 		JSON.stringify(secondEnd),
+	);
+	check(
+		"and its ledger keeps the call as a resumable tail",
+		second.agent.snapshot(second.id).resumable === true,
+		JSON.stringify(second.agent.snapshot(second.id).pendingApprovals),
 	);
 
 	await Promise.all([firstWire.close().catch(() => {}), secondWire.close().catch(() => {})]);
@@ -530,9 +517,9 @@ try {
 // The phase this covers: a parked bag stays in the orchestrator's table, and with it the queues a
 // recovery run must drain — so the question survives as the ledger's, to be answered later or
 // carried to the next process. The sidebar row is part of that survival: the hub keeps the
-// row lit from the bag while it stands. The snapshot's `pendingApproval` marker is the disk half of the
-// same survival: the park writes it, an answer's recovery run and an abort's abandonment sweep
-// clear it, and a fork carries it to a session nobody has opened.
+// `resumable` bit lit from the bag while it stands. The snapshot's `resumable` marker is the disk
+// half of the same survival: a park or an abort writes it, the answer's recovery run clears it, and
+// a fork carries it to a session nobody has opened.
 // ---------------------------------------------------------------------------------------------------
 
 process.stdout.write("\na parked approval outlives its host, unanswered and undenied\n");
@@ -547,7 +534,7 @@ try {
 		const parked = patient.sessionId;
 		check("the run parked at the approval", patient.agent.snapshot(parked).pendingApprovals.length > 0);
 		const parkedMeta = await readState(parked);
-		check("and the snapshot carries the pendingApproval marker", parkedMeta.pendingApproval === true, JSON.stringify(parkedMeta));
+		check("and the snapshot carries the resumable marker", parkedMeta.resumable === true, JSON.stringify(parkedMeta));
 
 		// The viewer switches away. Nothing marks the session as "in use" any more — the parked state
 		// stays on its own, and the question stays.
@@ -620,15 +607,12 @@ try {
 		);
 		check(
 			"and the recovery run it started finished",
-			await until(async () => {
-				const read = await readSession(patient.url, parked);
-				return read !== undefined && !busy(read.phase);
-			}, 8_000),
+			await until(() => !busy(patient.agent.snapshot(parked).phase), 8_000),
 		);
 		const recoveredMeta = await readState(parked);
 		check(
 			"the marker is gone once the recovery run closed the call",
-			recoveredMeta.pendingApproval === undefined,
+			recoveredMeta.resumable === undefined,
 			JSON.stringify(recoveredMeta),
 		);
 		check(
@@ -663,12 +647,11 @@ try {
 
 		wire.cancel(abandoned.sessionId);
 		check("and the state stayed parked", internalsOf(abandoned.agent).hasLiveHalf(parked), String(internalsOf(abandoned.agent).hasLiveHalf(parked)));
-		// Read the way a returning window would — over REST, through the same snapshot the lane's
-		// baseline is built from: the question is derived from the ledger, so this is also what the
-		// next process would be shown.
+		// Read the way a returning window would — the in-process snapshot still parks on the question:
+		// nobody came back, and nothing denied it.
 		check(
 			"an approval nobody came back to is never denied",
-			await until(async () => ((await readSession(abandoned.url, parked))?.pendingApprovals.length ?? 0) === 1, 8_000),
+			await until(() => abandoned.agent.snapshot(parked).pendingApprovals.length === 1, 8_000),
 			"the question is not showing",
 		);
 		const sidebar = await connect(muxUrl(abandoned.url));
@@ -685,24 +668,24 @@ try {
 		await abandoned.close();
 	}
 
-	// The marker's third ending: an abort is the abandonment sweep, and it clears the marker without
-	// a run — no recovery is coming, so the snapshot must stop saying the question stands.
+	// The marker's second ending: an abort stops without abandoning (ADR-0070) — the dangling call
+	// stays in the ledger and the marker stays set, but the bag is dispersed and the queue dropped.
 	const aborted = await openRig();
 	try {
 		const { wire } = await driveToApproval(aborted);
 		const parked = aborted.sessionId;
 		check("the run parked at the approval", aborted.agent.snapshot(parked).pendingApprovals.length > 0);
-		check("the snapshot carries the pendingApproval marker", (await readState(parked)).pendingApproval === true);
+		check("the snapshot carries the resumable marker", (await readState(parked)).resumable === true);
 
 		const stopped = await request(aborted.url, "POST", `/api/sessions/${parked}/abort`);
 		check("the abort was accepted", stopped.status === 200, String(stopped.status));
 		const sweptMeta = await readState(parked);
 		check(
-			"the abandonment sweep cleared the marker without a run",
-			sweptMeta.pendingApproval === undefined,
+			"the stop leaves the tail resumable instead of denying it",
+			sweptMeta.resumable === true,
 			JSON.stringify(sweptMeta),
 		);
-		check("and it swept the state with it", await until(() => !internalsOf(aborted.agent).hasLiveHalf(parked), 8_000), String(internalsOf(aborted.agent).hasLiveHalf(parked)));
+		check("and it dispersed the state with it", await until(() => !internalsOf(aborted.agent).hasLiveHalf(parked), 8_000), String(internalsOf(aborted.agent).hasLiveHalf(parked)));
 		await wire.close().catch(() => {});
 	} finally {
 		await aborted.close();
@@ -726,15 +709,15 @@ try {
 		check("the fork was created", created.status === 201 && forkId.length > 0, String(created.status));
 		if (forkId.length === 0) throw new Error("the fork was not created, so the rest of this rig cannot run");
 		const forkState = await readState(forkId);
-		check("the fork's snapshot carries the marker", forkState.pendingApproval === true, JSON.stringify(forkState));
+		check("the fork's snapshot carries the marker", forkState.resumable === true, JSON.stringify(forkState));
 		const forkRowFrame = await sidebar.waitForConnection(
 			(envelope) => envelope.item?.type === "session_row" && (envelope.item.session as SessionRow).id === forkId,
 			8_000,
 		);
 		const forkRow = forkRowFrame?.item?.session as SessionRow | undefined;
 		check(
-			"the fork's row lights up untouched",
-			forkRow?.phase === "awaiting_approval",
+			"the fork's row offers continue untouched",
+			forkRow?.phase === "idle" && forkRow?.resumable === true,
 			JSON.stringify(forkRow),
 		);
 		await sidebar.close().catch(() => {});
@@ -747,15 +730,16 @@ try {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// 5. A restart: the cold overview lights the parked row, and the question survives answerable.
+// 5. A restart: the cold overview offers continue, and the question survives resumable.
 //
-// The property this pins under the end-restart architecture (ADR-0005 §5): the session file is the
-// only state, so the waiting call survives the restart *as a question* — the new process derives it
-// from the ledger the way the old one did, and the banner it shows is still answerable. The sidebar
-// does not pay that derivation on startup: the snapshot's `pendingApproval` marker lights the row in the
-// cold overview, before anything opens the session. What must NOT survive is a memory-resident
-// promise: nothing here is "an entry remembers it", and the child is a real `serve.ts` over the same
-// agent home and the same working directory, so it can only see what the first one left on disk.
+// The property this pins under the end-restart architecture (ADR-0005 §5, ADR-0070): the session file
+// is the only state, so the dangling call survives the restart — but approval belongs to the live
+// process, so the new process shows a *continue* banner rather than an approval card. Resuming
+// re-runs the pass, the call goes through the gate again, and only then does the question appear.
+// The sidebar does not pay the ledger pairing on startup: the snapshot's `resumable` marker lights
+// the row in the cold overview, before anything opens the session. What must NOT survive is a
+// memory-resident promise: the child is a real `serve.ts` over the same agent home and working
+// directory, so it can only see what the first one left on disk.
 // (The answer itself is not exercised: the child speaks to real providers.)
 //
 // The rig's one subtlety is the store: the in-process halves used to point their own store root
@@ -783,7 +767,11 @@ try {
 	// is the one an explicit creation returned.
 	// Birth 即第一条消息（ADR-0021），这次 birth run 自己落定（剧本队列为空 → 一条瞬时错误消息，
 	// 不耗剧本）；工具调用的剧本因此在 birth 之后、prompt 之前才上队。
-	const created = await request(first.url, "POST", "/api/sessions", { text: "the restart conversation" });
+	const created = await request(first.url, "POST", "/api/sessions", {
+		text: "the restart conversation",
+		model: "anthropic",
+		modelId: "claude-sonnet-4-5",
+	});
 	restartSessionId = ((created.payload ?? {}) as { sessionId?: string }).sessionId ?? "";
 	check("the restart session was created", created.status === 201 && restartSessionId.length > 0, String(created.status));
 
@@ -796,8 +784,8 @@ try {
 		fakeAssistantMessage("done"),
 	]);
 	check("the prompt was accepted", (await prompt(first.url, restartSessionId, "read the notes")) === 202);
-	const parked = await waitParked(first.url, restartSessionId);
-	check("the run parked at the approval", (parked?.pendingApprovals.length ?? 0) === 1, JSON.stringify(parked?.pendingApprovals));
+	const parked = await until(() => first.agent.snapshot(restartSessionId).resumable, 15_000);
+	check("the run left a resumable tail", parked && first.agent.snapshot(restartSessionId).resumable === true, JSON.stringify(first.agent.snapshot(restartSessionId).phase));
 } finally {
 	await first.close();
 }
@@ -844,13 +832,13 @@ try {
 		const overview = await sidebar.waitForConnection((envelope) => envelope.item?.type === "sessions", 8_000);
 		const coldRow = ((overview?.item?.sessions ?? []) as SessionRow[]).find((row) => row.id === restartSessionId);
 		check(
-			"the cold overview lights the parked session's row",
-			coldRow?.phase === "awaiting_approval",
+			"the cold overview offers continue on the parked session",
+			coldRow?.phase === "idle" && coldRow?.resumable === true,
 			JSON.stringify(coldRow),
 		);
 		check(
-			"and the row says the question, not a run: no run survived the restart",
-			coldRow?.phase === "awaiting_approval",
+			"and the row reports no approval before a run exists to park on it",
+			coldRow?.phase === "idle",
 			JSON.stringify(coldRow),
 		);
 		await sidebar.close().catch(() => {});
@@ -858,14 +846,23 @@ try {
 		const wire = await connect(muxUrl(childBase));
 		const baseline = await wire.open(restartSessionId);
 		check(
-			"the new process still shows the call that was parked",
-			baseline.pendingApprovals.length === 1,
-			JSON.stringify(baseline.pendingApprovals),
+			"the new process offers continue rather than an approval",
+			baseline.pendingApprovals.length === 0 && baseline.resumable === true,
+			JSON.stringify({ pending: baseline.pendingApprovals, resumable: baseline.resumable }),
 		);
 		check(
 			"and the session still holds the call that was parked",
 			JSON.stringify(baseline.messages).includes("notes.txt"),
 			String(JSON.stringify(baseline.messages).length),
+		);
+		// 「继续」重新过闸门：审批这时才出现，因为它是本进程内运行停在闸门上这件事。
+		const resumed = await request(childBase, "POST", `/api/sessions/${restartSessionId}/resume`);
+		check("continue is accepted", resumed.status === 202, String(resumed.status));
+		const asked = await waitForApprovalCount(wire, restartSessionId, 1);
+		check(
+			"and only then does the question appear",
+			(asked?.pendingApprovals.length ?? 0) === 1,
+			JSON.stringify(asked?.pendingApprovals),
 		);
 		await wire.close().catch(() => {});
 	}
@@ -1163,8 +1160,8 @@ async function driveToApproval(rig: Rig): Promise<{ wire: WireClient }> {
 }
 
 /** The id of the approval one lane is showing. */
-function pendingId(wire: WireClient, sessionId: string): string {
-	const list = statusesOf(wire, sessionId).find((message) => message.pendingApprovals.length > 0)?.pendingApprovals;
+function pendingId(wireClient: WireClient, sessionId: string): string {
+	const list = statusesOf(wireClient, sessionId).find((message) => message.pendingApprovals.length > 0)?.pendingApprovals;
 	return list?.[0]?.toolCallId ?? "";
 }
 

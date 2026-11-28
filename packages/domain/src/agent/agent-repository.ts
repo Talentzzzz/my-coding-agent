@@ -43,6 +43,25 @@ export class UnknownSessionError extends Error {
 	}
 }
 
+/**
+ * 「这个落点不是一个可用的目录」——出生路径的拒绝词汇，与 {@link UnknownSessionError} 同一性质：
+ * 类型归 domain（消费方词汇），传输层把它映射成一个状态码（400），而不是先问再行动。
+ *
+ * 判定归编排层（`Agent.createAndPrompt`）：程序从不替用户创建目录——缺席的路径（哪怕本机已有
+ * 会话把它当工作目录，ADR-0068）与挡在路上的非目录都以这里拒绝；用户把文件夹放回来即可。
+ */
+export class InvalidDirectoryError extends Error {
+	readonly path: string;
+	readonly reason: "missing" | "not-a-directory";
+
+	constructor(path: string, reason: "missing" | "not-a-directory") {
+		super(reason === "missing" ? `No such directory: ${path}` : `Not a directory: ${path}`);
+		this.name = "InvalidDirectoryError";
+		this.path = path;
+		this.reason = reason;
+	}
+}
+
 // ── 会话文件对的那一半（分层重构 spec §4.1；ADR-0035 起改说会话的语言）──唯一消费者是编排层自己的
 // 会话服务（SessionManager）。同步/异步划分保今天：袋式写路径同步（引擎轮次中同步追加），发现半
 // 与 remove 异步。
@@ -111,7 +130,7 @@ export interface AgentRepository {
 	readSnapshot(absPath: string): SessionState;
 
 	/** 整体重写 `.json` 快照（同目录 temp + rename——读者要么看到旧要么看到新，绝不看到撕裂的）。 */
-	writeSnapshot(absJsonl: string, state: SessionState): void;
+	writeSnapshot(absJsonl: string, sessionState: SessionState): void;
 
 	/** 删除一个 id 指名的会话：闸罩全程，先删提交标记、后删流；未知 id 以 {@link UnknownSessionError} 拒绝。 */
 	remove(id: string): Promise<void>;
@@ -201,7 +220,7 @@ export interface AgentRepository {
 	 * 今天 fork 不 prune）；空源与未知 id 的两条报错文案由实现拼出（它自己读源的快照）。两文件在
 	 * 返回前同步写完、快照最后写。
 	 */
-	forkLedger(source: string, target: string, atId: string | null, state: SessionState): void;
+	forkLedger(source: string, target: string, atId: string | null, sessionState: SessionState): void;
 
 	/**
 	 * 账本流（`.jsonl`）自己的文件修改时间，毫秒——侧栏冷行的活动时间就取它（与资源管理器同一
@@ -265,4 +284,15 @@ export interface AgentRepository {
 	 * 按路径自己取。参数缺席或为空表 = 没有点名，所有技能都不带正文。
 	 */
 	collectSkills(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]>;
+
+	// ── 出生落点的目录校验（ADR-0065、ADR-0068）──「这个目录存在吗、是不是目录」的**判定**住
+	// 编排层（`createAndPrompt`）；程序从不替用户创建目录（ADR-0068 撤掉了重建半），所以这里只剩
+	// 一个触盘原语：fs 是 infra 的，domain 只看见三态。
+	/**
+	 * 一个绝对路径的现状（不抛错）：存在且是目录 / 缺席 / 是一个非目录的东西。
+	 *
+	 * 与 `stat` 同一问法，误差折进「缺席」：权限之类读不出的路径同样回答 `missing`，让编排层走
+	 * 同一条拒绝判定，而不是把一次 stat 失败变成另一种错误。
+	 */
+	directoryStatus(absPath: string): Promise<"directory" | "missing" | "not-a-directory">;
 }

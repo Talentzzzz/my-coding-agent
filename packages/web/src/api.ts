@@ -37,8 +37,8 @@ export class SessionApi {
 	 * 因为两半都要到这条消息带着它们发出时才生效，所以只移动席位却从不发送的 composer 什么都没
 	 * 移动。
 	 */
-	async prompt(sessionId: string, text: string, behavior: PromptBehavior | undefined, selection: ModelSelection): Promise<void> {
-		await this.post(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, { text, behavior, ...selection });
+	async prompt(sessionId: string, text: string, behavior: PromptBehavior | undefined, modelSelection: ModelSelection): Promise<void> {
+		await this.post(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, { text, behavior, ...modelSelection });
 	}
 
 	/**
@@ -49,8 +49,8 @@ export class SessionApi {
 		await this.post(`/api/sessions/${encodeURIComponent(sessionId)}/abort`, {});
 	}
 
-	async setConfig(sessionId: string, patch: ConfigPatch): Promise<void> {
-		await this.send("PATCH", `/api/sessions/${encodeURIComponent(sessionId)}`, { patch });
+	async setConfig(sessionId: string, configPatch: ConfigPatch): Promise<void> {
+		await this.send("PATCH", `/api/sessions/${encodeURIComponent(sessionId)}`, { patch: configPatch });
 	}
 
 	/**
@@ -64,12 +64,21 @@ export class SessionApi {
 	}
 
 	/**
+	 * 接着账本里没跑完的尾巴继续跑（ADR-0070）。
+	 *
+	 * 不写用户消息：上下文由服务端从账本重放，尾部若有悬空工具调用，恢复遍让它重新过闸门。
+	 * 与 prompt 一样，答案只说明运行已起步，后续经通道到达。
+	 */
+	async resume(sessionId: string): Promise<void> {
+		await this.post(`/api/sessions/${encodeURIComponent(sessionId)}/resume`, {});
+	}
+
+	/**
 	 * 出生证明：会话与它的第一条消息在同一个请求里诞生（ADR-0021）。
 	 *
 	 * `text` 必填 —— 没有第一条消息的会话不存在。`cwd` 是新会话落地的目录：目录选择器
 	 * 自己的选择，随请求做出，绝不是服务端的"当前目录"。undefined 是服务端的根。`mode` / `model` /
-	 * `thinkingLevel` 是随这条消息出发的选择 —— 模式指针与模型行在出生写入之前落到快照上；
-	 * `behavior` 随消息携带，出生时不可能有在飞的运行。
+	 * `modelId` / `thinkingLevel` 是随这条消息出发的选择 —— 模式指针与模型行在出生写入之前落到快照上。
 	 *
 	 * 答案指名新会话，让窗口把自己指过去。侧栏的行同一时刻只有一个写入者——通道可用时是通道，
 	 * 不可用时是 {@link getSessionGroupList}——见 {@link sessionId}。
@@ -77,9 +86,9 @@ export class SessionApi {
 	async createSession(input: {
 		text: string;
 		cwd?: string;
-		behavior?: PromptBehavior;
 		mode?: string;
 		model?: string;
+		modelId?: string;
 		thinkingLevel?: string;
 	}): Promise<{ sessionId: string }> {
 		return this.sessionId("POST", "/api/sessions", input);
@@ -178,8 +187,8 @@ export class SessionApi {
 		return this.send("GET", "/api/tools", undefined);
 	}
 
-	async updateSettings(patch: PanelSettingsPatch): Promise<{ settings: GlobalSettingsSnapshot }> {
-		return this.send("PATCH", "/api/settings", { patch });
+	async updateSettings(panelSettingsPatch: PanelSettingsPatch): Promise<{ settings: GlobalSettingsSnapshot }> {
+		return this.send("PATCH", "/api/settings", { patch: panelSettingsPatch });
 	}
 
 	private async post(path: string, body: unknown): Promise<void> {

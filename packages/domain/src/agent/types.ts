@@ -1,5 +1,5 @@
 // agent 包的限界上下文（分层重构 §2.3、ADR-0033）：本模块是 agent 包**唯一**的类型之家——消息与
-// tool result 的词汇、`Tool` 与 `ToolRunContext`、模型事实族、无自然属主的政策常量
+// tool result 的词汇、`Tool`、模型事实族、无自然属主的政策常量
 // （`ARG_TRIM_TOOLS` 一族、压缩检查点标签 `COMPACTION_SUMMARY_*`）、引擎契约、编排层与设置组合，
 // 以及（2026-11-24 起）八个子包原先各自 types.ts 里的全部形状——context 的服务输入产物、hooks 的
 // 接缝契约、instructions / skill / systemprompt 的形状、session 的行/分支族与袋、tool 的 diff 报告
@@ -34,7 +34,7 @@ import type { RetrySettings } from "./model-wire.ts";
 import type { ModelManager } from "./model/model-manager.ts";
 import type { PendingMessageQueue } from "./queues.ts";
 import type { SessionManager } from "./session/session-manager.ts";
-import type { BashSettings, ModeSettings, ToolManager } from "./tool/manager.ts";
+import type { BashSettings, ModeSettings, ToolDefaults, ToolManager } from "./tool/manager.ts";
 import type { Static, TSchema } from "typebox";
 
 // session 子包引用在飞的模型类型（`Live.model`、快照的已解析模型）：`model-wire.ts` 已进 check-layering
@@ -160,9 +160,18 @@ export interface SystemMessage {
 	timestamp: number; // Unix 时间戳，毫秒
 }
 
+/**
+ * 用户输入的内容：一段文本，或文本与图片块组成的序列。
+ *
+ * 这是 `UserMessage.content` 的载荷词汇，也是运行入口（`createAndPrompt` / `prompt`）收的东西——
+ * 输入在账本里长什么样由编排层决定（`role` 恒为 user，`timestamp` 由它盖），调用方只递它说的那段
+ * 话与随身的图。
+ */
+export type UserContent = string | (TextContent | ImageContent)[];
+
 export interface UserMessage {
 	role: "user";
-	content: string | (TextContent | ImageContent)[];
+	content: UserContent;
 	timestamp: number; // Unix 时间戳，毫秒
 }
 
@@ -354,10 +363,15 @@ export type ModelInput = Partial<
  * 它随消息一起走，而不是作为会话自己的命令，因为两半在被请求真正使用之前都不为真：从未被用过的
  * 选择不是发生过的事，所以它不是会话记录的条目，也不是配置变更。缺失的字段让那一半保持会话
  * 已有的样子。
+ *
+ * 宿主只转发消息里的 `model` / `modelId` / `thinkingLevel`。`prompt` 用 `selectionFrom` 折成这份
+ * 形状；`createAndPrompt` 直接收它，同样把「全都缺席」读作整份缺席。
  */
 export interface ModelSelection {
 	/** 行的名字——设置面板显示、会话记录记录的身份。 */
 	model?: string;
+	/** 该行的 wire id；随名字一起到达时直接落到快照上，缺席则由名字现查目录。 */
+	modelId?: string;
 	thinkingLevel?: string;
 }
 
@@ -385,25 +399,6 @@ export interface ConstrainedSamplingConfig {
 export type ToolExecutionMode = "sequential" | "parallel";
 
 /**
- * 工具行动所用的 per-request 值。
- *
- * 工具不绑定目录：它作用于的东西是随调用到达的值，不是实例闭包的东西。{@link cwd} 是
- * 相对路径解析的基准、命令启动的地方；`bash` 带着为同一次请求读取的超时。两者都随调用离开，所以
- * 一个实例服务所有 session 和所有目录（ADR-0011）。
- *
- * 它住在 {@link Tool} 旁边，因为它是 `execute` 签名的一部分：签名的类型不设第二个家，
- * 否则构建会有一个 `Tool` 却有两个来源。传输从不读它、从不构造它——它在自己收到的声明上看见
- * `execute`，却永远无法调用它，所以这个参数是它拿不到的。`tool/manager.ts` re-export 这个名字，
- * 所有既有的 import 路径不变。
- */
-export interface ToolRunContext {
-	/** 相对路径解析的基准目录，命令启动的地方。没有围栏。 */
-	cwd: string;
-	/** `bash` 的超时；调用方未指名时用默认值。 */
-	bash?: BashSettings;
-}
-
-/**
  * 唯一的工具类型。
  *
  * 传输读取的声明——name、description、parameters 和可选的受限采样配置——与引擎调用的可执行对应物
@@ -411,13 +406,21 @@ export interface ToolRunContext {
  * 一次 run 不可能在「工具是什么」上漂移。传输读声明字段、从不调用 `execute`；引擎调用 `execute`、
  * 从不从 wire 读声明。
  */
-export interface Tool<TParameters extends TSchema = TSchema, TDetails = unknown> {
+export interface Tool<TParameters extends TSchema = TSchema, TDetails = unknown, TConfig = unknown> {
 	name: string;
 	description: string;
 	parameters: TParameters;
 	constrainedSampling?: false | ConstrainedSamplingConfig;
 	/** 供 UI 展示的人类可读标签。 */
 	label: string;
+	/**
+	 * 本工具自己的配置住在工具簇设置视图（`ToolDefaults`）的哪一块；没有配置的工具不声明。
+	 *
+	 * 属主 `ToolManager` 在每次调用时现读设置、按这个键切出已校验的那一块，作为 `execute` 的
+	 * 第四个实参递进来——工具既不持有设置、也不缓存它，所以设置文件的改动（面板或手编）下一次
+	 * 调用就生效。
+	 */
+	settingsKey?: keyof ToolDefaults;
 	/**
 	 * schema 校验之前对原始 tool call 参数的可选兼容垫片。
 	 * 必须返回一个匹配 `TParameters` 的对象。
@@ -432,15 +435,19 @@ export interface Tool<TParameters extends TSchema = TSchema, TDetails = unknown>
 	 * 执行这个 tool call。失败时抛异常，或返回 `isError: true` 的 result；不要只在 `content` 里
 	 * 描述失败。
 	 *
-	 * `run` 刻意必填且在第三位：一旦可选或挪到最后，忘了传它的调用方会无声地在实例构建时所对的
-	 * 目录里行动——而实例构建时不对应任何目录。每个调用点都说明自己属于哪次 run。
+	 * 工具不绑定目录：`cwd` 是这次运行所在的会话事实（相对路径解析的基准、命令启动的地方，没有
+	 * 围栏），随调用到达而不是被实例闭包，所以一个实例服务所有会话和所有目录（ADR-0011）。
+	 * `cwd` 与 `config` 都刻意必填：后者是本工具自己的配置（由属主按 {@link settingsKey} 现读
+	 * 现切）。忘了传 `cwd` 的调用方会无声地落到进程自己的工作目录；忘了传 `config` 则等于悄悄用
+	 * 一个不受设置控制的默认值。每个调用点都说明自己属于哪次运行、用哪份配置。
 	 */
 	execute: (
 		toolCallId: string,
 		params: Static<TParameters>,
-		run: ToolRunContext,
+		cwd: string,
+		config: TConfig,
 		signal?: AbortSignal,
-		onUpdate?: ToolUpdateCallback<TDetails>,
+		toolUpdateCallback?: ToolUpdateCallback<TDetails>,
 	) => Promise<ToolResult<TDetails>>;
 	/** 持久意图已存在但结果未知的动作的重放策略。 */
 	replay?: "never" | "safe";
@@ -484,7 +491,7 @@ export interface ToolResult<T = JsonValue | undefined> {
  *
  * 回调的作用域是当前的 `execute()` 调用。工具 promise 落定之后的调用被忽略。
  */
-export type ToolUpdateCallback<T = unknown> = (partialResult: ToolResult<T>) => void;
+export type ToolUpdateCallback<T = unknown> = (toolResult: ToolResult<T>) => void;
 
 /** 工具结果如何携带内容：按顺序排列的文本与图片块（原 hooks.ts 的派生别名，随共享内核入住）。 */
 export type ToolResultContent = ToolResult<unknown>["content"];
@@ -697,32 +704,18 @@ export interface ToolCallAnswer {
  * 一次运行如何恢复上一次运行留下的未答工具调用。
  *
  * 每次运行在第一个请求之前扫描上下文里的悬空调用（没有工具结果消息回答的 `toolCall` 块），因为
- * 携带悬空调用的供应商请求是非法的。每个调用的去向是固定的：{@link RunRecoveryOptions.answers} 里
- * 的答案用它自己关闭调用——grant 重跑该调用、deny 合成其结果——而没有答案点名的调用，在
- * {@link RunRecoveryOptions.enablePendingToolRecovery} 允许时用合成的错误结果关闭。
+ * 携带悬空调用的供应商请求是非法的。每个调用的去向是固定的：{@link RunRecoveryOptions.answers}
+ * 里的答案用它自己关闭调用——grant 重跑该调用、deny 合成其结果——而没有答案点名的调用用合成的
+ * 错误结果关闭，让运行的第一个请求对供应商合法。
  */
 export interface RunRecoveryOptions {
 	/** 审批流记录的答案，按 tool call id 为键。 */
 	answers?: Record<string, ToolCallAnswer>;
 	/**
-	 * 用合成的错误结果关闭没有答案点名的悬空调用，让运行的第一个请求对供应商合法。默认 true。
-	 * 关掉它的宿主自己接管这些调用：运行原样发送未答调用，供应商怎么裁决随它。
+	 * 这次运行是「继续」而不是一次带答案的恢复：账本尾部的悬空调用不再合成拒绝，而是按正常
+	 * 闸门重新执行（ADR-0070）。没有答案的调用之所以能跑，正是这个标志授权的。
 	 */
-	enablePendingToolRecovery?: boolean;
-}
-
-/**
- * 正在构建的供应商请求的替换性运行时状态。
- *
- * `prepareRequest` 的答案：下一个请求所用的 context 与 model，从那一刻的账本重建而来，而不是从
- * 上一轮带来。声明的工具数组骑在 context 上（元素是表自己的实例，ADR-0011），执行链对着它按名
- * 解析——「模型被告知什么与它可以运行什么」从同一个对象作答（ADR-0016）。
- */
-export interface AgentRequestUpdate {
-	/** 下一个供应商请求用的 context。 */
-	context?: Context;
-	/** 下一个供应商请求用的 model，带着它被要求的思考档位。 */
-	model?: Model;
+	resume?: boolean;
 }
 
 /** hooks 运行完毕后一次工具调用的最终结果。 */
@@ -770,6 +763,14 @@ export type AgentEvent =
 			textDelta?: string;
 	  }
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError: boolean };
+
+/**
+ * 一次运行的事件去向（自 agent.ts 收编）。
+ *
+ * 被 await，所以运行只在它发出的东西被处理完之后才安顿；箭头本身由 `Agent` 关在 `agentState` 与
+ * 会话袋上，运行只是带着走。
+ */
+export type AgentEventSink = (agentEvent: AgentEvent) => Promise<void> | void;
 
 // ============================================================================
 // 编排的类型之家（2026-11-22 类型归拢：agent 根八个文件的导出类型随 JSDoc 搬进本节）
@@ -858,7 +859,7 @@ export interface Live {
 }
 
 /** 读者能看见的任何东西发生变动时，带着 session 状态被调用（自 events.ts 收编）。 */
-export type SessionListener = (snapshot: SessionSnapshot) => void;
+export type SessionListener = (sessionSnapshot: SessionSnapshot) => void;
 
 /**
  * session 发布的一条 `message_update`：刚到达的字符，而不是整条消息（自 events.ts 收编）。
@@ -997,7 +998,7 @@ export type AgentSessionEvent =
 	| { type: "retry_end"; success: boolean; attempt: number; finalError?: string };
 
 /** session 发布的每个事件都按发生顺序交给它（自 events.ts 收编）。 */
-export type SessionEventListener = (event: AgentSessionEvent) => void;
+export type SessionEventListener = (agentSessionEvent: AgentSessionEvent) => void;
 
 /**
  * 订阅的地址：不透明对象，编排层只拿它当键。
@@ -1017,10 +1018,10 @@ export type SubscriptionOwner = object;
  * 撤销也走 owner（ADR-0062），它只是把自己的元素挂上来。
  */
 export interface SessionSubscription {
-	event?(event: AgentSessionEvent): void;
-	state?(snapshot: SessionSnapshot): void;
+	event?(agentSessionEvent: AgentSessionEvent): void;
+	state?(sessionSnapshot: SessionSnapshot): void;
 	/** 声明它 = 要初始状态。没有这个方法就不读盘、不交 baseline。 */
-	baseline?(snapshot: SessionSnapshot): void;
+	baseline?(sessionSnapshot: SessionSnapshot): void;
 	/** baseline 的失败半，与 baseline 成对：要初始状态的人必然也要它的失败。 */
 	baselineFailed?(error: unknown): void;
 	/** 会话被删除 / 进程收摊。 */
@@ -1050,7 +1051,7 @@ export interface GlobalSubscription {
 	 */
 	baseline(rows: SessionRow[]): void;
 	/** 一行变了：整行与增量同一个形状（`SessionRow`），缺席字段读作「没动」；完整行出现在出生与存储型改名上。 */
-	rows?(row: SessionRow): void;
+	rows?(sessionRow: SessionRow): void;
 	gone?(sessionId: string): void;
 }
 
@@ -1061,67 +1062,44 @@ export interface GlobalSubscription {
 /**
  * 一次运行的起点：打开它的那条消息，或恢复用来关闭悬空调用的答案（自 agent.ts 收编）。
  *
- * 两者是备选、不是可同时设置的字段：被提示的运行除了崩溃留下的之外没有可恢复的，恢复的运行没有
- * 新消息——它的第一个动作就是对上一次运行留下的未答调用做恢复遍。
+ * 三者是备选、不是可同时设置的字段：被提示的运行除了崩溃留下的之外没有可恢复的，带答案的恢复
+ * 运行没有新消息，而「继续」两者都没有——它的第一个动作是对上一次运行留下的尾部继续跑，尾部有
+ * 悬空调用就按正常闸门执行，没有就从当前上下文再发一次请求（ADR-0070）。
  */
 export type RunStart =
-	| { prompt: Message; answers?: undefined }
-	| { prompt?: undefined; answers: Record<string, ToolCallAnswer> };
+	| { prompt: Message; answers?: undefined; resume?: undefined }
+	| { prompt?: undefined; answers: Record<string, ToolCallAnswer>; resume?: undefined }
+	| { prompt?: undefined; answers?: undefined; resume: true };
 
 /**
- * 一次运行的全部入参（ADR-0016）：三件每次调用的值，没有依赖面——运行要用的服务全在 `Agent` 自己
- * 身上。运行局部的东西不进这里：模型、abort controller、两个闸门、重试包装的 transport、
- * thinkingLevel 全是运行自己的局部变量（自 agent.ts 收编）。
+ * 一次运行的全部入参：四个槽位（ADR-0071）——运行要用的服务全在 `Agent` 自己身上，这里只递
+ * 「循环自己造不出来的东西」：两只半（live 半与账本袋）、一份请求窗口、一个起点。其余一切
+ * （模型、工具链、目录基准、事件出口、固定开销）由循环开头从 `this` 与这两只半上现取一次、
+ * 整轮固定（ADR-0069 的冻结语义不变，住址从入口移到循环开头）：运行期间再改磁盘上的全局设置，
+ * 下一次运行才生效。随消息变化的东西——账本视图、压缩阶梯、`context` hook 的改写、system
+ * 消息组装——仍由循环按请求现做。运行局部的机械（abort controller、重试泵、两个闸门）不进这里。
  */
 export interface RunInput {
-	/** 这次运行写瞬态的对象：两条队列、在飞运行、partial、重试与挂起位（ADR-0013 的 live 半）。 */
+	/** 这次运行写瞬态的对象：两条队列、在飞运行、模型槽位（`live.model`）、partial、重试与挂起位（ADR-0013 的 live 半）。 */
 	agentState: AgentState;
 	/** 运行袋：开跑时重放一次盘得到的 会话记录，整条运行只带这一只（ADR-0013）。 */
 	session: Session;
-	/** 运行起点：打开它的那条消息，或恢复用来关闭悬空调用的答案（见 {@link RunStart}）。 */
+	/**
+	 * 请求窗口，只有三样：对话消息（账本视图的副本，循环随写随新）、开头的 system prompt
+	 * （入口拼好的 `basePrompt`，整轮这一份）与请求携带的工具（同一数组也是执行链解析所依据的
+	 * 声明数组，ADR-0011）。
+	 */
+	context: Context;
+	/** 这次运行的起点：被提示、带审批答案的恢复、或纯「继续」，三者备选（ADR-0070）。 */
 	start: RunStart;
 }
 
 /** 一次请求的工具面：活跃名单与同一派生查表所得的声明数组，一次派生（ADR-0011，自 agent.ts 收编）。 */
 export interface ActiveTools {
-	/** 本次请求活跃的名字：整条链成员判断的唯一依据。 */
+	/** 本次请求活跃的名字：整条执行链判活的唯一依据。 */
 	names: readonly string[];
 	/** 同一派生按名字查表的声明数组：元素是表自己的实例（ADR-0011）。 */
 	declared: readonly Tool<any>[];
-}
-
-/** 执行动词的形状：`ToolManager.execute` 的镜像，`name` 是首参（票 001 §D）。 */
-type ToolChainExecute = (
-	name: string,
-	toolCallId: string,
-	params: unknown,
-	run: ToolRunContext,
-	signal?: AbortSignal,
-	onUpdate?: ToolUpdateCallback<any>,
-) => Promise<ToolResult<any>>;
-
-/** 工具调用之前的裁决。 */
-type ToolChainDecideBefore = (event: HookEvent<"before_tool">) => Promise<HookResult<"before_tool">>;
-
-/** 工具结果上的裁决。 */
-type ToolChainDecideAfter = (event: HookEvent<"after_tool">) => Promise<HookResult<"after_tool">>;
-
-/**
- * 一次运行的工具链：两个闸门、解析与执行（自 agent.ts 收编）。批处理机件是文件级的、不持有会话，
- * 所以运行把自己需要的接缝以实参递给它们——与这条链上处处一样以实参抵达，不经过 context。解析只
- * 对着 `declared` 按名查：调用只能落到本请求声明过的工具上（ADR-0011）。
- */
-export interface ToolChain {
-	/** 运行所在会话的 id：闸门事件点名它。 */
-	sessionId: string;
-	/** 本次请求声明过的工具：解析所依据的声明数组，元素是表自己的实例。 */
-	declared: readonly Tool<any>[];
-	/** 运行一次工具调用：`ToolManager.execute` 的动词化。 */
-	executeTool: ToolChainExecute;
-	/** 工具调用之前的裁决。 */
-	decideBeforeTool: ToolChainDecideBefore;
-	/** 工具结果上的裁决。 */
-	decideAfterTool: ToolChainDecideAfter;
 }
 
 /** 会话记录 仍在等的一个工具调用：调用块，与发出它的那条消息（自 agent.ts 收编）。 */
@@ -1313,7 +1291,8 @@ export interface PendingApproval {
  * - `idle`：没有在飞的运行，也没有人在等答案。
  * - `running`：运行在飞，不在退避。
  * - `retrying`：运行仍在飞，正等一次重试（`retryAttempt` 是第几次，倒计时读它）。
- * - `awaiting_approval`：运行已停在审批闸门后结束，`pendingApprovals` 有内容。
+ * - `awaiting_approval`：本进程内运行已停在审批闸门后结束，`pendingApprovals` 有内容。冷启动的
+ *   悬空调用不是这个阶段——审批只属于活进程，那种会话报 `idle` + `resumable`（ADR-0070）。
  *
  * `retrying` 蕴含运行在飞；`awaiting_approval` 蕴含没有在飞——运行在闸门处结束了。
  */
@@ -1324,7 +1303,8 @@ export type SessionPhase = "idle" | "running" | "retrying" | "awaiting_approval"
  *
  * 构造者是 `sessionSnapshot`（`agent.ts` 的快照节，2026-11-22 自原 snapshot.ts 并入），发布与 REST
  * 读取共同经过它，所以一帧与一次冷读不可能各执一词。只有活跃会话能回答的四个字段——`phase`、
- * `queued`、`retryAttempt`、`pendingApprovals`——是构造输入而不是发现，这正是两种回答可比的原因。
+ * `queued`、`retryAttempt`、`pendingApprovals`——是构造输入而不是发现；`resumable` 两边都能从
+ * 账本算出，但同样由调用方递入。这正是两种回答可比的原因。
  */
 export interface SessionSnapshot {
 	id: string;
@@ -1380,6 +1360,13 @@ export interface SessionSnapshot {
 	retryAttempt: number;
 	usage: UsageTotals;
 	pendingApprovals: PendingApproval[];
+	/**
+	 * 账本尾部有没有没跑完的事（ADR-0070）：一次中断、崩溃或停在闸门的运行留下可继续的尾巴。
+	 *
+	 * 它是「显示继续按钮」的唯一事实，与 `pendingApprovals` 分工：审批只在本进程的运行真正挂起时
+	 * 非空（`awaiting_approval`），冷启动的悬空调用由本字段点亮继续横幅，点继续后才重新过闸门。
+	 */
+	resumable: boolean;
 }
 
 /**
@@ -1407,6 +1394,8 @@ export interface SnapshotInput {
 	queued: QueuedPrompt[];
 	retryAttempt: number;
 	pendingApprovals: PendingApproval[];
+	/** 账本尾部是否可继续（ADR-0070）；与 `phase` 一样由调用方从账本算出后递入。 */
+	resumable: boolean;
 	/**
 	 * 活 run 此刻正在写的 assistant 消息。
 	 *
@@ -1509,16 +1498,15 @@ export interface ContextManagerOptions {
  * 不落盘的会话——它没有 entry 可写，施加由 context 自己完成（全仓唯一的内存镜像，ADR-0037）。
  *
  * 模型与取消点重新收值（对 ADR-0050 字面的显式反转——当年移出 `Model` 与 `signal` 的理由是「回调
- * 闭包拿着」，Summarize 接缝退场后值必须旅行；0050 的「只收值」精神保留）：收配置行与档位，不收
- * `ChatTransport`（该接口已随端口统一消亡，票 01）。「摘要用哪个模型」照旧由编排层从会话现行
- * `resolvedSettings` 解析成值递入，端口不解析设置（ADR-0013 纪律不变）。
+ * 闭包拿着」，Summarize 接缝退场后值必须旅行；0050 的「只收值」精神保留）：收模型纯记录，不收
+ * `ChatTransport`（该接口已随端口统一消亡，票 01）。「摘要用哪个模型」照旧由编排层解析成值递入，
+ * 端口不解析设置（ADR-0013 纪律不变）——递的是运行冻结的那只 `Model`（ADR-0071）：窗口、预算与
+ * 档位都在它身上，不必再拆回配置行。
  */
 export interface ContextRequest {
 	view: SessionLedgerView;
 	/** 落盘会话的 `.jsonl` 绝对路径；缺席即纯内存会话。 */
 	absJsonl?: string;
-	/** 本模型的窗口：决定触发线（`window − 33k`）。 */
-	contextWindow: number;
 	/**
 	 * 消息之外那部分请求的估算：system prompt 与工具声明。
 	 *
@@ -1526,14 +1514,13 @@ export interface ContextRequest {
 	 * 量一次递进来；`0` 只给不装配请求的调用方（演练阶梯的 `scripts/agent-internals.ts` 的 `maybeCompact`）。
 	 */
 	overheadTokens: number;
-	/** 本模型一次响应的 token 上限：摘要的预算以它为顶。 */
-	maxTokens: number;
 	/** 判定缓存是否过期的时间点（ms）。 */
 	now: number;
-	/** 摘要请求用的模型配置行（`models.json` 的一行），编排层现解析的那一份。 */
-	model: ModelConfig;
-	/** 摘要请求被要求的思考强度；缺席即「不要思考」（与 `off` 是同一个请求，ADR-0013 的档位纪律）。 */
-	thinkingLevel?: ThinkingLevel;
+	/**
+	 * 摘要请求所用的模型：一次请求的配置就是模型本身（`createModel` 的纪律）。窗口、一次响应的
+	 * token 上限与被要求的思考强度都从它身上读，不再另列字段。
+	 */
+	model: Model;
 	/** 摘要调用的取消点。abort 不在这里裁决——编排层用它区分「压缩失败」与「运行正在结束」。 */
 	signal?: AbortSignal;
 }
@@ -1645,7 +1632,7 @@ export interface Hooks {
 	/** 注册一个处理器。它排在已注册的处理器之后；返回的函数用于移除它。 */
 	on<TName extends HookName>(name: TName, handler: HookMap[TName]): () => void;
 	/** 按顺序运行一个 hook 的处理器，以它们共同决定的结果作答。 */
-	apply<TName extends HookName>(name: TName, event: HookEvent<TName>): Promise<HookResult<TName>>;
+	apply<TName extends HookName>(name: TName, hookEvent: HookEvent<TName>): Promise<HookResult<TName>>;
 }
 
 // ----------------------------------------------------------------------------
@@ -1712,7 +1699,7 @@ export interface SessionDefaultSetting {
  * 其余是 session 自己的当前选择，即 v≤4 用 last-wins 条目（`rename`、`model_change`、
  * `thinking_level_change`、`tool_config`）记录的那些：只保留生效值，那些条目承载的历史刻意消失
  * ——从没人读过它。字段缺席意味着「从未选择」，这让读者能区分选了 `off` 的 session 和从未选的。
- * 唯一不是选择的字段是 `pendingApproval`：一个可重建的展示缓存，缺席即 false。
+ * 唯一不是选择的字段是 `resumable`：一个可重建的展示缓存，缺席即 false。
  *
  * 每次变更都整体重写文件（temp + rename），因为它是快照不是日志——旁边的 JSONL 才是日志，两者按
  * stem 配对：两个文件都在，session 才存在。
@@ -1741,11 +1728,16 @@ export interface SessionState {
 	 */
 	mode?: string;
 	/**
-	 * session 是否需要审批——有 tool call 停在审批闸门处等待答案；只在 true 时写入，缺席即 false。
+	 * 账本尾部有没有没跑完的事——一个中断、崩溃或停在审批闸门的运行留下的尾巴（ADR-0070）。
 	 *
-	 * 列表冷启动用的展示缓存：扫描只读快照，把 tool call 与 result 配对要对每个账本做完整重放。
-	 * 账本始终是权威——这个字段随时可从账本重建，且没有任何控制流读它。没有该字段的旧快照按
-	 * false 读，所以版本号不动，也没有迁移。
+	 * 列表冷启动用的展示缓存：扫描只读快照，要知道账本尾部是否可继续就得对每个会话做完整重放。
+	 * 账本始终是权威——这个字段随时可从账本重建，且没有任何控制流读它。只在 true 时写入，缺席即
+	 * false，所以版本号不动，也没有迁移。
+	 */
+	resumable?: true;
+	/**
+	 * 旧版的审批标记，只作兼容读：值为 true 时同样意味着账本尾部可继续（ADR-0070 取代
+	 * ADR-0015 的「冷启动点审批」半）。新写入不再产生这个字段。
 	 */
 	pendingApproval?: true;
 }
@@ -1819,8 +1811,8 @@ export interface BranchGraph {
  * id，只有带全字段的行才被收进表里——增量是关于「那一行现在怎样」的话，没听过这一行就无从合并。
  *
  * `modifyTime` 由存储为排序算好；`phase` 的两头来源不同——运行/重试完全是*本*进程循环的事实，
- * 从来不是会话记录的；`awaiting_approval` 是带存储缓存的账本事实：快照的 `pendingApproval` 标记
- * 把冷行点亮（冷行没有更细的计数），开着该会话的进程用从账本派生的精确阶段覆盖它。
+ * 从来不是会话记录的；`awaiting_approval` 只属于活进程（审批只属于活进程，ADR-0070），冷行一律
+ * 报 `idle`，悬空调用点亮的是 `resumable`，由「继续」按钮接手。
  *
  * 一个字段能在这里占位，仅当没有任何东西订阅内容时它仍然为真：一旦无人注视就冻结的行，正是这个
  * 类型要防的失败。token 计数有意不够格——它们属于会话自己的流，抬到这里就是给每个窗格发一整列
@@ -1842,8 +1834,13 @@ export interface SessionRow {
 	title?: string;
 	/** 最近活动：账本流（`.jsonl`）自己的文件修改时间。只前进。 */
 	modifyTime?: number;
-	/** 会话此刻处在哪个阶段。热行取活半；冷行只能说出 `idle` / `awaiting_approval`。 */
+	/** 会话此刻处在哪个阶段。热行取活半；冷行只能说出 `idle`（审批只属于活进程，ADR-0070）。 */
 	phase?: SessionPhase;
+	/**
+	 * 账本尾部有没有没跑完的事（ADR-0070）。热行取活半的 `resumableOf`，冷行取快照上的展示缓存；
+	 * 侧栏据此显示「可继续」。
+	 */
+	resumable?: boolean;
 }
 
 /**
@@ -1890,8 +1887,8 @@ function byNewest(rows: readonly SessionRow[]): SessionRow[] {
 }
 
 /** 一组最近的活动，组与组排序的依据。 */
-function newestActivity(group: SessionGroup): number {
-	return group.sessions.reduce((latest, row) => Math.max(latest, row.modifyTime ?? 0), 0);
+function newestActivity(sessionGroup: SessionGroup): number {
+	return sessionGroup.sessions.reduce((latest, row) => Math.max(latest, row.modifyTime ?? 0), 0);
 }
 
 /**
@@ -1949,11 +1946,11 @@ export interface Session {
 	 * session 自己的选择——`.json` 快照的设置半，从盘上快照的扁平字段（`SessionState`，上文）在
 	 * 内存里重新组合；load 路径和 `stateOf`（session-manager.ts）是盘↔内存仅有的两个翻译点。
 	 * thinking level 住在 `model` 里面而不是旁边：session 的 level 和它的行是输入框一起发送的
-	 * 一个选择，所以内存把它们作为一个对象持有。每个选择字段在选定之前缺席，与盘上字段一致；
-	 * `pendingApproval` 是唯一的例外——是推导出的事实而不是选择，始终存在。
-	 * （原是独立的 `SessionSettings` 接口，2026-11-21 内联——它本质上只在说 `Session`。）
-	 */
-	settings: {
+		 * 一个选择，所以内存把它们作为一个对象持有。每个选择字段在选定之前缺席，与盘上字段一致；
+		 * `resumable` 是唯一的例外——是推导出的事实而不是选择，始终存在。
+		 * （原是独立的 `SessionSettings` 接口，2026-11-21 内联——它本质上只在说 `Session`。）
+		 */
+		settings: {
 		/** session 打开时所在的工作目录，绝对路径。 */
 		cwd: string;
 		/** 会话自己的名字，由人起的；缺席即「去派生」。 */
@@ -1970,12 +1967,12 @@ export interface Session {
 		 */
 		mode?: string;
 		/**
-		 * session 是否需要审批——有 tool call 停在审批闸门处等待答案。可重建的展示缓存，不是用户
-		 * 选择：账本的悬空 call 才是权威，这个字段只是给列表的冷扫描省一次完整重放。它住在这里是因为
-		 * 盘↔内存的翻译恰好只有两个点，一个推导字段不值得开第三个。内存中始终存在（无需审批即
-		 * false）；只有 true 才会写到盘上。没有任何控制流读它。
+		 * 账本尾部有没有没跑完的事（ADR-0070）。可重建的展示缓存，不是用户选择：账本的
+		 * `resumableOf` 才是权威，这个字段只是给列表的冷扫描省一次完整重放。它住在这里是因为
+		 * 盘↔内存的翻译恰好只有两个点，一个推导字段不值得开第三个。内存中始终存在；只有 true
+		 * 才会写到盘上。没有任何控制流读它。
 		 */
-		pendingApproval: boolean;
+		resumable: boolean;
 	};
 	/** 活跃链投影后的消息：发给模型的那份，压缩切口/截短/清空都已应用（ADR-0035）。 */
 	messages: Message[];
@@ -2155,9 +2152,7 @@ export interface FileDiff {
  */
 export interface BashHooks {
 	signal?: AbortSignal;
-	onUpdate?: (partial: ToolResult<unknown>) => void;
-	/** 在其下运行的超时；调用方未指名时用默认值。 */
-	timeouts?: BashSettings;
+	onUpdate?: (toolResult: ToolResult<unknown>) => void;
 }
 
 /**

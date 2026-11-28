@@ -61,9 +61,9 @@ export class ContextManager {
 	/** domain 对模型的兄弟端口（根 model-port.ts，spec：模型端口）：折叠一步的摘要请求经它。 */
 	private readonly modelPort: ModelPort;
 
-	constructor(options: ContextManagerOptions) {
-		this.agentRepository = options.agentRepository;
-		this.modelPort = options.modelPort;
+	constructor(contextManagerOptions: ContextManagerOptions) {
+		this.agentRepository = contextManagerOptions.agentRepository;
+		this.modelPort = contextManagerOptions.modelPort;
 	}
 
 	/**
@@ -76,39 +76,39 @@ export class ContextManager {
 	 * 返回的 `view` 只在有一步真的写了东西时出现：调用方用它整体替换袋，于是恢复的进程、下一个
 	 * 请求、窗口读到的是同一份会话视图，而不是各判各的。
 	 */
-	async prepare(request: ContextRequest): Promise<ContextOutcome> {
-		const threshold = compactionThresholdFor(request.contextWindow);
+	async prepare(contextRequest: ContextRequest): Promise<ContextOutcome> {
+		const threshold = compactionThresholdFor(contextRequest.model.contextWindow);
 		// 触发线量的是整个请求：消息加上调用方量好的非消息部分（system prompt 与工具声明）。三步
 		// 之后各自重新计量时那一份不变，变的只有消息。
-		const overheadTokens = request.overheadTokens;
+		const overheadTokens = contextRequest.overheadTokens;
 		const overThreshold = (messages: readonly Message[]): boolean =>
 			shouldCompact(messages, threshold, overheadTokens);
-		if (!overThreshold(request.view.messages)) return { messages: request.view.messages };
+		if (!overThreshold(contextRequest.view.messages)) return { messages: contextRequest.view.messages };
 
-		let view = request.view;
-		const outcome: ContextOutcome = { messages: view.messages };
+		let view = contextRequest.view;
+		const contextOutcome: ContextOutcome = { messages: view.messages };
 
 		// 1. 截短：最便宜的一步，不发请求、不等时钟。
 		const trimmable = trimmableMessageIds(view.messages, view.messageIds);
 		if (trimmable.length > 0) {
 			const tokensBefore = estimateTokens(view.messages);
-			view = this.recordTrimmedArgs(view, request.absJsonl, trimmable, tokensBefore);
-			outcome.view = view;
-			outcome.messages = view.messages;
-			outcome.trimmed = { trimmed: trimmable.length, tokensBefore, contextTokens: estimateTokens(view.messages) };
-			if (!overThreshold(view.messages)) return outcome;
+			view = this.recordTrimmedArgs(view, contextRequest.absJsonl, trimmable, tokensBefore);
+			contextOutcome.view = view;
+			contextOutcome.messages = view.messages;
+			contextOutcome.trimmed = { trimmed: trimmable.length, tokensBefore, contextTokens: estimateTokens(view.messages) };
+			if (!overThreshold(view.messages)) return contextOutcome;
 		}
 
 		// 2. 清空：只在供应商大概已丢弃缓存时值得失效它。
-		if (isCacheProbablyExpired(view.messages, view.stamps, request.now)) {
+		if (isCacheProbablyExpired(view.messages, view.stamps, contextRequest.now)) {
 			const clearable = clearableToolResultIds(view.messages, view.messageIds);
 			if (clearable.length > 0) {
 				const tokensBefore = estimateTokens(view.messages);
-				view = this.recordClearedResults(view, request.absJsonl, clearable, tokensBefore);
-				outcome.view = view;
-				outcome.messages = view.messages;
-				outcome.cleared = { cleared: clearable.length, tokensBefore, contextTokens: estimateTokens(view.messages) };
-				if (!overThreshold(view.messages)) return outcome;
+				view = this.recordClearedResults(view, contextRequest.absJsonl, clearable, tokensBefore);
+				contextOutcome.view = view;
+				contextOutcome.messages = view.messages;
+				contextOutcome.cleared = { cleared: clearable.length, tokensBefore, contextTokens: estimateTokens(view.messages) };
+				if (!overThreshold(view.messages)) return contextOutcome;
 			}
 		}
 
@@ -116,26 +116,26 @@ export class ContextManager {
 		// 值旅行），补全走构造收进的模型端口。
 		let result: CompactionResult | undefined;
 		try {
-			result = await compact(view.messages, view.messageIds, request.maxTokens, request.model, request.thinkingLevel, request.signal, this.modelPort);
+			result = await compact(view.messages, view.messageIds, contextRequest.model, contextRequest.signal, this.modelPort);
 		} catch (error) {
 			// abort 不是压缩失败：运行正在结束。其余的值得大声说出来，因为下一个请求可能就是溢出的
 			// 那一个。
-			outcome.failure = error instanceof Error ? error.message : String(error);
-			return outcome;
+			contextOutcome.failure = error instanceof Error ? error.message : String(error);
+			return contextOutcome;
 		}
-		if (!result) return outcome;
+		if (!result) return contextOutcome;
 
-		view = this.recordCompaction(view, request.absJsonl, result);
-		outcome.view = view;
-		outcome.messages = view.messages;
-		outcome.compaction = {
+		view = this.recordCompaction(view, contextRequest.absJsonl, result);
+		contextOutcome.view = view;
+		contextOutcome.messages = view.messages;
+		contextOutcome.compaction = {
 			summary: result.summary,
 			firstKeptEntryId: result.firstKeptEntryId,
 			summarized: result.summarized,
 			tokensBefore: result.tokensBefore,
 			contextTokens: estimateTokens(view.messages),
 		};
-		return outcome;
+		return contextOutcome;
 	}
 
 	/**
@@ -150,17 +150,17 @@ export class ContextManager {
 	 * 与 `prepare` 是同一个问题的两个时机：那边在请求前收视图，这边在结果诞生时收单条。调用点是
 	 * 编排层的写边界（`Agent.finalizeToolResult`），每条结果一次。
 	 */
-	spillIfOversized(request: SpillRequest): ToolResultContent | undefined {
-		const text = oversizedText(request.content);
+	spillIfOversized(spillRequest: SpillRequest): ToolResultContent | undefined {
+		const text = oversizedText(spillRequest.content);
 		if (text === undefined) return undefined;
 		const { absPath, relPath } = spillPathFor(
-			request.cwd,
-			request.sessionId,
-			request.toolName,
-			request.toolCallId,
+			spillRequest.cwd,
+			spillRequest.sessionId,
+			spillRequest.toolName,
+			spillRequest.toolCallId,
 		);
 		if (!this.agentRepository.writeIfAbsent(absPath, text)) return undefined;
-		return spillView(request.content, text, relPath, SPILL_KEEP_CHARS);
+		return spillView(spillRequest.content, text, relPath, SPILL_KEEP_CHARS);
 	}
 
 	/**
@@ -170,7 +170,7 @@ export class ContextManager {
 	 * 没有文件可写，这是唯一的内存镜像。私有（公开面收敛）：没有人能绕过阶梯直接改账本视图。
 	 */
 	private recordTrimmedArgs(
-		view: SessionLedgerView,
+		sessionLedgerView: SessionLedgerView,
 		absJsonl: string | undefined,
 		trimmedEntryIds: readonly string[],
 		tokensBefore: number,
@@ -179,10 +179,10 @@ export class ContextManager {
 			return this.agentRepository.recordTrimmedArgs(absJsonl, { ids: trimmedEntryIds, tokensBefore });
 		}
 		const ids = new Set(trimmedEntryIds);
-		const messages = view.messages.map((message, index) =>
-			ids.has(view.messageIds[index] ?? "") ? trimMessageArgs(message) : message,
+		const messages = sessionLedgerView.messages.map((message, index) =>
+			ids.has(sessionLedgerView.messageIds[index] ?? "") ? trimMessageArgs(message) : message,
 		);
-		return { ...view, messages, leafId: uuidv7() };
+		return { ...sessionLedgerView, messages, leafId: uuidv7() };
 	}
 
 	/**
@@ -192,7 +192,7 @@ export class ContextManager {
 	 * 它们。私有（公开面收敛）：没有人能绕过阶梯直接改账本视图。
 	 */
 	private recordClearedResults(
-		view: SessionLedgerView,
+		sessionLedgerView: SessionLedgerView,
 		absJsonl: string | undefined,
 		clearedEntryIds: readonly string[],
 		tokensBefore: number,
@@ -201,10 +201,10 @@ export class ContextManager {
 			return this.agentRepository.recordClearedResults(absJsonl, { ids: clearedEntryIds, tokensBefore });
 		}
 		const ids = new Set(clearedEntryIds);
-		const messages = view.messages.map((message, index) =>
-			ids.has(view.messageIds[index] ?? "") ? clearMessageResult(message) : message,
+		const messages = sessionLedgerView.messages.map((message, index) =>
+			ids.has(sessionLedgerView.messageIds[index] ?? "") ? clearMessageResult(message) : message,
 		);
-		return { ...view, messages, leafId: uuidv7() };
+		return { ...sessionLedgerView, messages, leafId: uuidv7() };
 	}
 
 	/**
@@ -215,37 +215,37 @@ export class ContextManager {
 	 * 收敛）：没有人能绕过阶梯直接改账本视图。
 	 */
 	private recordCompaction(
-		view: SessionLedgerView,
+		sessionLedgerView: SessionLedgerView,
 		absJsonl: string | undefined,
-		result: CompactionResult,
+		compactionResult: CompactionResult,
 	): SessionLedgerView {
 		if (absJsonl !== undefined) {
 			return this.agentRepository.recordCompaction(absJsonl, {
-				summary: result.summary,
-				firstKeptId: result.firstKeptEntryId,
-				tokensBefore: result.tokensBefore,
-				...(result.usage === undefined ? {} : { usage: result.usage }),
+				summary: compactionResult.summary,
+				firstKeptId: compactionResult.firstKeptEntryId,
+				tokensBefore: compactionResult.tokensBefore,
+				...(compactionResult.usage === undefined ? {} : { usage: compactionResult.usage }),
 			});
 		}
-		const cutIndex = view.messageIds.indexOf(result.firstKeptEntryId);
-		const keepFrom = cutIndex < 0 ? view.messages.length : cutIndex;
+		const cutIndex = sessionLedgerView.messageIds.indexOf(compactionResult.firstKeptEntryId);
+		const keepFrom = cutIndex < 0 ? sessionLedgerView.messages.length : cutIndex;
 		const at = Date.now();
 		const messageList: Message[] = [
 			{
 				role: "user",
-				content: [{ type: "text", text: `${COMPACTION_SUMMARY_PREFIX}${result.summary}${COMPACTION_SUMMARY_SUFFIX}` }],
+				content: [{ type: "text", text: `${COMPACTION_SUMMARY_PREFIX}${compactionResult.summary}${COMPACTION_SUMMARY_SUFFIX}` }],
 				timestamp: at,
 			},
-			...view.messages.slice(keepFrom),
+			...sessionLedgerView.messages.slice(keepFrom),
 		];
 		const firstUserText = firstUserTextOf(messageList);
 		return {
-			...view,
+			...sessionLedgerView,
 			messages: messageList,
-			messageIds: [null, ...view.messageIds.slice(keepFrom)],
-			stamps: [at, ...view.stamps.slice(keepFrom)],
+			messageIds: [null, ...sessionLedgerView.messageIds.slice(keepFrom)],
+			stamps: [at, ...sessionLedgerView.stamps.slice(keepFrom)],
 			leafId: uuidv7(),
-			usageRecords: result.usage === undefined ? view.usageRecords : [...view.usageRecords, result.usage],
+			usageRecords: compactionResult.usage === undefined ? sessionLedgerView.usageRecords : [...sessionLedgerView.usageRecords, compactionResult.usage],
 			firstUserText,
 		};
 	}

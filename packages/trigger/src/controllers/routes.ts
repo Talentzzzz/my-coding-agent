@@ -132,6 +132,15 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 				sendJson(response, 200, await controllers.sessionController.abort(params.id)),
 		}),
 		route({
+			// 「继续」是一个正式运行入口（ADR-0070）：202 与 prompt 相同——接受的是运行已起步，不等待
+			// 它结束。未知会话 404；没有可继续的尾巴、运行在飞、或停在审批闸门上都是 409。
+			method: "POST",
+			path: "/api/sessions/:id/resume",
+			params: { id: stringParam },
+			handle: async (params, _request, response) =>
+				sendJson(response, 202, await controllers.sessionController.resume(params.id)),
+		}),
+		route({
 			method: "PATCH",
 			path: "/api/sessions/:id",
 			params: { id: stringParam },

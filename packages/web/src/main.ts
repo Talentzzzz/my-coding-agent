@@ -108,9 +108,9 @@ function describe(error: unknown): string {
  * 被这样标记的会话才能被报告为结束。这个标记就是答案不能直接从帧上读出的原因 —— 见 `main` 里的
  * `runSeen`，集合住在那里，理由也在那里。
  */
-function runEnded(runSeen: Set<string>, sessionId: string, message: ServerMessage): boolean {
+function runEnded(runSeen: Set<string>, sessionId: string, serverMessage: ServerMessage): boolean {
 	const phase =
-		message.type === "status" ? message.phase : message.type === "baseline" ? message.session.phase : undefined;
+		serverMessage.type === "status" ? serverMessage.phase : serverMessage.type === "baseline" ? serverMessage.session.phase : undefined;
 	if (phase === undefined) return false;
 	if (phase === "running" || phase === "retrying") {
 		runSeen.add(sessionId);
@@ -257,6 +257,10 @@ function main(): void {
 	let branchChipDrawn: string | undefined;
 	/** 接管席位上一次绘制所依据的审批；新数组意味着有东西要回答。 */
 	let approvalsDrawn: ViewState["approvals"] | undefined;
+	/** 「继续」横幅上一次的可见性：状态帧与流式变化都只在这一位翻转时动 DOM。 */
+	let resumableDrawn: boolean | undefined;
+	/** 一次继续请求在路上：按钮禁用，防止同一段尾巴被点两次。 */
+	let resuming = false;
 	/** 当前批量审批卡片的提交入口；卡片随审批数组重建。`force` 用于「全部拒绝」与 Escape。 */
 	let approvalSubmit: ((force?: boolean) => void) | undefined;
 	let noticesDrawn: ViewState["models"] | undefined;
@@ -500,6 +504,19 @@ function main(): void {
 	const errorBar = element("div", "error-bar");
 	errorBar.hidden = true;
 	/**
+	 * 「继续」横幅（ADR-0070）：账本尾部有没跑完的事、且此刻没有运行在飞、也没有审批卡片时出现。
+	 *
+	 * 它刻意坐在输入框上方而不是占用审批卡片的席位：审批卡片是「此刻唯一能行动的东西」的替代品，
+	 * 而「继续」与输入框可以同时在场——用户既可以接着跑，也可以直接说下一句。点它不发消息，
+	 * 服务端拿账本重放出的上下文继续。
+	 */
+	const resumeBar = element("div", "resume-bar");
+	resumeBar.hidden = true;
+	const resumeBarText = element("span", "resume-bar-text", "上次运行没有跑完，可以接着当前上下文继续。");
+	const resumeButton = element("button", "button primary", "继续", { type: "button" });
+	resumeButton.addEventListener("click", () => void resume());
+	resumeBar.append(resumeBarText, resumeButton);
+	/**
 	 * 审批卡片的席位，也就是 composer 自己的席位。
 	 *
 	 * 一个待审批会替换输入框而不是悬在它上方：这个问题是窗口在它站着期间唯一能行动的东西，而
@@ -555,7 +572,7 @@ function main(): void {
 		},
 		onSelectMode: (name) => applyMode(name),
 	});
-	composerWrap.append(errorBar, approvalSeat, composerHead, composer.element);
+	composerWrap.append(errorBar, resumeBar, approvalSeat, composerHead, composer.element);
 
 	/**
 	 * 目录 chip，以及它打开的菜单。
@@ -667,8 +684,8 @@ function main(): void {
 	 * 本地映射先动，重画就不必等一次写回；映射随后随整个设置写回客户端自己的存储（ADR-0029）。
 	 * {@link saveUi} 是那条路，屏幕是用户做的、文件是幸存的拆分在这里同样成立。
 	 */
-	function setPaging(cwd: string, next: DirectoryPaging): void {
-		paging = { ...paging, [cwd]: next };
+	function setPaging(cwd: string, directoryPaging: DirectoryPaging): void {
+		paging = { ...paging, [cwd]: directoryPaging };
 		uiSettings = applyUiPatch(uiSettings, { appearance: { directories: paging } });
 		renderSidebar();
 		void saveUiSettings(uiSettings).catch(report);
@@ -868,23 +885,23 @@ function main(): void {
 	 * 相对时间保持诚实的节拍。骑在已有的帧上而不是开第二个定时器，意味着窗口里只有一只钟，且通道
 	 * 停止时它也停止，这正是"多久之前"停止更新的正确时机。
 	 */
-	function onConnectionItem(item: ConnectionItem): void {
-		if (item.type === "sessions") {
-			sessionRows.replaceAll(item.sessions);
+	function onConnectionItem(connectionItem: ConnectionItem): void {
+		if (connectionItem.type === "sessions") {
+			sessionRows.replaceAll(connectionItem.sessions);
 			renderSidebar();
 			return;
 		}
-		if (item.type === "session_row") {
-			sessionRows.put(item.session);
+		if (connectionItem.type === "session_row") {
+			sessionRows.put(connectionItem.session);
 			renderSidebar();
 			return;
 		}
-		if (item.type === "session_gone") {
+		if (connectionItem.type === "session_gone") {
 			// 在行移除之前折叠，侧栏就能带着两个事实各画一次：窗格已在别处、行已消失。折叠本身是
 			// 共享的那一个 —— 被别的窗口删除的会话，对本窗口的折叠与本地删除完全一样，因为无论谁说
 			// 的，没了就是没了。
-			foldFromDeleted(item.sessionId);
-			sessionRows.remove(item.sessionId);
+			foldFromDeleted(connectionItem.sessionId);
+			sessionRows.remove(connectionItem.sessionId);
 			renderSidebar();
 			return;
 		}
@@ -1053,9 +1070,9 @@ function main(): void {
 	 * 窗口能否发送是关于服务端的事实，从 `streaming` 的变化里读它 —— 旧代码就是这么做的 ——
 	 * 意味着两次发送之间的一次失败会让输入框保持可用而背后一无所有。
 	 */
-	function apply(next: ViewState, options: ApplyOptions = {}): void {
+	function apply(next: ViewState, applyOptions: ApplyOptions = {}): void {
 		viewState = next;
-		if (options.coalesce === true) {
+		if (applyOptions.coalesce === true) {
 			oncePerFrame.schedule();
 			return;
 		}
@@ -1064,17 +1081,17 @@ function main(): void {
 		oncePerFrame.cancel();
 		const previous = drawnState;
 		drawnState = next;
-		drawState(next, previous, options);
+		drawState(next, previous, applyOptions);
 	}
 
 	/** 绘制 `next` 中与上一次绘制不同的部分 —— 调用者已经把它变成了 `viewState`。 */
-	function drawState(next: ViewState, previous: ViewState, options: ApplyOptions = {}): void {
+	function drawState(next: ViewState, previous: ViewState, applyOptions: ApplyOptions = {}): void {
 		// 阅读宽度与分页是本窗口 UI 设置（ADR-0029）的事实，不再骑服务端的设置快照——这里没有
 		// 东西要从中重读；它们的播种在启动装载与每次 saveUi 里。
 		if (next.items !== previous.items || next.streaming !== previous.streaming) {
 			// `deferred` 由唯一一个一次交出整段对话的调用者设置 —— 会话切换 —— 那里的绘制是切换的
 			// 成本，绝不能占住帧。其他每个帧携带的都是读者正在看着到达的 delta，整体落地。
-			if (options.deferred) transcriptView.renderDeferred(next.items, next.streaming);
+			if (applyOptions.deferred) transcriptView.renderDeferred(next.items, next.streaming);
 			else transcriptView.render(next.items, next.streaming);
 		}
 		if (next.reachable !== previous.reachable) composer.setDisabled(composerDisabled());
@@ -1286,6 +1303,7 @@ function main(): void {
 
 		renderStatusBar();
 		renderApprovals();
+		renderResumeBar();
 
 		if (settingsPanel.open) {
 			settingsPanel.render({
@@ -1353,6 +1371,25 @@ function main(): void {
 		// composer 隐藏而不是禁用：审批卡片下面一个可见但变灰的输入框，会招致排队在问题后面的
 		// 输入。隐藏了，卡片*就是*输入。
 		composer.element.hidden = pending.length > 0;
+	}
+
+	/**
+	 * 「继续」横幅的可见性（ADR-0070）。
+	 *
+	 * 条件四件一起成立：看着一个真实会话、账本尾部可继续、没有运行在飞、也没有审批卡片占着席位。
+	 * 审批非空时让位是刻意的——停在闸门的会话要的是答案，不是「继续」；两个手势同时出现会让人
+	 * 以为继续也等于授权。流式一开始就藏起来，`agent_start` 之后不再需要单独清标志。
+	 */
+	function renderResumeBar(): void {
+		const visible =
+			followed !== undefined &&
+			viewState.resumable &&
+			!viewState.streaming &&
+			viewState.approvals.length === 0;
+		if (visible === resumableDrawn) return;
+		resumableDrawn = visible;
+		resumeBar.hidden = !visible;
+		resumeButton.disabled = false;
 	}
 
 	/**
@@ -1570,8 +1607,8 @@ function main(): void {
 	 * 点击，与服务端补丁的拆分相同：屏幕是用户做的，文件是幸存的。外观每一拍都整体重应用，分支
 	 * 页的卡片以字阶度量，所以它随每次变更重新度量。
 	 */
-	function saveUi(patch: UiSettingsPatch): void {
-		uiSettings = applyUiPatch(uiSettings, patch);
+	function saveUi(uiSettingsPatch: UiSettingsPatch): void {
+		uiSettings = applyUiPatch(uiSettings, uiSettingsPatch);
 		applyAppearance(uiSettings.appearance);
 		branchView.remeasure();
 		paging = uiSettings.appearance.directories ?? {};
@@ -1607,9 +1644,9 @@ function main(): void {
 				const created = await sessionApi.createSession({
 					text,
 					cwd: source.cwd,
-					...(behavior === undefined ? {} : { behavior }),
 					...(source.mode !== undefined && source.mode !== null ? { mode: source.mode } : {}),
 					model: selection.model,
+					modelId: rowOf(selection.model)?.id,
 					thinkingLevel: selection.level,
 				});
 				reachable();
@@ -1650,6 +1687,7 @@ function main(): void {
 		try {
 			await sessionApi.prompt(target, text, behavior, {
 				model: selection.model,
+				modelId: rowOf(selection.model)?.id,
 				thinkingLevel: selection.level,
 			});
 			reachable();
@@ -1669,6 +1707,30 @@ function main(): void {
 			reachable();
 		} catch (error) {
 			unreachable(error);
+		}
+	}
+
+	/**
+	 * 点「继续」：不发用户消息，直接让服务端从账本重放出的上下文接着跑（ADR-0070）。
+	 *
+	 * 与一次 send 相同的引用纪律：`retain` 让通道直到这次运行结束都订阅这个会话，启动失败则立即
+	 * 释放。按钮在请求期间禁用，防止同一段尾巴被点两次。
+	 */
+	async function resume(): Promise<void> {
+		const target = followed;
+		if (target === undefined || resuming) return;
+		resuming = true;
+		resumeButton.disabled = true;
+		muxClient.retain(target, "send");
+		try {
+			await sessionApi.resume(target);
+			reachable();
+		} catch (error) {
+			releaseSend(target);
+			unreachable(error);
+		} finally {
+			resuming = false;
+			resumeButton.disabled = false;
 		}
 	}
 

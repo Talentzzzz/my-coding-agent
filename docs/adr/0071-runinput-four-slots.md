@@ -1,0 +1,47 @@
+# 0071：`RunInput` 收敛为四槽——两只半、请求窗口与起点
+
+日期：2026-11-28 · 状态：已接受，已落地（`npm run check` 绿；smoke-tools / sessions / mux / models / approval-queue / approval-recovery / resume / replay / ledger-view / prompt-content 全绿；`smoke-api` 只剩 `parentId` 断言为本任务前既有失败，`smoke-approval` 只剩子进程健康检查因本机 Node 22.14 无默认类型擦除而失败，`smoke-stream` 的 405 与 [ADR-0070](0070-resume-run-start-and-live-approvals.md) 状态行登记的既有失败相同）
+
+取代：[0069](0069-run-settings-frozen-per-run.md) 的**派生住址**——「入口备好、循环只消费」改为
+「循环开头就地派生、整轮冻结」；冻结语义（每运行一次读盘、运行期间改全局设置下一次运行生效）
+原样保留。0069 决定 1（`startRun` 是唯一入口、包住生命周期与收尾）与决定 3（`prepareRequest`
+只做随消息变化的部分）不变。
+
+## 背景
+
+0069 把每运行一次的准备收进 `startRun`，产物全部作为值装进 `RunInput` 递给 `runLoop`——十四个
+扁平字段：`agentState` / `session` / `signal` / `cwd` / `answers` / `settings` / `model` /
+`toolChain` / `context` / `startPrompt` / `basePrompt` / `overheadTokens` / `emit`。
+
+这批字段里真正**不可推导**的只有四样：live 半、账本袋、请求窗口、起点。其余都是它们的派生：
+`cwd` 抄自袋的设置半；`model` 由设置一次 `createModel`，而 live 半本就为栈外快照养着
+`live.model` 槽位（同值两处携带）；`toolChain.sessionId` 抄自袋、`toolChain.declared` 与
+`context.tools` 是同一数组；`overheadTokens` 是 `basePrompt` 与声明数组的一行纯函数；`emit` 是
+`dispatchEvent` 的箭头；`answers` / `resume` / `startPrompt` 是起点 `RunStart` 的三个碎片区。
+`runLoop` 是 `Agent` 的私有方法、服务全在 `this` 上——把派生产物当参数递，等于让一条已经在
+对象身体内部的方法假装自己被隔着边界调用。
+
+## 决定
+
+1. **四个槽位。** `RunInput = { agentState, session, context, start }`：
+   - `agentState`——live 半（两条队列、在飞运行、模型槽位、partial、重试与挂起位）；
+   - `session`——运行袋（ADR-0013），账本视图随写随新，落账写回它；
+   - `context`——**请求窗口，只有三样**：`messages`（账本视图的副本）、`system`（入口折好的
+     `basePrompt`，整轮这一份）、`tools`（请求携带的声明数组，也是执行链解析所依据的同一份）；
+   - `start`——起点三变体整体递入（`RunStart`，ADR-0070）：被提示、带审批答案的恢复、纯继续。
+2. **循环开头就地派生、整轮冻结。** `runLoop` 的第一段从 `this` 与两只半上现取一次：模型读
+   `live.model` 槽位（入口写入、`finally` 清空）、signal 读 `live.activeRun.abortController`、
+   `cwd` 读袋的设置半、`emit` 现造箭头、`toolChain` 就地装配（闸门闭包捕获 `start.answers`）、
+   `overheadTokens` 按 `context.system` 与 `context.tools` 量一次。冻结语义与 0069 完全一致：
+   运行期间再改磁盘上的全局设置，下一次运行才生效。
+3. **`ContextRequest` 直接收 `Model`。** 「一次请求的配置就是模型本身」（`createModel` 的纪律）：
+   窗口、预算与档位都在记录上，`ContextRequest` 不再另列 `contextWindow` / `maxTokens` /
+   `thinkingLevel` 三字段让编排层拆回配置行；`compact()` 的 `createModel` 往返随之消亡——摘要
+   请求用的就是运行冻结的那只模型。
+
+## 代价
+
+模型从参数变成 live 槽位读，引擎对入口多了一条「槽位已备好」的隐含契约（`runLoop` 开头一行为
+引擎 bug 兜底抛错）；`context.tools` 一数两用（请求声明 + 执行解析）从两处等值复制变成显式共享。
+两者都以「循环是私有方法、服务在 `this` 上」为前提——若引擎再次被抽出对象边界，槽位读法要跟着
+回到参数。

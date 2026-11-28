@@ -26,26 +26,26 @@ export function createEditTool(): Tool<typeof parameters> {
 			"Replace an exact string in a file. Fails when the string is missing or ambiguous, so include enough surrounding context to match once.",
 		parameters,
 		executionMode: "sequential",
-		async execute(_toolCallId, params, run, signal) {
-			return runEdit(run.cwd, { ...params, replace_all: params.replace_all ?? false }, signal);
+		async execute(_toolCallId, params, cwd, _config, signal) {
+			return runEdit(cwd, { ...params, replace_all: params.replace_all ?? false }, signal);
 		},
 	};
 }
 
 export async function runEdit(
 	cwd: string,
-	params: EditParams,
+	editParams: EditParams,
 	signal?: AbortSignal,
 ): Promise<ReturnType<typeof textResult>> {
 	throwIfAborted(signal);
-	if (params.old_string === params.new_string) {
+	if (editParams.old_string === editParams.new_string) {
 		throw new Error("old_string and new_string are identical; there is nothing to change.");
 	}
-	if (params.old_string.length === 0) {
+	if (editParams.old_string.length === 0) {
 		throw new Error("old_string must not be empty.");
 	}
 
-	const absPath = resolveToolPath(cwd, params.path);
+	const absPath = resolveToolPath(cwd, editParams.path);
 	const relPath = displayToolPath(cwd, absPath);
 	const info = await stat(absPath).catch(() => undefined);
 	if (!info) throw new Error(`File not found: ${relPath}`);
@@ -54,24 +54,24 @@ export async function runEdit(
 	const raw = await readFile(absPath, "utf8");
 	const usesCrlf = raw.includes("\r\n");
 	const original = normalize(raw);
-	const needle = normalize(params.old_string);
-	const replacement = normalize(params.new_string);
+	const needle = normalize(editParams.old_string);
+	const replacement = normalize(editParams.new_string);
 
 	const occurrences = countOccurrences(original, needle);
 	if (occurrences === 0) {
 		throw new Error(`old_string not found in ${relPath}.${hintFor(original, needle)}`);
 	}
-	if (occurrences > 1 && params.replace_all !== true) {
+	if (occurrences > 1 && editParams.replace_all !== true) {
 		throw new Error(
 			`old_string appears ${occurrences} times in ${relPath}. Add surrounding context to make it unique, or pass replace_all: true.`,
 		);
 	}
 
-	const updated = params.replace_all === true ? original.split(needle).join(replacement) : original.replace(needle, replacement);
+	const updated = editParams.replace_all === true ? original.split(needle).join(replacement) : original.replace(needle, replacement);
 	await writeFile(absPath, usesCrlf ? updated.replace(/\n/g, "\r\n") : updated, "utf8");
 	throwIfAborted(signal);
 
-	const replaced = params.replace_all === true ? occurrences : 1;
+	const replaced = editParams.replace_all === true ? occurrences : 1;
 	// 变更从整个文件读出而不是从 needle 读出：真正的 diff 必须知道变更落在文件的哪里，这就是卡片
 	// 行号的来源。
 	const diff = fileDiff(relPath, original, updated, { maxLines: DIFF_MAX_ROWS });

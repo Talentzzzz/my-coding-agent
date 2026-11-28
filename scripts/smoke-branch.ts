@@ -38,24 +38,24 @@ const STEP = 300;
 // ------------------------------------------------------------------ reading the page
 
 /** Every node of a class below `root`, in document order. */
-function nodesOfClass(root: FakeNode, className: string): FakeNode[] {
+function nodesOfClass(fakeNode: FakeNode, className: string): FakeNode[] {
 	const fakeNodeList: FakeNode[] = [];
-	const walk = (node: FakeNode): void => {
-		if (node.className.split(/\s+/).includes(className)) fakeNodeList.push(node);
-		for (const child of node.children) walk(child);
+	const walk = (fakeNode: FakeNode): void => {
+		if (fakeNode.className.split(/\s+/).includes(className)) fakeNodeList.push(fakeNode);
+		for (const child of fakeNode.children) walk(child);
 	};
-	walk(root);
+	walk(fakeNode);
 	return fakeNodeList;
 }
 
 /** The card's own lines, as text — what a screenshot of the card would read. */
-function textOf(node: FakeNode): string {
+function textOf(fakeNode: FakeNode): string {
 	let text = "";
-	const walk = (current: FakeNode): void => {
-		if (current.children.length === 0) text += current.textContent;
-		for (const child of current.children) walk(child);
+	const walk = (fakeNode: FakeNode): void => {
+		if (fakeNode.children.length === 0) text += fakeNode.textContent;
+		for (const child of fakeNode.children) walk(child);
 	};
-	walk(node);
+	walk(fakeNode);
 	return text;
 }
 
@@ -99,9 +99,9 @@ function probeAt(node: number, lane: number): void {
 }
 
 /** Build the page the way `main.ts` does, then show it, so the paint has run. */
-function painted(graph: BranchGraph): FakeNode[] {
+function painted(branchGraph: BranchGraph): FakeNode[] {
 	const branchView = new BranchView({ onSwitch: () => {}, onBack: () => {} });
-	branchView.render(graph, false);
+	branchView.render(branchGraph, false);
 	branchView.enter();
 	return cardsOf(branchView);
 }
@@ -295,9 +295,9 @@ function placeOf(fakeNode: FakeNode): { left: number; top: number } {
 /** The page's one graph element, found by tag: `setAttribute("class")` is not `className` on the shim. */
 function svgOf(branchView: BranchView): FakeNode {
 	let found: FakeNode | undefined;
-	const walk = (node: FakeNode): void => {
-		if (node.tagName === "SVG") found = node;
-		for (const child of node.children) walk(child);
+	const walk = (fakeNode: FakeNode): void => {
+		if (fakeNode.tagName === "SVG") found = fakeNode;
+		for (const child of fakeNode.children) walk(child);
 	};
 	walk(branchView.element as unknown as FakeNode);
 	if (found === undefined) throw new Error("量具找不到那张 svg");
@@ -421,13 +421,13 @@ process.stdout.write("\nbranch：卡片几何来自令牌，画布不再靠滚�
 process.stdout.write("\nbranch：进入时整图居中，画布能拖能缩\n");
 
 /** A page whose viewport measures `width × height` — the one thing a shim cannot work out for itself. */
-function pageOf(graph: BranchGraph, width: number, height: number): { branchView: BranchView; fakeNode: FakeNode } {
+function pageOf(branchGraph: BranchGraph, width: number, height: number): { branchView: BranchView; fakeNode: FakeNode } {
 	const branchView = new BranchView({ onSwitch: () => {}, onBack: () => {} });
 	const fakeNode = (branchView.element as unknown as FakeNode).querySelector(".graph-viewport");
 	if (fakeNode === null) throw new Error("量具找不到 viewport");
 	fakeNode.clientWidth = width;
 	fakeNode.clientHeight = height;
-	branchView.render(graph, false);
+	branchView.render(branchGraph, false);
 	branchView.enter();
 	return { branchView, fakeNode };
 }
@@ -529,19 +529,19 @@ process.stdout.write("\nbranch：两个出口按钮，两种落地\n");
  * else with the card's own values. A harness that passed the card over bare would be testing a path the
  * browser never takes.
  */
-function cardTarget(card: FakeNode): FakeNode {
+function cardTarget(fakeNode: FakeNode): FakeNode {
 	return new Proxy(Object.create(FakeElement.prototype) as FakeNode, {
-		get: (_target, key) => Reflect.get(card as object, key),
-		has: (_target, key) => Reflect.has(card as object, key),
+		get: (_target, key) => Reflect.get(fakeNode as object, key),
+		has: (_target, key) => Reflect.has(fakeNode as object, key),
 	});
 }
 
 /** Press a card the way a browser does: the press on the viewport, the release on the window. */
-function clickCard(root: FakeNode, id: string): void {
-	const viewport = root.querySelector(".graph-viewport");
+function clickCard(fakeNode: FakeNode, id: string): void {
+	const viewport = fakeNode.querySelector(".graph-viewport");
 	if (viewport === null) throw new Error("量具找不到 viewport");
 	viewport.dispatch("pointerdown", { button: 0, clientX: 10, clientY: 10 });
-	const cards = nodesOfClass(root, "gnode");
+	const cards = nodesOfClass(fakeNode, "gnode");
 	const card = cards.find((node) => node.dataset.id === id);
 	if (card === undefined) throw new Error(`量具找不到节点 ${id}（有 ${cards.map((node) => node.dataset.id).join("|")}）`);
 	dom.window.dispatch("pointerup", { target: cardTarget(card), clientX: 10, clientY: 10 });
@@ -559,7 +559,7 @@ interface ExitRun {
 }
 
 /** Show a page, optionally press a card on it, then press the exit button once and report what it did. */
-function pressExit(graph: BranchGraph, options: { select?: string; streaming?: boolean } = {}): ExitRun {
+function pressExit(branchGraph: BranchGraph, options: { select?: string; streaming?: boolean } = {}): ExitRun {
 	probeAt(46, 58);
 	const switched: { entryId: string }[] = [];
 	let backs = 0;
@@ -569,7 +569,7 @@ function pressExit(graph: BranchGraph, options: { select?: string; streaming?: b
 			backs += 1;
 		},
 	});
-	branchView.render(graph, options.streaming ?? false);
+	branchView.render(branchGraph, options.streaming ?? false);
 	branchView.enter();
 	if (options.select !== undefined) clickCard(branchView.element as unknown as FakeNode, options.select);
 	backButtonOf(branchView)?.dispatch("click");

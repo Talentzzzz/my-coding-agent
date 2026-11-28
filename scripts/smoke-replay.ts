@@ -46,6 +46,7 @@ function snapshotWith(
 		retryAttempt: 0,
 		usage: USAGE,
 		pendingApprovals: [],
+		resumable: false,
 		...overrides,
 	};
 }

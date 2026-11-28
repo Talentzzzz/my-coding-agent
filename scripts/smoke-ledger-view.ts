@@ -10,7 +10,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	createSession,
 	ContextManager,
 	fillSession,
 	SessionManager,
@@ -63,27 +62,27 @@ function resultMessage(callId: string, toolName: string, text: string, at: numbe
 }
 
 /** 袋与端口视图的对齐断言：消息半逐字段，设置半经 stateOf 对盘上快照。 */
-function checkViewAligned(label: string, session: Session, view: SessionLedgerView): void {
+function checkViewAligned(label: string, session: Session, sessionLedgerView: SessionLedgerView): void {
 	const mismatches: string[] = [];
-	if (JSON.stringify(session.messages) !== JSON.stringify(view.messages)) mismatches.push("messages");
-	if (JSON.stringify(session.messageIds) !== JSON.stringify(view.messageIds)) mismatches.push("messageIds");
-	if (JSON.stringify(session.stamps) !== JSON.stringify(view.stamps)) mismatches.push("stamps");
-	if (session.leafId !== view.leafId) mismatches.push("leafId");
-	if (JSON.stringify(session.usageRecords) !== JSON.stringify(view.usageRecords)) mismatches.push("usageRecords");
-	if (session.firstUserText !== view.firstUserText) mismatches.push("firstUserText");
-	if (session.lastStamp !== view.lastStamp) mismatches.push("lastStamp");
+	if (JSON.stringify(session.messages) !== JSON.stringify(sessionLedgerView.messages)) mismatches.push("messages");
+	if (JSON.stringify(session.messageIds) !== JSON.stringify(sessionLedgerView.messageIds)) mismatches.push("messageIds");
+	if (JSON.stringify(session.stamps) !== JSON.stringify(sessionLedgerView.stamps)) mismatches.push("stamps");
+	if (session.leafId !== sessionLedgerView.leafId) mismatches.push("leafId");
+	if (JSON.stringify(session.usageRecords) !== JSON.stringify(sessionLedgerView.usageRecords)) mismatches.push("usageRecords");
+	if (session.firstUserText !== sessionLedgerView.firstUserText) mismatches.push("firstUserText");
+	if (session.lastStamp !== sessionLedgerView.lastStamp) mismatches.push("lastStamp");
 	check(label, mismatches.length === 0, mismatches.join(","));
 }
 
 /** 袋的设置半与快照读半的对齐：`stateOf` 重建的扁平字段就是盘上那份。 */
-function checkStateAligned(label: string, session: Session, state: SessionState): void {
+function checkStateAligned(label: string, session: Session, sessionState: SessionState): void {
 	const rebuilt = sessionManager.getState(session);
-	check(label, JSON.stringify(rebuilt) === JSON.stringify(state), `${JSON.stringify(rebuilt)} vs ${JSON.stringify(state)}`);
+	check(label, JSON.stringify(rebuilt) === JSON.stringify(sessionState), `${JSON.stringify(rebuilt)} vs ${JSON.stringify(sessionState)}`);
 }
 
 try {
 	process.stdout.write("the bag is the replay\n");
-	const session = createSession(root, storeRoot);
+	const session = sessionManager.createSession(root);
 	const first = sessionManager.appendMessage(session, userMessage("第一问", 1));
 	sessionManager.appendMessage(session, assistantMessage("第一答", 2));
 	const answered = sessionManager.appendMessage(session, {
@@ -161,7 +160,7 @@ try {
 	{
 		const fake = fakeModelPort;
 		fake.program([{ stopReason: "stop", text: "canned 摘要正文" }]);
-		const session = createSession(root, storeRoot);
+		const session = sessionManager.createSession(root);
 		sessionManager.appendMessage(session, userMessage("第一问 " + "x".repeat(300), 1));
 		sessionManager.appendMessage(session, assistantMessage("第一答 " + "y".repeat(300), 2));
 		sessionManager.appendMessage(session, userMessage("第二问 " + "z".repeat(300), 3));
@@ -203,7 +202,7 @@ try {
 	}
 
 	process.stdout.write("load(at) 的问法\n");
-	const atSession = createSession(root, storeRoot);
+	const atSession = sessionManager.createSession(root);
 	const a1 = sessionManager.appendMessage(atSession, userMessage("q1", 1)).id;
 	const a2 = sessionManager.appendMessage(atSession, assistantMessage("a1", 2)).id;
 	const a3 = sessionManager.appendMessage(atSession, userMessage("q2", 3)).id;
@@ -233,8 +232,8 @@ try {
 			}
 		})());
 		// 收据 id 为准：追加推进到的叶子就是收据说的那一行。
-		const receipt: SessionAppendResult = sessionManager.appendMessage(atSession, userMessage("q3", 4));
-		check("收据 id 就是袋推进到的叶子", atSession.leafId === receipt.id && sessionManager.getBranchTip(atSession, a1) === receipt.id);
+		const sessionAppendResult: SessionAppendResult = sessionManager.appendMessage(atSession, userMessage("q3", 4));
+		check("收据 id 就是袋推进到的叶子", atSession.leafId === sessionAppendResult.id && sessionManager.getBranchTip(atSession, a1) === sessionAppendResult.id);
 	}
 
 	process.stdout.write("标题随首条 user 消息落进快照\n");
@@ -248,7 +247,7 @@ try {
 	}
 
 	process.stdout.write("fork 复制的行就是源的前缀\n");
-	const forkParent = createSession(root, storeRoot);
+	const forkParent = sessionManager.createSession(root);
 	const f1 = sessionManager.appendMessage(forkParent, userMessage("fork 前缀", 1)).id;
 	sessionManager.appendMessage(forkParent, assistantMessage("fork 尾巴", 2));
 	const forkTarget = join(storeRoot, `${"f".repeat(8)}-fork-target.jsonl`);

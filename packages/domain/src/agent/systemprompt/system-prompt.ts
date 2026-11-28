@@ -26,29 +26,29 @@ How to answer:
 - Do not print secrets, tokens, or full environment dumps.`;
 
 /** 由身份、环境、工具和项目说明拼装 system prompt。 */
-export function buildSystemPrompt(input: SystemPromptInput): string {
+export function buildSystemPrompt(systemPromptInput: SystemPromptInput): string {
 	const sections: string[] = [IDENTITY];
 
 	sections.push(
 		[
 			"## Environment",
-			`- Working directory: ${input.cwd}`,
+			`- Working directory: ${systemPromptInput.cwd}`,
 			`- Platform: ${platform()}`,
 			`- Today: ${new Date().toISOString().slice(0, 10)}`,
 		].join("\n"),
 	);
 
 	const approval =
-		input.approvalTools.length > 0
-			? `\nThese tools ask the user for approval before running: ${input.approvalTools.join(", ")}. A denial comes back as a tool error; do not retry the same call, adjust your approach.`
+		systemPromptInput.approvalTools.length > 0
+			? `\nThese tools ask the user for approval before running: ${systemPromptInput.approvalTools.join(", ")}. A denial comes back as a tool error; do not retry the same call, adjust your approach.`
 			: "";
 	// session 可以不带任何激活工具打开，那是一段对话，不是一个坏掉的 prompt。
-	const available = input.getToolNameList.length === 0 ? "none" : input.getToolNameList.join(", ");
+	const available = systemPromptInput.getToolNameList.length === 0 ? "none" : systemPromptInput.getToolNameList.join(", ");
 	sections.push(`## Tools\nAvailable: ${available}.${approval}`);
 
 	// 技能清单先于项目指示：它是「能做什么」的一部分（可复用的流程），项目指示是「这个仓库怎么
 	// 做事」的约束。正文不在这一层——每行末尾是文件路径，加载它的手段是工具段里的 `read`。
-	const skills = input.skills;
+	const skills = systemPromptInput.skills;
 	if (skills !== undefined && skills.length > 0) {
 		sections.push(
 			`## Skills\nReusable procedures installed on this machine or in this project. Each entry names its file; when a task matches one, read that file and follow the instructions inside.`,
@@ -56,7 +56,7 @@ export function buildSystemPrompt(input: SystemPromptInput): string {
 		);
 	}
 
-	const project = input.projectInstructions;
+	const project = systemPromptInput.projectInstructions;
 	if (project !== undefined && project.length > 0) {
 		sections.push(`## Project instructions\nThe user's project ships these instructions. Follow them.\n\n${project}`);
 	}

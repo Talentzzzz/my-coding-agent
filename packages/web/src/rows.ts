@@ -132,12 +132,12 @@ export class SessionRows {
  * 完整的行来自服务端的探测（出生、fork、改名）与 overview——它们永远带着全部字段。判定按
  * 必填字段逐个点名。
  */
-function isCompleteRow(row: SessionRow): boolean {
+function isCompleteRow(sessionRow: SessionRow): boolean {
 	return (
-		row.cwd !== undefined &&
-		row.createTime !== undefined &&
-		row.title !== undefined &&
-		row.modifyTime !== undefined &&
-		row.phase !== undefined
+		sessionRow.cwd !== undefined &&
+		sessionRow.createTime !== undefined &&
+		sessionRow.title !== undefined &&
+		sessionRow.modifyTime !== undefined &&
+		sessionRow.phase !== undefined
 	);
 }

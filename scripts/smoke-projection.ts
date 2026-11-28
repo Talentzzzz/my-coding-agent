@@ -75,6 +75,9 @@ const ROW: ModelConfig = {
 	maxTokens: 16_384,
 };
 
+/** 出生必带的选择：名字与 wire id 两半都由调用方给全（出生不替它挑默认行）。 */
+const SELECTION = { model: ROW.name, modelId: ROW.id };
+
 const fake = createFakeTransport();
 const agent = createSessionAgent({ modelPort: fake.modelPort, agentRepository: store });
 agent.replaceModels([ROW]);
@@ -84,7 +87,7 @@ try {
 	// ADR-0021：会话随第一条消息出生，所以「先创建、后开口」的两段式没有了——birth 落地的瞬间
 	// 文件就在，行的冷读立刻答得出它，组也随之而来。store 与本机其他每次运行共享，所以本 smoke
 	// 从不假设自己是唯一存在的 session——它只问自己创建的那些。
-	const first = await agent.createAndPrompt(root, "the conversation starts here");
+	const first = await agent.createAndPrompt(root, "the conversation starts here", undefined, SELECTION);
 
 	// 从此以后每一处行变化，按监听器看到的样子——行的唯一出口是事件总线的全局通道。总线推的是
 	// 增量（事件自带什么就带什么，ADR-0027），所以断言区自己按客户端的合并语义养一份合并表。
@@ -140,7 +143,7 @@ try {
 	process.stdout.write("a birth reaches the store through the creation signal\n");
 	// birth 是第一条消息（ADR-0021）。生产中 controller 的 listener 触发整行重推；本 smoke
 	// 没有接 controller，所以由它自己扮演那一拍：refresh 探测文件、发布行、开始跟随。
-	const second = await agent.createAndPrompt(root, "now the row has something to say");
+	const second = await agent.createAndPrompt(root, "now the row has something to say", undefined, SELECTION);
 	await agent.refreshRow(second);
 	check("a birth reaches a row through the creation signal", await until(() => sessionRowList.some((row) => row.id === second)), JSON.stringify(sessionRowList.map((row) => row.id)));
 
@@ -219,7 +222,7 @@ try {
 	process.stdout.write("a fork knows its parent without a listing beside it\n");
 	// 出生消息就是 fork 挂点（ADR-0021）：birth 落地时账本里已有第一条 user entry，
 	// 从它的 leaf fork 即可，无需再说什么。
-	const source = await agent.createAndPrompt(root, "the conversation being forked");
+	const source = await agent.createAndPrompt(root, "the conversation being forked", undefined, SELECTION);
 	await settle();
 	const forked = agent.forkFrom(source, agent.snapshot(source).leafId);
 	await agent.refreshRow(forked);
@@ -231,7 +234,7 @@ try {
 	check("while the session it came from is listed as usual", sourceRow !== undefined && sourceRow.id === source, String(sourceRow?.id));
 
 	process.stdout.write("watching a session is not the same as running it\n");
-	const afterStop = await agent.createAndPrompt(root, "an unobserved birth");
+	const afterStop = await agent.createAndPrompt(root, "an unobserved birth", undefined, SELECTION);
 	await agent.refreshRow(afterStop);
 	let heard = 0;
 	// 在 session 运行之前订阅：订阅元素在注册的同一拍就在表里，之后随运行自流入，无需任何重绑。
@@ -257,7 +260,7 @@ try {
 	// 两个被驱动到门口然后停下的 session：袋停驻审批时就住在编排层的表里，问题悬在原地——这正是
 	// end-restart 语义下会话留在门口的样子。门是每个 session 自己的选择，机器的设置与此无关。
 	const park = async (promptText: string): Promise<string> => {
-		const id = await agent.createAndPrompt(root, promptText);
+		const id = await agent.createAndPrompt(root, promptText, undefined, SELECTION);
 		agent.applySettings({ approval: { read: true } });
 		fake.setResponses([
 			fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })),
@@ -274,36 +277,37 @@ try {
 		if (jsonl === undefined) throw new Error(`no session file for ${id}`);
 		return sessionStatePath(jsonl);
 	};
-	// 兼容情形：没有该字段的快照——一个旧文件，或被手工剥掉的标记——读作 pending 0，即使
+	// 兼容情形：没有该字段的快照——一个旧文件，或被手工剥掉的标记——读作不可继续，即使
 	// ledger 仍持有那个悬着的调用。
 	const strippedState = JSON.parse(await readFile(statePathOf(strippedId), "utf8")) as SessionState;
-	check("precondition: the second parked snapshot carries the marker", strippedState.pendingApproval === true, JSON.stringify(strippedState));
+	check("precondition: the second parked snapshot carries the resumable marker", strippedState.resumable === true, JSON.stringify(strippedState));
+	delete strippedState.resumable;
 	delete strippedState.pendingApproval;
 	await writeFile(statePathOf(strippedId), `${JSON.stringify(strippedState, null, "\t")}\n`, "utf8");
 
-	// 一个全新的编排层：它的表随进程而空——这正是重启的样子——停在门口的行的
-	// pending 只能来自快照的标记。
+	// 一个全新的编排层：它的表随进程而空——这正是重启的样子——停在门口的行的 `resumable` 只能
+	// 来自快照的标记；审批只属于活进程，冷行一律 idle（ADR-0070）。
 	const cold = createSessionAgent({ modelPort: fake.modelPort, agentRepository: store });
 	const coldRows = await cold.getSessionRowList(root);
 	const coldParked = coldRows.find((row) => row.id === parkedId);
-	check("the parked session's cold row is pending", coldParked?.phase === "awaiting_approval", JSON.stringify(coldParked));
-	check("and not running: no host survived to claim it", coldParked?.phase === "awaiting_approval", JSON.stringify(coldParked));
+	check("the parked session's cold row is idle", coldParked?.phase === "idle", JSON.stringify(coldParked));
+	check("and offers continue", coldParked?.resumable === true, JSON.stringify(coldParked));
 	const coldStripped = coldRows.find((row) => row.id === strippedId);
-	check("a snapshot without the field reads as not pending", coldStripped?.phase === "idle", JSON.stringify(coldStripped));
+	check("a snapshot without the field reads as not resumable", coldStripped?.phase === "idle" && coldStripped?.resumable !== true, JSON.stringify(coldStripped));
 
 	// 重命名闭包：一个没有 host、停在门口的 session 被改名，刷新重新发布探针行——标记必须在
-	// 重读中存活，否则小圆点会在一次改名时熄灭。
+	// 重读中存活，否则「可继续」会在一次改名时熄灭。
 	agent.setTitle(parkedId, "parked and renamed");
 	await cold.refreshRow(parkedId);
 	const renamed = await rowOf(cold, parkedId);
 	check("the rename reached the cold row", renamed?.title === "parked and renamed", JSON.stringify(renamed));
-	check("and the dot stayed lit", renamed?.phase === "awaiting_approval", JSON.stringify(renamed));
+	check("and the continue marker stayed", renamed?.resumable === true, JSON.stringify(renamed));
 
 	process.stdout.write("the envelope types describe a multiplexed connection\n");
-	const serverMessage: ServerMessage = { type: "status", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 2, contextWindow: 100 }, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [] };
+	const serverMessage: ServerMessage = { type: "status", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 2, contextWindow: 100 }, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], resumable: false };
 	const onAStream: ServerFrame = { streamId: "session-a", item: serverMessage };
-	const heartbeat: ConnectionItem = { type: "heartbeat", everyMs: 5_000 };
-	const onTheConnection: ServerFrame = { streamId: null, item: heartbeat };
+	const connectionItem: ConnectionItem = { type: "heartbeat", everyMs: 5_000 };
+	const onTheConnection: ServerFrame = { streamId: null, item: connectionItem };
 	const rowsBaseline: ServerFrame = { streamId: null, item: { type: "sessions", sessions: [] satisfies SessionRow[] } };
 	const oneRow: ServerFrame = { streamId: null, item: { type: "session_row", session: spokenRow as SessionRow } };
 	const ended: ServerFrame = { streamId: "session-a", end: true };

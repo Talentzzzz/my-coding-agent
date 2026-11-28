@@ -54,8 +54,8 @@ const BLANK_DRAFT: ModelDraft = {
  * 服务端拒绝没有自己的名字、没有模型 id、没有端点的行 —— 与旧卡片保持开启的是同样的三个 ——
  * 所以 保存 在它们填上之前禁用，而不是在点击之后把拒绝当错误转发。
  */
-function formComplete(form: ModelDraft): boolean {
-	return form.name.trim().length > 0 && form.id.trim().length > 0 && form.baseUrl.trim().length > 0;
+function formComplete(modelDraft: ModelDraft): boolean {
+	return modelDraft.name.trim().length > 0 && modelDraft.id.trim().length > 0 && modelDraft.baseUrl.trim().length > 0;
 }
 
 /**
@@ -115,8 +115,8 @@ export class SettingsPanel {
 	/** 打开的默认表单正在编辑的全局默认，恰好开着时存在。 */
 	private defaultForm?: ModeDraft;
 
-	constructor(handlers: SettingsHandlers) {
-		this.handlers = handlers;
+	constructor(settingsHandlers: SettingsHandlers) {
+		this.handlers = settingsHandlers;
 
 		// 面板钉在视口上而不是按内容定尺寸（style.css 的 `.app-settings`），切换区块不会让它在指针
 		// 下变大小。标题住在导航列，只有关闭控件留在内容列的头部。
@@ -405,36 +405,36 @@ export class SettingsPanel {
 	 * 读它的部分（保存的门）由手工同步。省略的 API key 让服务端保留已存的那个，所以字段是替换
 	 * 的提示，而不是展示的值。
 	 */
-	private modelForm(draft: ModelDraft, onCancel: () => void, onSave: () => void): HTMLElement {
+	private modelForm(modelDraft: ModelDraft, onCancel: () => void, onSave: () => void): HTMLElement {
 		const form = element("div", "model-form");
 		let save: HTMLButtonElement | undefined;
 		const syncSave = (): void => {
-			if (save !== undefined) save.disabled = this.saving || !formComplete(this.form ?? draft);
+			if (save !== undefined) save.disabled = this.saving || !formComplete(this.form ?? modelDraft);
 		};
 		const update = (patch: Partial<ModelDraft>): void => {
-			this.form = { ...(this.form ?? draft), ...patch };
+			this.form = { ...(this.form ?? modelDraft), ...patch };
 			syncSave();
 		};
 
 		form.append(
-			this.textField("名称", draft.name, "这个名字同时是它的身份：改名等于换一个模型，用过它的会话要重新选", (value) =>
+			this.textField("名称", modelDraft.name, "这个名字同时是它的身份：改名等于换一个模型，用过它的会话要重新选", (value) =>
 				update({ name: value }),
 			),
 		);
-		form.append(this.textField("模型", draft.id, "接口那边的名字，例如 claude-opus-5", (value) =>
+		form.append(this.textField("模型", modelDraft.id, "接口那边的名字，例如 claude-opus-5", (value) =>
 			update({ id: value }),
 		));
-		form.append(this.textField("BASE URL", draft.baseUrl, "Anthropic Messages 接口的地址；代理或中转填它自己的", (value) =>
+		form.append(this.textField("BASE URL", modelDraft.baseUrl, "Anthropic Messages 接口的地址；代理或中转填它自己的", (value) =>
 			update({ baseUrl: value }),
 		));
-		form.append(this.keyField(draft, update));
+		form.append(this.keyField(modelDraft, update));
 		form.append(
-			this.numberField("上下文长度", draft.contextWindow, "模型能接受多少 tokens；压缩由它决定", (value) =>
+			this.numberField("上下文长度", modelDraft.contextWindow, "模型能接受多少 tokens；压缩由它决定", (value) =>
 				update({ contextWindow: value }),
 			),
 		);
 		form.append(
-			this.numberField("最大输出长度", draft.maxTokens, "一次回答最多多少 tokens", (value) => update({ maxTokens: value })),
+			this.numberField("最大输出长度", modelDraft.maxTokens, "一次回答最多多少 tokens", (value) => update({ maxTokens: value })),
 		);
 
 		const actions = element("div", "model-actions");
@@ -637,10 +637,10 @@ export class SettingsPanel {
 	 * 悄悄带着。兜底清单只是显示的便利：清单缺失只发生在启动的一瞬，不会把六个写在一个可能
 	 * 更多的集合上。
 	 */
-	private modeToolList(mode: ModeDraft): string[] {
+	private modeToolList(modeDraft: ModeDraft): string[] {
 		const all = this.settingsState.getToolNameList;
 		const base = all.length > 0 ? [...all] : [...APPROVAL_TOOLS];
-		for (const name of mode.tools) if (!base.includes(name)) base.push(name);
+		for (const name of modeDraft.tools) if (!base.includes(name)) base.push(name);
 		return base;
 	}
 
@@ -680,15 +680,15 @@ export class SettingsPanel {
 	}
 
 	/** 一个用户模式：打开它的头部、问一次的回收站，以及打开时的表单。 */
-	private modeRow(mode: ModeDraft, index: number): HTMLElement {
+	private modeRow(modeDraft: ModeDraft, index: number): HTMLElement {
 		const row = element("div", "model-row");
 		if (this.modeEditing === index) row.classList.add("editing");
 		if (this.modeConfirming === index) row.classList.add("confirming");
 
 		const head = element("button", "model-row-head", undefined, { type: "button" });
 		head.append(
-			element("span", "model-label", mode.name),
-			element("span", "mode-summary", modeSummaryOf(mode.tools, mode.approval)),
+			element("span", "model-label", modeDraft.name),
+			element("span", "mode-summary", modeSummaryOf(modeDraft.tools, modeDraft.approval)),
 		);
 		head.addEventListener("click", () => this.beginModeEdit(index));
 		row.append(head);
@@ -698,15 +698,15 @@ export class SettingsPanel {
 		if (this.modeEditing === index && this.modeForm !== undefined) {
 			row.append(this.modeFormCard(this.modeForm, () => this.closeModeInteraction(), () => void this.commitModeRow(index)));
 		}
-		if (this.modeConfirming === index) row.append(this.modeConfirmBar(mode, index));
+		if (this.modeConfirming === index) row.append(this.modeConfirmBar(modeDraft, index));
 
 		return row;
 	}
 
 	/** 一个模式的删除确认，站在它将要作用的那一行里。 */
-	private modeConfirmBar(mode: ModeDraft, index: number): HTMLElement {
+	private modeConfirmBar(modeDraft: ModeDraft, index: number): HTMLElement {
 		const bar = element("div", "model-confirm");
-		bar.append(element("span", undefined, `删除模式「${mode.name}」？此操作不可撤销。`));
+		bar.append(element("span", undefined, `删除模式「${modeDraft.name}」？此操作不可撤销。`));
 		bar.append(element("span", "model-confirm-spacer"));
 		const remove = element("button", "button danger", undefined, { type: "button" });
 		remove.textContent = "删除";
@@ -727,32 +727,32 @@ export class SettingsPanel {
 	 * 一个变成写。只有审批表有键的工具带下拉 —— 被委托的调用按设计不问任何人 —— 所以注册表
 	 * 多出来的工具只画开关。未勾选工具的下拉禁用而不是隐藏：它将持有的选择仍然属于这个模式。
 	 */
-	private modeToolTable(mode: ModeDraft): HTMLElement {
+	private modeToolTable(modeDraft: ModeDraft): HTMLElement {
 		const table = element("div", "mode-tooltable");
 
-		const active = new Set(mode.tools);
-		for (const name of this.modeToolList(mode)) {
+		const active = new Set(modeDraft.tools);
+		for (const name of this.modeToolList(modeDraft)) {
 			const row = element("div", "mode-tool");
 			const box = element("input", undefined, undefined, { type: "checkbox", "aria-label": `启用 ${name}` });
 			box.checked = active.has(name);
 			box.addEventListener("change", () => {
-				const tools = new Set(mode.tools);
+				const tools = new Set(modeDraft.tools);
 				if (box.checked) tools.add(name);
 				else tools.delete(name);
-				mode.tools = [...tools];
+				modeDraft.tools = [...tools];
 			});
 			row.append(box, element("span", "mode-tool-name", name));
 
 		if (APPROVAL_TOOLS.includes(name)) {
 			const select = element("select", "input mode-tool-approval");
 			select.append(option("allow", "自动允许"), option("ask", "每次询问"));
-			select.value = mode.approval[name] === true ? "ask" : "allow";
+			select.value = modeDraft.approval[name] === true ? "ask" : "allow";
 			select.disabled = !box.checked;
 			box.addEventListener("change", () => {
 				select.disabled = !box.checked;
 			});
 			select.addEventListener("change", () => {
-				mode.approval[name] = select.value === "ask";
+				modeDraft.approval[name] = select.value === "ask";
 			});
 				row.append(select);
 			}
@@ -768,7 +768,7 @@ export class SettingsPanel {
 	 * 改名不是一个存在的东西。
 	 */
 	private modeFormCard(
-		draft: ModeDraft,
+		modeDraft: ModeDraft,
 		onCancel: () => void,
 		onSave: () => void,
 		options: { builtIn?: boolean } = {},
@@ -785,9 +785,9 @@ export class SettingsPanel {
 			);
 			form.append(nameField);
 		} else {
-			const nameInput = element("input", "input", undefined, { type: "text", value: draft.name });
+			const nameInput = element("input", "input", undefined, { type: "text", value: modeDraft.name });
 			nameInput.addEventListener("input", () => {
-				draft.name = nameInput.value;
+				modeDraft.name = nameInput.value;
 			});
 			const nameField = element("label", "model-field");
 			nameField.append(
@@ -798,7 +798,7 @@ export class SettingsPanel {
 			form.append(nameField);
 		}
 
-		form.append(this.modeToolTable(draft));
+		form.append(this.modeToolTable(modeDraft));
 
 		const actions = element("div", "model-actions");
 		const cancel = element("button", "button", undefined, { type: "button" });

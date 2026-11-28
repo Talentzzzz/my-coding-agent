@@ -53,10 +53,10 @@ async function prompt(base: string, sessionId: string, text: string): Promise<nu
 }
 
 /** 在一条车道上等循环自己的 end 事件。 */
-async function waitAgentEnd(wire: WireClient, sessionId: string, ms = 15_000): Promise<boolean> {
+async function waitAgentEnd(wireClient: WireClient, sessionId: string, ms = 15_000): Promise<boolean> {
 	return until(
 		() =>
-			wire.items(sessionId).some(
+			wireClient.items(sessionId).some(
 				(message) => message.type === "event" && (message as { event?: { type?: string } }).event?.type === "agent_end",
 			),
 		ms,
@@ -64,9 +64,9 @@ async function waitAgentEnd(wire: WireClient, sessionId: string, ms = 15_000): P
 }
 
 /** 等说 run 结束了的那个 status 帧，无论它走了哪条路到达那里。 */
-async function waitSettled(wire: WireClient, sessionId: string, ms = 15_000): Promise<boolean> {
+async function waitSettled(wireClient: WireClient, sessionId: string, ms = 15_000): Promise<boolean> {
 	return until(
-		() => wire.items(sessionId).some((message) => message.type === "status" && !isBusyPhase(message.phase)),
+		() => wireClient.items(sessionId).some((message) => message.type === "status" && !isBusyPhase(message.phase)),
 		ms,
 	);
 }
@@ -87,6 +87,9 @@ const modelConfigList: ModelConfig[] = [
 		maxTokens: 8_192,
 	},
 ];
+
+/** 出生必带的选择：名字与 wire id 两半都由调用方给全（出生不替它挑默认行）。 */
+const SELECTION = { model: "scripted", modelId: "claude-sonnet-4-5" };
 
 interface Rig {
 	url: string;
@@ -133,8 +136,8 @@ async function openRig(): Promise<Rig> {
  * 让每次 assistant 消息的持久化都失败，补丁装着多久就失败多久。
  *
 	 * 这是 ticket 08 为机械失败形状指名的接缝：坏掉的是会话记录本身，所以关于失败的任何东西
- * 都写不进失败通常去的地方。用户消息仍然落地——`prompt` 在循环开始之前写它——所以补丁放它
- * 通过。
+ * 都写不进失败通常去的地方。用户消息仍然落地——它在引擎的第一个取走点写（ADR-0066）——所以
+ * 补丁放它通过。
  *
  * 补丁落在 hub 的唯一 orchestrator 经由读取的那个 session 服务上，所以它不得活得比安装它的
  * 那一节久：返回的函数把真方法放回去，每个调用方在自己那趟失败的 run 结束后运行它。
@@ -172,7 +175,7 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("a lane on an idle session holds nothing and ends nothing\n");
 
-	const created = await request(rig.url, "POST", "/api/sessions", { text: "the idle conversation" });
+	const created = await request(rig.url, "POST", "/api/sessions", { text: "the idle conversation", ...SELECTION });
 	const idleId = (created.payload as { sessionId: string }).sessionId;
 	const idle = await wire.open(idleId);
 	check("the lane opened with the snapshot", idle.id === idleId);
@@ -243,7 +246,7 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("a run that fails under a watcher is heard on its lane\n");
 
-	const watched = await request(rig.url, "POST", "/api/sessions", { text: "the watched conversation" });
+	const watched = await request(rig.url, "POST", "/api/sessions", { text: "the watched conversation", ...SELECTION });
 	const watchedId = (watched.payload as { sessionId: string }).sessionId;
 	const restoreWatched = sabotagePersistence(rig.agent);
 	const watchedLane = await wire.open(watchedId);
@@ -269,7 +272,7 @@ try {
 	// ---------------------------------------------------------------------------------------------
 	process.stdout.write("a run that fails with nobody watching is silent, and the read path is all that answers\n");
 
-	const unwatched = await request(rig.url, "POST", "/api/sessions", { text: "the unwatched conversation" });
+	const unwatched = await request(rig.url, "POST", "/api/sessions", { text: "the unwatched conversation", ...SELECTION });
 	const unwatchedId = (unwatched.payload as { sessionId: string }).sessionId;
 	const restoreUnwatched = sabotagePersistence(rig.agent);
 
@@ -323,14 +326,14 @@ try {
 			)
 			.join("");
 	};
-	const updatesOf = (client: WireClient, sessionId: string) =>
-		client
+	const updatesOf = (wireClient: WireClient, sessionId: string) =>
+		wireClient
 			.items(sessionId)
 			.map((message) => (message.type === "event" ? message.event : undefined))
 			.filter((event): event is Extract<AgentSessionEvent, { type: "message_update" }> => event?.type === "message_update");
 
 	const deltaAnswer = "x".repeat(2_400);
-	const deltaSession = await request(rig.url, "POST", "/api/sessions", { text: "the delta conversation" });
+	const deltaSession = await request(rig.url, "POST", "/api/sessions", { text: "the delta conversation", ...SELECTION });
 	const deltaId = (deltaSession.payload as { sessionId: string }).sessionId;
 	const deltaLane = await wire.open(deltaId);
 	check("the lane opened on the new session", deltaLane.id === deltaId);

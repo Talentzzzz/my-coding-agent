@@ -55,9 +55,9 @@ export function defaultModelDue(models: readonly ModelOption[], seeded: boolean)
  * 标记：保存失败必须让标记保持未设，下次启动才会重试；若先写标记，就会留下一个既没有行、又永远
  * 不再种行的机器。
  */
-export async function seedDefaultModel(host: DefaultModelHost): Promise<ModelOption[] | undefined> {
-	if (!defaultModelDue(host.models, host.seeded)) return undefined;
-	const models = await host.save([DEFAULT_MODEL]);
-	await host.markSeeded();
+export async function seedDefaultModel(defaultModelHost: DefaultModelHost): Promise<ModelOption[] | undefined> {
+	if (!defaultModelDue(defaultModelHost.models, defaultModelHost.seeded)) return undefined;
+	const models = await defaultModelHost.save([DEFAULT_MODEL]);
+	await defaultModelHost.markSeeded();
 	return models;
 }

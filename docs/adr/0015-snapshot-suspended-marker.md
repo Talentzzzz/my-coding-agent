@@ -2,7 +2,7 @@
 
 日期：2026-11-11 · 状态：已接受，**已落地**（cold-start-approval-dot 01–03 号票：`check` 绿，smoke-approval（含 §5 跨进程重启）、smoke-projection、smoke-sessions、smoke-mux、smoke-approval-endpoint 单独跑全绿；04 号票文档收账）
 取代：无——这是 [0005](0005-stateless-session-architecture.md) 后果一节「可从磁盘重建的缓存」升级口子的一个实例；0005 §5、[0008](0008-session-two-file-format.md)、[0013](0013-table-holds-live-half-only.md) 的决定均不变
-取代者：无
+取代者：**冷启动审批点那一半由 [0070](0070-resume-run-start-and-live-approvals.md) 取代**（2026-11-28）——快照的显示缓存不再表示「停在审批闸门」，而是表示「账本尾部可继续」（字段 `pendingApproval` → `resumable`）；冷启动不再显示审批卡片、改显示「继续」，审批只属于活进程。「标记是纯显示缓存、账本仍是唯一事实」这条不变
 
 设计过程见 `.scratch/cold-start-approval-dot/`（spec 是决定与崩溃窗口的明细，本 ADR 记合拢后的结论）。
 

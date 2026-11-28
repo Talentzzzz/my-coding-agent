@@ -3,9 +3,10 @@
 //
 // 表是常驻的，选择不是。表里放的是纯行为——六个与目录无关的实例，加上测试注册的任何东西——所以
 // 持有它们的代价是进程生命周期的常量，而不是一个 session 的状态。调用所需、且会随请求变化的一切
-// （工作目录、`bash` 超时）随 `execute` 的 `run` 到达，这正是让一个实例服务所有 session 的原因。
+// 都随实参到达：会话事实（工作目录）走 `run`，工具自己的配置由本类按工具声明的 `settingsKey`
+// 每次现读、现切、作为 `execute` 的第四个实参递进去——这正是让一个实例服务所有 session 的原因。
 
-import type { Tool, ToolResult, ToolRunContext, ToolUpdateCallback } from "../types.ts";
+import type { Tool, ToolResult, ToolUpdateCallback } from "../types.ts";
 // 类型方向：types.ts 从这里 import BashSettings/ModeSettings 的类型名（设置归属重构 §5 随簇搬迁），
 // 但那一条是 type import，编译期即抹掉——运行期 types.ts 是不依赖业务模块的叶子，无加载环。
 import { DEFAULT_BASH_SETTINGS, DEFAULT_GLOBAL_SETTINGS, DEFAULT_MODE_NAME } from "../types.ts";
@@ -19,14 +20,6 @@ import { createGlobTool } from "./glob.ts";
 import { createGrepTool } from "./grep.ts";
 import { createReadTool } from "./read.ts";
 import { createWriteTool } from "./write.ts";
-
-/**
- * 工具行动所用的 per-request 值，从 wire 类型 re-export。
- *
- * 它是 `execute` 的第三个参数，所以它的家在 `Tool` 旁边（ADR-0010 §2）：这个 re-export 让所有既有
- * 的 import 路径——`tools/index.ts`、`agent.ts`、smoke 测试——继续指向同一个名字。
- */
-export type { ToolRunContext };
 
 // ---------------------------------------------------------------------------- 工具簇设置
 
@@ -196,15 +189,15 @@ export function narrowToKnown(names: readonly string[], known: readonly string[]
  * 而 undefined 意味着「session 从未选择」，每个读者都对照活设置合并。与之相反，具名模式的审批表
  * *就是*一个选择，整体携带。
  */
-export function fillTools(modeName: string | undefined, context: ToolFillContext): ToolState {
+export function fillTools(modeName: string | undefined, toolFillContext: ToolFillContext): ToolState {
 	if (modeName === undefined || modeName === DEFAULT_MODE_NAME) {
-		return { activeToolNames: narrowToKnown(context.globalTools, context.known) };
+		return { activeToolNames: narrowToKnown(toolFillContext.globalTools, toolFillContext.known) };
 	}
 
-	const mode = context.modes.find((candidate) => candidate.name === modeName);
+	const mode = toolFillContext.modes.find((candidate) => candidate.name === modeName);
 	if (mode === undefined) throw new Error(`Unknown mode: ${modeName}`);
 	return {
-		activeToolNames: narrowToKnown(mode.tools, context.known),
+		activeToolNames: narrowToKnown(mode.tools, toolFillContext.known),
 		approvalOverride: { ...mode.approval },
 	};
 }
@@ -215,7 +208,7 @@ export function fillTools(modeName: string | undefined, context: ToolFillContext
  * 六个内置工具，按提供给模型的顺序。零参工厂：一个工具不闭包任何东西，所以表可以把产物持有到
  * 进程结束。（技能不走工具——清单带文件路径，模型用 `read` 读，ADR-0042。）
  */
-const builtIns: readonly (() => Tool<any>)[] = [
+const builtIns: readonly (() => Tool<any, any, any>)[] = [
 	() => createReadTool(),
 	() => createWriteTool(),
 	() => createEditTool(),
@@ -241,13 +234,13 @@ const builtIns: readonly (() => Tool<any>)[] = [
  */
 export class ToolManager {
 	/** 本进程认识的每个工具，按提供给模型的顺序。从不替换。 */
-	private readonly all = new Map<string, Tool<any>>();
+	private readonly all = new Map<string, Tool<any, any, any>>();
 
 	/** domain 对存储的唯一端口（ADR-0036）：工具簇设置文件（`tools.json` 及 legacy `settings.json`）的读写经它。 */
 	private readonly agentRepository: AgentRepository;
 
-	constructor(options: ToolManagerOptions) {
-		this.agentRepository = options.agentRepository;
+	constructor(toolManagerOptions: ToolManagerOptions) {
+		this.agentRepository = toolManagerOptions.agentRepository;
 	}
 
 	/**
@@ -267,13 +260,17 @@ export class ToolManager {
 	 * 每次都是同一个对象：表填充一次、条目从不替换，所以在 `prepareRequest` 持有实例的 run 和
 	 * 在批次中途查找它的 run 看到的是同一个工具。
 	 */
-	get(name: string): Tool<any> | undefined {
+	get(name: string): Tool<any, any, any> | undefined {
 		this.ensureFilled();
 		return this.all.get(name);
 	}
 
 	/**
-	 * 运行一次工具调用：查工具并转发，带上本次调用自己的 run 值。
+	 * 运行一次工具调用：查工具并转发，带上本次调用的 cwd 与本工具的配置。
+	 *
+	 * 配置每次调用现读：`toolDefaults()` 重读 `tools.json`（缺文件时先走迁移），按工具声明的
+	 * `settingsKey` 切出已校验的那一块。工具不持有、也不缓存设置——面板改了或用户手编了文件，
+	 * 下一次调用就是新值，没有要失效的副本。
 	 *
 	 * 它不决定这次调用是否被允许，也不做校验：这里出现未知名字是上游的 bug——引擎在请求调用之前
 	 * 就解析并闸门过名字——所以它抛异常，而不是合成一个模型能看到的第二个 result。
@@ -282,13 +279,14 @@ export class ToolManager {
 		name: string,
 		toolCallId: string,
 		params: unknown,
-		run: ToolRunContext,
+		cwd: string,
 		signal?: AbortSignal,
-		onUpdate?: ToolUpdateCallback<any>,
+		toolUpdateCallback?: ToolUpdateCallback<any>,
 	): Promise<ToolResult<any>> {
 		const tool = this.get(name);
 		if (tool === undefined) throw new Error(`Tool not found: ${name}`);
-		return tool.execute(toolCallId, params as never, run, signal, onUpdate);
+		const config = tool.settingsKey === undefined ? undefined : this.toolDefaults()[tool.settingsKey];
+		return tool.execute(toolCallId, params as never, cwd, config, signal, toolUpdateCallback);
 	}
 
 	/**
@@ -341,8 +339,8 @@ export class ToolManager {
 	 * 与 `bash` 嵌套逐键合并——改一个工具审批的补丁不碰文件里其他工具的条目。写前重读文件，进程外
 	 * 的手编不被这里一次无关的变更回滚；文件的其余部分——无论是否手编——原样写回。
 	 */
-	applyToolDefaults(patch: ToolDefaultsPatch): void {
-		const fields = Object.entries(patch)
+	applyToolDefaults(toolDefaultsPatch: ToolDefaultsPatch): void {
+		const fields = Object.entries(toolDefaultsPatch)
 			.filter(([, value]) => value !== undefined)
 			.map(([field]) => field);
 		if (fields.length === 0) return;
@@ -350,7 +348,7 @@ export class ToolManager {
 		const { layer } = this.toolState();
 		const toolsLayer: ToolsLayer = {};
 		for (const field of fields) {
-			const value = (patch as Record<string, unknown>)[field];
+			const value = (toolDefaultsPatch as Record<string, unknown>)[field];
 			const inherited = layer[field];
 			layer[field] = isRecord(inherited) && isRecord(value) ? mergeLayers(inherited, value) : value;
 			toolsLayer[field] = layer[field];
@@ -397,8 +395,8 @@ export class ToolManager {
 }
 
 /** 一个进程认识的表。内置工具就是本构建的常量；`options` 只递工具簇设置的端口。 */
-export function createToolManager(options: ToolManagerOptions): ToolManager {
-	return new ToolManager(options);
+export function createToolManager(toolManagerOptions: ToolManagerOptions): ToolManager {
+	return new ToolManager(toolManagerOptions);
 }
 
 // ---------------------------------------------------------------------------- tools.json 的层形状
@@ -428,14 +426,14 @@ function approvalOr(value: unknown): Record<string, boolean> {
 }
 
 /** 工具簇一层补默认后的视图：approval 与 bash 永远整份，tools 与 modes 只在文件真的写了时给出。 */
-function viewOf(layer: ToolsLayer): ToolDefaults {
+function viewOf(toolsLayer: ToolsLayer): ToolDefaults {
 	const toolDefaults: ToolDefaults = {
-		approval: approvalOr(layer.approval),
-		bash: bashOr(layer.bash),
+		approval: approvalOr(toolsLayer.approval),
+		bash: bashOr(toolsLayer.bash),
 	};
-	const tools = stringListOrUndefined(layer.tools);
+	const tools = stringListOrUndefined(toolsLayer.tools);
 	if (tools !== undefined) toolDefaults.tools = tools;
-	const modes = modesOr(layer.modes);
+	const modes = modesOr(toolsLayer.modes);
 	if (modes !== undefined) toolDefaults.modes = modes;
 	return toolDefaults;
 }

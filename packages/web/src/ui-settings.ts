@@ -116,23 +116,23 @@ export function uiSettingsOr(value: unknown): UiSettings {
  * 把一个补丁合并进已有的设置：appearance 嵌套合并（改主题不碰字号），hiddenDirectories 整体
  * 替换，directoryNames 按键合并（空字符串收回一个名字）。返回新的对象，不动传入的那份。
  */
-export function applyUiPatch(settings: UiSettings, patch: UiSettingsPatch): UiSettings {
+export function applyUiPatch(settings: UiSettings, uiSettingsPatch: UiSettingsPatch): UiSettings {
 	const uiSettings: UiSettings = { ...settings };
-	if (patch.appearance !== undefined) {
-		const appearance: Record<string, unknown> = { ...settings.appearance };
-		for (const [key, value] of Object.entries(patch.appearance)) {
+	if (uiSettingsPatch.appearance !== undefined) {
+		const appearance: Record<string, unknown> = { ...uiSettings.appearance };
+		for (const [key, value] of Object.entries(uiSettingsPatch.appearance)) {
 			if (value === undefined) continue;
 			appearance[key] = value;
 		}
 		uiSettings.appearance = appearance as unknown as AppearanceSettings;
 	}
-	if (patch.hiddenDirectories !== undefined) {
-		if (patch.hiddenDirectories.length === 0) delete uiSettings.hiddenDirectories;
-		else uiSettings.hiddenDirectories = patch.hiddenDirectories;
+	if (uiSettingsPatch.hiddenDirectories !== undefined) {
+		if (uiSettingsPatch.hiddenDirectories.length === 0) delete uiSettings.hiddenDirectories;
+		else uiSettings.hiddenDirectories = uiSettingsPatch.hiddenDirectories;
 	}
-	if (patch.directoryNames !== undefined) {
-		const merged: Record<string, string> = { ...(settings.directoryNames ?? {}) };
-		for (const [path, name] of Object.entries(patch.directoryNames)) merged[path] = name;
+	if (uiSettingsPatch.directoryNames !== undefined) {
+		const merged: Record<string, string> = { ...(uiSettings.directoryNames ?? {}) };
+		for (const [path, name] of Object.entries(uiSettingsPatch.directoryNames)) merged[path] = name;
 		if (Object.keys(merged).length === 0) delete uiSettings.directoryNames;
 		else uiSettings.directoryNames = merged;
 	}
@@ -175,8 +175,8 @@ function readFromLocalStorage(): UiSettings {
 	}
 }
 
-function writeToLocalStorage(settings: UiSettings): void {
-	window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+function writeToLocalStorage(uiSettings: UiSettings): void {
+	window.localStorage.setItem(STORAGE_KEY, JSON.stringify(uiSettings));
 }
 
 /** 读出本窗口的 UI 设置：外壳桥优先，浏览器回落 localStorage。 */
@@ -194,11 +194,11 @@ export async function loadUiSettings(): Promise<UiSettings> {
 }
 
 /** 写回本窗口的 UI 设置：外壳桥优先，浏览器回落 localStorage。 */
-export async function saveUiSettings(settings: UiSettings): Promise<void> {
+export async function saveUiSettings(uiSettings: UiSettings): Promise<void> {
 	const bridge = (window as unknown as { desktop?: UiSettingsBridge }).desktop;
 	if (bridge?.writeUiSettings !== undefined) {
-		await bridge.writeUiSettings(settings);
+		await bridge.writeUiSettings(uiSettings);
 		return;
 	}
-	writeToLocalStorage(settings);
+	writeToLocalStorage(uiSettings);
 }

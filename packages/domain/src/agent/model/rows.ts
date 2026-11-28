@@ -115,8 +115,8 @@ export function isUnconfigured(model: { name: string }): boolean {
 }
 
 /** 选择所点名的行，没有行应答时为 undefined。 */
-export function rowFor(choice: ModelChoice, catalog: readonly ModelConfig[]): ModelConfig | undefined {
-	return catalog.find((candidate) => candidate.name === choice.name);
+export function rowFor(modelChoice: ModelChoice, catalog: readonly ModelConfig[]): ModelConfig | undefined {
+	return catalog.find((candidate) => candidate.name === modelChoice.name);
 }
 
 /**
@@ -128,22 +128,32 @@ export function rowFor(choice: ModelChoice, catalog: readonly ModelConfig[]): Mo
  * 东西。保留被选的名字而不是替换掉：窗口看着一个行被删掉的会话时，该说的是它失去了哪个模型，
  * 而不是它没有模型。
  */
-export function rowOrPlaceholder(choice: ModelChoice, catalog: readonly ModelConfig[]): ModelConfig {
-	const row = rowFor(choice, catalog);
+export function rowOrPlaceholder(modelChoice: ModelChoice, catalog: readonly ModelConfig[]): ModelConfig {
+	const row = rowFor(modelChoice, catalog);
 	if (row !== undefined) return row;
-	return choice.name === undefined ? { ...PLACEHOLDER_CONFIG } : { ...PLACEHOLDER_CONFIG, name: choice.name };
+	return modelChoice.name === undefined ? { ...PLACEHOLDER_CONFIG } : { ...PLACEHOLDER_CONFIG, name: modelChoice.name };
+}
+
+/**
+ * 一行是不是占位行：没有任何目录行应答这个选择。
+ *
+ * `rowOrPlaceholder` 把缺席的行折成占位事实（wire id 是保留的 `no-model`），所以「选择要点的行
+ * 在不在目录里」在拿到配置行之后仍要能回答——记录选择时它决定要不要写 wire id（没有可写的）。
+ */
+export function isPlaceholderRow(config: ModelConfig): boolean {
+	return config.id === UNCONFIGURED_MODEL_ID;
 }
 
 /**
  * 一个选择所点名的模型：在目录里现查、现建、只用于一次请求、用完即丢。
  *
  * 查找按名字——行的名字是它的身份——且在这里、每次构造时进行，而不是提前铺进选择里。这正是让
- * 一把修正的密钥、一个挪走的端点、一个改过的窗口无需任何失效步骤、无需任何同步就抵达下一次请求
- * 的原因：没有副本会变陈旧。档位在 `createModel` 里规范化，应用叫不出名字的字符串落在 "off"，
- * 而不是端点会拒绝的值上。
+ * 一把修正的密钥、一个挪走的端点、一个改过的窗口无需任何失效步骤、无需任何同步就抵达下一次构造
+ * 的原因：没有副本会变陈旧（编排层现在每个运行构造一次，ADR-0069）。档位在 `createModel` 里
+ * 规范化，应用叫不出名字的字符串落在 "off"，而不是端点会拒绝的值上。
  */
-export function modelFor(choice: ModelChoice, catalog: readonly ModelConfig[]): Model {
-	return createModel(rowOrPlaceholder(choice, catalog), choice.thinkingLevel);
+export function modelFor(modelChoice: ModelChoice, catalog: readonly ModelConfig[]): Model {
+	return createModel(rowOrPlaceholder(modelChoice, catalog), modelChoice.thinkingLevel);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

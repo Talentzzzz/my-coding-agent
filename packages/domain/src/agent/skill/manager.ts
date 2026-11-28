@@ -43,8 +43,8 @@ export class SkillManager {
 	/** domain 对存储的唯一端口（ADR-0036）：收集转发它的 `collectSkills`（infra 的 `SkillStore` 实现）。 */
 	private readonly repository: AgentRepository;
 
-	constructor(repository: AgentRepository) {
-		this.repository = repository;
+	constructor(agentRepository: AgentRepository) {
+		this.repository = agentRepository;
 	}
 
 	/**
@@ -113,12 +113,17 @@ export class SkillManager {
 	 * 点名技能的展开：prompt 开头的连续 `/名字`，若与某个带正文的技能同名，那一段被替换成这个
 	 * 技能的**全部**（名字、描述、路径与正文，见 {@link skillBlockOf}）——点名即装载。没有命中
 	 * 任何展开时原引用返回。
+	 *
+	 * 点名只可能出现在开头的文本里（字符串内容，或 blocks 的第一个文本块）；带图片的消息展开那
+	 * 一个块，其余块顺序不变。
 	 */
-	private expandPrompt(prompt: Message, skills: readonly Skill[]): Message {
+	private expandPrompt(message: Message, skills: readonly Skill[]): Message {
 		const byName = new Map(skills.filter((skill) => skill.content !== undefined).map((skill) => [skill.name, skill]));
-		if (byName.size === 0 || prompt.role !== "user" || typeof prompt.content !== "string") return prompt;
+		if (byName.size === 0 || message.role !== "user") return message;
+		const leading = leadingUserText(message);
+		if (leading === undefined) return message;
+		let text: string = leading;
 		const parts: string[] = [];
-		let text = prompt.content;
 		for (;;) {
 			const rest = text.replace(/^\s+/, "");
 			const match = SKILL_INVOCATION.exec(rest);
@@ -127,9 +132,11 @@ export class SkillManager {
 			parts.push(skillBlockOf(skill));
 			text = rest.slice(match[0].length);
 		}
-		if (parts.length === 0) return prompt;
+		if (parts.length === 0) return message;
 		const tail = text.trim();
-		return { ...prompt, content: tail.length === 0 ? parts.join("\n\n") : [...parts, tail].join("\n\n") };
+		const expanded = tail.length === 0 ? parts.join("\n\n") : [...parts, tail].join("\n\n");
+		if (typeof message.content === "string") return { ...message, content: expanded };
+		return { ...message, content: [{ type: "text", text: expanded }, ...message.content.slice(1)] };
 	}
 
 	/**
@@ -140,8 +147,9 @@ export class SkillManager {
 	 */
 	private designatedNamesOf(prompt: Message | undefined): ReadonlySet<string> {
 		const names = new Set<string>();
-		if (prompt === undefined || prompt.role !== "user" || typeof prompt.content !== "string") return names;
-		let text = prompt.content;
+		const leading = leadingUserText(prompt);
+		if (leading === undefined) return names;
+		let text: string = leading;
 		for (;;) {
 			const rest = text.replace(/^\s+/, "");
 			const match = SKILL_INVOCATION.exec(rest);
@@ -151,6 +159,19 @@ export class SkillManager {
 		}
 		return names;
 	}
+}
+
+/**
+ * 消息开头可点名的文本：字符串内容本身，或 blocks 的第一个块——且只有它是文本时。
+ *
+ * 点名的语法是「消息开头」的 `/名字`，所以图片先到（或根本没有文本）时没有点名；展开也只动被
+ * 读到的那一块，图片与其余块顺序不变。
+ */
+function leadingUserText(prompt: Message | undefined): string | undefined {
+	if (prompt === undefined || prompt.role !== "user") return undefined;
+	if (typeof prompt.content === "string") return prompt.content;
+	const first = prompt.content[0];
+	return first !== undefined && first.type === "text" ? first.text : undefined;
 }
 
 /** `/名字` 的点名 token：技能名的合法字符集，紧跟在斜杠后、到空白为止。字符集与 infra 的

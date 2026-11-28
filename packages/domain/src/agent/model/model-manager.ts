@@ -33,8 +33,8 @@ import { coerceModelConfig } from "./rows.ts";
 export class ModelManager {
 	private readonly agentRepository: AgentRepository;
 
-	constructor(options: ModelManagerOptions) {
-		this.agentRepository = options.agentRepository;
+	constructor(modelManagerOptions: ModelManagerOptions) {
+		this.agentRepository = modelManagerOptions.agentRepository;
 	}
 
 	/**

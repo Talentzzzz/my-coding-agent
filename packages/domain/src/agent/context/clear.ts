@@ -86,12 +86,12 @@ function refetchableToolName(message: Message): string | undefined {
  * 也问的是根本不带清空记录的视图。无论是什么掏空了 result，模型读到的都是通知，而按设计一条通知
  * 和另一条无法区分。
  */
-export function isClearedToolResult(message: ToolResultMessage): boolean {
-	const content = message.content;
+export function isClearedToolResult(toolResultMessage: ToolResultMessage): boolean {
+	const content = toolResultMessage.content;
 	return (
 		content.length === 1 &&
 		content[0]?.type === "text" &&
-		content[0].text === clearedToolResultText(message.toolName)
+		content[0].text === clearedToolResultText(toolResultMessage.toolName)
 	);
 }
 

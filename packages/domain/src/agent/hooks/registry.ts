@@ -20,7 +20,7 @@ export function createHooks(): Hooks {
 	// 两个边缘——`on` 和 `apply`——做类型断言，中间的任何东西都不用。
 	const handlers = new Map<HookName, AnyHandler[]>();
 
-	const registry: Hooks = {
+	const hooks: Hooks = {
 		on<TName extends HookName>(name: TName, handler: HookMap[TName]): () => void {
 			const entry = handler as AnyHandler;
 			const registered = handlers.get(name) ?? [];
@@ -32,8 +32,8 @@ export function createHooks(): Hooks {
 				if (index !== -1) registered.splice(index, 1);
 			};
 		},
-		async apply<TName extends HookName>(name: TName, event: HookEvent<TName>): Promise<HookResult<TName>> {
-			let current: Record<string, unknown> = { ...event };
+		async apply<TName extends HookName>(name: TName, hookEvent: HookEvent<TName>): Promise<HookResult<TName>> {
+			let current: Record<string, unknown> = { ...hookEvent };
 			let decided: Record<string, unknown> | undefined;
 			for (const handler of handlers.get(name) ?? []) {
 				const answer = await handler(current as never);
@@ -48,7 +48,7 @@ export function createHooks(): Hooks {
 		},
 	};
 
-	return registry;
+	return hooks;
 }
 
 /** 处理器真正设置的字段：省略一个字段不是抹掉先前设置的指令。 */

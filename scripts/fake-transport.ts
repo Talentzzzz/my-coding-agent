@@ -160,8 +160,8 @@ function assistantContentToText(content: Array<TextContent | ThinkingContent | T
 		.join("\n");
 }
 
-function toolResultToText(message: ToolResultMessage): string {
-	return [message.toolName, ...message.content.map((block) => contentToText([block]))].join("\n");
+function toolResultToText(toolResultMessage: ToolResultMessage): string {
+	return [toolResultMessage.toolName, ...toolResultMessage.content.map((block) => contentToText([block]))].join("\n");
 }
 
 function messageToText(message: Message): string {
@@ -183,12 +183,12 @@ function serializeContext(context: Context): string {
  * 缓存读与缓存写保持为零：这个替身从队列作答而不是从 provider 作答，没有 prompt-cache 身份
  * 可以用来模拟。
  */
-function withUsageEstimate(message: AssistantMessage, context: Context): AssistantMessage {
+function withUsageEstimate(assistantMessage: AssistantMessage, context: Context): AssistantMessage {
 	const input = estimateTokens(serializeContext(context));
-	const outputTokens = estimateTokens(assistantContentToText(message.content));
+	const outputTokens = estimateTokens(assistantContentToText(assistantMessage.content));
 
 	return {
-		...message,
+		...assistantMessage,
 		usage: {
 			input,
 			output: outputTokens,
@@ -213,8 +213,8 @@ function splitStringByTokenSize(text: string, minTokenSize: number, maxTokenSize
 }
 
 /** 把一份剧本化回答重新盖成*这个*请求的回答的戳，无论哪一行问的。 */
-function cloneMessage(message: AssistantMessage, model: Model<string>): AssistantMessage {
-	const cloned = structuredClone(message);
+function cloneMessage(assistantMessage: AssistantMessage, model: Model<string>): AssistantMessage {
+	const cloned = structuredClone(assistantMessage);
 	return {
 		...cloned,
 		api: model.api,
@@ -237,8 +237,8 @@ function createErrorMessage(error: unknown, model: Model<string>): AssistantMess
 	};
 }
 
-function createAbortedMessage(partial: AssistantMessage): AssistantMessage {
-	return { ...partial, stopReason: "aborted", errorMessage: "Request was aborted", timestamp: nextStamp() };
+function createAbortedMessage(assistantMessage: AssistantMessage): AssistantMessage {
+	return { ...assistantMessage, stopReason: "aborted", errorMessage: "Request was aborted", timestamp: nextStamp() };
 }
 
 function scheduleChunk(chunk: string, tokensPerSecond: number | undefined): Promise<void> {
@@ -348,27 +348,27 @@ async function streamWithDeltas(
  * 每次调用 shift 一步。空队列是一个错误消息而不是挂起，这样耗尽剧本回答的 smoke 会在需要答案的
  * 那条断言上失败，而不是在 watchdog 上失败。
  */
-export function createFakeTransport(options: FakeTransportOptions = {}): FakeTransport {
+export function createFakeTransport(fakeTransportOptions: FakeTransportOptions = {}): FakeTransport {
 	const minTokenSize = Math.max(
 		1,
-		Math.min(options.tokenSize?.min ?? DEFAULT_MIN_TOKEN_SIZE, options.tokenSize?.max ?? DEFAULT_MAX_TOKEN_SIZE),
+		Math.min(fakeTransportOptions.tokenSize?.min ?? DEFAULT_MIN_TOKEN_SIZE, fakeTransportOptions.tokenSize?.max ?? DEFAULT_MAX_TOKEN_SIZE),
 	);
-	const maxTokenSize = Math.max(minTokenSize, options.tokenSize?.max ?? DEFAULT_MAX_TOKEN_SIZE);
-	const tokensPerSecond = options.tokensPerSecond;
+	const maxTokenSize = Math.max(minTokenSize, fakeTransportOptions.tokenSize?.max ?? DEFAULT_MAX_TOKEN_SIZE);
+	const tokensPerSecond = fakeTransportOptions.tokensPerSecond;
 	const fakeState: FakeState = { callCount: 0, apiKeys: [], thinkingLevels: [] };
 	let pendingFakeResponseStepList: FakeResponseStep[] = [];
 
 	const resolveResponse = async (
-		step: FakeResponseStep,
+		fakeResponseStep: FakeResponseStep,
 		context: Context,
 		streamOptions: ModelPortRequestOptions | undefined,
 		model: Model<string>,
 	): Promise<AssistantMessage> => {
-		const resolved = typeof step === "function" ? await step(context, streamOptions, fakeState, model) : step;
+		const resolved = typeof fakeResponseStep === "function" ? await fakeResponseStep(context, streamOptions, fakeState, model) : fakeResponseStep;
 		return withUsageEstimate(cloneMessage(resolved, model), context);
 	};
 
-	const stream = (model: Model<string>, context: Context, streamOptions?: ModelPortRequestOptions) => {
+	const stream = (model: Model<string>, context: Context, modelPortRequestOptions?: ModelPortRequestOptions) => {
 		const assistantMessageEventStream = createAssistantMessageEventStream();
 		const step = pendingFakeResponseStepList.shift();
 		fakeState.callCount++;
@@ -388,8 +388,8 @@ export function createFakeTransport(options: FakeTransportOptions = {}): FakeTra
 					assistantMessageEventStream.end(message);
 					return;
 				}
-				const message = await resolveResponse(step, context, streamOptions, model);
-				await streamWithDeltas(assistantMessageEventStream, message, minTokenSize, maxTokenSize, tokensPerSecond, streamOptions?.signal);
+				const message = await resolveResponse(step, context, modelPortRequestOptions, model);
+				await streamWithDeltas(assistantMessageEventStream, message, minTokenSize, maxTokenSize, tokensPerSecond, modelPortRequestOptions?.signal);
 			} catch (error) {
 				const message = createErrorMessage(error, model);
 				assistantMessageEventStream.push({ type: "error", reason: "error", error: message });

@@ -7,7 +7,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSession, SessionManager, type Session } from "@my-agent/domain";
+import { SessionManager, type Session } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
 
 /** legacy settings.json（迁移源）。 */
@@ -201,7 +201,7 @@ process.stdout.write("\nsessions：零参 new SessionManager() 照旧可用，�
 	try {
 		// 零参构造随端口必填消亡（spec §5.2）；袋式方法照常工作——未诞生的袋写快照不触端口。
 		const zeroArg = sessionsOf(workRoot);
-		const session: Session = createSession(workRoot, join(workRoot, "store"));
+		const session: Session = zeroArg.createSession(workRoot);
 		zeroArg.setThinkingLevel(session, "high");
 		check("端口构造的门面照常工作", zeroArg.getRecordedToolConfig(session).mode === undefined);
 

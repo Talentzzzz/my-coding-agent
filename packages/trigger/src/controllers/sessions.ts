@@ -10,7 +10,6 @@ import {
 	type ModelInput,
 	shortenTitle,
 	type ModelOption,
-	type ModelSelection,
 	type SessionRow,
 	type SessionSnapshot,
 	type SettingsPatch,
@@ -18,11 +17,10 @@ import {
 	type ModelConfig,
 	type SessionGroup,
 	type SessionHistory,
+	InvalidDirectoryError,
 	UnknownSessionError,
 } from "@my-agent/domain";
-import { resolve } from "node:path";
 import { httpStatus } from "../http/errors.ts";
-import { cwdForCreate } from "../paths.ts";
 // listener 词汇的声明半住 ../types.ts：接口集中一份。
 import type { BirthRequest, PromptRequest, SessionListener } from "../types.ts";
 
@@ -167,32 +165,32 @@ export class SystemController {
 	 *
 	 * 比 {@link SessionController.updateConfig} 更窄，刻意的：这些是窗口自身运行所依赖的默认值，在任何会话存在之前就要读取，所以不能住在会话上。这里的 `approval` 因此是**目录默认值**——从未选择过的会话打开时的基准——不是运行中会话自己的应答，后者作为 config patch 走那个会话。`model` 是*新*会话起步的行；活会话所在的模型是 composer 的，随消息到达服务器而不是走这里。`tools` 是全局默认激活集，整份发送，与会话级端点自己的契约相同——而会话记录的选择仍然压过它，所以这里任何东西都到不了已经选过的会话。`modes` 是预设列表整份发送（ADR-0004）：把它应用到会话上是那个会话自己的两条命令，不是这个 patch。外观与目录视图不在这里——它们随 UI 簇迁往客户端存储（ADR-0029）。
 	 */
-	updateSettings(patch: SettingsPatch): { settings: GlobalSettingsSnapshot } {
-		if (patch.model !== undefined) {
+	updateSettings(settingsPatch: SettingsPatch): { settings: GlobalSettingsSnapshot } {
+		if (settingsPatch.model !== undefined) {
 			// 不指名任何行的默认值被拒绝而不是存储：`selectModel` 会回退到第一行，这里的拼写错误会表现为一个悄悄不起作用的偏好。行是 orchestrator 的、经 facade 新鲜读取，所以面板加载之后被删掉的行也会被抓到。
-			if (this.agent.getModelConfigList().find((userModel) => userModel.name === patch.model) === undefined) {
-				throw httpStatus.conflict(`Unknown model: ${patch.model}`);
+			if (this.agent.getModelConfigList().find((userModel) => userModel.name === settingsPatch.model) === undefined) {
+				throw httpStatus.conflict(`Unknown model: ${settingsPatch.model}`);
 			}
 		}
 
-		if (patch.thinkingLevel !== undefined) {
+		if (settingsPatch.thinkingLevel !== undefined) {
 			// 空串是「收回为未设置」的写法（读半把它读成缺席）；其余必须指名一个本构建认识的档位——
 			// 拼写错误被拒绝而不是悄悄读成 `off`。
-			if (patch.thinkingLevel.length > 0 && !(getSupportedThinkingLevelList() as string[]).includes(patch.thinkingLevel)) {
-				throw httpStatus.conflict(`Unknown thinking level: ${patch.thinkingLevel}`);
+			if (settingsPatch.thinkingLevel.length > 0 && !(getSupportedThinkingLevelList() as string[]).includes(settingsPatch.thinkingLevel)) {
+				throw httpStatus.conflict(`Unknown thinking level: ${settingsPatch.thinkingLevel}`);
 			}
 		}
 
-		if (patch.mode !== undefined) {
+		if (settingsPatch.mode !== undefined) {
 			// 空串是「收回为内置默认」的写法；其余必须指名一个现行模式——与会话级 config patch 的
 			// 指针同一条规则：指向不存在的预设被拒绝，而不是按默认悄悄跑。
-			if (patch.mode.length > 0 && patch.mode !== DEFAULT_MODE_NAME) {
-				const named = (this.agent.getGlobalSettings().modes ?? []).some((mode) => mode.name === patch.mode);
-				if (!named) throw httpStatus.conflict(`Unknown mode: ${patch.mode}`);
+			if (settingsPatch.mode.length > 0 && settingsPatch.mode !== DEFAULT_MODE_NAME) {
+				const named = (this.agent.getGlobalSettings().modes ?? []).some((mode) => mode.name === settingsPatch.mode);
+				if (!named) throw httpStatus.conflict(`Unknown mode: ${settingsPatch.mode}`);
 			}
 		}
 
-		this.agent.applySettings(patch);
+		this.agent.applySettings(settingsPatch);
 		return this.globalSettingsSnapshot();
 	}
 
@@ -225,10 +223,10 @@ export class SessionController {
 	 */
 	private readonly listeners: SessionListener;
 
-	constructor(agent: Agent, cwd: string, listeners: SessionListener = {}) {
+	constructor(agent: Agent, cwd: string, sessionListener: SessionListener = {}) {
 		this.agent = agent;
 		this.cwd = cwd;
-		this.listeners = listeners;
+		this.listeners = sessionListener;
 	}
 
 	/**
@@ -257,58 +255,44 @@ export class SessionController {
 	/**
 	 * 出生证明：让一个会话与它的第一条消息在同一个请求里原子出生（ADR-0021）。
 	 *
+	 * 本方法只做三件传输层的事：把未指名的落点补成服务器自己的 root（这是启动配置，不是领域
+	 * 逻辑）、把失败映射成 status、把新行的发布交给 listener。落点的解析与重建、模式的校验、模型
+	 * 选择都随 `createAndPrompt` 一起住编排层（ADR-0065）。
+	 *
 	 * 返回 id 而不是任何会话对象：会话是两个文件，进程里没有副本（ADR-0013）。客户端接下来发送的 mux `open` 帧。id
 	 * 由服务端铸（客户端不指名，避免路径注入与碰撞），两个文件在这一个请求里同时落盘——服务端在第
 	 * 一条消息之前完全无状态，不存在「创建了但没说过话」的中间态。
 	 *
-	 * body 里的 `text` 必填：它就是第一条消息，没有它的出生不成其为出生。`cwd` 决定会话
-	 * 落在哪。未定义保持服务器自己的 root。`mode` / `model` / `thinkingLevel` 是随第一条消息出发的
-	 * 选择——模式指针与模型行在出生写入之前落到快照上，未知名字是 409，对齐既有会话上的同类变更；
-	 * `behavior` 随消息携带，出生时不可能有在飞的运行，它只是协议上的随行者。
+	 * body 里的第一条消息由 `text` 与可选的 `images` 合成（解析与形状校验在 `requests.ts`）：两者
+	 * 至少有一个非空，没有它的出生不成其为出生。`cwd` 决定会话落在哪，
+	 * 未定义保持服务器自己的 root。`mode` / `model` / `modelId` / `thinkingLevel` 是随第一条消息出发的
+	 * 选择——`model` 与 `modelId` 必填（出生不替客户端挑默认行），其余原样转发。坏路径、缺模型是 400，
+	 * 未知模式是 409（请求被理解了，会话不接受
+	 * 这个值），与既有会话上的同类变更同一条规则。
 	 *
 	 * 应答只指名新 id：侧栏的行随通道的 `session_row` 帧到达（birth 的 listener 同一拍刷新它），
 	 * 列表不再随应答走——唯一的窗口客户端从不读它，第二个写入者只会让一行说谎。
 	 */
-	async birth(request: BirthRequest): Promise<{ sessionId: string }> {
-		const { text, cwd, behavior, mode, model, thinkingLevel } = request;
-		// 请求体已由路由表读成 {@link BirthRequest}（形状错误在那里就是 400）。目录在这里解析，让
-		// 列表指名的目录与真正写入的目录是同一个，无论请求以什么写法到达。检查也在这里跑，因为
-		// "坏路径是请求的错"是一个 status 决定，而 status 决定在这里做；出生路径
-		// （`cwdForCreate`）随后再跑一遍，让任何内部调用者都无法绕过检查写入会话。
-		const absRoot = cwd !== undefined && cwd.length > 0 ? resolve(cwd) : undefined;
-		if (absRoot !== undefined) {
-			try {
-				// 本机器已经存有会话的目录在消失时被放回来：用户在我们背后重命名了文件夹，而他们看到的组仍是那个路径。
-				await cwdForCreate(this.agent, absRoot);
-			} catch (error) {
-				throw httpStatus.badRequest(messageOf(error));
-			}
+	async birth(birthRequest: BirthRequest): Promise<{ sessionId: string }> {
+		// 出生必须点名模型：名字与 wire id 两半都由客户端给全，服务端不替它挑默认行。
+		if (birthRequest.model === undefined || birthRequest.modelId === undefined) {
+			throw httpStatus.badRequest("a birth must name a model (`model` and `modelId`)");
 		}
-		// 模式指针与模型行在出生写入之前落到快照上；两者都缺席时整份选择缺席，让会话按自己的
-		// 默认值起步，而不是被一份空选择覆盖。
-		const selection: ModelSelection | undefined =
-			model === undefined && thinkingLevel === undefined
-				? undefined
-				: {
-						...(model === undefined ? {} : { model }),
-						...(thinkingLevel === undefined ? {} : { thinkingLevel }),
-					};
-		let sessionId: string;
 		try {
-			// 未指名落点的请求用服务器自己的 root——它从这里读，与健康检查读的是同一个值。
-			const target = absRoot ?? this.cwd;
-			sessionId = await this.agent.createAndPrompt(target, text, {
-				...(behavior === undefined ? {} : { behavior }),
-				...(mode === undefined ? {} : { mode }),
-				...(selection === undefined ? {} : { selection }),
+			// 未指名的落点（缺席或空串）补成服务器自己的 root——这是启动配置，不是领域逻辑。
+			const target = birthRequest.cwd !== undefined && birthRequest.cwd.length > 0 ? birthRequest.cwd : this.cwd;
+			const sessionId = await this.agent.createAndPrompt(target, birthRequest.content, birthRequest.mode, {
+				model: birthRequest.model,
+				modelId: birthRequest.modelId,
+				thinkingLevel: birthRequest.thinkingLevel,
 			});
+			this.listeners.onCreated?.(sessionId);
+			return { sessionId };
 		} catch (error) {
-			// 出生请求自己被会话拒绝——未知模式、未知模型——与既有会话上的同类变更一样是冲突：请求
-			// 被理解了，会话不接受这个值。
+			// 坏的落点是请求的错；未知模式、未知模型是冲突。两类都由编排层以类型抛出，这里只做映射。
+			if (error instanceof InvalidDirectoryError) throw httpStatus.badRequest(messageOf(error));
 			throw httpStatus.conflict(messageOf(error));
 		}
-		this.listeners.onCreated?.(sessionId);
-		return { sessionId };
 	}
 
 	/**
@@ -387,20 +371,17 @@ export class SessionController {
 	/**
 	 * 接受一条 prompt。
 	 *
-	 * 202 而不是 200，在消息持久化后立即应答：`session.prompt()` 在*运行*结束时 resolve，那是几分钟之后，在这里 await 它会把请求吊住整整一轮，还让 status code 变成谎言。改为启动并观察这次运行，只有启动失败被上报——存在性 404 从本应答出去，其余写在会话自己的流上，因为到那时已经没有响应可以上报了。
+	 * 202 而不是 200，在运行起步后立即应答：`session.prompt()` 在*运行*结束时 resolve，那是几分钟之后，在这里 await 它会把请求吊住整整一轮，还让 status code 变成谎言。改为启动并观察这次运行，只有启动失败被上报——存在性 404 从本应答出去，其余写在会话自己的流上，因为到那时已经没有响应可以上报了。消息本身在引擎的第一个取走点落盘（ADR-0066），所以 202 承诺的是「已接受、运行已在飞」，不是「消息已在盘上」。
 	 *
 	 * `behavior` 决定运行中发来的 prompt 怎么办——`steer` 在运行中那一轮的下一个 drain 点注入，`followUp` 等这一轮结束。
 	 *
-	 * `model` 和 `thinkingLevel` 是 composer 自己的选择，它们随消息到达而不是作为独立的配置变更，因为两者在被用来发出一个请求之前都不为真：选模型不是会话记录碰巧遭遇的事，而没有请求以其发出的档位从未生效过。它们与其余字段一起验证，坏的在持久化之前就被拒绝，被拒的选择让会话分毫未动。
+	 * `model` / `modelId` 和 `thinkingLevel` 是 composer 自己的选择，它们随消息到达而不是作为独立的配置变更，因为两者在被用来发出一个请求之前都不为真：选模型不是会话记录碰巧遭遇的事，而没有请求以其发出的档位从未生效过。它们与其余字段一起验证，坏的在持久化之前就被拒绝，被拒的选择让会话分毫未动。
 	 */
-	async prompt(sessionId: string, request: PromptRequest): Promise<{ accepted: true }> {
-		const { text, behavior, model, thinkingLevel } = request;
+	async prompt(sessionId: string, promptRequest: PromptRequest): Promise<{ accepted: true }> {
+		const { content, behavior, model, modelId, thinkingLevel } = promptRequest;
 		const agent = this.agent;
-		const selection: ModelSelection = {
-			...(model === undefined ? {} : { model }),
-			...(thinkingLevel === undefined ? {} : { thinkingLevel }),
-		};
-		// `prompt()` 在第一个 await 之前持久化消息并把运行标记为 streaming，所以这条应答返回时消息已在盘上、`running` 已为真。
+		// `prompt()` 在第一个 await 之前把运行标记为 streaming（消息在第一个取走点才落盘，ADR-0066），
+		// 所以这条应答返回时运行已在飞，但不承诺消息已在盘上。
 		// 它的 promise 在运行结束时才 resolve——在飞的运行不能在这里等。但无所指的 id 在 prompt
 		// 起步的同步链里就被 open 拒绝（startPromptedRun → getSessionBySessionId），这个立即的失败
 		// 要让本应答以 404 出去：拒绝的到达隔着一跳内部的 await，一个宏任务轮（setImmediate，让出
@@ -412,7 +393,7 @@ export class SessionController {
 		// 宏任务轮过去（404 已应答或应答已成功返回）之后，存在性拒绝不再有浮出的路，改走上报通道。
 		let floated = false;
 		agent
-			.prompt(sessionId, text, { ...(behavior === undefined ? {} : { behavior }), selection })
+			.prompt(sessionId, content, { behavior, model, modelId, thinkingLevel })
 			.catch((error: unknown) => {
 				if (error instanceof UnknownSessionError && !floated) startFailure ??= error;
 				else this.onRunFailure(sessionId, messageOf(error));
@@ -440,16 +421,35 @@ export class SessionController {
 	}
 
 	/**
+	 * 继续一个停在未完成尾巴上的会话（ADR-0070）。
+	 *
+	 * 不写用户消息：编排层拿账本重放出的上下文接着跑，尾部若有悬空工具调用，恢复遍让它重新过闸门。
+	 * 与 prompt 相同的 202 语义——接受的是「运行已起步」，运行本身在流上报告自己。
+	 *
+	 * 未知 id 以 {@link UnknownSessionError} 拒绝，transport 应答 404；没有可继续的尾巴、运行在飞、
+	 * 或正停在闸门上等待答案，都是 409——请求被理解，但会话此刻不接受这次继续。
+	 */
+	async resume(sessionId: string): Promise<{ accepted: true }> {
+		try {
+			this.agent.resume(sessionId);
+		} catch (error) {
+			if (error instanceof UnknownSessionError) throw error;
+			throw httpStatus.conflict(messageOf(error));
+		}
+		return { accepted: true };
+	}
+
+	/**
 	 * 修改会话的模式指针与队列模式。
 	 *
 	 * 是 patch，所以字段相互独立：客户端只发变动了的，被拒的值不碰会话的其他设置。
 	 *
 	 * 模型和思考档位不在这里。两者都是 composer 的，随它们所属的消息走（`prompt`），因为没有以其发出请求的选择不是会话所处的状态。
 	 */
-	async updateConfig(sessionId: string, patch: ConfigPatch): Promise<{ session: SessionSnapshot }> {
+	async updateConfig(sessionId: string, configPatch: ConfigPatch): Promise<{ session: SessionSnapshot }> {
 		const agent = this.agent;
 		try {
-			agent.applyConfig(sessionId, patch);
+			agent.applyConfig(sessionId, configPatch);
 		} catch (error) {
 			// 未知 id 的存在性 404 沿命令自己的路径来（getSessionBySessionId → open），不属于冲突；
 			// 会话不能接受的一个模式名或队列模式：请求被理解并被拒绝，是冲突而不是坏请求。

@@ -16,13 +16,13 @@ function check(label: string, condition: boolean, detail = ""): void {
 	if (!condition) failures += 1;
 }
 
-function all(root: FakeNode, className: string): FakeNode[] {
+function all(fakeNode: FakeNode, className: string): FakeNode[] {
 	const fakeNodeList: FakeNode[] = [];
-	const walk = (node: FakeNode): void => {
-		if (node.classList.contains(className)) fakeNodeList.push(node);
-		for (const child of node.children) walk(child);
+	const walk = (fakeNode: FakeNode): void => {
+		if (fakeNode.classList.contains(className)) fakeNodeList.push(fakeNode);
+		for (const child of fakeNode.children) walk(child);
 	};
-	walk(root);
+	walk(fakeNode);
 	return fakeNodeList;
 }
 
@@ -52,8 +52,8 @@ function handlers(): SettingsHandlers {
 /**
  * 一个字段的标签，按表单绘制的方式读取：每个字段都在其控件上方放一个 `settings-label`。
  */
-function fieldLabels(form: FakeNode): (string | undefined)[] {
-	return all(form, "model-field").map((field) => {
+function fieldLabels(fakeNode: FakeNode): (string | undefined)[] {
+	return all(fakeNode, "model-field").map((field) => {
 		const label = field.children.find((child) => child.classList.contains("settings-label"));
 		return label?.textContent;
 	});

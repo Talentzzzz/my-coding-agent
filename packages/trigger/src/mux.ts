@@ -38,15 +38,15 @@ export class MuxServer {
 	/** 握手没带 `?cwd=` 时用的目录：服务器自己启动时的目录。 */
 	readonly defaultCwd: string;
 
-	constructor(controller: MuxController, options: ResolvedMuxOptions, defaultCwd: string) {
-		this.controller = controller;
-		this.options = options;
+	constructor(muxController: MuxController, resolvedMuxOptions: ResolvedMuxOptions, defaultCwd: string) {
+		this.controller = muxController;
+		this.options = resolvedMuxOptions;
 		this.defaultCwd = defaultCwd;
-		this.pingTimer = setInterval(() => this.pingAll(), options.pingIntervalMs);
+		this.pingTimer = setInterval(() => this.pingAll(), resolvedMuxOptions.pingIntervalMs);
 		// 永远不是进程保持存活的理由：一个没有窗口开着的服务器仍然必须退出。
 		this.pingTimer.unref();
 
-		this.heartbeatTimer = setInterval(() => this.heartbeatAll(), options.heartbeatIntervalMs);
+		this.heartbeatTimer = setInterval(() => this.heartbeatAll(), resolvedMuxOptions.heartbeatIntervalMs);
 		this.heartbeatTimer.unref();
 	}
 
@@ -59,22 +59,22 @@ export class MuxServer {
 	 *
 	 * 返回的 promise 在开场完成（或被撤销）时落地；连接对象本身由调用者持有，上行帧交给 `handle`。
 	 */
-	async accept(connection: WebSocketConnection, cwd: string): Promise<void> {
+	async accept(webSocketConnection: WebSocketConnection, cwd: string): Promise<void> {
 		if (this.shuttingDown) {
-			connection.close(CLOSE_GOING_AWAY, REASON_SHUTTING_DOWN);
+			webSocketConnection.close(CLOSE_GOING_AWAY, REASON_SHUTTING_DOWN);
 			throw new Error("The server is shutting down");
 		}
 
-		this.connections.add(connection);
+		this.connections.add(webSocketConnection);
 		// 连接自己关掉时（停滞期限、ping 容忍度耗尽）立即收尾：不等下一次 `pingAll` / `heartbeatAll`
 		// 撞见 `isClosed`，否则那条流还在为一个不再有读者的连接翻译帧。自关与外部 `close()` 因此走
 		// 同一条路径；`forget` 幂等。
-		connection.onClose(() => this.forget(connection));
+		webSocketConnection.onClose(() => this.forget(webSocketConnection));
 
-		await this.controller.begin(connection, cwd);
+		await this.controller.begin(webSocketConnection, cwd);
 
 		// `begin` 隔着一次扫盘 await，这期间连接可能已经关闭并从集合里消失：那就不再探测它。
-		if (this.connections.has(connection) && !connection.isClosed) connection.ping();
+		if (this.connections.has(webSocketConnection) && !webSocketConnection.isClosed) webSocketConnection.ping();
 	}
 
 	/**
@@ -85,23 +85,23 @@ export class MuxServer {
 	 * 成什么，而手写 smoke 里一个拼错的动作让窗口再也打不开，代价高于一行日志（见
 	 * `parseClientFrame`）。
 	 */
-	handle(connection: WebSocketConnection, text: string): void {
+	handle(webSocketConnection: WebSocketConnection, text: string): void {
 		// 存活判断只有一个来源：服务器的连接集合。被忘记的连接不再处理任何上行帧。
-		if (!this.connections.has(connection)) return;
+		if (!this.connections.has(webSocketConnection)) return;
 		const incoming = frame.parseClientFrame(text);
 		if (incoming === undefined) {
-			connection.log(`mux: 丢弃一帧看不懂的上行帧（${text.length} 字节）`);
+			webSocketConnection.log(`mux: 丢弃一帧看不懂的上行帧（${text.length} 字节）`);
 			return;
 		}
-		if (incoming.type === "open") this.controller.open(connection, incoming.sessionId);
-		else this.controller.cancel(connection, incoming.sessionId);
+		if (incoming.type === "open") this.controller.open(webSocketConnection, incoming.sessionId);
+		else this.controller.cancel(webSocketConnection, incoming.sessionId);
 	}
 
 	/** 忘记一条已结束的连接：先出集合，再让它放下所有观看，最后关掉 socket。 */
-	forget(connection: WebSocketConnection): void {
-		if (!this.connections.delete(connection)) return;
-		this.controller.dispose(connection);
-		connection.close();
+	forget(webSocketConnection: WebSocketConnection): void {
+		if (!this.connections.delete(webSocketConnection)) return;
+		this.controller.unsubscribeAll(webSocketConnection);
+		webSocketConnection.close();
 	}
 
 	/** 有多少连接开着。测试读它；生产中没有任何东西用。 */
@@ -134,8 +134,8 @@ export class MuxServer {
 }
 
 /** 构建一个带默认值的服务器，或带上测试驱动它们加速所需的任何选项。 */
-export function createMuxServer(controller: MuxController, options: MuxOptions = {}, defaultCwd: string = process.cwd()): MuxServer {
-	return new MuxServer(controller, resolveMuxOptions(options), resolvePath(defaultCwd));
+export function createMuxServer(muxController: MuxController, muxOptions: MuxOptions = {}, defaultCwd: string = process.cwd()): MuxServer {
+	return new MuxServer(muxController, resolveMuxOptions(muxOptions), resolvePath(defaultCwd));
 }
 
 /** 请求 URL 的路径，不含 query。 */

@@ -79,8 +79,8 @@ export class StatusBar {
  * 提示只计一次，无论 provider 怎么计费：从缓存读出的 token 和新的一样花在了请求上，不计它会让
  * 总计与账单对不上。
  */
-function totalTokens(usage: UsageTotals): number {
-	return usage.input + usage.cacheRead + usage.cacheWrite + usage.output;
+function totalTokens(usageTotals: UsageTotals): number {
+	return usageTotals.input + usageTotals.cacheRead + usageTotals.cacheWrite + usageTotals.output;
 }
 
 /**
@@ -89,14 +89,14 @@ function totalTokens(usage: UsageTotals): number {
  * 对会话的每个请求求和，且对整个提示而不是只对新鲜 token："96% 缓存"应该意味着请求几乎免费，
  * 而一个可能超过 100% 的比率说不出这一点。
  */
-function cacheHitRate(usage: UsageTotals): number | undefined {
-	const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
-	return prompt > 0 ? usage.cacheRead / prompt : undefined;
+function cacheHitRate(usageTotals: UsageTotals): number | undefined {
+	const prompt = usageTotals.input + usageTotals.cacheRead + usageTotals.cacheWrite;
+	return prompt > 0 ? usageTotals.cacheRead / prompt : undefined;
 }
 
 /** 会话的提示，按 provider 计费的方式计数。 */
-function promptTokens(usage: UsageTotals): number {
-	return usage.input + usage.cacheRead + usage.cacheWrite;
+function promptTokens(usageTotals: UsageTotals): number {
+	return usageTotals.input + usageTotals.cacheRead + usageTotals.cacheWrite;
 }
 
 function formatTokens(count: number): string {

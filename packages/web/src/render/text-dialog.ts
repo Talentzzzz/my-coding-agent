@@ -21,12 +21,12 @@ import type { TextDialogOptions } from "../types.ts";
  * 与卡片打开时相同的值结算为 `undefined` 而不是提交同一字符串：调用者的操作是"改这个"，按
  * Enter 但什么都没输的卡片什么都没改。这条规则住在这里，让每个调用者都不必重新推导。
  */
-export function askForText(options: TextDialogOptions): Promise<string | undefined> {
+export function askForText(textDialogOptions: TextDialogOptions): Promise<string | undefined> {
 	// 一次一张卡，且被替换的那张被结算而不是仅仅被拿走：被留下一个无路可答的 promise 的调用者，
 	// 会一直等到窗口生命的尽头。
 	open?.finish(undefined);
 	return new Promise((resolve) => {
-		show(options, resolve);
+		show(textDialogOptions, resolve);
 	});
 }
 
@@ -46,22 +46,22 @@ function closeTextDialog(): void {
 	document.removeEventListener("keydown", onEscape, true);
 }
 
-function show(options: TextDialogOptions, settle: (value: string | undefined) => void): void {
+function show(textDialogOptions: TextDialogOptions, settle: (value: string | undefined) => void): void {
 	const overlay = element("div", "text-dialog-overlay", undefined, { role: "presentation" });
 	const card = element("div", "text-dialog", undefined, { role: "dialog", "aria-modal": "true" });
-	card.append(element("div", "text-dialog-title", options.title));
+	card.append(element("div", "text-dialog-title", textDialogOptions.title));
 
 	const input = element("input", "text-dialog-input", undefined, {
 		type: "text",
-		"aria-label": options.label,
+		"aria-label": textDialogOptions.label,
 	});
-	input.value = options.value;
-	card.append(element("label", "text-dialog-label", options.label), input);
-	if (options.hint !== undefined) card.append(element("div", "text-dialog-hint", options.hint));
+	input.value = textDialogOptions.value;
+	card.append(element("label", "text-dialog-label", textDialogOptions.label), input);
+	if (textDialogOptions.hint !== undefined) card.append(element("div", "text-dialog-hint", textDialogOptions.hint));
 
 	const actions = element("div", "text-dialog-actions");
 	const cancel = element("button", "button", "取消", { type: "button" });
-	const confirm = element("button", "button primary", options.confirm, { type: "button" });
+	const confirm = element("button", "button primary", textDialogOptions.confirm, { type: "button" });
 	actions.append(cancel, confirm);
 	card.append(actions);
 	overlay.append(card);
@@ -78,7 +78,7 @@ function show(options: TextDialogOptions, settle: (value: string | undefined) =>
 	};
 	const commit = (): void => {
 		const typed = input.value.trim();
-		finish(typed.length === 0 || typed === options.value.trim() ? undefined : typed);
+		finish(typed.length === 0 || typed === textDialogOptions.value.trim() ? undefined : typed);
 	};
 
 	cancel.addEventListener("click", () => finish(undefined));

@@ -83,7 +83,7 @@ export interface MuxSocket {
 }
 
 /** 构造一个 socket。注入是为了让冒烟测试在没有服务端的情况下驱动状态机。 */
-export type MuxSocketFactory = (handlers: MuxSocketHandlers) => MuxSocket;
+export type MuxSocketFactory = (muxSocketHandlers: MuxSocketHandlers) => MuxSocket;
 
 /**
  * 本层的定时器。
@@ -126,7 +126,7 @@ export interface MuxHandlers {
 	/** 通道变了。窗口唯一的窗口级状态机经由这里上报。 */
 	onChannel(channelState: ChannelState): void;
 	/** 不属于任何会话的载荷：行表、一行变更，或心跳。 */
-	onConnectionItem(item: ConnectionItem): void;
+	onConnectionItem(connectionItem: ConnectionItem): void;
 	/**
 	 * 某条会话流的一个帧。
 	 *
@@ -134,7 +134,7 @@ export interface MuxHandlers {
 	 * `series` 的窗口会被通知两次 —— 一次经 promise，一次经这个 handler。两者是同一个快照，
 	 * 谁也不以谁为条件。
 	 */
-	onStreamMessage(sessionId: string, message: ServerMessage): void;
+	onStreamMessage(sessionId: string, serverMessage: ServerMessage): void;
 	/** 服务端结束了这条流。重连不会重开它；新的 retain 会复活它。 */
 	onStreamEnd(sessionId: string): void;
 	/**
@@ -291,6 +291,12 @@ export interface ViewState {
 	/** 往上翻页的一页已经在路上：防重入，也让 transcript 画出加载中的状态。 */
 	historyLoading?: boolean;
 	streaming: boolean;
+	/**
+	 * 账本尾部有没有没跑完的事（ADR-0070）：为真且不在流式、也没有待审批时，输入区上方出现
+	 * 「继续」横幅。baseline 与 status 帧播种它，`agent_start` 之后由 `streaming` 让位，
+	 * 流的结束清除它。
+	 */
+	resumable: boolean;
 	usage: UsageTotals;
 	approvals: PendingApproval[];
 	/** 循环尚未排干的已接受消息，按服务端最后一次发布的版本。 */
@@ -385,7 +391,7 @@ export interface PanelSettingsPatch {
 // ---------------------------------------------------------------------------
 
 export interface ComposerHandlers {
-	onSubmit(text: string, behavior: PromptBehavior): void;
+	onSubmit(text: string, promptBehavior: PromptBehavior): void;
 	onAbort(): void;
 	onSelectModel(ref: string): void;
 	onSelectLevel(level: string): void;

@@ -74,24 +74,24 @@ interface FakeSocket extends MuxSocket {
 
 function fakeSockets(): { factory: MuxSocketFactory; all: FakeSocket[]; latest(): FakeSocket | undefined } {
 	const fakeSocketList: FakeSocket[] = [];
-	const factory: MuxSocketFactory = (handlers) => {
-		const socket: FakeSocket = {
+	const muxSocketFactory: MuxSocketFactory = (handlers) => {
+		const fakeSocket: FakeSocket = {
 			sent: [],
 			closes: [],
 			send(text) {
-				socket.sent.push(text);
+				fakeSocket.sent.push(text);
 			},
 			close(code, reason) {
-				socket.closes.push({ code, reason });
+				fakeSocket.closes.push({ code, reason });
 				handlers.onClose();
 			},
 			deliver: (text) => handlers.onMessage(text),
 			drop: () => handlers.onClose(),
 		};
-		fakeSocketList.push(socket);
-		return socket;
+		fakeSocketList.push(fakeSocket);
+		return fakeSocket;
 	};
-	return { factory, all: fakeSocketList, latest: () => fakeSocketList.at(-1) };
+	return { factory: muxSocketFactory, all: fakeSocketList, latest: () => fakeSocketList.at(-1) };
 }
 
 /** What the test watched the client do, in the order it happened. */
@@ -109,7 +109,7 @@ function heartbeat(everyMs = 100): string {
 }
 
 /** A snapshot with nothing in it but the fields a caller has to set, for building frames and folds. */
-function snapshot(sessionId: string, phase: SessionPhase = "idle"): SessionSnapshot {
+function snapshot(sessionId: string, sessionPhase: SessionPhase = "idle"): SessionSnapshot {
 	return {
 		id: sessionId,
 		cwd: "/tmp",
@@ -121,17 +121,18 @@ function snapshot(sessionId: string, phase: SessionPhase = "idle"): SessionSnaps
 		messageEntryIds: [],
 		branchGraph: { main: [], branches: [] },
 		leafId: null,
-		phase,
+		phase: sessionPhase,
 		queued: [],
 		retryAttempt: 0,
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, contextWindow: 1000 },
 		pendingApprovals: [],
+		resumable: false,
 	};
 }
 
 /** The opening frame a real server sends before anything else. */
-function baseline(sessionId: string, phase: SessionPhase = "idle"): string {
-	return JSON.stringify({ streamId: sessionId, item: { type: "baseline", session: snapshot(sessionId, phase) } });
+function baseline(sessionId: string, sessionPhase: SessionPhase = "idle"): string {
+	return JSON.stringify({ streamId: sessionId, item: { type: "baseline", session: snapshot(sessionId, sessionPhase) } });
 }
 
 /** Build a client wired to a fake clock and fake sockets, plus the recorder it writes into. */
@@ -153,7 +154,7 @@ function harness(
 		{
 			onChannel: (state) => recorder.channels.push(state),
 			onConnectionItem: (item) => recorder.items.push(item.type),
-			onStreamMessage: (sessionId, message: ServerMessage) => recorder.messages.push(`${sessionId}/${message.type}`),
+			onStreamMessage: (sessionId, serverMessage: ServerMessage) => recorder.messages.push(`${sessionId}/${serverMessage.type}`),
 			onStreamEnd: (sessionId) => recorder.ended.push(sessionId),
 			onStreamError: (sessionId, message) => recorder.errors.push(`${sessionId || "-"}:${message}`),
 		} satisfies MuxHandlers,
@@ -172,13 +173,13 @@ function harness(
 }
 
 /** The uplink frames a socket received, as typed objects. */
-function uplink(socket: FakeSocket): { type: string; sessionId: string }[] {
-	return socket.sent.map((text) => JSON.parse(text) as { type: string; sessionId: string });
+function uplink(fakeSocket: FakeSocket): { type: string; sessionId: string }[] {
+	return fakeSocket.sent.map((text) => JSON.parse(text) as { type: string; sessionId: string });
 }
 
 /** The `open` frames alone. */
-function opens(socket: FakeSocket): { type: string; sessionId: string }[] {
-	return uplink(socket).filter((f) => f.type === "open");
+function opens(fakeSocket: FakeSocket): { type: string; sessionId: string }[] {
+	return uplink(fakeSocket).filter((f) => f.type === "open");
 }
 
 // ---------------------------------------------------------------- 1. liveness
@@ -351,8 +352,8 @@ process.stdout.write("\nmux client: 按 streamId 分派\n");
 
 process.stdout.write("\n行 store：一个写者\n");
 
-function row(id: string, modified: number, phase: SessionPhase = "idle"): SessionRow {
-	return { id, cwd: "/w", createTime: 1, title: id, modifyTime: modified, phase };
+function row(id: string, modified: number, sessionPhase: SessionPhase = "idle"): SessionRow {
+	return { id, cwd: "/w", createTime: 1, title: id, modifyTime: modified, phase: sessionPhase };
 }
 
 {

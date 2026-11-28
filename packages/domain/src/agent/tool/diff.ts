@@ -41,7 +41,7 @@ type Op = { kind: "context" | "add" | "remove"; text: string };
  * `path` 原样携带而不是推导：只有调用方知道 run 的工作目录如何展示该文件，卡片指名的路径与工具
  * 自己的文字相同。
  */
-export function fileDiff(relPath: string, before: string, after: string, options: DiffOptions = {}): FileDiff {
+export function fileDiff(relPath: string, before: string, after: string, diffOptions: DiffOptions = {}): FileDiff {
 	const ops = editScript(splitLines(before), splitLines(after));
 
 	let added = 0;
@@ -62,16 +62,16 @@ export function fileDiff(relPath: string, before: string, after: string, options
 		else diffLineList.push({ kind: "add", oldLine: null, newLine: newLine++, text: op.text });
 	}
 
-	const lines = changedLines(diffLineList, options.context ?? DIFF_CONTEXT);
+	const lines = changedLines(diffLineList, diffOptions.context ?? DIFF_CONTEXT);
 	markRewrites(lines);
 
-	const limit = options.maxLines ?? lines.length;
+	const limit = diffOptions.maxLines ?? lines.length;
 	return {
 		relPath,
 		lines: lines.slice(0, limit),
 		added,
 		removed,
-		created: options.created ?? (before.length === 0 && after.length > 0),
+		created: diffOptions.created ?? (before.length === 0 && after.length > 0),
 		omitted: Math.max(0, lines.length - limit),
 	};
 }
@@ -82,10 +82,10 @@ export function fileDiff(relPath: string, before: string, after: string, options
  * 行号刻意不给。卡片需要它们，因为读者要拿变更对照文件；模型检查的是自己刚做的事，花在编号上的
  * 每一列都是它得不到的一列上下文。
  */
-export function diffText(diff: FileDiff, maxLines = DIFF_TEXT_MAX_ROWS): string {
+export function diffText(fileDiff: FileDiff, maxLines = DIFF_TEXT_MAX_ROWS): string {
 	const rows: string[] = [];
-	let omitted = diff.omitted;
-	for (const line of diff.lines) {
+	let omitted = fileDiff.omitted;
+	for (const line of fileDiff.lines) {
 		// skip 行是关于视图的事实，不是关于文件的事实：模型既拿不到被省略的行，也拿不到一行说明
 		// 它们缺失的话。
 		if (line.kind === "skip") continue;

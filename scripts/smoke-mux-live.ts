@@ -60,9 +60,9 @@ async function running(sessionId: string): Promise<boolean> {
  * 是 `main.ts` 那个助手的一份副本而不是 import，因为 `main.ts` 触碰 DOM、无法在这里加载。
  * 它正是下面 `onStreamMessage` 镜像的那个释放信号。
  */
-function settled(message: ServerMessage): boolean {
-	if (message.type === "status") return !isBusyPhase(message.phase);
-	if (message.type === "baseline") return !isBusyPhase(message.session.phase);
+function settled(serverMessage: ServerMessage): boolean {
+	if (serverMessage.type === "status") return !isBusyPhase(serverMessage.phase);
+	if (serverMessage.type === "baseline") return !isBusyPhase(serverMessage.session.phase);
 	return false;
 }
 
@@ -114,9 +114,9 @@ try {
 			onConnectionItem: (item) => connectionItemList.push(item),
 			// 与窗口自身的接线互为镜像：一个 send 的引用活得恰好与它启动的那次 run 一样久，一条
 			// 说 run 已落定的 status 就是它的出口之一。没有这个，下面的复现就不是用户撞到的那个。
-			onStreamMessage: (id, message: ServerMessage) => {
-				messages.push({ sessionId: id, type: message.type });
-				if (settled(message)) muxClient.release(id, "send");
+			onStreamMessage: (id, serverMessage: ServerMessage) => {
+				messages.push({ sessionId: id, type: serverMessage.type });
+				if (settled(serverMessage)) muxClient.release(id, "send");
 			},
 			onStreamEnd: (id) => {
 				ended.push(id);

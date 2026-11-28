@@ -30,30 +30,30 @@ export function createWriteTool(): Tool<typeof parameters> {
 			"Write a complete file. Creates missing directories. Refuses to overwrite an existing file unless overwrite is true; prefer edit for small changes.",
 		parameters,
 		executionMode: "sequential",
-		async execute(_toolCallId, params, run, signal) {
-			return runWrite(run.cwd, params, signal);
+		async execute(_toolCallId, params, cwd, _config, signal) {
+			return runWrite(cwd, params, signal);
 		},
 	};
 }
 
 export async function runWrite(
 	cwd: string,
-	params: WriteParams,
+	writeParams: WriteParams,
 	signal?: AbortSignal,
 ): Promise<ReturnType<typeof textResult>> {
 	throwIfAborted(signal);
-	const absPath = resolveToolPath(cwd, params.path);
+	const absPath = resolveToolPath(cwd, writeParams.path);
 	const relPath = displayToolPath(cwd, absPath);
 	const existing = await stat(absPath).catch(() => undefined);
 	if (existing?.isDirectory()) throw new Error(`Not a file (it is a directory): ${relPath}`);
 
-	const content = params.content.endsWith("\n") ? params.content : `${params.content}\n`;
+	const content = writeParams.content.endsWith("\n") ? writeParams.content : `${writeParams.content}\n`;
 
 	// 文件此前的内容，不存在时为 undefined。只为这里要做的两个决定——这次写入是否改变任何东西、
 	// 变更是什么——读一次，所以模型得到的回答和窗口得到的 diff 是同一次比较。
 	let before: string | undefined;
 	if (existing) {
-		if (params.overwrite !== true) {
+		if (writeParams.overwrite !== true) {
 			throw new Error(
 				`${relPath} already exists. Use edit for a targeted change, or pass overwrite: true to replace the whole file.`,
 			);

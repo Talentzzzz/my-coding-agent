@@ -106,23 +106,23 @@ function decodeFrame(buffer: Buffer): ServerFrame {
 function payloadFrame(text: string): ServerFrame {
 	return {
 		streamId: "s",
-		item: { type: "status", usage: ZERO_USAGE, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], pad: text },
+		item: { type: "status", usage: ZERO_USAGE, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], resumable: false, pad: text },
 	} as unknown as ServerFrame;
 }
 
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, contextWindow: 0 };
 
 /** 策略向一帧收取的字节尺寸：它编码后的长度（头 + JSON payload）。 */
-function sizeOf(frame: ServerFrame): number {
-	const payload = Buffer.byteLength(JSON.stringify(frame));
+function sizeOf(serverFrame: ServerFrame): number {
+	const payload = Buffer.byteLength(JSON.stringify(serverFrame));
 	if (payload < 126) return payload + 2;
 	if (payload < 65_536) return payload + 4;
 	return payload + 10;
 }
 
 /** 一帧被测试起的名字，失败时用来打印序列。 */
-function nameOf(frame: ServerFrame): string {
-	return (frame as { item?: { pad?: string } }).item?.pad ?? "?";
+function nameOf(serverFrame: ServerFrame): string {
+	return (serverFrame as { item?: { pad?: string } }).item?.pad ?? "?";
 }
 
 function options(overrides: Partial<ResolvedMuxOptions>): ResolvedMuxOptions {

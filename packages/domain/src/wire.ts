@@ -34,10 +34,11 @@ export type ServerMessage =
 	 */
 	| { type: "entry"; entryId: string; messageTimestamp?: number }
 	/**
-	 * 一次状态的完整投影：阶段、计量、队列与**当前完整的待审批名单**。
+	 * 一次状态的完整投影：阶段、计量、队列、**当前完整的待审批名单**，以及账本尾部能否继续。
 	 *
 	 * 审批随这一帧每次都带全量（空数组也带），因为它是状态而不是事件：窗口整份替换，不需要记住
-	 * 上一帧说过什么，服务端也不必为每条观看养一份差量影子。
+	 * 上一帧说过什么，服务端也不必为每条观看养一份差量影子。`resumable` 与快照上的同名字段是同一
+	 * 个事实（ADR-0070），窗口据它画出「继续」横幅。
 	 */
 	| {
 			type: "status";
@@ -46,6 +47,7 @@ export type ServerMessage =
 			queued: QueuedPrompt[];
 			retryAttempt: number;
 			pendingApprovals: PendingApproval[];
+			resumable: boolean;
 	  }
 	/**
 	 * 某件事在任何请求够不到的地方失败了。

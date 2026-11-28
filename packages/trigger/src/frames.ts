@@ -67,8 +67,8 @@ export function sessions(rows: readonly SessionRow[]): ServerFrame {
 }
 
 /** 一行变了。通常是增量（缺席字段读作"没动"），完整行出现在出生与存储型改名上；两种都幂等。 */
-export function row(session: SessionRow): ServerFrame {
-	return { streamId: null, item: { type: "session_row", session } };
+export function row(sessionRow: SessionRow): ServerFrame {
+	return { streamId: null, item: { type: "session_row", session: sessionRow } };
 }
 
 /** 一行消失了。id 就是全部 payload：丢弃它是客户端唯一能做的事。 */
@@ -77,13 +77,13 @@ export function gone(sessionId: string): ServerFrame {
 }
 
 /** 一条逻辑流的起点，也是它重发时的全部内容。 */
-export function baseline(streamId: string, session: SessionSnapshot): ServerFrame {
-	return { streamId, item: { type: "baseline", session } };
+export function baseline(streamId: string, sessionSnapshot: SessionSnapshot): ServerFrame {
+	return { streamId, item: { type: "baseline", session: sessionSnapshot } };
 }
 
 /** 运行中的一次变更，原样转交。 */
-export function event(streamId: string, change: AgentSessionEvent): ServerFrame {
-	return { streamId, item: { type: "event", event: change } };
+export function event(streamId: string, agentSessionEvent: AgentSessionEvent): ServerFrame {
+	return { streamId, item: { type: "event", event: agentSessionEvent } };
 }
 
 /**
@@ -100,16 +100,17 @@ export function entry(streamId: string, entryId: string, at: number | undefined)
 }
 
 /** 一行状态：这次快照里窗口要跟着动的那几个数。 */
-export function status(streamId: string, snapshot: SessionSnapshot): ServerFrame {
+export function status(streamId: string, sessionSnapshot: SessionSnapshot): ServerFrame {
 	return {
 		streamId,
 		item: {
 			type: "status",
-			usage: snapshot.usage,
-			phase: snapshot.phase,
-			queued: snapshot.queued,
-			retryAttempt: snapshot.retryAttempt,
-			pendingApprovals: snapshot.pendingApprovals,
+			usage: sessionSnapshot.usage,
+			phase: sessionSnapshot.phase,
+			queued: sessionSnapshot.queued,
+			retryAttempt: sessionSnapshot.retryAttempt,
+			pendingApprovals: sessionSnapshot.pendingApprovals,
+			resumable: sessionSnapshot.resumable,
 		},
 	};
 }

@@ -46,7 +46,9 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
 - **port（端口）** —— domain 对存储只认**自己声明**的接口（[ADR-0030](docs/adr/0030-five-module-layering.md)）：
   唯一的端口接口 `AgentRepository` 住 domain 的 `agent/agent-repository.ts` 一份（会话文件对的 17 个
   成员 + 一对 `read` / `write` 的 home JSON 文件族 + `writeIfAbsent` 的只写归档 + `collect` 的项目
-  指示收集 + `UnknownSessionError`；曾按消费方各住子包一份 `xxx-repository.ts`，
+  指示收集 + `directoryStatus` 的出生落点校验——程序从不替用户创建目录，缺席一律拒绝
+  （ADR-0065、[ADR-0068](docs/adr/0068-birth-never-creates-directories.md)）+ `UnknownSessionError` /
+  `InvalidDirectoryError`；曾按消费方各住子包一份 `xxx-repository.ts`，
   [ADR-0034](docs/adr/0034-ports-consolidated.md) 起归一、[ADR-0036](docs/adr/0036-agent-repository-one-interface.md)
   起六个具名接口并成一个——子包不再自带仓储，仍**没有 ports 包**）。
   模型那一侧另有**兄弟端口** `ModelPort`（domain 根 `model-port.ts`，
@@ -77,25 +79,33 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   （`appendMessage` / `recordXxx` / `moveLeaf` / `forkLedger`，除追加快据外一律返回重投影后的视图）
   ——六种 entry 行、树与投影是 infra 的私有实现，domain 一概不认识。hold 契约三条（原子性、错误
   语义、load 的 prune 副作用）写进 `AgentRepository` 的接口文档。
-- **engine（引擎）** —— `Agent.run`：一次运行的入口与出口，与 `runEngine`、`prepareRequest`、压缩
-  阶梯、重试泵、两个闸门一起是 `Agent` 的私有方法（ADR-0016：loop 就是编排，没有回调面、没有
-  白名单、没有守卫）。它读的每一处接缝要么是这次运行的局部变量（模型、abort controller、事件 sink，
-  以及**这次运行自己重放出的那只袋**），要么是 `this`——各 Manager 与设置持有者、hooks、模型端口
-  都在编排层自己身上，prompt 装配就地串起 `systemprompt` 与 `instructions` 两个子包（三次调用的
-  顺序，没有中间文件，
+- **engine（引擎）** —— `Agent.runLoop`：一次运行的引擎（恢复遍 + 双循环 + 每请求的填充），
+  与 `prepareRequest`、压缩阶梯、重试泵、两个闸门一起是 `Agent` 的私有方法（ADR-0016：loop 就是编排，
+  没有回调面、没有白名单、没有守卫）。入口、生命周期、收尾与 prompt 折叠住 `startRun`
+  （[ADR-0069](docs/adr/0069-run-settings-frozen-per-run.md)）。它读的每一处接缝要么是 `RunInput`
+  四个槽位递进来的值，要么是 `this`——各
+  Manager 与设置持有者、hooks、模型端口都在编排层自己身上。入口就地串起 `systemprompt` 与
+  `instructions` 两个子包拼出整轮固定的 prompt（三次调用的顺序，没有中间文件，
   [ADR-0038](docs/adr/0038-prompt-split-systemprompt-instructions.md)、
   [ADR-0039](docs/adr/0039-request-prompt-inlined.md)；项目指示与技能清单都在进入循环之前经各自的
-  Manager 现收，段落随每个请求带上，ADR-0048）。发给模型的请求走构造收进的模型端口：
+  Manager 现收一次，段落随每个请求原样带上，ADR-0048）。发给模型的请求走构造收进的模型端口：
   `modelPort.request(model, context, options)` 返回事件流，重试泵 `pumpAttempts` 对每次尝试调它
   一次——事件逐个转发进引擎读取的那条流（UI 逐字渲染消费的就是它）、终局消息经 `result()` 取出
   交给重试分类（ADR-0053 的流式契约；per-run 的 transport 包装对象已随端口统一消亡）。
   压缩摘要的模型调用走 `ContextManager` 构造收进的同一个端口 `ModelPort`（ADR-0052）：
-  编排层只把 `resolvedSettings` 解析出的模型值递进去，当年的 `Summarize` 回调接缝已退场；摘要
+  编排层把运行冻结的那只 `Model` 递进去（`ContextRequest` 直接收模型，ADR-0071），当年的
+  `Summarize` 回调接缝已退场；摘要
   自己 `await stream.result()` 收干（ADR-0053——「一次性」是摘要的用法）。
-  `RunInput` 只有三件值（`agentState` / `session` / `start`）；那只袋是
-  ADR-0013 的「一次运行读一次盘」，开跑时 `getSessionBySessionId(id)` 一次装进、运行全程写它。工具调用经
-  `executeTool` 执行（转发 `ToolManager.execute`，
-  [ADR-0011](docs/adr/0011-tool-manager-instance-table.md)），解析只对着本请求声明过的数组按名查
+  `RunInput` 是四个槽位（[ADR-0071](docs/adr/0071-runinput-four-slots.md)）：`agentState`（live 半，
+  模型走 `live.model` 槽位）/ `session`（运行袋）/ `context`（请求窗口，只有 messages + system +
+  tools 三样）/ `start`（`RunStart` 三变体整体）——清零、登记、收尾与 prompt 折叠在入口
+  `startRun` 完成，其余派生（模型、`cwd`、`emit`、`overheadTokens`）由循环开头从 `this`
+  与两只半上现取一次、整轮冻结（ADR-0069 的冻结语义不变，住址移到循环开头）；随消息变化的
+  东西（账本视图、压缩、`context` hook、system 组装）仍按请求现做。那只袋是
+  ADR-0013 的「一次运行读一次盘」，开跑时 `getSessionBySessionId(id)` 一次装进、运行全程写它。工具调用由
+  引擎的私有方法直接调 `ToolManager.execute`（工具链接缝退场，
+  [ADR-0072](docs/adr/0072-tool-chain-retired.md)；生产唯一 `Tool.execute` 调用点仍是表自己，
+  [ADR-0011](docs/adr/0011-tool-manager-instance-table.md)），解析只对着本运行声明过的数组按名查
   ——「模型被告知什么与它可以运行什么」从同一个对象作答；发给模型的是带 `tools` 的 `Context`
   ——同一个 `Tool` 的两半都经它手，而模型请求只读另一半（ADR-0010）。「循环」只是那些轮次的日常说法。
 - **context（上下文策略）** —— 回答「这一条/这一次占多少上下文」的两个时机：请求之前把会话视图收进
@@ -169,17 +179,21 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   也住在这族里。
 - **tool（工具）** —— `Tool`（根 `agent/types.ts`）：声明（`name` / `description` / `parameters` /
   `constrainedSampling`）与执行（`label` / `prepareArguments` / `outputSchema` / `execute` / `replay` /
-  `executionMode`）在**一个**类型里，模型请求只读前一半、引擎只用后一半（ADR-0010）。`Tool` 与目录无关：
-  `execute` 的第三个实参是本轮栈上的 `ToolRunContext`（`cwd` + bash 超时），所以六个内置都由
-  零参工厂造出、一个实例服务所有会话（技能不走工具：清单带路径，模型用 `read` 取正文，ADR-0042）。`ToolManager`（`tool/manager.ts`，
+  `executionMode`）在**一个**类型里，模型请求只读前一半、引擎只用后一半（ADR-0010）。`Tool` 与目录、
+  设置都无关：`execute` 的第三个实参是本轮的 `cwd`（会话事实，由本轮栈上携带），第四个是本
+  工具自己的配置——工具声明 `settingsKey` 说它吃 `ToolDefaults` 的哪一块，`ToolManager` 每次调用
+  现读设置、切好递进去，所以六个内置都由零参工厂造出、一个实例服务所有会话，且设置改动下一次
+  调用就生效（技能不走工具：清单带路径，模型用 `read` 取正文，ADR-0042）。`ToolManager`（`tool/manager.ts`，
   [ADR-0011](docs/adr/0011-tool-manager-instance-table.md)）是**进程**的那只服务：一张 `Map<name, Tool>`
   装全部实例（首次访问一次填满六个，懒），公开面四法 `names` / `get` / `execute` / `register`——
   `execute` 是生产代码唯一调 `Tool.execute` 的地方，`register()` 是测试接缝（只加新名字，同名连内置也
   抛错）。「这一轮能调哪些、哪些要问」仍是**一次选择**，纯数据 `ToolState` 从账本派生、每次读取现算：
   **Map 持全部实例、活跃名单不进 Map**，判活的是引擎手里那个 `ReadonlySet<string>`。没有插件注册表。
 - **session（会话）** —— 两个文件（ADR-0008）：`.json` 快照（身份 + title/model/thinkingLevel/mode
-  的当前值，变更即整体原子重写；另有一个 `pendingApproval` 标记——是否需要审批（停在审批闸门）的**纯显示缓存**，仅 true
-  落盘、缺省即 false，账本为准、控制流不读，[ADR-0015](docs/adr/0015-snapshot-suspended-marker.md)）
+  的当前值，变更即整体原子重写；另有一个 `resumable` 标记——账本尾部有没有没跑完的事（「继续」的显示缓存），仅 true
+  落盘、缺省即 false，权威是 `resumableOf`、控制流不读，旧 `pendingApproval` 仅兼容读，
+  [ADR-0070](docs/adr/0070-resume-run-start-and-live-approvals.md) 取代
+  [ADR-0015](docs/adr/0015-snapshot-suspended-marker.md) 的冷启动审批点半）
   配同 stem 的只追加 JSONL 日志（六种 kind 的**行**是 infra 的私有词汇，ADR-0035；账本、唯一事实），
   由无状态的 `SessionManager` 拥有——打开时经端口 `load` 合并两份、重放出**会话视图**（配置 +
   messages + 对齐的 id/戳）为纯数据状态，host 在手时它是
@@ -191,8 +205,8 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   `retrying` / `awaiting_approval`），由活半的三件当前事实经 `phaseOf` 一次算出，随
   `SessionSnapshot` / `SessionRow` 与 `status` 帧交付；`retrying` 蕴含运行在飞，
   `awaiting_approval` 蕴含运行已在闸门处结束，`isBusyPhase(phase)` 是「有没有运行在飞」的唯一
-  谓词。冷读只给 `idle` / `awaiting_approval`（文件只记已完成的事与闸门标记，ADR-0015），热行由
-  活半覆盖。它不是账本事实，也不由客户端推导（ADR-0060）。
+  谓词。冷读只给 `idle`（审批只属于活进程，冷启动的悬空调用是 `idle` + `resumable`，ADR-0070），
+  热行由活半覆盖。它不是账本事实，也不由客户端推导（ADR-0060）。
 - **settings（设置）** —— 设置分两级：**会话级**（改动它只有「选一个模式」这一条路）与**应用级**
   （模型清单、默认模型、bash 超时，以及全局默认的工具集与审批）。应用级的归属按关注点拆成
   三个持有者，每簇一个、且只有一个，各有一份自己的文件（[ADR-0028](docs/adr/0028-settings-ownership-per-manager.md)，
@@ -215,11 +229,13 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   `Session` 里），只持有
   **选择**：模式指针 `mode`、模型 `{ name, modelId, thinkingLevel }`——不持有
   工具集、不持有完整模型行；**`Settings`**（domain 的 `agent/types.ts`，ADR-0033）是会话侧与两个持有者
-  **每次读取现算**的组合（`resolveSettings(session, toolDefaults, modelView, known)`，输入是
+  组合出的一份值（`resolveSettings(session, toolDefaults, modelView, known)`，输入是
   ToolManager 与 ModelManager 各一次现读的窄来源）——活跃工具集、有效审批、模式座位与从目录
-  现查的完整模型行，闸门、prompt、请求构建与快照从这同一份作答，产物只活在调用栈上、从不进
-  任何袋。`Agent` 门面只剩路由与组装：`getGlobalSettings()` 从三个持有者现读、组装出 `GlobalSettings`
-  形状的读模型（不是所有权壳），`applySettings(patch)` 按字段名逐簇分发、每簇独立原子落盘。
+  现查的完整模型行，闸门、prompt、请求构建与快照从这同一份作答。命令面每次读取现算；**运行面每个
+  运行读一次、整轮冻结**（[ADR-0069](docs/adr/0069-run-settings-frozen-per-run.md)），产物只活在
+  调用栈上、从不进任何袋。`Agent` 门面只剩路由与组装：`getGlobalSettings()` 从三个持有者现读、
+  组装出 `GlobalSettings` 形状的读模型（不是所有权壳），`applySettings(patch)` 按字段名逐簇分发、
+  每簇独立原子落盘。
 - **model（模型）** —— `models.json` 里的一行**就是**一个 `ModelConfig`：一个端点、一个密钥、以及模型
   自己的事实（`id` 是接口认识的名字，`name` 既是身份也是标签）。`model-wire.ts` 的 `Model` 是一份**纯
   记录**（ADR-0053：config 决定的字段 + `thinkingLevel` + 衍生默认值，不持传输引用、没有 stream 方法；
@@ -230,17 +246,18 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   "一行 → 一个模型"（纯函数，词汇内核住根 `model-wire.ts`），`modelFor(choice, catalog)` 是
   "一个**选择** → 一个模型"——按 `name` 现查
   目录（`rowOrPlaceholder`），查不到就用占位行的事实、保留用户选的名字。所以会话只存**选择**（`ModelChoice` 的 `name` 与
-  `thinkingLevel` 两个字段），行的事实从不复制进任何袋子：每次构造都重新读文件，改密钥/挪端点下一次
-  请求就生效，没有需要失效的副本。
+  `thinkingLevel` 两个字段），行的事实从不复制进任何袋子：每个运行开始时重新读文件，改密钥/挪端点
+  下一次运行就生效（[ADR-0069](docs/adr/0069-run-settings-frozen-per-run.md)），没有需要失效的副本。
 - **thinking level（思考等级）** —— `off`、`low`、`high`、`max`：一次请求被要求的强度，骑在
   `Model.thinkingLevel` 上，从不发 token 预算，所以 level **就是**强度；`off` 是**显式关掉思考**，
   不是省略一个字段。四档对每个模型都一样，所以档位是**客户端**的事：输入框随消息带来它，行上没有
   默认档，服务端只负责把收到的档位放上模型。
 - **model selection（模型选择）** —— 输入框的 `{ model, thinkingLevel }`，随消息发送（`ModelSelection`），
-  不是一次配置变更；`applyModelSelection` 在收到的当下就把它写到快照的 `model` / `thinkingLevel`
-  字段（含行当前的 wire id——磁盘格式两半都在才落一行）。出生请求（`POST /api/sessions`，
-  ADR-0021）可随 body 带同一对——`createAndPrompt` 在第一条消息落盘之前经同一套袋级规则
-  （`writeModelSelection`）把它写上快照。
+  不是一次配置变更；宿主只转发 body 里的这两个字段，组装成 `ModelSelection` 发生在
+  `createAndPrompt` / `prompt`（`selectionFrom`，ADR-0065）——`applyModelSelection` 在收到的当下就把它
+  写到快照的 `model` / `thinkingLevel` 字段（含行当前的 wire id——磁盘格式两半都在才落一行）。出生
+  请求（`POST /api/sessions`，ADR-0021）可随 body 带同一对——`createAndPrompt` 在第一条消息落盘之前
+  经同一套袋级规则（`writeModelSelection`）把它写上快照。
   「这个会话在哪个模型上」是**派生**的：`resolveSettings` 的模型半按
   「文件记录的选择 → 设置里的默认行」现算并给出完整行，不再有谁把它种在袋上
   （ADR-0013、[ADR-0019](docs/adr/0019-settings-two-layers.md)）。
@@ -255,7 +272,7 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   `(owner, sessionId)` 的第二次 `subscribe` 只重发 baseline，`branch_changed` 的重发也在编排层内部
   （[ADR-0062](docs/adr/0062-subscriptions-own-delivery-order.md)），`snapshotFor` 已退场。`MuxController`
   （`controllers/mux.ts`，[ADR-0061](docs/adr/0061-ws-controller-restored.md)：ws 面与 REST 同形——controller
-  每进程一份、方法收连接与帧里的参数）只剩 `begin` / `open` / `cancel` / `dispose` 四个动词与失败时
+  每进程一份、方法收连接与帧里的参数）只剩 `begin` / `open` / `cancel` / `unsubscribeAll` 四个动词与失败时
   「先 `refusal` 后 `end`」的措辞；帧长什么样仍归 `frames.ts` 的纯函数。wire 信封
   住 domain 的 `wire.ts`（ADR-0046；曾住 case 的 `protocol.ts`，ADR-0033），域词汇直接来自
   `@my-agent/domain`——触发面不再经网关，也不再对 domain 盲。
@@ -275,12 +292,12 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   `MuxController`（`controllers/mux.ts`，每进程一份）是 ws 面的 controller，构造只收 `agent`，动词
   `begin(connection)`（心跳 → overview → 全局订阅）、`open(connection, sessionId)` /
   `cancel(connection, sessionId)`（帧参数由 `MuxServer.handle` 解析后递入，与 `Router` 解释 URL 同一分工）、
-  `dispose(connection)`（一次 `unsubscribeAll`），外加失败时「先 `refusal` 后 `end`」的措辞；每次调用把
+  `unsubscribeAll(connection)`（直接转发编排层的同名动词，会话侧与全局侧一起收走），外加失败时「先 `refusal` 后 `end`」的措辞；每次调用把
   连接当一级参数收下，自己不留连接级字段。连接本身就是 `WebSocketConnection`（`http/websocket.ts`，
   每连接一份）——不再包一层只有 `socket` 的记录（ADR-0063），订阅的地址就是它（owner），
   「已经看到哪儿」住编排层的私有订阅记录。`MuxServer` 只留连接集合、两个定时器与关停，构造收
   `(controller, options)`：`handle(connection, text)` 就是 ws 侧的 `Router`——解析一帧、把参数交给
-  controller，存活判断用连接集合本身；`forget` 的顺序仍是「出集合 → `controller.dispose` → 关 socket」。
+  controller，存活判断用连接集合本身；`forget` 的顺序仍是「出集合 → `controller.unsubscribeAll` → 关 socket」。
   **它认识 `sessionId`，但不认识会话的持久化与引擎**——后者归 domain 的编排层。
 - **frames** —— 会话语义到帧的**纯函数**：帧构造与失败措辞（`baselineFailureText`）。只有函数，
   没有类型、没有状态、没有生命周期；"这条连接已经看到哪儿"不归它、也不归连接对象，而归编排层
@@ -309,8 +326,16 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   一次响应可以留下多个悬空调用，所以端点要求**答案覆盖此刻全部待审批**，窗口也把整批作为一张
   卡片画出来：少答一个，它就会被恢复遍当作孤儿关闭。**名单随 `status` 帧全量到达，空数组也带**
   ——审批是状态而不是差量事件，窗口整份替换、只对账卡片（ADR-0060）。
-  哪些工具会问是**按会话**的，来自模式解析出的审批基线叠上快照的 `approval` 增量。**问题比进程活得久**：重启后悬空 call
-  仍可回答，侧边栏的琥珀点由快照的 `pendingApproval` 显示标记点亮（ADR-0015）；标记不参与批/拒/恢复的判断。
+  哪些工具会问是**按会话**的，来自模式解析出的审批基线叠上快照的 `approval` 增量。
+  **审批只属于活进程**（ADR-0070）：`pendingApprovals` 与 `awaiting_approval` 只由本进程里真正
+  停在闸门上、且已安顿的运行产生；重启后账本里的悬空调用不再画成审批卡片，点亮的是 `resumable`
+  （侧边栏「可继续」），点「继续」让调用重新过闸门（见 **resume**）。
+- **resume（继续）** —— 第三种运行入口（ADR-0070）：`POST /api/sessions/{id}/resume` → 202，
+  `Agent.resume` 以 `{ resume: true }` 起步，**不写 user 消息**，直接用账本重放出的上下文跑。
+  判据是 `resumableOf(messages)`——尾部有悬空工具调用、最后一条是 user/toolResult、或最后一条
+  assistant 以 `aborted`/`error` 收尾；自然收尾与空账本不可继续。尾部若有悬空调用，恢复遍让它们
+  走**正常闸门**重新执行，所以「继续」不是一次授权（需要审批时再次挂起）。`abort` 因此只停不弃：
+  不再合成 deny 结果，悬空调用留在账本里等「继续」或下一条普通 prompt 的恢复遍处理。
 - **tool set（工具集合）** —— 会话的工具配置是**一个指针**：快照的 `mode` 字段指名 settings
   `modes` 表里的一个预设，激活集与审批基线每次读取时活态解析；快照的 `approval` 是会话自己的
   **增量**（grant 的「不再问」、审批补丁），叠在基线之上。它是状态，绝不是对话（ADR-0018）。
@@ -321,7 +346,7 @@ packages/web      Vite + TypeScript 窗口客户端。渲染常驻通道上的�
   它的会话**跟着变**，指针悬空（改名/删除）读作默认但保留——模式再出生时重新挂上。输入框的座位
   就是快照的 `mode` 字段（ADR-0018 取代 ADR-0004 决定 3 的按值匹配）。
 - **fork（派生子会话）** —— `forkFrom()` 写出**一对**新文件，链和 id 原样复制，
-  title/model/level/模式指针/审批增量五个当前值与 `pendingApproval` 标记随拷（ADR-0015）；fork
+  title/model/level/模式指针/审批增量五个当前值与 `resumable` 标记随拷（ADR-0070）；fork
   出来的会话与普通会话没有任何区别——没有出身字段，不记它从哪来。
 - **branch（分支）** —— 同一个会话里的另一条路径，而 fork 是另一对文件；`branch(entryId)` 移动 leaf，
   `getBranchGraph()` 报告分支图——**整份日志**的，不是活跃链的，所以树不随 leaf 的位置变形（挪 leaf

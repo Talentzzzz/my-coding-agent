@@ -48,17 +48,17 @@ export function option(value: string, label: string): HTMLOptionElement {
  * 外壳里的每个图标都是同一种控件 —— 方形、token 级的 hover、tooltip —— 所以几何尺寸只在这里
  * 写一处。
  */
-export function iconButton(name: IconName, label: string, onClick: () => void, className = "icon-button"): HTMLButtonElement {
+export function iconButton(iconName: IconName, label: string, onClick: () => void, className = "icon-button"): HTMLButtonElement {
 	const button = element("button", className, undefined, { type: "button", title: label, "aria-label": label });
-	button.innerHTML = ICONS[name];
+	button.innerHTML = ICONS[iconName];
 	button.addEventListener("click", onClick);
 	return button;
 }
 
 /** 一个命名的图标，内联 SVG。 */
-export function icon(name: IconName): SVGElement {
+export function icon(iconName: IconName): SVGElement {
 	const wrapper = document.createElement("div");
-	wrapper.innerHTML = ICONS[name];
+	wrapper.innerHTML = ICONS[iconName];
 	return wrapper.firstElementChild as SVGElement;
 }
 

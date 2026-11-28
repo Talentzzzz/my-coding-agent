@@ -29,30 +29,30 @@ export function createGrepTool(): Tool<typeof parameters> {
 			"Search file contents with a regular expression. Returns file, line number, and matching lines. Narrow with include or a starting path.",
 		parameters,
 		executionMode: "parallel",
-		async execute(_toolCallId, params, run, signal, onUpdate) {
-			return runGrep(run.cwd, params, { signal, onUpdate });
+		async execute(_toolCallId, params, cwd, _config, signal, onUpdate) {
+			return runGrep(cwd, params, { signal, onUpdate });
 		},
 	};
 }
 
 export async function runGrep(
 	cwd: string,
-	params: GrepParams,
-	hooks: { signal?: AbortSignal; onUpdate?: (partial: ToolResult<unknown>) => void } = {},
+	grepParams: GrepParams,
+	hooks: { signal?: AbortSignal; onUpdate?: (toolResult: ToolResult<unknown>) => void } = {},
 ): Promise<ToolResult<unknown>> {
 	throwIfAborted(hooks.signal);
-	const absRoot = params.path === undefined ? cwd : resolveToolPath(cwd, params.path);
+	const absRoot = grepParams.path === undefined ? cwd : resolveToolPath(cwd, grepParams.path);
 	const info = await stat(absRoot).catch(() => undefined);
 	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(cwd, absRoot)}`);
 
 	let regExp: RegExp;
 	try {
-		regExp = new RegExp(params.fixed === true ? escapeRegExp(params.pattern) : params.pattern, "u");
+		regExp = new RegExp(grepParams.fixed === true ? escapeRegExp(grepParams.pattern) : grepParams.pattern, "u");
 	} catch (error) {
 		throw new Error(`Invalid pattern: ${(error as Error).message}`);
 	}
 
-	const include = params.include ?? "**/*";
+	const include = grepParams.include ?? "**/*";
 	const files: string[] = [];
 	for await (const entry of glob(include, { cwd: absRoot, exclude: DEFAULT_EXCLUDES })) {
 		throwIfAborted(hooks.signal);
@@ -87,7 +87,7 @@ export async function runGrep(
 		}
 	}
 
-	const header = `${matchCount} match${matchCount === 1 ? "" : "es"} for ${params.pattern} in ${scanned} files`;
+	const header = `${matchCount} match${matchCount === 1 ? "" : "es"} for ${grepParams.pattern} in ${scanned} files`;
 	if (hits.length === 0) return textResult(`${header}: none`, { matches: 0 });
 
 	const { items, dropped } = truncateList(hits, MAX_MATCHES);

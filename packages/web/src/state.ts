@@ -107,6 +107,7 @@ export function initialState(): ViewState {
 		items: [],
 		pendingEntries: [],
 		streaming: false,
+		resumable: false,
 		usage: { ...EMPTY_USAGE },
 		approvals: [],
 		queued: [],
@@ -125,13 +126,13 @@ export function initialState(): ViewState {
  * 这里的总是可绘制的。设置从未携带过宽度时是移除变量，而不是制造一个默认值 —— 样式表自己的值
  * 就是默认，"从未拖过"必须与"拖到了默认值"保持可区分。
  */
-export function applyAppearance(appearance: AppearanceSettings): void {
+export function applyAppearance(appearanceSettings: AppearanceSettings): void {
 	const root = document.documentElement;
-	const theme = appearance.theme;
+	const theme = appearanceSettings.theme;
 	root.dataset.theme =
 		theme === "system" ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : theme;
-	root.style.setProperty("--dsw-fs-base", `${appearance.fontSize}px`);
-	const sidebarWidth = appearance.sidebarWidth;
+	root.style.setProperty("--dsw-fs-base", `${appearanceSettings.fontSize}px`);
+	const sidebarWidth = appearanceSettings.sidebarWidth;
 	if (sidebarWidth === undefined) root.style.removeProperty("--dsw-sidebar-width");
 	else root.style.setProperty("--dsw-sidebar-width", `${sidebarWidth}px`);
 }
@@ -142,25 +143,26 @@ export function applyAppearance(appearance: AppearanceSettings): void {
  * item 以消息时间戳为键，agent 为每条消息赋一次并在每个 `message_update` 里重复，所以流式更新
  * 落在它们所属的 item 上。
  */
-export function reduce(viewState: ViewState, message: ServerMessage): ViewState {
-	switch (message.type) {
+export function reduce(viewState: ViewState, serverMessage: ServerMessage): ViewState {
+	switch (serverMessage.type) {
 		case "baseline":
 			return {
 				...viewState,
-				snapshot: message.session,
-				items: itemsFromSnapshot(message.session),
+				snapshot: serverMessage.session,
+				items: itemsFromSnapshot(serverMessage.session),
 				// 分支图随同一帧走：快照是唯一携带完整图的帧。
-				branchGraph: message.session.branchGraph,
+				branchGraph: serverMessage.session.branchGraph,
 				// 打开的 baseline 按链尾截页：历史分页的游标随同一帧走。全量交付（REST 读取、
 				// fork/branch 应答不经这里）没有这个字段——历史就在 items 里，无可再翻。
-				history: message.session.history,
+				history: serverMessage.session.history,
 				historyLoading: undefined,
 				// 快照携带它所显示的一切的 id，所以没有东西留在外面。
 				pendingEntries: [],
-				streaming: isBusyPhase(message.session.phase),
-				usage: message.session.usage,
-				approvals: message.session.pendingApprovals,
-				queued: message.session.queued,
+				streaming: isBusyPhase(serverMessage.session.phase),
+				resumable: serverMessage.session.resumable,
+				usage: serverMessage.session.usage,
+				approvals: serverMessage.session.pendingApprovals,
+				queued: serverMessage.session.queued,
 				// 清除而不是保留，也不从快照重建：倒计时只可能来自调度退避的那个帧，快照知道有一次
 				// 重试在进行，却不知道还剩多久。把旧值带过重连，会显示一个这条流从未看过开始的退避
 				// 的倒计时。头部行仍然显示"重试中"，依据快照自己的标志。
@@ -171,7 +173,7 @@ export function reduce(viewState: ViewState, message: ServerMessage): ViewState 
 				error: viewState.error,
 			};
 		case "entry": {
-			const drained = drainEntries(viewState.items, [{ entryId: message.entryId, messageTimestamp: message.messageTimestamp }]);
+			const drained = drainEntries(viewState.items, [{ entryId: serverMessage.entryId, messageTimestamp: serverMessage.messageTimestamp }]);
 			return {
 				...viewState,
 				items: drained.items,
@@ -180,29 +182,31 @@ export function reduce(viewState: ViewState, message: ServerMessage): ViewState 
 		}
 		case "status": {
 			// 审批名单是状态，不是事件：这一帧整份到达，窗口整份替换。空数组就是"没人在等"。
-			const approvals = message.pendingApprovals;
+			const approvals = serverMessage.pendingApprovals;
 			return {
 				...viewState,
-				usage: message.usage,
-				streaming: isBusyPhase(message.phase),
-				queued: message.queued,
+				usage: serverMessage.usage,
+				streaming: isBusyPhase(serverMessage.phase),
+				resumable: serverMessage.resumable,
+				queued: serverMessage.queued,
 				approvals,
 				items: syncApprovals(viewState.items, viewState.approvals, approvals),
 				snapshot: viewState.snapshot
 					? {
 							...viewState.snapshot,
-							phase: message.phase,
-							queued: message.queued,
-							retryAttempt: message.retryAttempt,
+							phase: serverMessage.phase,
+							queued: serverMessage.queued,
+							retryAttempt: serverMessage.retryAttempt,
 							pendingApprovals: approvals,
+							resumable: serverMessage.resumable,
 						}
 					: undefined,
 			};
 		}
 		case "error":
-			return { ...viewState, error: message.message };
+			return { ...viewState, error: serverMessage.message };
 		case "event":
-			return applySessionEvent(viewState, message.event);
+			return applySessionEvent(viewState, serverMessage.event);
 		default:
 			return viewState;
 	}
@@ -230,7 +234,7 @@ export function reduce(viewState: ViewState, message: ServerMessage): ViewState 
  * 一切。
  */
 export function reduceEnd(viewState: ViewState): ViewState {
-	return { ...viewState, approvals: [], streaming: false };
+	return { ...viewState, approvals: [], streaming: false, resumable: false };
 }
 
 /**
@@ -240,36 +244,36 @@ export function reduceEnd(viewState: ViewState): ViewState {
  * `entry_appended` 被刻意吞掉：transcript 从消息构建，浏览器还无法渲染的存储条目绝不能作为一条
  * 消息出现。
  */
-function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): ViewState {
-	switch (event.type) {
+function applySessionEvent(viewState: ViewState, agentSessionEvent: AgentSessionEvent): ViewState {
+	switch (agentSessionEvent.type) {
 		case "agent_start":
 			return { ...viewState, streaming: true, error: undefined };
 		case "agent_end":
 			return { ...viewState, streaming: false };
 		case "message_start":
 		case "message_end": {
-			const items = upsertMessage(viewState.items, event.message, event.type === "message_end");
+			const items = upsertMessage(viewState.items, agentSessionEvent.message, agentSessionEvent.type === "message_end");
 			// 用户条目在循环回显它之前先被指名，所以它的 id 在这里等待 item。
 			const drained = drainEntries(items, viewState.pendingEntries);
 			const next: ViewState = { ...viewState, items: drained.items, pendingEntries: drained.pending };
 			// 分支图随 transcript 生长：一条结束的 user 消息延长主链，而普通追加不携带基线。分叉的
 			// 追加在它的 `branch_changed` 基线里整体更换，不会走到这里。
-			if (event.type === "message_end" && viewState.snapshot !== undefined) {
-				next.branchGraph = growBranchGraph(viewState.branchGraph, drained.items);
+			if (agentSessionEvent.type === "message_end" && next.snapshot !== undefined) {
+				next.branchGraph = growBranchGraph(next.branchGraph, drained.items);
 			}
 			return next;
 		}
 		case "message_update":
 			// 是 delta，不是消息：它指名的 item 按到达的字符增长，这里任何东西都不会重读答案去找
 			// 移动了什么。
-			return { ...viewState, items: appendDelta(viewState.items, event.delta) };
+			return { ...viewState, items: appendDelta(viewState.items, agentSessionEvent.delta) };
 		case "tool_execution_start":
 			// `waiting: false` 是恢复的运行自己的提示（ADR-0006 §5）：允许重新发出当初被回答的那个
 			// 调用，一直在等待的卡片回到执行中。
-			return { ...viewState, items: upsertTool(viewState.items, event.toolCallId, {
-				toolCallId: event.toolCallId,
-				toolName: event.toolName,
-				args: event.args,
+			return { ...viewState, items: upsertTool(viewState.items, agentSessionEvent.toolCallId, {
+				toolCallId: agentSessionEvent.toolCallId,
+				toolName: agentSessionEvent.toolName,
+				args: agentSessionEvent.args,
 				output: "",
 				isError: false,
 				running: true,
@@ -279,13 +283,13 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 			// 输出也走增量：服务端在文本单纯往后长的时候只发新到达的字符（见 `textDelta`），卡片
 			// 把它接在已有的输出后面；没有 `textDelta` 的帧是完整快照，照旧整段替换。
 			const output =
-				event.textDelta === undefined
-					? contentToText(event.partialResult)
-					: toolOutputOf(viewState.items, event.toolCallId) + event.textDelta;
-			return { ...viewState, items: upsertTool(viewState.items, event.toolCallId, {
-				toolCallId: event.toolCallId,
-				toolName: event.toolName,
-				args: event.args,
+				agentSessionEvent.textDelta === undefined
+					? contentToText(agentSessionEvent.partialResult)
+					: toolOutputOf(viewState.items, agentSessionEvent.toolCallId) + agentSessionEvent.textDelta;
+			return { ...viewState, items: upsertTool(viewState.items, agentSessionEvent.toolCallId, {
+				toolCallId: agentSessionEvent.toolCallId,
+				toolName: agentSessionEvent.toolName,
+				args: agentSessionEvent.args,
 				output,
 				isError: false,
 				running: true,
@@ -295,24 +299,24 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 		case "tool_execution_end":
 			// 循环的结束事件指名调用及其结果，但没有发起调用时的参数，所以参数留在开始事件放置它们
 			// 的地方：卡片继续指名它运行了什么。
-			return { ...viewState, items: upsertTool(viewState.items, event.toolCallId, {
-				toolCallId: event.toolCallId,
-				toolName: event.toolName,
-				output: contentToText(event.result),
-				isError: event.isError,
+			return { ...viewState, items: upsertTool(viewState.items, agentSessionEvent.toolCallId, {
+				toolCallId: agentSessionEvent.toolCallId,
+				toolName: agentSessionEvent.toolName,
+				output: contentToText(agentSessionEvent.result),
+				isError: agentSessionEvent.isError,
 				running: false,
 				waiting: false,
-				diff: fileDiffOf(event.result),
+				diff: fileDiffOf(agentSessionEvent.result),
 			}) };
 		case "turn_end": {
-			const usage = assistantUsage(event.message);
+			const usage = assistantUsage(agentSessionEvent.message);
 			return usage ? { ...viewState, usage: addUsage(viewState.usage, usage, viewState.usage.contextWindow) } : viewState;
 		}
 		case "queue_update":
 			return {
 				...viewState,
-				queued: event.queued,
-				snapshot: viewState.snapshot ? { ...viewState.snapshot, queued: event.queued } : undefined,
+				queued: agentSessionEvent.queued,
+				snapshot: viewState.snapshot ? { ...viewState.snapshot, queued: agentSessionEvent.queued } : undefined,
 			};
 		case "compaction":
 			// 摘要是 transcript 对被折叠内容的记录，所以这条注释携带摘要而不是计数：读者能看到
@@ -321,11 +325,11 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 				...viewState,
 				items: appendNote(
 					viewState.items,
-					`[上下文已压缩：${event.summarized} 条消息被总结，压缩前约 ${event.tokensBefore} tokens，当前上下文约 ${event.contextTokens} tokens。]\n\n${event.summary}`,
+					`[上下文已压缩：${agentSessionEvent.summarized} 条消息被总结，压缩前约 ${agentSessionEvent.tokensBefore} tokens，当前上下文约 ${agentSessionEvent.contextTokens} tokens。]\n\n${agentSessionEvent.summary}`,
 				),
 			};
 		case "compaction_failed":
-			return { ...viewState, items: appendNote(viewState.items, `[压缩失败：${event.message}]`) };
+			return { ...viewState, items: appendNote(viewState.items, `[压缩失败：${agentSessionEvent.message}]`) };
 		case "tool_results_cleared":
 			// 被清理的结果在 transcript 里自带通知，所以这一行只需要说清去了多少、价值几何 ——
 			// 消息本身已经显示了变化。
@@ -333,7 +337,7 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 				...viewState,
 				items: appendNote(
 					viewState.items,
-					`[已清理 ${event.cleared} 条过期工具结果：清理前约 ${event.tokensBefore} tokens，当前上下文约 ${event.contextTokens} tokens。]`,
+					`[已清理 ${agentSessionEvent.cleared} 条过期工具结果：清理前约 ${agentSessionEvent.tokensBefore} tokens，当前上下文约 ${agentSessionEvent.contextTokens} tokens。]`,
 				),
 			};
 		case "tool_call_args_trimmed":
@@ -343,7 +347,7 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 				...viewState,
 				items: appendNote(
 					viewState.items,
-					`[已缩短 ${event.trimmed} 次工具调用的记录参数：缩短前约 ${event.tokensBefore} tokens，当前上下文约 ${event.contextTokens} tokens。]`,
+					`[已缩短 ${agentSessionEvent.trimmed} 次工具调用的记录参数：缩短前约 ${agentSessionEvent.tokensBefore} tokens，当前上下文约 ${agentSessionEvent.contextTokens} tokens。]`,
 				),
 			};
 		case "retry_scheduled":
@@ -353,18 +357,18 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 				// 是折叠绝不能做的事。
 				items: appendNote(
 					dropStreamingAssistant(viewState.items),
-					retryingLine(event.attempt, event.maxAttempts, event.delayMs, event.errorMessage),
+					retryingLine(agentSessionEvent.attempt, agentSessionEvent.maxAttempts, agentSessionEvent.delayMs, agentSessionEvent.errorMessage),
 				),
-				retry: { attempt: event.attempt, maxAttempts: event.maxAttempts, delayMs: event.delayMs },
+				retry: { attempt: agentSessionEvent.attempt, maxAttempts: agentSessionEvent.maxAttempts, delayMs: agentSessionEvent.delayMs },
 				snapshot: viewState.snapshot
-					? { ...viewState.snapshot, phase: "retrying", retryAttempt: event.attempt }
+					? { ...viewState.snapshot, phase: "retrying", retryAttempt: agentSessionEvent.attempt }
 					: undefined,
 			};
 		case "retry_start":
 			// 退避已结束，重试的调用正在进行，所以这一行失去倒计时但保留到循环结束。
 			return {
 				...viewState,
-				retry: { attempt: event.attempt, maxAttempts: event.maxAttempts, delayMs: 0 },
+				retry: { attempt: agentSessionEvent.attempt, maxAttempts: agentSessionEvent.maxAttempts, delayMs: 0 },
 			};
 		case "retry_end":
 			return {
@@ -376,10 +380,10 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
 			// 配置变更不会随发新的快照，所以头部的副本就地修补。
 			if (!viewState.snapshot) return viewState;
 			const snapshot = { ...viewState.snapshot };
-			if (event.model !== undefined) snapshot.model = event.model;
-			if (event.thinkingLevel !== undefined) snapshot.thinkingLevel = event.thinkingLevel;
+			if (agentSessionEvent.model !== undefined) snapshot.model = agentSessionEvent.model;
+			if (agentSessionEvent.thinkingLevel !== undefined) snapshot.thinkingLevel = agentSessionEvent.thinkingLevel;
 			// 模式座位的变更显式携带：`null` 是「回到默认」，键缺席才是「没动」。
-			if ("mode" in event) snapshot.mode = event.mode ?? undefined;
+			if ("mode" in agentSessionEvent) snapshot.mode = agentSessionEvent.mode ?? undefined;
 			return { ...viewState, snapshot };
 		}
 		case "entry_appended":
@@ -400,18 +404,18 @@ function applySessionEvent(viewState: ViewState, event: AgentSessionEvent): View
  * 游标随页更新：新页最早一条的 entry id 是下一次往前翻的 `before`；服务端的 `hasMore` 是链根
  * 方向还有没有更多的唯一答案。
  */
-export function prependHistoryPage(viewState: ViewState, page: SessionHistory): ViewState {
+export function prependHistoryPage(viewState: ViewState, sessionHistory: SessionHistory): ViewState {
 	let pageItemList: Item[] = [];
-	for (let index = 0; index < page.messageList.length; index += 1) {
-		pageItemList = replayMessage(pageItemList, page.messageList[index]!, page.entryIdList[index]!);
+	for (let index = 0; index < sessionHistory.messageList.length; index += 1) {
+		pageItemList = replayMessage(pageItemList, sessionHistory.messageList[index]!, sessionHistory.entryIdList[index]!);
 	}
 	if (!viewState.streaming) pageItemList = settleCards(pageItemList);
 	return {
 		...viewState,
 		items: [...pageItemList, ...viewState.items],
 		history: {
-			hasMore: page.hasMore,
-			oldestEntryId: page.entryIdList[0] ?? null,
+			hasMore: sessionHistory.hasMore,
+			oldestEntryId: sessionHistory.entryIdList[0] ?? null,
 		},
 		historyLoading: undefined,
 	};
@@ -439,18 +443,18 @@ function dropStreamingAssistant(items: Item[]): Item[] {
 	return last?.kind === "message" && last.role === "assistant" && last.streaming ? items.slice(0, -1) : items;
 }
 
-function itemsFromSnapshot(snapshot: SessionSnapshot): Item[] {
+function itemsFromSnapshot(sessionSnapshot: SessionSnapshot): Item[] {
 	let itemList: Item[] = [];
-	snapshot.messages.forEach((message, index) => {
-		itemList = replayMessage(itemList, message, snapshot.messageEntryIds?.[index] ?? undefined);
+	sessionSnapshot.messages.forEach((message, index) => {
+		itemList = replayMessage(itemList, message, sessionSnapshot.messageEntryIds?.[index] ?? undefined);
 	});
 	// 进行中的会话会以它此刻正在写的消息作答，存储还没有它；冷读取从不携带。画出它是让一个在运行
 	// 中途接入的窗口，能显示后续 delta 将要续写的那句话的开头。
-	if (snapshot.partial !== undefined) {
-		const reasoning = thinkingOf((snapshot.partial as { content?: unknown }).content);
+	if (sessionSnapshot.partial !== undefined) {
+		const reasoning = thinkingOf((sessionSnapshot.partial as { content?: unknown }).content);
 		// 有推理还没有答案时，这一行按定义仍在运行；第一个文本 delta 清除它。
 		const phase = reasoning !== undefined ? "thinking_delta" : undefined;
-		itemList = upsertMessage(itemList, snapshot.partial, false, undefined, phase);
+		itemList = upsertMessage(itemList, sessionSnapshot.partial, false, undefined, phase);
 	}
 	// 不在提交中的快照不可能有调用正在执行，所以它留下的未答卡片是一份被截断的记录 —— 结果写入
 	// 之前就分出的分支 —— 而不是一条活的。定论它们让重新打开的会话记录不在历史上空转；提交中
@@ -459,8 +463,8 @@ function itemsFromSnapshot(snapshot: SessionSnapshot): Item[] {
 	// 快照指名为等待审批的调用（ADR-0005 §5）是例外：end-restart 语义下悬空的调用不是被截断的
 	// 记录，而是一个仍然站着的问题 —— 运行在门处结束，答案尚未到达。这些卡片在扫尾之后被标记为
 	// 等待，所以重新打开的会话记录显示的是暂停，而不是一张没有输出的已完成卡片。
-	if (!isBusyPhase(snapshot.phase)) itemList = settleCards(itemList);
-	for (const approval of snapshot.pendingApprovals) {
+	if (!isBusyPhase(sessionSnapshot.phase)) itemList = settleCards(itemList);
+	for (const approval of sessionSnapshot.pendingApprovals) {
 		itemList = patchCard(itemList, approval.toolCallId, { running: false, waiting: true });
 	}
 	return itemList;
@@ -570,11 +574,11 @@ function upsertMessage(
 	// 这在下面的"无物可画"返回之前运行：`message_start` 携带空消息，但它仍然是认领身份的帧。
 	// 不在这里把它挪开，随后的第一个 delta 就会落在这条消息取代的那个答案上。
 	if (index !== -1 && !final && !(list[index] as Extract<Item, { kind: "message" }>).streaming) {
-		// 同一条消息出现两次，不是这次改名要对付的碰撞。一条落在乐观提示写入与循环自己的回显之间
-		// 的基线 —— 切过去的分支在提示被追加的那一刻发出的 `branch_changed` 帧 —— 会把存储的副本
-		// 重放成已完成 item，随后到来的回显就是那条消息，不是新来者。把它改名让开会把提示画两次，
-		// 而且回显的 item 也因此不带条目 id，分支线就丢了它的派生席位。同一毫秒打上时间戳的两种
-		// 不同消息绝不共享文本，所以文本就是区分它们的东西。
+		// 同一条消息出现两次，不是这次改名要对付的碰撞。一条落在 prompt 的写入（引擎的第一个取走点，
+		// ADR-0066）与循环自己的回显之间的基线 —— 切过去的分支在提示被追加的那一刻发出的
+		// `branch_changed` 帧 —— 会把存储的副本重放成已完成 item，随后到来的回显就是那条消息，不是
+		// 新来者。把它改名让开会把提示画两次，而且回显的 item 也因此不带条目 id，分支线就丢了它的
+		// 派生席位。同一毫秒打上时间戳的两种不同消息绝不共享文本，所以文本就是区分它们的东西。
 		const finished = list[index] as Extract<Item, { kind: "message" }>;
 		const sameMessage = finished.role === displayRole && finished.text === text && text.length > 0;
 		if (!sameMessage) {
@@ -621,8 +625,8 @@ function upsertMessage(
  * 携带它 —— 代价只是字符没有早一刻被画出；而凭空发明一个 item，会在答案从未有过的地方画出一段
  * 碎片。
  */
-function appendDelta(items: Item[], delta: MessageDelta): Item[] {
-	const id = `assistant:${delta.timestamp}`;
+function appendDelta(items: Item[], messageDelta: MessageDelta): Item[] {
+	const id = `assistant:${messageDelta.timestamp}`;
 	const index = indexOfMessage(items, id);
 	if (index === -1) {
 		const item: Extract<Item, { kind: "message" }> = {
@@ -630,14 +634,14 @@ function appendDelta(items: Item[], delta: MessageDelta): Item[] {
 			id,
 			role: "assistant",
 			text: "",
-			timestamp: delta.timestamp,
+			timestamp: messageDelta.timestamp,
 			notice: false,
 			streaming: true,
 		};
-		return [...items, withDelta(item, delta)];
+		return [...items, withDelta(item, messageDelta)];
 	}
 	const next = [...items];
-	next[index] = withDelta(items[index] as Extract<Item, { kind: "message" }>, delta);
+	next[index] = withDelta(items[index] as Extract<Item, { kind: "message" }>, messageDelta);
 	return next;
 }
 
@@ -647,22 +651,22 @@ function appendDelta(items: Item[], delta: MessageDelta): Item[] {
  * 拼接规则与完整消息一致：推理块之间以空行分隔，文本块之间不分隔，所以打开*新*块的 delta 带着那个
  * 分隔符来，其他 delta 都是普通追加。文本从不重读，这正是要点：一个帧的成本就是它携带的字符。
  */
-function withDelta(item: Extract<Item, { kind: "message" }>, delta: MessageDelta): Item {
+function withDelta(item: Extract<Item, { kind: "message" }>, messageDelta: MessageDelta): Item {
 	const open = item.streamBlock;
-	const joining = open !== undefined && open.kind === delta.kind && open.index === delta.contentIndex;
-	if (delta.kind === "thinking") {
+	const joining = open !== undefined && open.kind === messageDelta.kind && open.index === messageDelta.contentIndex;
+	if (messageDelta.kind === "thinking") {
 		const previous = item.thinking?.text ?? "";
 		const separator = previous.length > 0 && !joining ? "\n\n" : "";
-		const messageThinking: MessageThinking = { text: previous + separator + delta.text, running: true };
+		const messageThinking: MessageThinking = { text: previous + separator + messageDelta.text, running: true };
 		if (item.thinking?.redacted === true) messageThinking.redacted = true;
-		return { ...item, thinking: messageThinking, streamBlock: { kind: "thinking", index: delta.contentIndex } };
+		return { ...item, thinking: messageThinking, streamBlock: { kind: "thinking", index: messageDelta.contentIndex } };
 	}
-	const text = item.text + delta.text;
+	const text = item.text + messageDelta.text;
 	const next: Extract<Item, { kind: "message" }> = {
 		...item,
 		text,
 		notice: item.notice || text.startsWith("错误："),
-		streamBlock: { kind: "text", index: delta.contentIndex },
+		streamBlock: { kind: "text", index: messageDelta.contentIndex },
 	};
 	if (item.thinking !== undefined) next.thinking = { ...item.thinking, running: false };
 	return next;

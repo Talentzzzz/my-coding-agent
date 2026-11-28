@@ -124,27 +124,27 @@ const NON_OVERFLOW_PATTERNS = [
  * @param contextWindow - 可选的 context window 大小，用于检测静默溢出（z.ai）
  * @returns 消息表示 context 溢出时为 true
  */
-export function isContextOverflow(message: AssistantMessage, contextWindow?: number): boolean {
+export function isContextOverflow(assistantMessage: AssistantMessage, contextWindow?: number): boolean {
 	// 情况 1：检查错误消息模式
-	if (message.stopReason === "error" && message.errorMessage) {
+	if (assistantMessage.stopReason === "error" && assistantMessage.errorMessage) {
 		// 跳过匹配已知非溢出模式的消息（例如限流）。
-		const isNonOverflow = NON_OVERFLOW_PATTERNS.some((p) => p.test(message.errorMessage!));
+		const isNonOverflow = NON_OVERFLOW_PATTERNS.some((p) => p.test(assistantMessage.errorMessage!));
 		if (!isNonOverflow) {
 			// 无 body 的 400/413 无论端点是谁都读作溢出。上游可以按消息的 provider 来把关，因为它的
 			// 每个 vendor 格式都不同；这里的消息不带行身份，而本传输发出的请求带着拒绝状态码和无
 			// body 回来，不是超限就是畸形——对畸形请求永远重试，比为不需要压缩的对话压缩一次更糟。
-			if (BODYLESS_REJECTION_OVERFLOW_PATTERN.test(message.errorMessage!)) {
+			if (BODYLESS_REJECTION_OVERFLOW_PATTERN.test(assistantMessage.errorMessage!)) {
 				return true;
 			}
-			if (OVERFLOW_PATTERNS.some((p) => p.test(message.errorMessage!))) {
+			if (OVERFLOW_PATTERNS.some((p) => p.test(assistantMessage.errorMessage!))) {
 				return true;
 			}
 		}
 	}
 
 	// 情况 2：静默溢出（z.ai 风格）——成功返回但 usage 超出 context。
-	if (contextWindow && message.stopReason === "stop") {
-		const inputTokens = message.usage.input + message.usage.cacheRead;
+	if (contextWindow && assistantMessage.stopReason === "stop") {
+		const inputTokens = assistantMessage.usage.input + assistantMessage.usage.cacheRead;
 		if (inputTokens > contextWindow) {
 			return true;
 		}
@@ -153,8 +153,8 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 	// 情况 3：length-stop 溢出（Xiaomi MiMo 风格）——服务器把超大的输入截短以适配 context
 	// window，不留任何输出空间。返回 stopReason "length"、output=0，且 input+cacheRead 填满
 	// context window。
-	if (contextWindow && message.stopReason === "length" && message.usage.output === 0) {
-		const inputTokens = message.usage.input + message.usage.cacheRead;
+	if (contextWindow && assistantMessage.stopReason === "length" && assistantMessage.usage.output === 0) {
+		const inputTokens = assistantMessage.usage.input + assistantMessage.usage.cacheRead;
 		if (inputTokens >= contextWindow * 0.99) {
 			return true;
 		}
@@ -168,8 +168,8 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
  * provider 侧截断造成，所以调用方可以做一次有界的压缩再重试。`desiredMaxOutput` 必须是任何基于
  * context 的钳制之前的原始上限。
  */
-export function isRecoverableLength(message: AssistantMessage, desiredMaxOutput: number): boolean {
-	return message.stopReason === "length" && desiredMaxOutput > 0 && message.usage.output < desiredMaxOutput;
+export function isRecoverableLength(assistantMessage: AssistantMessage, desiredMaxOutput: number): boolean {
+	return assistantMessage.stopReason === "length" && desiredMaxOutput > 0 && assistantMessage.usage.output < desiredMaxOutput;
 }
 
 /** 供测试使用的溢出模式。 */

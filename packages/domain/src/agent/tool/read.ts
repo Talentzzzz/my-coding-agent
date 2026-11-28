@@ -17,7 +17,7 @@ export type ReadParams = Static<typeof parameters>;
 
 interface ReadHooks {
 	signal?: AbortSignal;
-	onUpdate?: (partial: ToolResult<unknown>) => void;
+	onUpdate?: (toolResult: ToolResult<unknown>) => void;
 }
 
 /**
@@ -33,8 +33,8 @@ export function createReadTool(): Tool<typeof parameters> {
 			"Read a file and return its contents with line numbers. Use offset and limit for large files. Image files (PNG, JPEG, GIF, WebP) are returned as images.",
 		parameters,
 		executionMode: "parallel",
-		execute(_toolCallId, params, run, signal, onUpdate) {
-			return runRead(run.cwd, params, { signal, onUpdate });
+		execute(_toolCallId, params, cwd, _config, signal, onUpdate) {
+			return runRead(cwd, params, { signal, onUpdate });
 		},
 	};
 }
@@ -42,38 +42,38 @@ export function createReadTool(): Tool<typeof parameters> {
 /** 读取实现，导出以便测试不需要 agent 就能调用。 */
 export async function runRead(
 	cwd: string,
-	params: ReadParams,
-	hooks: ReadHooks = {},
+	readParams: ReadParams,
+	readHooks: ReadHooks = {},
 ): Promise<ToolResult<unknown>> {
-	throwIfAborted(hooks.signal);
-	const absPath = resolveToolPath(cwd, params.path);
+	throwIfAborted(readHooks.signal);
+	const absPath = resolveToolPath(cwd, readParams.path);
 	const info = await stat(absPath).catch(() => undefined);
-	if (!info) throw new Error(`File not found: ${params.path}`);
-	if (info.isDirectory()) throw new Error(`Not a file (it is a directory): ${params.path}`);
+	if (!info) throw new Error(`File not found: ${readParams.path}`);
+	if (info.isDirectory()) throw new Error(`Not a file (it is a directory): ${readParams.path}`);
 	if (info.size > MAX_FILE_BYTES) {
 		throw new Error(`File is ${formatBytes(info.size)}, over the ${formatBytes(MAX_FILE_BYTES)} read limit`);
 	}
 
 	const bytes = await readFile(absPath);
-	throwIfAborted(hooks.signal);
+	throwIfAborted(readHooks.signal);
 	const mimeType = sniffImageMimeType(bytes);
-	if (mimeType) return imageResult(cwd, params.path, absPath, bytes, mimeType, hooks);
+	if (mimeType) return imageResult(cwd, readParams.path, absPath, bytes, mimeType, readHooks);
 	const raw = bytes.toString("utf8");
-	if (looksBinary(raw)) throw new Error(`Binary file, not shown: ${params.path}`);
+	if (looksBinary(raw)) throw new Error(`Binary file, not shown: ${readParams.path}`);
 
 	let content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
-	if (isJson(params.path)) content = prettyJson(content);
+	if (isJson(readParams.path)) content = prettyJson(content);
 
 	const lines = content.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
-	const offset = params.offset ?? 1;
+	const offset = readParams.offset ?? 1;
 	if (offset > lines.length) {
 		throw new Error(`offset ${offset} is past the end of the file (${lines.length} lines)`);
 	}
 
-	const limit = params.limit ?? MAX_LINES;
+	const limit = readParams.limit ?? MAX_LINES;
 	const slice = lines.slice(offset - 1, offset - 1 + limit);
 	const width = String(offset + slice.length - 1).length;
-	hooks.onUpdate?.(textResult(`${slice.length} of ${lines.length} lines`));
+	readHooks.onUpdate?.(textResult(`${slice.length} of ${lines.length} lines`));
 
 	const body = slice.map((line, index) => `${String(offset + index).padStart(width, " ")}\u2192${line}`).join("\n");
 	const shown = offset - 1 + slice.length;
@@ -92,9 +92,9 @@ function imageResult(
 	absPath: string,
 	bytes: Buffer,
 	mimeType: string,
-	hooks: ReadHooks,
+	readHooks: ReadHooks,
 ): ToolResult<unknown> {
-	hooks.onUpdate?.(textResult(`image ${mimeType}, ${formatBytes(bytes.length)}`));
+	readHooks.onUpdate?.(textResult(`image ${mimeType}, ${formatBytes(bytes.length)}`));
 	return {
 		content: [
 			{ type: "text", text: `Read image file [${mimeType}], ${formatBytes(bytes.length)}.` },

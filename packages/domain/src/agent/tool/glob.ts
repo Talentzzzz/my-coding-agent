@@ -36,24 +36,24 @@ export function createGlobTool(): Tool<typeof parameters> {
 			"Find files by glob pattern. Returns paths sorted by modification time, newest first. Use it to locate files before reading them.",
 		parameters,
 		executionMode: "parallel",
-		async execute(_toolCallId, params, run, signal, onUpdate) {
-			return runGlob(run.cwd, params, { signal, onUpdate });
+		async execute(_toolCallId, params, cwd, _config, signal, onUpdate) {
+			return runGlob(cwd, params, { signal, onUpdate });
 		},
 	};
 }
 
 export async function runGlob(
 	cwd: string,
-	params: GlobParams,
+	globParams: GlobParams,
 	hooks: { signal?: AbortSignal; onUpdate?: (partial: ReturnType<typeof textResult>) => void } = {},
 ): Promise<ReturnType<typeof textResult>> {
 	throwIfAborted(hooks.signal);
-	const absRoot = params.path === undefined ? cwd : resolveToolPath(cwd, params.path);
+	const absRoot = globParams.path === undefined ? cwd : resolveToolPath(cwd, globParams.path);
 	const info = await stat(absRoot).catch(() => undefined);
 	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(cwd, absRoot)}`);
 
 	const matches: string[] = [];
-	for await (const entry of glob(params.pattern, {
+	for await (const entry of glob(globParams.pattern, {
 		cwd: absRoot,
 		exclude: DEFAULT_EXCLUDES,
 	})) {
@@ -73,7 +73,7 @@ export async function runGlob(
 
 	const { items, dropped } = truncateList(withStats, MAX_RESULTS);
 	const relRoot = displayToolPath(cwd, absRoot);
-	const header = `${withStats.length} file${withStats.length === 1 ? "" : "s"} matching ${params.pattern} in ${relRoot}`;
+	const header = `${withStats.length} file${withStats.length === 1 ? "" : "s"} matching ${globParams.pattern} in ${relRoot}`;
 	const body = items.map((item) => `${item.relPath} (${item.size} B)`).join("\n");
 	const suffix = dropped > 0 ? `\n[... ${dropped} more matches not shown; narrow the pattern ...]` : "";
 	hooks.onUpdate?.(textResult(`${withStats.length} matches`));

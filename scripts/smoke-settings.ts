@@ -12,7 +12,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	createSession,
 	createToolManager,
 	ModelManager,
 	resolveSettings,
@@ -53,7 +52,7 @@ process.stdout.write("\nsettings：session 的选择与各持有者的现读组�
 		// 会话簇，目录只出行）。
 		const modelView = (): { rows: readonly ModelConfig[] } => ({ rows: modelManager.getModelConfigList() });
 		const defaults = () => sessionManager.sessionDefaults();
-		const bag = (): Session => createSession(workRoot, join(workRoot, "sessions"));
+		const bag = (): Session => sessionManager.createSession(workRoot);
 
 		// 会话记录了 b/high：组合出的模型行就是 b 那一行的完整事实——端点、窗口都随行而来，
 		// 会话快照上仍然只有选择的名字与档位。

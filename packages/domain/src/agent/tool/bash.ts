@@ -33,37 +33,38 @@ export type BashParams = Static<typeof parameters>;
  * 谈论的项目。没有任何东西限制命令：用 `cd` 走出目录的命令是用户要求的命令，工具对此没有第二
  * 意见。
  *
- * 目录和超时随每次调用（`run`）而来，不随实例：一个 `bash` 服务所有 session 和所有目录，所以
- * 设置面板里的改动无需任何手工重建就能到达下一次 run 的调用。不带超时的调用——直接驱动工具的
- * 测试——按默认值运行。
+ * 目录随 `run`、超时随本次调用的配置（`config`）而来，两者都不随实例：一个 `bash` 服务所有
+ * session 和所有目录，配置由 `ToolManager` 按 `settingsKey` 每次现读现切，所以设置面板与手编的
+ * 改动无需任何重建就能到达下一次调用。不带配置的调用——直接驱动工具的测试——按默认值运行。
  */
-export function createBashTool(): Tool<typeof parameters> {
+export function createBashTool(): Tool<typeof parameters, unknown, BashSettings> {
 	return {
 		name: "bash",
+		settingsKey: "bash",
 		label: "Bash",
 		description:
 			"Run a shell command from the working directory and return its combined output. Use for tests, builds, git, and package managers.",
 		parameters,
 		executionMode: "sequential",
-		async execute(_toolCallId, params, run, signal, onUpdate) {
-			return runBash(run.cwd, params, { signal, onUpdate, timeouts: run.bash });
+		async execute(_toolCallId, params, cwd, config, signal, onUpdate) {
+			return runBash(cwd, params, { signal, onUpdate }, config);
 		},
 	};
 }
 
 export async function runBash(
 	cwd: string,
-	params: BashParams,
-	hooks: BashHooks = {},
+	bashParams: BashParams,
+	bashHooks: BashHooks = {},
+	bashSettings: BashSettings = DEFAULT_BASH_SETTINGS,
 ): Promise<ToolResult<unknown>> {
-	throwIfAborted(hooks.signal);
-	const timeouts = hooks.timeouts ?? DEFAULT_BASH_SETTINGS;
-	const capped = params.timeout_ms !== undefined && params.timeout_ms > timeouts.maxTimeoutMs;
-	const timeoutMs = Math.min(params.timeout_ms ?? timeouts.defaultTimeoutMs, timeouts.maxTimeoutMs);
+	throwIfAborted(bashHooks.signal);
+	const capped = bashParams.timeout_ms !== undefined && bashParams.timeout_ms > bashSettings.maxTimeoutMs;
+	const timeoutMs = Math.min(bashParams.timeout_ms ?? bashSettings.defaultTimeoutMs, bashSettings.maxTimeoutMs);
 	const launcher = defaultLauncher();
 
 	return new Promise<ToolResult<unknown>>((resolvePromise, rejectPromise) => {
-		const child = spawn(launcher.file, [...launcher.args, params.command], {
+		const child = spawn(launcher.file, [...launcher.args, bashParams.command], {
 			cwd: cwd,
 			windowsHide: true,
 			stdio: ["ignore", "pipe", "pipe"],
@@ -76,7 +77,7 @@ export async function runBash(
 		let timedOut = false;
 
 		const publish = (): void => {
-			hooks.onUpdate?.(textResult(output.length > 0 ? output : "(no output yet)"));
+			bashHooks.onUpdate?.(textResult(output.length > 0 ? output : "(no output yet)"));
 		};
 		const collect = (chunk: Buffer): void => {
 			if (captured >= MAX_CAPTURE_BYTES) return;
@@ -101,11 +102,11 @@ export async function runBash(
 		const onAbort = (): void => {
 			child.kill();
 		};
-		hooks.signal?.addEventListener("abort", onAbort, { once: true });
+		bashHooks.signal?.addEventListener("abort", onAbort, { once: true });
 
 		const finish = (): void => {
 			clearTimeout(timer);
-			hooks.signal?.removeEventListener("abort", onAbort);
+			bashHooks.signal?.removeEventListener("abort", onAbort);
 		};
 
 		child.on("error", (error) => {
@@ -125,13 +126,13 @@ export async function runBash(
 			// 更短的方案，而不是被吓一跳。
 			const status = `${timedOut
 				? `Command timed out after ${timeoutMs} ms and was killed.`
-				: hooks.signal?.aborted
+				: bashHooks.signal?.aborted
 					? "Command was aborted."
 					: code === 0
 						? "Command exited with code 0."
 						: signalName
 							? `Command was killed by ${signalName}.`
-							: `Command exited with code ${code}.`}${capped ? ` (requested ${params.timeout_ms} ms, capped at ${timeouts.maxTimeoutMs} ms)` : ""}`;
+							: `Command exited with code ${code}.`}${capped ? ` (requested ${bashParams.timeout_ms} ms, capped at ${bashSettings.maxTimeoutMs} ms)` : ""}`;
 
 			const body = text.trimEnd();
 			resolvePromise(

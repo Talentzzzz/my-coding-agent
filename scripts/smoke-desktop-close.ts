@@ -36,7 +36,7 @@ const { createShutdown, SHUTDOWN_BUDGET_MS } = nodeRequire("../packages/desktop/
 		shutdownBudgetMs?: number;
 		log?: (line: string) => void;
 	}): {
-		serve(booted: BootedServer): void;
+		serve(bootedServer: BootedServer): void;
 		beforeQuit(event: { preventDefault(): void }): void;
 		readonly current: BootedServer | null;
 	};

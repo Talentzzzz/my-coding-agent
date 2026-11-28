@@ -53,6 +53,8 @@
    事件总线、服务器自己的两个默认值。没有一个成员是转发器。随之搬家的是三处行为：
    - `birth` 的路径解析与检查住 `packages/trigger/src/paths.ts`（`workDirAbsPathOrThrow` /
      `workDirAbsPathForCreate`）；controller 的出生方法直接调 `Agent.createAndPrompt`；
+     **（这一半由 [0065](0065-birth-thin-controller-directory-port.md) 收窄：路径判定随
+     `createAndPrompt` 住编排层、fs 机械经端口交给 infra，`paths.ts` 已删除。）**
    - `remove` 的两条不变量住 controller：存在性判定（`fileAbsPathOf` / `isDeletingSession` →
      `UnknownSessionError`）与**流先告别、行后 `session_gone`**的顺序，后者由
      `events.endSession` + listener 的 `onRemoved` 两半兑现；

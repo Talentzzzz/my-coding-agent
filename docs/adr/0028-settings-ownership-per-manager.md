@@ -45,8 +45,10 @@ ADR-0019 把设置收拢成三个类型名与一只四法门面（`SettingManage
    | UI | `appearance`、`hiddenDirectories`、`directoryNames` | **UiSettingsManager**（新建 `ui-settings.ts`） | `ui.json` | `uiSettings()` / `applyUiSettings(patch)` |
 
    旧 `settings.json` 只作迁移源（`config.ts` 的 `settingsPath` 为迁移保留），此后被忽略。
-   四条归属要点：**bash 归工具**——超时配置的是 bash 工具的行为，`ToolRunContext` 已经把 bash
-   超时递给工具执行，持有者合一后这条线更短；**默认模型归模型**——`defaultModelSeeded` 是模型
+   四条归属要点：**bash 归工具**——超时配置的是 bash 工具的行为；持有者合一后这条线更短
+   （2026-11-27 修正：超时不再由 `ToolRunContext` 携带——`bash` 声明 `settingsKey: "bash"`，
+   `ToolManager.execute` 每次调用现读 `tools.json`、按声明切片作为 `execute` 的第四个实参递入，
+   持有者仍是 ToolManager，改动下一次调用即生效）；**默认模型归模型**——`defaultModelSeeded` 是模型
    目录的标记（窗口种起始行），与行同住 `models.json` 是它的本命；**retry 归引擎**——唯一消费
    者是编排层自己的重试泵，未来引擎级设置（压缩阈值等）落同一个文件（2026-11-20 修正：retry
    归回模型簇，见文末修正节）；**`modes` 表归工具**——

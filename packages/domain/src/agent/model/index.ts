@@ -5,6 +5,7 @@
 export {
 	coerceModelConfig,
 	DEFAULT_MODEL_NAME,
+	isPlaceholderRow,
 	isUnconfigured,
 	modelFor,
 	NEW_MODEL_DEFAULTS,

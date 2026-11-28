@@ -65,8 +65,8 @@ async function settle(): Promise<void> {
 }
 
 /** 一帧里条目类型的简写；流级失败 / 结束读作 `"?"`，断言只比较类型。 */
-function itemTypeOf(frame: ServerFrame): string {
-	return "item" in frame ? frame.item.type : "?";
+function itemTypeOf(serverFrame: ServerFrame): string {
+	return "item" in serverFrame ? serverFrame.item.type : "?";
 }
 
 /** 这条流上所有 `entry` 帧点名的 entryId，按到达顺序。 */
@@ -83,6 +83,9 @@ const ROW: ModelConfig = {
 	contextWindow: 128_000,
 	maxTokens: 16_384,
 };
+
+/** 出生必带的选择：名字与 wire id 两半都由调用方给全（出生不替它挑默认行）。 */
+const SELECTION = { model: ROW.name, modelId: ROW.id };
 
 /** 一条连接的驱动面：只有上行动作与「收到了哪些帧」。 */
 interface View {
@@ -147,7 +150,7 @@ async function openRig(): Promise<Rig> {
 		agent,
 		transport,
 		async birth(input): Promise<string> {
-			const id = await agent.createAndPrompt(input.cwd ?? root, input.text);
+			const id = await agent.createAndPrompt(input.cwd ?? root, input.text, undefined, SELECTION);
 			// 生产中这由 controller 的 onCreated 触发；没有它，出生之后的会话永远进不了行表。
 			await agent.refreshRow(id);
 			return id;
@@ -155,7 +158,7 @@ async function openRig(): Promise<Rig> {
 		async connect(): Promise<View> {
 			const serverFrameList: ServerFrame[] = [];
 			let closed = false;
-			const socket: SocketLike = {
+			const socketLike: SocketLike = {
 				write(chunk) {
 					const frame = decodeServerFrame(chunk);
 					if (frame !== undefined) serverFrameList.push(frame);
@@ -173,7 +176,7 @@ async function openRig(): Promise<Rig> {
 					return closed;
 				},
 			};
-			const connection = new WebSocketConnection(socket, resolveMuxOptions({}));
+			const connection = new WebSocketConnection(socketLike, resolveMuxOptions({}));
 			await muxServer.accept(connection, root);
 			return {
 				frames: (streamId) => serverFrameList.filter((frame) => frame.streamId === streamId),
@@ -438,8 +441,8 @@ try {
 	const viewG = await rig.connect();
 	viewG.open(orderedId);
 	await until(() => viewG.frames(orderedId).some((frame) => "item" in frame && frame.item.type === "baseline"));
-	const goneFramesOf = (target: View): ServerFrame[] =>
-		target.frames(null).filter((frame) => "item" in frame && frame.item.type === "session_gone" && frame.item.sessionId === orderedId);
+	const goneFramesOf = (view: View): ServerFrame[] =>
+		view.frames(null).filter((frame) => "item" in frame && frame.item.type === "session_gone" && frame.item.sessionId === orderedId);
 	await rig.deleteSession(orderedId);
 	const orderedFrames = viewG.sequence();
 	const orderEndAt = orderedFrames.findIndex((frame) => frame.streamId === orderedId && "end" in frame);
@@ -505,8 +508,8 @@ try {
 	await rig.agent.prompt(approvalId, "读一下 notes.txt");
 
 	// 审批随状态帧整份到达：一条通道上每份名单就是那一拍的全部待审批。
-	const pendingLists = (target: View): string[][] =>
-		target.frames(approvalId).flatMap((frame) =>
+	const pendingLists = (view: View): string[][] =>
+		view.frames(approvalId).flatMap((frame) =>
 			"item" in frame && frame.item.type === "status"
 				? [frame.item.pendingApprovals.map((approval) => approval.toolCallId)]
 				: [],
@@ -517,11 +520,11 @@ try {
 	check(
 		"作答之后两边都看到名单清空，且各自都看到恢复运行关闭这个调用的执行结束事件",
 		await until(() => {
-			const settled = (target: View): boolean => pendingLists(target).some((ids) => ids.length === 0);
+			const settled = (view: View): boolean => pendingLists(view).some((ids) => ids.length === 0);
 			// verdict 不在状态帧上：结果由那次关闭自己的执行事件说——grant 是恢复运行重发
 			// 调用的执行，它的 tool_execution_end 就是两边共同听到的那句"批准了、跑完了"。
-			const ran = (target: View): boolean =>
-				target.frames(approvalId).some(
+			const ran = (view: View): boolean =>
+				view.frames(approvalId).some(
 					(frame) =>
 						"item" in frame &&
 						frame.item.type === "event" &&

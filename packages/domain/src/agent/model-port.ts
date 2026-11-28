@@ -36,5 +36,5 @@ export type { ModelPortRequestOptions };
  */
 export interface ModelPort {
 	/** 发出一次请求，返回事件流。引擎泵事件、摘要收干——消费方各取所需。 */
-	request(model: Model, context: Context, options?: ModelPortRequestOptions): AssistantMessageEventStream;
+	request(model: Model, context: Context, modelPortRequestOptions?: ModelPortRequestOptions): AssistantMessageEventStream;
 }

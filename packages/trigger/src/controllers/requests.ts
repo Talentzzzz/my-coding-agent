@@ -9,26 +9,21 @@ import {
 	type ApprovalAnswer,
 	type ConfigPatch,
 	DEFAULT_MODE_NAME,
+	type ImageContent,
 	type ModeSettings,
 	type ModelInput,
 	type SettingsPatch,
+	type UserContent,
 } from "@my-agent/domain";
 import { httpStatus } from "../http/errors.ts";
 import type { BirthRequest, PromptRequest } from "../types.ts";
 
 /** 出生请求：第一条消息与随它出发的选择。`mode` / `model` / `thinkingLevel` 缺席即不覆盖会话默认。 */
 export function birthRequest(body: Record<string, unknown>): BirthRequest {
-	const text = body.text;
-	if (typeof text !== "string" || text.trim().length === 0) {
-		throw httpStatus.badRequest("`text` must be a non-empty string");
-	}
+	const content = userContentOf(body);
 	const cwd = body.cwd;
 	if (cwd !== undefined && typeof cwd !== "string") {
 		throw httpStatus.badRequest("`cwd` must be a string");
-	}
-	const behavior = body.behavior;
-	if (behavior !== undefined && behavior !== "steer" && behavior !== "followUp") {
-		throw httpStatus.badRequest('`behavior` must be "steer" or "followUp"');
 	}
 	const mode = body.mode;
 	if (mode !== undefined && typeof mode !== "string") {
@@ -38,26 +33,27 @@ export function birthRequest(body: Record<string, unknown>): BirthRequest {
 	if (model !== undefined && typeof model !== "string") {
 		throw httpStatus.badRequest("`model` must be a string");
 	}
+	const modelId = body.modelId;
+	if (modelId !== undefined && typeof modelId !== "string") {
+		throw httpStatus.badRequest("`modelId` must be a string");
+	}
 	const thinkingLevel = body.thinkingLevel;
 	if (thinkingLevel !== undefined && typeof thinkingLevel !== "string") {
 		throw httpStatus.badRequest("`thinkingLevel` must be a string");
 	}
 	return {
-		text,
+		content,
 		...(cwd === undefined ? {} : { cwd }),
-		...(behavior === undefined ? {} : { behavior }),
 		...(mode === undefined ? {} : { mode }),
 		...(model === undefined ? {} : { model }),
+		...(modelId === undefined ? {} : { modelId }),
 		...(thinkingLevel === undefined ? {} : { thinkingLevel }),
 	};
 }
 
-/** 一条 prompt：文本、运行中怎么排、以及 composer 随消息带来的模型选择。 */
+/** 一条 prompt：内容、运行中怎么排、以及 composer 随消息带来的模型选择。 */
 export function promptRequest(body: Record<string, unknown>): PromptRequest {
-	const text = body.text;
-	if (typeof text !== "string" || text.trim().length === 0) {
-		throw httpStatus.badRequest("`text` must be a non-empty string");
-	}
+	const content = userContentOf(body);
 	const behavior = body.behavior;
 	if (behavior !== undefined && behavior !== "steer" && behavior !== "followUp") {
 		throw httpStatus.badRequest('`behavior` must be "steer" or "followUp"');
@@ -66,16 +62,84 @@ export function promptRequest(body: Record<string, unknown>): PromptRequest {
 	if (model !== undefined && typeof model !== "string") {
 		throw httpStatus.badRequest("`model` must be a string");
 	}
+	const modelId = body.modelId;
+	if (modelId !== undefined && typeof modelId !== "string") {
+		throw httpStatus.badRequest("`modelId` must be a string");
+	}
 	const thinkingLevel = body.thinkingLevel;
 	if (thinkingLevel !== undefined && typeof thinkingLevel !== "string") {
 		throw httpStatus.badRequest("`thinkingLevel` must be a string");
 	}
 	return {
-		text,
+		content,
 		...(behavior === undefined ? {} : { behavior }),
 		...(model === undefined ? {} : { model }),
+		...(modelId === undefined ? {} : { modelId }),
 		...(thinkingLevel === undefined ? {} : { thinkingLevel }),
 	};
+}
+
+/** 这条 wire 收的图片类型（Anthropic Messages 认识的四种）。 */
+const IMAGE_MIME_TYPES: ReadonlySet<string> = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+
+/** 一条消息能带几张图：与 body 上限一起兜住内存，不是产品配额。 */
+const MAX_MESSAGE_IMAGES = 6;
+
+/** 单张图的 base64 字符上限：约 1.95 MiB 原始字节（base64 膨胀 4/3）。 */
+const MAX_IMAGE_BASE64_CHARS = 2_600_000;
+
+/** 带补齐的 base64：客户端递原始数据，不接受 `data:` URL 前缀。 */
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * body 里的 `text` 与 `images` 合成本次请求的内容。
+ *
+ * 两半至少有一半非空：只带图不带字是合法的一条消息（截图往往就是一句话）。`images` 是客户端随
+ * 消息带来的附件，每项 `{ data, mimeType }`——`type: "image"` 的账本词汇由这里补上，客户端不写。
+ * 个数、单张大小与 MIME 在这里定死，坏形状在落盘之前变成 400。
+ */
+function userContentOf(body: Record<string, unknown>): UserContent {
+	const text = body.text;
+	if (text !== undefined && typeof text !== "string") {
+		throw httpStatus.badRequest("`text` must be a string");
+	}
+	const images = promptImagesOf(body.images);
+	if (text === undefined || text.trim().length === 0) {
+		if (images.length === 0) throw httpStatus.badRequest("`text` or `images` must be provided");
+		return images;
+	}
+	return images.length === 0 ? text : [{ type: "text", text }, ...images];
+}
+
+/** `images` 字段 → 图片块；缺席即没有附件。 */
+function promptImagesOf(raw: unknown): ImageContent[] {
+	if (raw === undefined) return [];
+	if (!Array.isArray(raw)) throw httpStatus.badRequest("`images` must be an array");
+	if (raw.length > MAX_MESSAGE_IMAGES) {
+		throw httpStatus.badRequest(`A message can carry at most ${MAX_MESSAGE_IMAGES} images`);
+	}
+	return raw.map((entry) => imageContentOf(entry));
+}
+
+/** 一张附件图 → `ImageContent`，形状与上限在这里一次校验完。 */
+function imageContentOf(raw: unknown): ImageContent {
+	if (typeof raw !== "object" || raw === null) {
+		throw httpStatus.badRequest("Each image must be an object with `data` and `mimeType`");
+	}
+	const { data, mimeType } = raw as { data?: unknown; mimeType?: unknown };
+	if (typeof data !== "string" || data.length === 0) {
+		throw httpStatus.badRequest("Each image needs a non-empty base64 `data` string");
+	}
+	if (data.length > MAX_IMAGE_BASE64_CHARS) {
+		throw httpStatus.badRequest(`Each image must be at most ${MAX_IMAGE_BASE64_CHARS} base64 characters`);
+	}
+	if (data.length % 4 !== 0 || !BASE64_PATTERN.test(data)) {
+		throw httpStatus.badRequest("Each image `data` must be padded base64 without a data: URL prefix");
+	}
+	if (typeof mimeType !== "string" || !IMAGE_MIME_TYPES.has(mimeType)) {
+		throw httpStatus.badRequest("Each image `mimeType` must be image/jpeg, image/png, image/gif or image/webp");
+	}
+	return { type: "image", data, mimeType };
 }
 
 /** fork 的落点：一个 entry id，或 null（复制整份日志）。 */

@@ -10,15 +10,15 @@ import type { HttpOptions, HttpServerHandle } from "./types.ts";
  *
  * 没有第二个 *listener*。命令是一个请求，会话事件是 client 打开的那条常驻连接上的 frame，服务器会做的一切，任何能写 HTTP 的东西——浏览器、脚本、`curl`——都能到达。
  */
-export async function createServer(options: HttpOptions): Promise<HttpServerHandle> {
-	const viteMiddleware = options.useVite === true ? await createViteMiddleware(options.clientDir) : undefined;
+export async function createServer(httpOptions: HttpOptions): Promise<HttpServerHandle> {
+	const viteMiddleware = httpOptions.useVite === true ? await createViteMiddleware(httpOptions.clientDir) : undefined;
 	const upgradeSockets = new Set<Duplex>();
 
 	const handler = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
 		const pathname = pathOf(request.url);
 
 		try {
-			if (await options.router.dispatch(request, response)) return;
+			if (await httpOptions.router.dispatch(request, response)) return;
 
 			// 被路由的 API 路径却无人认领是 404，不是 client 的壳：给一个拼错的端点返回客户端 HTML，比承认端点不存在更糟。
 			if (isApiPath(pathname)) {
@@ -31,13 +31,13 @@ export async function createServer(options: HttpOptions): Promise<HttpServerHand
 				// Vite 自己服务 client 并对自己不处理的请求调 `next`，所以 fallback 链在 Vite 自己的调用之后而不是与它并排：await 这个 Promise，两者之一真正完成响应时才会 settle。
 				await new Promise<void>((settle) => {
 					viteMiddleware.middlewares(request, response, () => {
-						void serveStatic(options.clientDir, pathname, response).finally(settle);
+						void serveStatic(httpOptions.clientDir, pathname, response).finally(settle);
 					});
 				});
 				return;
 			}
 
-			await serveStatic(options.clientDir, pathname, response);
+			await serveStatic(httpOptions.clientDir, pathname, response);
 		} catch (error) {
 			if (response.headersSent) return;
 			const message = error instanceof Error ? error.message : String(error);
@@ -51,9 +51,9 @@ export async function createServer(options: HttpOptions): Promise<HttpServerHand
 	});
 
 	// 在 `listen` 之前注册，且仅在有人会用它时：`upgrade` 监听器会把事件从 Node 的默认处理中拿走，所以注册一个空的监听器会改变一个用不到它的服务器的行为。
-	if (options.onUpgrade !== undefined) {
+	if (httpOptions.onUpgrade !== undefined) {
 		server.on("upgrade", (request, socket, head) => {
-			if (options.onUpgrade?.(request, socket, head) === true) {
+			if (httpOptions.onUpgrade?.(request, socket, head) === true) {
 				// 从升级成功的那一刻起就追踪，因为从那一刻起这个 socket 对 `server.close()` 是不可见的——见 `close`。
 				upgradeSockets.add(socket);
 				// 只有 `close` 和 `error` 会忘记它。半关闭的 peer 只是停止发送：socket 仍然开着，若在 `end` 时把它从集合里丢掉，它会脱离 `close()` 依赖的清扫——恰好重新引入这个集合要防的挂起。

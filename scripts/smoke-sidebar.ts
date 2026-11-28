@@ -145,19 +145,19 @@ function settle(): Promise<void> {
  */
 function collectRows(sidebar: Sidebar): { title: string; created: number; state: string | null; tooltip: string }[] {
 	const found: { title: string; created: number; state: string | null; tooltip: string }[] = [];
-	const walk = (node: FakeNode): void => {
+	const walk = (fakeNode: FakeNode): void => {
 		// The same membership rule `all()` reads, so the two walks in this file cannot drift into
 		// disagreeing about what counts as a row.
-		if (node.classList.contains("session-item")) {
-			const titleNode = node.querySelector(".session-item-title");
+		if (fakeNode.classList.contains("session-item")) {
+			const titleNode = fakeNode.querySelector(".session-item-title");
 			found.push({
 				title: titleNode?.textContent ?? "?",
 				created: titleNode?.created ?? 0,
-				state: node.querySelector(".session-item-slot")?.getAttribute("data-state") ?? null,
-				tooltip: node.title,
+				state: fakeNode.querySelector(".session-item-slot")?.getAttribute("data-state") ?? null,
+				tooltip: fakeNode.title,
 			});
 		}
-		for (const child of node.children) walk(child);
+		for (const child of fakeNode.children) walk(child);
 	};
 	walk(root(sidebar));
 	return found;
@@ -192,9 +192,9 @@ function rowsByName(sidebar: Sidebar): Map<string, { state: string | null; toolt
  */
 function all(sidebar: Sidebar, className: string): { fakeNode: FakeNode; detached: boolean; created: number }[] {
 	const found: { fakeNode: FakeNode; detached: boolean; created: number }[] = [];
-	const walk = (node: FakeNode): void => {
-		if (node.classList.contains(className)) found.push({ fakeNode: node, detached: node.detached, created: node.created });
-		for (const child of node.children) walk(child);
+	const walk = (fakeNode: FakeNode): void => {
+		if (fakeNode.classList.contains(className)) found.push({ fakeNode: fakeNode, detached: fakeNode.detached, created: fakeNode.created });
+		for (const child of fakeNode.children) walk(child);
 	};
 	walk(root(sidebar));
 	return found;

@@ -11,8 +11,8 @@ export class PendingMessageQueue {
 	private messages: Message[] = [];
 	public mode: QueueMode;
 
-	constructor(mode: QueueMode) {
-		this.mode = mode;
+	constructor(queueMode: QueueMode) {
+		this.mode = queueMode;
 	}
 
 	/** 有多少消息在等。composer 展示的深度就是 follow-up 队列的。 */

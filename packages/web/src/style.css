@@ -2316,6 +2316,31 @@ body:not([data-pane="branch"]) .branch-view {
 	line-height: var(--dsw-lh-meta);
 }
 
+/*
+ * 「继续」横幅（ADR-0070）：账本尾部还有没跑完的事时，坐在输入框上方。
+ *
+ * 与错误条同一形状（一条带边框的横条），但用琥珀色而不是红色：这是「没跑完」而不是「坏了」。
+ * 主按钮靠右，文字占满剩余宽度；窄窗口下文字换行而按钮保持原宽。
+ */
+.resume-bar {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	margin-bottom: 8px;
+	padding: 8px 12px;
+	border: 1px solid var(--dsw-state-warn);
+	border-radius: var(--dsw-radius-sm);
+	background: var(--dsw-warn-tint);
+	color: var(--dsw-state-warn-label);
+	font-size: var(--dsw-fs-meta);
+	line-height: var(--dsw-lh-meta);
+}
+
+.resume-bar-text {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
 .composer {
 	display: flex;
 	flex-direction: column;

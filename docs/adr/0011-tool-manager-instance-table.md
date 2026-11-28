@@ -202,6 +202,10 @@
   的模式仍是同一份数据）。
 - **每请求的值仍随 `execute` 实参走。** `workDirAbsPath` 与 bash 超时是 `ToolRunContext`，由本轮栈上的
   局部携带——B 路线「现建现传、不进任何袋」对**每请求值**仍成立；被反转的只是「`Tool` 对象不驻留内存」。
+  （2026-11-27 修正：bash 超时不再随 `ToolRunContext`——`Tool` 声明 `settingsKey`，`ToolManager.execute`
+  每次现读设置、把切好的配置作为 `execute` 的第四个实参递入，`ToolRunContext` 只剩 `cwd`。原则不变：
+  每请求的值走实参、不走闭包、不进任何袋。同日再修正：仅剩的 `cwd` 也不再包一层值对象，`execute` 的
+  第三个实参直接是 `cwd: string`，`ToolRunContext` 类型已删除。）
 - **单写者且只增键，在飞引用不变。** 只有 Manager 写表；`register()` 只加新名字、同名（含内置）抛错、
   条目与 Map 对象不可换；一次在飞的运行握着它在 `prepareRequest` 取到的实例引用，新名字只对下一次读取
   可见。这正是「不注入一张表」要防的第二个写者/删者，工具表以单写者 + 只增键不重演它。
