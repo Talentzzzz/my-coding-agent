@@ -35,15 +35,17 @@ _Avoid_: 压缩管理器、session 包的压缩半、prompt builder
 _Avoid_: 压缩管理器、ContextManager（那是阶梯与记录的**服务**名，不是算法半）
 
 **RunInput**：
-一次运行的全部入参，四个槽（ADR-0071、ADR-0074、ADR-0076、ADR-0078、ADR-0079）：`sessionId`、`cwd`
-（两个作用域值）、`context`（请求窗口：messages + system + tools 三样）、`prompt`（第一个取走点要写进
-账本的那条消息，只有被提示的运行有）。全部是值：没有方法、回调，没有账本袋，也没有会话状态与起点——
-账本是运行自己的**参数**（`runLoop(input, session)`），会话状态由循环开头按 `sessionId` 从表里现取
-（入参里放整只袋，等于替循环宣称它并不读的字段），`RunStart` 的三变体在入口就被兑现成「恢复遍跑完的
-窗口 + 一条要不要写的消息」，循环不认识「继续」与审批答案。没有依赖面，运行要用的服务是 `Agent` 自己。
-清零、登记、收尾与 prompt 折叠在运行入口（`startRun`），恢复遍在 `runFromStart`（与它同一层），其余
-派生由循环开头从 `this`、会话状态与两个作用域值上现取一次、整轮冻结（ADR-0069 语义不变）。
-_Avoid_: LoopOptions、参数袋、loopOptions、把派生产物当参数递、把句柄或回调塞进入参
+一次运行的入参，三个槽（ADR-0071、ADR-0074、ADR-0076、ADR-0078、ADR-0079、ADR-0080）：`sessionId`、
+`cwd`（两个作用域值）、`context`（**请求窗口的冻结半**：`system` + `tools`——走同一只 `Context` 类型、
+去掉 `messages`）。`messages` 不在入参里：它每轮由 `prepareRequest` 从账本重放；起点消息由入口在
+`runFromStart` 写与回显，循环不认识任何起点（`RunStart` 的三变体在入口就被兑现）。全部是值：没有方法、
+回调，没有账本袋，也没有会话状态——账本是运行自己的**参数**（`runLoop(input, session)`），会话状态由
+循环开头按 `sessionId` 从表里现取（入参里放整只袋，等于替循环宣称它并不读的字段）。没有依赖面，运行
+要用的服务是 `Agent` 自己。清零、登记、收尾与 prompt 折叠在运行入口（`startRun`），恢复遍与起点的写
+和回显在 `runFromStart`（与它同一层），其余派生由循环开头从 `this`、会话状态与两个作用域值上现取一次、
+整轮冻结（ADR-0069 语义不变）。
+_Avoid_: LoopOptions、参数袋、loopOptions、把派生产物当参数递、把句柄或回调塞进入参、把 `messages` 说成
+循环的输入
 
 **SessionState（活的那一半）**：
 一个会话在进程里活着的那一半：两条队列、在飞运行、partial、重试与挂起位。进程按会话 id 把它放在
@@ -106,9 +108,15 @@ _Avoid_: boot、CLI
 
 ### 类型与边界
 
+**请求窗口的冻结半**：
+请求容器进循环的那一半——`system` 与 `tools`，整轮一份、运行期间不变；类型上是 `Context` 去掉
+`messages` 的那一半。`messages` 不在其中：它每轮由 `prepareRequest` 从账本重放（ADR-0080）。
+_Avoid_: 把它叫成「上下文」「context」（那是容器与策略的名字）
+
 **Context（请求容器）**：
 一次模型请求的完整输入——`messages`、`system`、`tools`。类型住根 `model-wire.ts` 的词汇内核；编排层的
-`prepareRequest` 是它的装配点，不是它的归属。
+`prepareRequest` 是它的装配点，不是它的归属。整只容器只出现在 `prepareRequest` 的返回值与
+`ModelPort.request` 的实参里；进循环的只有它的冻结半（ADR-0080）。
 _Avoid_: 把 context/ 子包说成它的家；叫它「上下文策略」。
 
 **contextWindow**：
