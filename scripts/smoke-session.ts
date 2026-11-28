@@ -743,9 +743,9 @@ function labelOf(agentSessionEvent: AgentSessionEvent): string {
  *
  * Flattening is what makes this readable from one subscription: the loop's events and the session's
  * own members arrive in one stream, ordered by what actually happened. For the message that started
- * the run that means the entry lands at the first drain, ahead of the loop's own echo of it; for a
- * drained one it means the queue reports the acceptance, the entry lands at the drain — ahead of the
- * loop's own echo of it — and the echo follows.
+ * the run that means the entry layer writes it before the loop starts, ahead of the loop's own echo
+ * of it; for a drained one it means the queue reports the acceptance, the entry lands at the drain —
+ * ahead of the loop's own echo of it — and the echo follows.
  */
 async function exerciseEventStream(): Promise<void> {
 	process.stdout.write("session events\n");
@@ -789,9 +789,15 @@ async function exerciseEventStream(): Promise<void> {
 		(event) => event.type === "entry_appended" && event.entryId === persisted[0],
 	);
 	check(
-		"the prompt is written at the first drain, ahead of the echo it precedes",
+		"the prompt is written before the loop starts, ahead of the echo it precedes",
 		promptWrite > 0 && asked > promptWrite,
 		`write=${promptWrite} start=${asked}`,
+	);
+	const firstTurnStart = agentSessionEventList.findIndex((event) => event.type === "turn_start");
+	check(
+		"the prompt entry lands before the first turn_start",
+		firstTurnStart > promptWrite,
+		`write=${promptWrite} turn=${firstTurnStart} ${trace}`,
 	);
 	const answered = agentSessionEventList.findIndex((event) => event.type === "message_end" && event.message.role === "assistant");
 	check("the loop's own message_start reaches the same listener", asked > 0, trace);
