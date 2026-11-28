@@ -1,7 +1,7 @@
 # 02 — 先把顺序钉住：起点消息的 entry 早于第一个 `turn_start`
 
 Type: task
-Status: open
+Status: done
 Blocked-by: （无——这是图的根之一，与 01 并行；本票必须**先红**）
 
 ## 目标
@@ -58,3 +58,43 @@ Blocked-by: （无——这是图的根之一，与 01 并行；本票必须**�
   所以正常情况下无冲突）。
 - 把本票 `Status:` 改成 `done`，追加 `## Result`（红的那段输出、check 结论、merge 过的 integration 提交）。
   不要 merge 到 integration。
+
+## Result
+
+### 新断言原文
+
+```ts
+	const firstTurnStart = agentSessionEventList.findIndex((event) => event.type === "turn_start");
+	check(
+		"the prompt entry lands before the first turn_start",
+		firstTurnStart > promptWrite,
+		`write=${promptWrite} turn=${firstTurnStart} ${trace}`,
+	);
+```
+
+### 红的那段输出（未改实现的 integration tip `e63467e` 上）
+
+```text
+session events
+  ok   the run announces agent_start before anything is written
+  ok   every persisted message entry was announced, in store order
+  ok   the prompt is written before the loop starts, ahead of the echo it precedes
+  FAIL the prompt entry lands before the first turn_start write=2 turn=1 ["agent_start","turn_start","entry_appended","message_start:user","message_end:user","queue_update","message_start:assistant","message_update","entry_appended","message_end:assistant","turn_end","entry_appended","queue_update","turn_start","message_start:user","message_end:user","message_start:assistant","message_update","entry_appended","message_end:assistant","turn_end","agent_end"]
+  ok   the loop's own message_start reaches the same listener
+  ok   and so does its message_end
+  ok   the queue reports the message while nothing is written yet
+  ok   the write is the drain itself, ahead of the echo it precedes
+  ok   and the queue returns to empty once drained
+```
+
+红的原因正是 `turn_start`（下标 1）在起点消息的 `entry_appended`（下标 2）之前：`write=2 turn=1`。
+整个脚本共 268 条 `ok`、1 条 `FAIL`，末尾为 `1 session checks failed`——除这条新断言外其余断言全绿。
+
+### check 结论
+
+`npm run check` 绿（两次 tsc + token 审计 + 分层守卫；exit 0）。
+
+### merge 过的 integration 提交
+
+`git merge integration/runloop-input-shrink` → `Already up to date.`，integration tip 仍是 `e63467e`。
+因此本票分支上的 `smoke-session` **预期红**（只这一条新断言），由票 01 合并后转绿；这不是回归。
