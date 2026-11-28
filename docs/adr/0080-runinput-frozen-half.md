@@ -44,7 +44,9 @@
    数组，也是执行链解析所依据的同一份）。字段名与读法不变（`input.context.system` / `.tools`），
    `prepareRequest` 的签名不动；`Context` 仍是请求容器的类型名，`RunStart` 仍是入口的类型，三个变体
    不变。**字段集合不得扩张**：`messages` 不许以任何名字长回来——它每轮由 `prepareRequest` 从账本
-   重放，是那次重放的产物，不是一次运行的输入。
+   重放，是那次重放的产物，不是一次运行的输入。术语表把「上下文」「context」列为 `_Avoid_`，针对的
+   是**概念**（不要把它说成上下文策略、不要拿它当容器）；`RunInput` 第三槽的字段名 `context` 是记录
+   在案的例外（本 ADR 保留）。
 2. **`runFromStart` 是起点消息的写者。** 它收七样实参：起点、展开后的起点消息、循环入参、账本、
    会话状态、abort signal、事件出口；没有打包成聚合对象。顺序固定：**恢复遍 → 挂起出口 → 写起点
    （`appendMessageEntry`）→ 回显（`message_start` / `message_end`）→ `runLoop`**。恢复遍扫**账本

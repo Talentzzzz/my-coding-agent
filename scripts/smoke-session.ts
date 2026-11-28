@@ -738,14 +738,13 @@ function labelOf(agentSessionEvent: AgentSessionEvent): string {
 
 /**
  * One listener sees the whole session vocabulary: the loop's own agent_start and
- * message_start/message_end, the entry writes (the run's prompt and every drained message land at
- * their drain), the queue depth, and every entry as it lands.
+ * message_start/message_end, the entry writes, the queue depth, and every entry as it lands.
  *
  * Flattening is what makes this readable from one subscription: the loop's events and the session's
- * own members arrive in one stream, ordered by what actually happened. For the message that started
- * the run that means the entry layer writes it before the loop starts, ahead of the loop's own echo
- * of it; for a drained one it means the queue reports the acceptance, the entry lands at the drain —
- * ahead of the loop's own echo of it — and the echo follows.
+ * own members arrive in one stream, ordered by what actually happened. The run's own prompt is
+ * written by the entry before the loop starts, so its entry lands ahead of the loop's own echo of
+ * it; a drained message lands at its drain — the queue reports the acceptance first, then the
+ * entry lands, then the loop's own echo follows.
  */
 async function exerciseEventStream(): Promise<void> {
 	process.stdout.write("session events\n");

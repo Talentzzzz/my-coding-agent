@@ -1,7 +1,7 @@
 # 05 — 审查修复：过期注释、术语表 `_Avoid_` 冲突、`runFromStart` 的实参名与一处过头注释
 
 Type: task
-Status: open
+Status: done
 Blocked-by: （无——两轴审查已跑完，问题已定位）
 
 ## 背景
@@ -82,3 +82,68 @@ Blocked-by: （无——两轴审查已跑完，问题已定位）
 - 完成前把 integration tip merge 进本票分支。
 - 票 `Status:` 改 `done`，追加 `## Result`（逐条对照 A–F、grep 结果、check 与 smoke 结论）。
 - **不要** merge 到 integration。
+
+## Result
+
+A–F 全部完成，零行为改动（只动注释、文档与一个参数名）；行号是改后文件的当前行号。
+
+### A. 过期注释（票列 9 处，全改）
+
+1. `packages/domain/src/agent/agent.ts:1067-1069`（`createAndPrompt`）：出生写入改为「入口的
+   `runFromStart` 在循环之前追加」，落盘改为「进入循环之前」；挂 `ADR-0066`、`ADR-0080`。
+2. `agent.ts:1078-1080`（同文档）：出生写入改为由入口在循环之前做、不排在任何取走点；挂 `ADR-0080`。
+3. `agent.ts:2648-2651`（`drainTranscribed`）：运行自己的那条 user 消息不在这里写（入口在循环之前写，
+   `runFromStart`，ADR-0080），排队消息仍在各自的取走点写（ADR-0002）。
+4. `agent.ts:3180-3182`（`dispatchEvent` 的 `message_end`）：拆成「运行自己的那条 user 消息由入口在
+   循环之前写（`runFromStart`，ADR-0080）」与「排队消息仍在各自的取走点写（ADR-0002）」两句。
+5. `packages/trigger/src/controllers/sessions.ts:374`：改为「消息本身由入口在循环之前落盘
+   （`runFromStart`，ADR-0066、ADR-0080）」。
+6. `sessions.ts:383`：改为「消息由入口在循环之前落盘（ADR-0080）」。
+7. `packages/web/src/state.ts:577-578`：改为「入口在循环之前落盘（ADR-0080）」。
+8. `scripts/smoke-stream.ts:139-140`：改为「运行自己的那条由入口在循环之前写（ADR-0080），排队的
+   仍在各自取走点写（ADR-0002）」。
+9. `scripts/smoke-session.ts:739-748`（`exerciseEventStream` 文档）：删掉「prompt 与 drained message
+   都落在 drain」的自相矛盾说法，按新顺序拆成：入口先写运行自己的 prompt（早于循环的回显）、
+   drained 消息在各自 drain 落地（队列先报接受，再 entry，再回显）。
+
+### B. 过头注释
+
+`agent.ts:1641`：「任何请求与任何写入之前」→「任何请求与起点消息的写入之前」。
+
+### C. `runFromStart` 的实参名
+
+`agent.ts:1653`：`prompt` → `message`；函数体引用同步（`1689`、`1691`、`1699`、`1700`），函数文档
+`1644` 点名 `message` 实参。恢复遍循环的局部变量顺手改为 `recoveredMessage`（`1679`），避免与新参数
+遮蔽。签名顺序、七样实参、没有打包，全部不变。
+
+### D. 会话 id 的单一来源
+
+`agent.ts:1696`：`session.sessionId` → `input.sessionId`；只改这一处引用。
+
+### E. `CONTEXT.md` 的 `_Avoid_`
+
+`CONTEXT.md:114-115`：改写为「这条针对的是概念：不要叫成『上下文』或『上下文策略』、不要拿它当容器；
+`RunInput` 第三槽的字段名 `context` 是另一件事（ADR-0080 保留的命名，不违反本条）」。字段名与
+`RunInput` 词条未动。
+
+### F. ADR-0080 补一句
+
+`docs/adr/0080-runinput-frozen-half.md:47-49`（决定 1）：补明术语表把「上下文」「context」列为
+`_Avoid_` 指概念，`RunInput` 第三槽字段名 `context` 是记录在案的例外（本 ADR 保留）。其余段落未动。
+
+### 验收
+
+- `grep -rn "第一个取走点" packages scripts`：**零命中**。
+- `grep -rn "第一次 drain" packages scripts`：**零命中**。
+- `npm run check`：**exit 0**（根 tsc + web tsc + `tokens ok: 137 defined, 111 referenced` +
+  `layering ok`）。
+- `node scripts/smoke-session.ts`：**exit 0**，含 `ok the prompt entry lands before the first turn_start`。
+- `node scripts/smoke-subscribe.ts` / `smoke-approval-recovery.ts` / `smoke-prompt-content.ts`：**全部
+  exit 0**。
+- 票前既有红**不变**：`smoke-projection` exit 1（1 failure：`a new root is named from the message it
+  started with`）；`smoke-stream` exit 1（3 failures：`a cold read answers 405`、`an unknown session is
+  a 404` 实得 405、其后 `TypeError: Cannot read properties of undefined (reading 'messages')`）。
+- `git diff --stat`：只含 `packages/domain/src/agent/agent.ts`、`packages/trigger/src/controllers/
+  sessions.ts`、`packages/web/src/state.ts`、`scripts/smoke-stream.ts`、`scripts/smoke-session.ts`、
+  `CONTEXT.md`、`docs/adr/0080-runinput-frozen-half.md` 与本票。
+- 合并：`integration/runloop-input-shrink` 的 tip 就是本票基点（`075c96d`），merge 为空操作，无冲突。
