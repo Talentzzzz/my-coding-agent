@@ -1068,8 +1068,8 @@ export interface GlobalSubscription {
  * 悬空调用就按正常闸门执行，没有就从当前上下文再发一次请求（ADR-0070）。
  *
  * 它是**入口**的类型，不进引擎（ADR-0079）：`startRun` 只取其中的 prompt（技能点名展开之后），
- * {@link Agent.runFromStart} 的恢复遍取 answers / resume，两个都是 `Agent` 的私有方法。交给
- * `runLoop` 的只剩那条要不要写的消息（`RunInput.prompt`）——循环不需要知道这次运行是怎么起步的。
+ * {@link Agent.runFromStart} 的恢复遍取 answers / resume，两个都是 `Agent` 的私有方法。三个变体都由
+ * `startRun` 与 `runFromStart` 消费，循环完全不认识起点——它只认识队列与请求（ADR-0080）。
  */
 export type RunStart =
 	| { prompt: Message; answers?: undefined; resume?: undefined }
@@ -1077,16 +1077,19 @@ export type RunStart =
 	| { prompt?: undefined; answers?: undefined; resume: true };
 
 /**
- * 一次运行的全部入参：四个槽位（ADR-0071、[0074](adr/0074-runinput-scope-scalars.md)、
+ * 一次运行的入参：三个槽位（ADR-0071、[0074](adr/0074-runinput-scope-scalars.md)、
  * [0076](adr/0076-run-bag-is-a-parameter.md)、[0078](adr/0078-runinput-carries-no-live-half.md)、
- * [0079](adr/0079-start-fenced-off-from-the-loop.md)）——运行要用的服务全在 `Agent` 自己身上，
- * 这里只递「循环自己造不出来的东西」：两个作用域值（会话 id 与工作目录）、一份请求窗口、一条待写的
- * 消息。**没有任何对象带方法，也没有账本，也没有会话状态**：账本是运行自己的参数
- * （`runLoop(input, session)`），会话状态由循环开头按 `sessionId` 从表里现取。
+ * [0079](adr/0079-start-fenced-off-from-the-loop.md)、
+ * [0080](adr/0080-runinput-frozen-half.md)）——运行要用的服务全在 `Agent` 自己身上，这里只递「循环
+ * 自己造不出来的东西」：两个作用域值（会话 id 与工作目录）与请求窗口的**冻结半**（system + tools，
+ * 整轮这一份）。**没有任何对象带方法，也没有账本，也没有会话状态，也没有消息数组**：账本是运行自己的
+ * 参数（`runLoop(input, session)`），会话状态由循环开头按 `sessionId` 从表里现取，而 `messages` 每轮
+ * 由 {@link Agent.prepareRequest} 从账本重放——它既不是循环的入参，也不需要入口为它抄一份副本
+ * （ADR-0080）。
  *
- * 起点也不进来（ADR-0079）：`RunStart` 的三个变体在入口就被兑现成「恢复遍跑完的窗口 + 一条要不要写
- * 的消息」，循环只认识后者。三个变体里只有 `prompt` 那个有消息要写，另外两个（审批答案、「继续」）
- * 的产物已经作为工具结果在窗口里。
+ * 起点也不进来（ADR-0079）：`RunStart` 的三个变体在入口就被兑现成「恢复遍跑完的账本 + 一条要不要写
+ * 的消息」，循环只认识队列与请求。三个变体里只有 `prompt` 那个有消息要写，而那条消息的写盘与回显都
+ * 归入口（`runFromStart`，ADR-0080）；另外两个（审批答案、「继续」）的产物已经作为工具结果在账本里。
  *
  * 会话状态不进这里（ADR-0078）：循环自己的身体只用它五个字段——模型槽位、在飞运行、两条队列、
  * 挂起位——另外三个（`partial`、`retrying`、`retryAttempt`）只被循环接上的事件 sink 与重试泵读。
@@ -1109,18 +1112,14 @@ export interface RunInput {
 	/** 会话的工作目录，绝对路径：相对路径基准与命令起点。会话记录上有同一份，运行只带这一个值。 */
 	cwd: string;
 	/**
-	 * 请求窗口，只有三样：对话消息（账本视图的副本，循环随写随新）、开头的 system prompt
-	 * （入口拼好的 `basePrompt`，整轮这一份）与请求携带的工具（同一数组也是执行链解析所依据的
-	 * 声明数组，ADR-0011）。
-	 */
-	context: Context;
-	/**
-	 * 这次运行要在第一个取走点写进账本的那条消息——只有被提示的运行有（ADR-0066）。
+	 * 请求窗口的冻结半：开头的 system prompt（入口拼好的 `basePrompt`，整轮这一份）与请求携带的
+	 * 工具（同一数组也是执行链解析所依据的声明数组，ADR-0011）。
 	 *
-	 * 带答案的恢复与「继续」没有它：它们的上下文已经带着恢复遍关闭悬空调用得到的结果，第一轮
-	 * 直接从请求开始，不写、也不回显任何消息（ADR-0070、ADR-0079）。
+	 * 它是 `Context` 去掉 `messages` 的那一半（ADR-0080）：消息每轮由 `prepareRequest` 从账本重放，
+	 * 所以既不在入参里，也不需要入口为它建一份会过期的副本。字段集合不得扩张——`messages` 不许以
+	 * 任何名字长回来。
 	 */
-	prompt: Message | undefined;
+	context: Omit<Context, "messages">;
 }
 
 /** 一次请求的工具面：活跃名单与同一派生查表所得的声明数组，一次派生（ADR-0011，自 agent.ts 收编）。 */

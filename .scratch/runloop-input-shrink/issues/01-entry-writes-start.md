@@ -1,7 +1,7 @@
 # 01 — 入口写起点、循环只收三槽（类型 + 入口 + 引擎）
 
 Type: task
-Status: open
+Status: done
 Blocked-by: （无——这是图的根之一，与 02 并行）
 
 ## 目标（一句话）
@@ -120,3 +120,90 @@ L1397–1408（`startPromptedRun` 文档里的「由引擎在第一个取走点�
 - 完成前把 `integration/runloop-input-shrink` 的 tip **merge 进本票分支**，解冲突后重跑 check + 上面那组 smoke。
 - 然后：把本票 `Status:` 改成 `done`，追加 `## Result`（改了什么、check 与每条 smoke 的结论、任何偏离 spec
   的地方及理由），一起提交。不要 merge 到 integration（由 merger 做）。
+
+## Result
+
+### 改了什么
+
+- `packages/domain/src/agent/types.ts`
+  - `RunInput` 收成三槽：`sessionId` / `cwd` / `context: Omit<Context, "messages">`；删掉 `prompt` 槽。
+  - 重写 `RunInput` 与 `RunStart` 上方文档：第三槽是请求窗口的**冻结半**（system + tools，整轮这一份）；
+    `messages` 每轮由 `prepareRequest` 从账本重放，入口不再为它建副本，字段集合不得扩张；三个起点
+    变体都由 `startRun` / `runFromStart` 消费，循环完全不认识起点（引用票 03 的
+    `docs/adr/0080-runinput-frozen-half.md`）。
+- `packages/domain/src/agent/agent.ts`
+  - `startRun`：请求窗口只收两字段 `{ system, tools }`（类型 `Omit<Context, "messages">`），删掉
+    `messages: [...session.messages]`；递给 `runFromStart` 的实参按票面为 7 样（`start`、展开后的起点
+    消息、`input`、`session`、`sessionState`、`signal`、`emit`），未引入聚合对象。
+  - `runFromStart`：恢复遍改扫账本视图 `session.messages`；挂起出口仍在所有写入之前；之后新增起点消息
+    的写与回显——`appendMessageEntry(prompt)` → `message_start` → `message_end`（写失败原样走
+    `publishFailure` + `throw new InputWriteError`）；删掉恢复遍之后的 `input.context.messages.push`。
+  - `runLoop`：删掉 `prompt` 解构、`startPrompt`、`pendingMessageList` 的初值分支（改为 `[]`）、取走点
+    里的对象身份比较与写盘 try/catch；窗口改为 `let context: Context = { ...input.context, messages: [] };`，
+    取走点只剩回显两行 + `context.messages.push` + `newMessageList.push`。`newMessageList` 与那次 push
+    的装饰性记账保留；`prepareRequest` 签名与身体未动。
+  - 过期注释同步：类注释、`appendMessageEntry`、`startPromptedRun`、`runLoop`、`createAndPrompt` 的出生
+    写入、`recordSelection` 的「文件在取走点之前不存在」、`startRun` 头部「随 RunInput 经 runFromStart
+    交给循环」——统一改成「运行自己的那条在入口、循环之前写；排队消息仍在各自的取走点写」。
+- 票 02 的 smoke 断言没有由本票提交：开工时 integration tip（`e63467e`）还没有票 02，先按票 02 的描述
+  临时插入同一条断言看到红，然后改实现看到绿，最后 `git checkout -- scripts/smoke-session.ts` 撤回临时
+  代码；收尾 merge 时票 02 已进 integration（`b839b78`），其真实断言在合并后的树上为绿。
+
+### 红 → 绿（TDD）
+
+红（integration tip `e63467e`，临时插入票 02 的断言）：
+
+```text
+  ok   the run announces agent_start before anything is written
+  ok   the prompt is written before the loop starts, ahead of the echo it precedes
+  FAIL the prompt entry lands before the first turn_start write=2 turn=1 ["agent_start","turn_start","entry_appended","message_start:user","message_end:user",…]
+```
+
+绿（实现之后；下面这段是 merge 票 02 之后的真实断言输出）：
+
+```text
+  ok   the run announces agent_start before anything is written
+  ok   every persisted message entry was announced, in store order
+  ok   the prompt is written before the loop starts, ahead of the echo it precedes
+  ok   the prompt entry lands before the first turn_start
+```
+
+### 验证（`npm run check` 与逐条 smoke 的 exit 结论）
+
+都在 worktree 根目录跑；merge 前后各跑一遍，结论相同。
+
+- `npm run check`：**exit 0**（根 tsc + web tsc + token 审计 `137 defined, 111 referenced` + 分层守卫 `ok`）。
+  纯类型收窄由此生效：还有读 `input.context.messages` 的地方会编译失败。
+- `node scripts/smoke-session.ts`：**exit 0**（含票 02 的顺序断言绿；其余断言全绿）。
+- `node scripts/smoke-approval-recovery.ts`：**exit 0**。
+- `node scripts/smoke-approval-queue.ts`：**exit 0**。
+- `node scripts/smoke-resume.ts`：**exit 0**。
+- `node scripts/smoke-tools.ts`：**exit 0**。
+- `node scripts/smoke-subscribe.ts`：**exit 0**。
+- `node scripts/smoke-replay.ts`：**exit 0**。
+- `node scripts/smoke-prompt-content.ts`：**exit 0**。
+- 票前既有红（未修，已用 `git stash` 掉本票改动在 `e63467e` 上复跑确认同样存在，与本票无关）：
+  - `smoke-projection`：exit 1，1 条（`a new root is named from the message it started with …`）。
+  - `smoke-stream`：exit 1，3 条（`a cold read answers 405`、`an unknown session is a 404`（实得 405）、
+    L263 的 `TypeError: Cannot read properties of undefined (reading 'messages')`）。
+
+### Merge
+
+`integration/runloop-input-shrink` 在本票开工期间从 `e63467e` 前进到 `b839b78`（票 02 已合入）；已
+`git merge integration/runloop-input-shrink` 进本票分支，**无冲突**（merge commit `23efad2`），合并后
+`npm run check` 与上面八条 smoke 全绿。未 merge 到 integration。
+
+### 与 spec 的偏离 / 需要 reviewer 注意的点
+
+1. **`agent_end.messages` 的内容少了一条**：起点消息以前经首轮 drain 被 `newMessageList.push`，因此出现在
+   `runLoop` 发出的 `agent_end.messages` 里；现在循环不认识起点，`newMessageList` 从空数组起步，该数组不再
+   包含运行自己的那条 user 消息。帧形状、成员类型与顺序语义都不变，窗口客户端不读这个成员（`state.ts`
+   的 `agent_end` 只置 `streaming: false`），也没有 smoke 断言它。这是「循环不认识起点」的直接推论；若要
+   保住这一条内容，只能把起点消息再递进循环（违反本票与 ADR-0080 的方向），故按票面删。
+2. **票外顺手同步的过期注释**：`createAndPrompt` 的出生写入注释（原「由引擎在第一个取走点做」「文件在
+   取走点之前不存在」）、`recordSelection` 的「文件在第一个取走点之前不存在」、`startRun` 头部「随
+   `RunInput` 递给 `runLoop`」。它们与本票改的是同一批事实，留着就是错的；没有行为改动。
+3. **`runLoop` 的窗口变量**按票面显式 `let context: Context = { ...input.context, messages: [] };`，保留
+   了取走点与工具结果处的两次 `context.messages.push`（spec Out of Scope 第 1 条的装饰性记账），每轮都被
+   `prepareRequest` 的返回值整体覆盖；`prepareRequest` 签名与身体一字未动。
+
