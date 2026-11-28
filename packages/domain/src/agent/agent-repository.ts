@@ -16,7 +16,7 @@ import type {
 	SessionAppendResult,
 	SessionHistory,
 	SessionLedgerView,
-	SessionState,
+	SessionRecord,
 	Skill,
 	Usage,
 } from "./types.ts";
@@ -86,7 +86,7 @@ export class InvalidDirectoryError extends Error {
 // `<storeDir>/<id>.json` 装*是什么*（诞生的提交标记，最后写）。诞生命名（`createSession` /
 // `forkFrom` 的目标半）由此在 session 子包内以 `join(storeDir, `${id}.jsonl`)` 拼出，infra 的
 // `sessionPath` 实现同一规则——两侧同源，改布局先改这份契约。
-// 会话行的盘上形状（`SessionState`）自 2026-11-22 类型归拢起住根 types.ts；行词汇（六种 kind）自
+// 会话行的盘上形状（`SessionRecord`）自 2026-11-22 类型归拢起住根 types.ts；行词汇（六种 kind）自
 // ADR-0035 起是 infra 的私有实现，domain 一概不认识。
 
 /**
@@ -124,13 +124,13 @@ export interface AgentRepository {
 	load(
 		absPath: string,
 		at?: { id: string | null; descend?: boolean },
-	): { state: SessionState; view: SessionLedgerView };
+	): { record: SessionRecord; view: SessionLedgerView };
 
 	/** `.json` 快照读半（不 prune、不进闸——读不拿锁）：身份与当前选择。打不开以普通错误拒绝，调用方决定怎么读它。 */
-	readSnapshot(absPath: string): SessionState;
+	readSnapshot(absPath: string): SessionRecord;
 
 	/** 整体重写 `.json` 快照（同目录 temp + rename——读者要么看到旧要么看到新，绝不看到撕裂的）。 */
-	writeSnapshot(absJsonl: string, sessionState: SessionState): void;
+	writeSnapshot(absJsonl: string, sessionRecord: SessionRecord): void;
 
 	/** 删除一个 id 指名的会话：闸罩全程，先删提交标记、后删流；未知 id 以 {@link UnknownSessionError} 拒绝。 */
 	remove(id: string): Promise<void>;
@@ -139,14 +139,14 @@ export interface AgentRepository {
 	 * store 的发现冷半：readdir + 按 stem 配对 + 清除打不开的一切（未配对半边、版本不对、空流）。
 	 * 缺失或读不了的目录回答空表。
 	 */
-	getSessionPairList(): Promise<{ absJsonl: string; state: SessionState }[]>;
+	getSessionPairList(): Promise<{ absJsonl: string; record: SessionRecord }[]>;
 
 	/**
 	 * 追加一条消息行，并让配对在它该诞生的地方诞生（**唯一诞生者**）。
 	 *
 	 * `request.birth` 是调用方袋上的事实（`fileCreated` 的反面）：只有它为 true 且配对缺席时才
 	 * 建对——先写行后写快照（提交标记最后写）——半途夭折的诞生留下未配对的半边，由 store 扫描
-	 * 清除。`request.state` 只在诞生那一拍被写上快照，所以诞生之前做出的选择得以存活。配对缺席而
+	 * 清除。`request.record` 只在诞生那一拍被写上快照，所以诞生之前做出的选择得以存活。配对缺席而
 	 * 调用方记得自己已诞生过（一次删除完成后的陈旧袋），是复活守卫的相遇点：以
 	 * {@link UnknownSessionError} 拒绝，读作「没有这个会话」——没有这道复核，一次追加会把文件对
 	 * 造回来，被删的会话无声诈尸成半个会话。其余情况单行追加；叶子就是当前 recorded 的位置——
@@ -159,7 +159,7 @@ export interface AgentRepository {
 	appendMessage(
 		absJsonl: string,
 		message: Message,
-		request: { id: string; state: SessionState; birth: boolean },
+		request: { id: string; record: SessionRecord; birth: boolean },
 	): SessionAppendResult;
 
 	/**
@@ -220,7 +220,7 @@ export interface AgentRepository {
 	 * 今天 fork 不 prune）；空源与未知 id 的两条报错文案由实现拼出（它自己读源的快照）。两文件在
 	 * 返回前同步写完、快照最后写。
 	 */
-	forkLedger(source: string, target: string, atId: string | null, sessionState: SessionState): void;
+	forkLedger(source: string, target: string, atId: string | null, sessionRecord: SessionRecord): void;
 
 	/**
 	 * 账本流（`.jsonl`）自己的文件修改时间，毫秒——侧栏冷行的活动时间就取它（与资源管理器同一

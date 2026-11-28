@@ -167,7 +167,7 @@ const wire = await connect(`${rig.url.replace("http", "ws")}/mux`);
  * 到达门面不外发的半区的方式相同。
  */
 const inTable = (id: string): boolean =>
-	(rig.agent as unknown as { agentStateMap: Map<string, unknown> }).agentStateMap.has(id);
+	(rig.agent as unknown as { sessionStateMap: Map<string, unknown> }).sessionStateMap.has(id);
 
 try {
 	// ---------------------------------------------------------------------------------------------
@@ -183,7 +183,7 @@ try {
 
 	await sleep(QUIET_MS);
 	check("the lane is still there — nothing ended it", !wire.endOf(idleId).ended, JSON.stringify(wire.endOf(idleId)));
-	check("and nothing keeps a live half for the session", !internalsOf(rig.agent).hasLiveHalf(idleId), String(internalsOf(rig.agent).hasLiveHalf(idleId)));
+	check("and nothing keeps a live half for the session", !internalsOf(rig.agent).hasSessionState(idleId), String(internalsOf(rig.agent).hasSessionState(idleId)));
 
 	// 读也不是一次运行——窗口的冷路径。不存在的 session 是 404，它的读什么都不装配。
 	const cold = await request(rig.url, "GET", `/api/sessions/${encodeURIComponent(idleId)}`);
@@ -228,7 +228,7 @@ try {
 
 	rig.transport.setResponses([fakeAssistantMessage("c".repeat(600))]);
 	check("the prompt was accepted", (await prompt(rig.url, idleId, "one more long answer")) === 202);
-	check("the run started", await until(() => internalsOf(rig.agent).hasLiveHalf(idleId), 5_000), String(internalsOf(rig.agent).hasLiveHalf(idleId)));
+	check("the run started", await until(() => internalsOf(rig.agent).hasSessionState(idleId), 5_000), String(internalsOf(rig.agent).hasSessionState(idleId)));
 
 	const midflight = await wire.open(idleId);
 	check("the mid-run baseline reports the run", isBusyPhase(midflight.phase), midflight.phase);
@@ -265,7 +265,7 @@ try {
 	restoreWatched();
 
 	// 失败的运行自己散袋：没有停驻的审批，就没有留下活半的理由。
-	check("nothing stays live after the failed run", !internalsOf(rig.agent).hasLiveHalf(watchedId), String(internalsOf(rig.agent).hasLiveHalf(watchedId)));
+	check("nothing stays live after the failed run", !internalsOf(rig.agent).hasSessionState(watchedId), String(internalsOf(rig.agent).hasSessionState(watchedId)));
 
 	// ---------------------------------------------------------------------------------------------
 	// 5. 同样的失败、无人看着：空表即无声（ADR-0056 决定 1），读路径是它唯一的可见性。
@@ -287,8 +287,8 @@ try {
 	// 而不是别的——簿记不掺和，运行自己散袋，session 无需任何收摊。
 	check(
 		"a run nobody watches still keeps its own live half",
-		internalsOf(rig.agent).hasLiveHalf(unwatchedId),
-		String(internalsOf(rig.agent).hasLiveHalf(unwatchedId)),
+		internalsOf(rig.agent).hasSessionState(unwatchedId),
+		String(internalsOf(rig.agent).hasSessionState(unwatchedId)),
 	);
 	// run 的结束不需要任何 lane 就可观察：循环结束后读路径答 idle。只有那时才
 	// 关闭日志捕获——更早恢复会让失败跑出它要监视的窗口。（手写的轮询，因为 `until` 收的是
@@ -307,7 +307,7 @@ try {
 	// 无人看着 = 订阅表为空：publishFailure 的推帧是 no-op，controller 的 catch 也不出手（运行失败
 	// 不 reject 回 trigger，ADR-0056）——什么都不该被记录，静默本身是这条决定的一部分。
 	check("nobody watched, and nothing was logged: the empty table is silence by design", loggedAlone.length === 0, JSON.stringify(loggedAlone));
-	check("and nothing leaked: the failed run's own end swept the state", await until(() => !internalsOf(rig.agent).hasLiveHalf(unwatchedId), 10_000), String(internalsOf(rig.agent).hasLiveHalf(unwatchedId)));
+	check("and nothing leaked: the failed run's own end swept the state", await until(() => !internalsOf(rig.agent).hasSessionState(unwatchedId), 10_000), String(internalsOf(rig.agent).hasSessionState(unwatchedId)));
 
 	// ---------------------------------------------------------------------------------------------
 	// 6. 流式回答以 delta 过 wire，run 中打开的车道被交予剩余部分。
@@ -374,7 +374,7 @@ try {
 	check("baseline plus the rest is the whole answer", lateText === deltaAnswer, `${lateText.length}/${deltaAnswer.length}`);
 
 	await late.close();
-	check("the delta session's state was swept by its own end", await until(() => !internalsOf(rig.agent).hasLiveHalf(deltaId), 10_000), String(internalsOf(rig.agent).hasLiveHalf(deltaId)));
+	check("the delta session's state was swept by its own end", await until(() => !internalsOf(rig.agent).hasSessionState(deltaId), 10_000), String(internalsOf(rig.agent).hasSessionState(deltaId)));
 
 	// ---------------------------------------------------------------------------------------------
 	// 7. shutdown 什么都不等。
@@ -383,12 +383,12 @@ try {
 
 	rig.transport.setResponses([fakeAssistantMessage("d".repeat(600))]);
 	check("the prompt was accepted", (await prompt(rig.url, idleId, "a run for shutdown to stop")) === 202);
-	check("the run started", await until(() => internalsOf(rig.agent).hasLiveHalf(idleId), 5_000), String(internalsOf(rig.agent).hasLiveHalf(idleId)));
+	check("the run started", await until(() => internalsOf(rig.agent).hasSessionState(idleId), 5_000), String(internalsOf(rig.agent).hasSessionState(idleId)));
 
 	const started = Date.now();
 	await rig.close();
 	check("closing with a run in flight and a lane attached returns", Date.now() - started < 5_000, `${Date.now() - started} ms`);
-	check("and no session is left running", !internalsOf(rig.agent).hasLiveHalf(idleId), String(internalsOf(rig.agent).hasLiveHalf(idleId)));
+	check("and no session is left running", !internalsOf(rig.agent).hasSessionState(idleId), String(internalsOf(rig.agent).hasSessionState(idleId)));
 } catch (error) {
 	failures += 1;
 	process.stdout.write(`\nFAIL ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);

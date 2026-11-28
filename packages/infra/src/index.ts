@@ -11,7 +11,7 @@ export {
 	SessionFileStore,
 	setRemoveGate,
 	sessionJsonlPath,
-	sessionStatePath,
+	sessionRecordPath,
 	sessionPath,
 } from "./session-store.ts";
 export { HomeJsonStore } from "./home-json.ts";

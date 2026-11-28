@@ -36,7 +36,7 @@ import {
 	type SessionAppendResult,
 	type SessionHistory,
 	type SessionLedgerView,
-	type SessionState,
+	type SessionRecord,
 	type Usage,
 	UnknownSessionError,
 	CURRENT_SESSION_VERSION,
@@ -79,7 +79,7 @@ export function sessionPath(sessionId: string, storeDir: string): string {
 }
 
 /** `.jsonl` 在 `absJsonlPath` 的 session 的 `.json` 快照路径——两个文件共享 stem，按 stem 配对。 */
-export function sessionStatePath(absJsonlPath: string): string {
+export function sessionRecordPath(absJsonlPath: string): string {
 	return absJsonlPath.replace(/\.jsonl$/, ".json");
 }
 
@@ -145,13 +145,13 @@ function parseJsonlFile(absFilePath: string): SessionRow[] {
  * 读不了的文件、缺身份字段的文件、版本不是本构建的文件，答案都一样：不是本构建的 session。拒绝
  * 意味着什么由调用方决定——load 把它变成删掉再抛，发现环节变成跳过。
  *
- * 消息文本里的 "my-agent" 是 {@link SessionState} 的身份措辞（APP_NAME 自 domain 迁往组合根后的
+ * 消息文本里的 "my-agent" 是 {@link SessionRecord} 的身份措辞（APP_NAME 自 domain 迁往组合根后的
  * 内联，分层重构 §2.3）。
  */
-function readStateFile(absJsonPath: string): SessionState {
+function readStateFile(absJsonPath: string): SessionRecord {
 	// 2026-11-27：盘上字段从 `workDir` 改名为 `cwd`，版本号不动。旧快照照旧读取，下一次写快照时
 	// 自然换成新名字——不需要迁移，也不会因为改名丢掉一个会话。
-	const raw = JSON.parse(readFileSync(absJsonPath, "utf8")) as SessionState & { workDir?: unknown };
+	const raw = JSON.parse(readFileSync(absJsonPath, "utf8")) as SessionRecord & { workDir?: unknown };
 	const cwd = raw.cwd ?? raw.workDir;
 	if (
 		typeof raw?.id !== "string" ||
@@ -207,7 +207,7 @@ interface SessionFilePair {
  * 清除抓不到进行中的诞生：整个函数是一个同步块，诞生（appendMessage 的诞生半）也是一个同步块，一个
  * 进程从不同时跑两者——并发写入的情形不在格式的章程之内。
  */
-function settleSessionFiles(absDir: string): { absJsonl: string; state: SessionState }[] {
+function settleSessionFiles(absDir: string): { absJsonl: string; record: SessionRecord }[] {
 	const pairs = new Map<string, SessionFilePair>();
 	for (const file of readdirSync(absDir)) {
 		const dot = file.lastIndexOf(".");
@@ -220,21 +220,21 @@ function settleSessionFiles(absDir: string): { absJsonl: string; state: SessionS
 		pairs.set(file.slice(0, dot), pair);
 	}
 
-	const settled: { absJsonl: string; state: SessionState }[] = [];
+	const settled: { absJsonl: string; record: SessionRecord }[] = [];
 	for (const pair of pairs.values()) {
 		if (pair.absJson === undefined || pair.absJsonl === undefined) {
 			pruneSessionFiles(pair.absJson ?? "", pair.absJsonl ?? "");
 			continue;
 		}
 		try {
-			const state = readStateFile(pair.absJson);
+			const record = readStateFile(pair.absJson);
 			// 快照存在时流在法律上不可能是空的——诞生先写完整条日志再写快照——所以空流是半途夭折
 			// 的配对。
 			if (statSync(pair.absJsonl).size === 0) {
 				pruneSessionFiles(pair.absJson, pair.absJsonl);
 				continue;
 			}
-			settled.push({ absJsonl: pair.absJsonl, state });
+			settled.push({ absJsonl: pair.absJsonl, record });
 		} catch {
 			pruneSessionFiles(pair.absJson, pair.absJsonl);
 		}
@@ -296,7 +296,7 @@ function migrateLegacyDirectory(storeDir: string, absDir: string): boolean {
 			continue;
 		}
 		const target = sessionPath(id, storeDir);
-		if (existsSync(sessionStatePath(target))) {
+		if (existsSync(sessionRecordPath(target))) {
 			empty = false; // 已诞生的 session 占用了这个 id：旧配对原地不动
 			continue;
 		}
@@ -306,7 +306,7 @@ function migrateLegacyDirectory(storeDir: string, absDir: string): boolean {
 			// 本来就是这个 id 自己的日志，所以 rename 之前清掉它不会让另一个 session 付出任何代价。
 			rmSync(target, { force: true });
 			renameSync(absJsonl, target);
-			renameSync(absJson, sessionStatePath(target));
+			renameSync(absJson, sessionRecordPath(target));
 		} catch {
 			empty = false;
 		}
@@ -908,7 +908,7 @@ export class SessionFileStore {
 	 * 会把 `.json` 造回去，被删的会话无声诈尸成半个会话。标记不在即以 `UnknownSessionError` 拒绝。
 	 */
 	private reviveGuard(absJsonl: string): void {
-		if (!existsSync(sessionStatePath(absJsonl))) {
+		if (!existsSync(sessionRecordPath(absJsonl))) {
 			throw new UnknownSessionError(basename(absJsonl, ".jsonl"));
 		}
 	}
@@ -953,7 +953,7 @@ export class SessionFileStore {
 	 * 诞生写入：两文件 `wx`、快照最后写（提交标记）——`appendMessage` 的诞生半与 `forkLedger` 的写
 	 * 目标半共用。目录不存在时创建；流写失败不留半对。写完种下行索引，让同一进程的下一次读免于重析。
 	 */
-	private createPairFiles(absJsonl: string, rows: readonly SessionRow[], sessionState: SessionState): void {
+	private createPairFiles(absJsonl: string, rows: readonly SessionRow[], sessionRecord: SessionRecord): void {
 		mkdirSync(dirname(absJsonl), { recursive: true });
 		const fd = openSync(absJsonl, "wx");
 		try {
@@ -965,14 +965,14 @@ export class SessionFileStore {
 			throw error;
 		}
 		closeSync(fd);
-		const absTemp = `${sessionStatePath(absJsonl)}.${process.pid}.tmp`;
+		const absTemp = `${sessionRecordPath(absJsonl)}.${process.pid}.tmp`;
 		const metaFd = openSync(absTemp, "wx");
 		try {
-			writeFileSync(metaFd, `${JSON.stringify(sessionState, null, "\t")}\n`);
+			writeFileSync(metaFd, `${JSON.stringify(sessionRecord, null, "\t")}\n`);
 		} finally {
 			closeSync(metaFd);
 		}
-		renameSync(absTemp, sessionStatePath(absJsonl));
+		renameSync(absTemp, sessionRecordPath(absJsonl));
 		const stats = statSync(absJsonl);
 		this.rowIndex.set(absPathKey(absJsonl), buildRowIndex([...rows], stats.mtimeMs, stats.size));
 	}
@@ -985,7 +985,7 @@ export class SessionFileStore {
 		// 流旁边的 `.json` 快照是诞生的提交标记，它的存在才是「配对存在」的那一半。快照没了的名字
 		// 回答 `undefined`，每个调用方读作「没有这个 session」；流没了的快照是一次半途夭折的诞生，
 		// load 被要求打开它时会清除。
-		return existsSync(sessionStatePath(absJsonl)) ? absJsonl : undefined;
+		return existsSync(sessionRecordPath(absJsonl)) ? absJsonl : undefined;
 	}
 
 	isDeleting(id: string): boolean {
@@ -997,13 +997,13 @@ export class SessionFileStore {
 	load(
 		absPath: string,
 		at?: { id: string | null; descend?: boolean },
-	): { state: SessionState; view: SessionLedgerView } {
+	): { record: SessionRecord; view: SessionLedgerView } {
 		const resolved = resolvePath(absPath);
 		// 路径可指两半中的任何一个：手里拿着 `.json` 的调用方传它，流在同一 stem 上找到。
 		const absJsonl = resolved.endsWith(".json") ? sessionJsonlPath(resolved) : resolved;
-		const absJson = sessionStatePath(absJsonl);
+		const absJson = sessionRecordPath(absJsonl);
 		const id = basename(absJsonl, ".jsonl");
-		let sessionState: SessionState;
+		let sessionRecord: SessionRecord;
 		let sessionRowList: SessionRow[];
 		try {
 			const held = this.holdingFileKey(absPathKey(absJsonl), id, () => {
@@ -1012,9 +1012,9 @@ export class SessionFileStore {
 					if (existsSync(absJson)) pruneSessionFiles(absJson, absJsonl);
 					throw new UnknownSessionError(id);
 				}
-				let sessionState: SessionState;
+				let sessionRecord: SessionRecord;
 				try {
-					sessionState = readStateFile(absJson);
+					sessionRecord = readStateFile(absJson);
 				} catch {
 					pruneSessionFiles(absJson, absJsonl);
 					throw new UnknownSessionError(id);
@@ -1026,9 +1026,9 @@ export class SessionFileStore {
 					pruneSessionFiles(absJson, absJsonl);
 					throw new UnknownSessionError(id);
 				}
-				return { state: sessionState, rows: parsed };
+				return { record: sessionRecord, rows: parsed };
 			});
-			sessionState = held.state;
+			sessionRecord = held.record;
 			sessionRowList = held.rows;
 		} catch (error) {
 			// 撞闸（进闸时的 closing 在场）已经是正确的种类；其余的打开失败——契约 #2——也读作
@@ -1039,7 +1039,7 @@ export class SessionFileStore {
 		// `at` 的解析在 UnknownSessionError 的包裹之外：目标未知的 `Entry <id> not found` 与
 		// 「没有这个会话」是两种失败，调用方（getBranchTip 的问法）区分它们。
 		const leafId = this.resolveLoadLeaf(sessionRowList, at);
-		return { state: sessionState, view: projectView(sessionRowList, leafId) };
+		return { record: sessionRecord, view: projectView(sessionRowList, leafId) };
 	}
 
 	/** `at` 到叶子位置的解析：缺席即文件记录的位置；指名即该行（descend 时走到子树的 tip）。 */
@@ -1051,24 +1051,24 @@ export class SessionFileStore {
 		return at.descend === true ? subtreeTip(byId, childrenIndex(rows), at.id) : at.id;
 	}
 
-	readSnapshot(absPath: string): SessionState {
+	readSnapshot(absPath: string): SessionRecord {
 		const resolved = resolvePath(absPath);
 		// 快照读半：不 prune、不进闸（读不拿锁）。打不开以普通错误拒绝——调用方决定怎么读它
 		// （fork 的源半、recordedOnDisk、发现环节的尽力而为各不相同）。
-		return readStateFile(resolved.endsWith(".jsonl") ? sessionStatePath(resolved) : resolved);
+		return readStateFile(resolved.endsWith(".jsonl") ? sessionRecordPath(resolved) : resolved);
 	}
 
-	writeSnapshot(absJsonl: string, sessionState: SessionState): void {
+	writeSnapshot(absJsonl: string, sessionRecord: SessionRecord): void {
 		const resolved = resolvePath(absJsonl);
 		this.reviveGuard(resolved);
 		this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
 			// 整体重写 `.json` 快照：写一个同目录的 temp 文件，再 rename 盖到快照上——读者要么看到
 			// 旧快照要么看到新快照，绝不会看到撕裂的。
-			const absJson = sessionStatePath(resolved);
+			const absJson = sessionRecordPath(resolved);
 			const absTemp = `${absJson}.${process.pid}.tmp`;
 			const fd = openSync(absTemp, "wx");
 			try {
-				writeFileSync(fd, `${JSON.stringify(sessionState, null, "\t")}\n`);
+				writeFileSync(fd, `${JSON.stringify(sessionRecord, null, "\t")}\n`);
 			} finally {
 				closeSync(fd);
 			}
@@ -1087,7 +1087,7 @@ export class SessionFileStore {
 			// 先走，两步 rm 之间到达的一切新写入方都查 state、都读到「不存在」——中间态读作半途夭折
 			// 的诞生，由既有扫描自愈。两步 rm 都带 `force`：扫描自愈可能在 rm 的 await 窗口里抢先
 			// 清掉另一半——文件已被删掉就是删除已经达成。
-			await rm(sessionStatePath(absPath), { force: true });
+			await rm(sessionRecordPath(absPath), { force: true });
 			if (removeGate !== undefined) await removeGate();
 			await rm(absPath, { force: true });
 		})();
@@ -1100,7 +1100,7 @@ export class SessionFileStore {
 		}
 	}
 
-	async getSessionPairList(): Promise<{ absJsonl: string; state: SessionState }[]> {
+	async getSessionPairList(): Promise<{ absJsonl: string; record: SessionRecord }[]> {
 		this.ensureStoreMigrated();
 		// 缺失或读不了的目录是正常的首次运行/不可读的 store：发现是尽力而为，回答空表（与迁移前的
 		// existsSync 守卫 + try/catch 同一答案）。
@@ -1114,10 +1114,10 @@ export class SessionFileStore {
 	appendMessage(
 		absJsonl: string,
 		message: Message,
-		request: { id: string; state: SessionState; birth: boolean },
+		request: { id: string; record: SessionRecord; birth: boolean },
 	): SessionAppendResult {
 		const resolved = resolvePath(absJsonl);
-		const absJson = sessionStatePath(resolved);
+		const absJson = sessionRecordPath(resolved);
 		const id = basename(resolved, ".jsonl");
 		// 诞生闸（ADR-0035 决定 6）：配对缺席且调用方记得自己尚未诞生时建对——先写行后写快照，
 		// 提交标记最后写。半途夭折的诞生留下未配对的半边，由 store 扫描清除而不是保留。
@@ -1133,7 +1133,7 @@ export class SessionFileStore {
 			const timestamp = new Date().toISOString();
 			const messageRow: MessageRow = { type: "message", id: request.id, parentId: null, timestamp, message };
 			this.holdingFileKey(absPathKey(resolved), id, () => {
-				this.createPairFiles(resolved, [messageRow], request.state);
+				this.createPairFiles(resolved, [messageRow], request.record);
 			});
 			return { id: messageRow.id, branched: false, at: Date.parse(timestamp), created: true };
 		}
@@ -1286,13 +1286,13 @@ export class SessionFileStore {
 		};
 	}
 
-	forkLedger(source: string, target: string, atId: string | null, sessionState: SessionState): void {
+	forkLedger(source: string, target: string, atId: string | null, sessionRecord: SessionRecord): void {
 		const absSourceJsonl = resolvePath(source);
 		const absTargetJsonl = resolvePath(target);
 		// 源半是哑读（不走 prune 编排——今天 fork 不 prune，复用它会是行为变化）：快照读不了以普通
 		// 错误拒绝，空源与未知 id 由这里拼出指名了源的那两句话。
 		const absSource = absSourceJsonl.endsWith(".json") ? sessionJsonlPath(absSourceJsonl) : absSourceJsonl;
-		const sourceMeta = readStateFile(sessionStatePath(absSource));
+		const sourceMeta = readStateFile(sessionRecordPath(absSource));
 		const sourceRows = parseJsonlFile(absSource);
 		if (sourceRows.length === 0) {
 			throw new Error(`Cannot fork: source session file is empty or invalid: ${absSourceJsonl}`);
@@ -1306,7 +1306,7 @@ export class SessionFileStore {
 		const targetId = basename(absTargetJsonl, ".jsonl");
 		// 写目标半在闸内：两文件 `wx`、快照最后写（提交标记）。
 		this.holdingFileKey(absPathKey(absTargetJsonl), targetId, () => {
-			this.createPairFiles(absTargetJsonl, branch, sessionState);
+			this.createPairFiles(absTargetJsonl, branch, sessionRecord);
 		});
 	}
 

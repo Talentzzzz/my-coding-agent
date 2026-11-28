@@ -204,7 +204,7 @@ try {
 	await bootedServer.close();
 	check("close() returned with the worst case in residence", Date.now() - started < 5_000, `${Date.now() - started} ms`);
 	// 那个无人能应答的 run 在下落途中被 abort：没有东西留在等待里。
-	check("nothing is left running", !internalsOf(bootedServer.agent).hasLiveHalf(sessionId), String(internalsOf(bootedServer.agent).hasLiveHalf(sessionId)));
+	check("nothing is left running", !internalsOf(bootedServer.agent).hasSessionState(sessionId), String(internalsOf(bootedServer.agent).hasSessionState(sessionId)));
 
 	// 关闭的 listener 必须拒绝连接，否则外壳每次重启都会泄漏一台服务器。
 	try {

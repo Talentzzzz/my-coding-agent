@@ -44,8 +44,8 @@ import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-
 import { mountSession } from "./mount-session.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
 import type { PendingApproval, ServerFrame, ServerMessage, SessionPhase, SessionRow } from "@my-agent/domain";
-import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session, type SessionState } from "@my-agent/domain";
-import { AgentFileStore, sessionStatePath } from "@my-agent/infra";
+import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session, type SessionRecord } from "@my-agent/domain";
+import { AgentFileStore, sessionRecordPath } from "@my-agent/infra";
 import { internalsOf } from "./agent-internals.ts";
 
 let failures = 0;
@@ -141,10 +141,10 @@ function waitForNewApprovalCount(
 }
 
 /** The `.json` snapshot a session id names, read straight off the store — the marker's disk half. */
-async function readState(id: string): Promise<SessionState> {
+async function readState(id: string): Promise<SessionRecord> {
 	const jsonl = sharedStore.locate(id);
 	if (jsonl === undefined) throw new Error(`no session file for ${id}`);
-	return JSON.parse(await readFile(sessionStatePath(jsonl), "utf8")) as SessionState;
+	return JSON.parse(await readFile(sessionRecordPath(jsonl), "utf8")) as SessionRecord;
 }
 
 // The row every rig's session runs on. Each hub below is given a scratch agent home of its own and
@@ -539,7 +539,7 @@ try {
 		// The viewer switches away. Nothing marks the session as "in use" any more — the parked state
 		// stays on its own, and the question stays.
 		wire.cancel(patient.sessionId);
-		check("and the state stayed: the parked bag refuses removal", internalsOf(patient.agent).hasLiveHalf(parked), String(internalsOf(patient.agent).hasLiveHalf(parked)));
+		check("and the state stayed: the parked bag refuses removal", internalsOf(patient.agent).hasSessionState(parked), String(internalsOf(patient.agent).hasSessionState(parked)));
 		// The sidebar's own road: a fresh connection's overview is the hub's current truth.
 		// The question outlives the host, so the row must still carry it — a hard zero at the reap
 		// is the dot going out while the question stands. The connection stays open to hear the row
@@ -563,11 +563,11 @@ try {
 		// parked flag, exactly what a recovery run must drain. Identity is the orchestrator's private
 		// business, so the assertion probes the table the way the other smokes do; the facade answers
 		// in pure data and never hands a bag out.
-		const entryOf = (): { live: unknown; session?: unknown } | undefined =>
-			(patient.agent as unknown as { agentStateMap: Map<string, { live: unknown; session?: unknown }> }).agentStateMap.get(parked);
-		const liveHalf = entryOf()?.live;
-		check("the state is still in the table for the returning window", entryOf() !== undefined && internalsOf(patient.agent).hasLiveHalf(parked), String(internalsOf(patient.agent).hasLiveHalf(parked)));
-		check("whose live half is the same object the parked run left", liveHalf !== undefined && entryOf()?.live === liveHalf);
+		const entryOf = (): { session?: unknown } | undefined =>
+			(patient.agent as unknown as { sessionStateMap: Map<string, { session?: unknown }> }).sessionStateMap.get(parked);
+		const liveHalf = entryOf();
+		check("the state is still in the table for the returning window", entryOf() !== undefined && internalsOf(patient.agent).hasSessionState(parked), String(internalsOf(patient.agent).hasSessionState(parked)));
+		check("whose live half is the same object the parked run left", liveHalf !== undefined && entryOf() === liveHalf);
 
 		const returned = await wire.open(patient.sessionId);
 		check(
@@ -629,8 +629,8 @@ try {
 		await wire.close().catch(() => {});
 		check(
 			"the state dispersed once the recovery run finished",
-			await until(() => !internalsOf(patient.agent).hasLiveHalf(parked), 8_000),
-			String(internalsOf(patient.agent).hasLiveHalf(parked)),
+			await until(() => !internalsOf(patient.agent).hasSessionState(parked), 8_000),
+			String(internalsOf(patient.agent).hasSessionState(parked)),
 		);
 	} finally {
 		await patient.close();
@@ -646,7 +646,7 @@ try {
 		check("the run parked at the approval", abandoned.agent.snapshot(parked).pendingApprovals.length > 0);
 
 		wire.cancel(abandoned.sessionId);
-		check("and the state stayed parked", internalsOf(abandoned.agent).hasLiveHalf(parked), String(internalsOf(abandoned.agent).hasLiveHalf(parked)));
+		check("and the state stayed parked", internalsOf(abandoned.agent).hasSessionState(parked), String(internalsOf(abandoned.agent).hasSessionState(parked)));
 		// Read the way a returning window would — the in-process snapshot still parks on the question:
 		// nobody came back, and nothing denied it.
 		check(
@@ -685,7 +685,7 @@ try {
 			sweptMeta.resumable === true,
 			JSON.stringify(sweptMeta),
 		);
-		check("and it dispersed the state with it", await until(() => !internalsOf(aborted.agent).hasLiveHalf(parked), 8_000), String(internalsOf(aborted.agent).hasLiveHalf(parked)));
+		check("and it dispersed the state with it", await until(() => !internalsOf(aborted.agent).hasSessionState(parked), 8_000), String(internalsOf(aborted.agent).hasSessionState(parked)));
 		await wire.close().catch(() => {});
 	} finally {
 		await aborted.close();

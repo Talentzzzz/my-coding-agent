@@ -45,8 +45,8 @@ export async function mountSession(agent: Agent, mountOptions: MountOptions): Pr
 	// 这扇门是 class-private（`hold` / `createAndPrompt` 是 host 会拼写的动词），所以 mount 和其他
 	// 私有半区一样直达它。袋子自带工作目录，mount 的 `root` 就落在那里。
 	const door = agent as unknown as {
-		assembleAgentStateBySession(options: { session: Session }): Promise<unknown>;
+		assembleSessionState(options: { session: Session }): Promise<unknown>;
 	};
-	await door.assembleAgentStateBySession({ session });
+	await door.assembleSessionState({ session });
 	return { id: session.sessionId, session };
 }

@@ -37,7 +37,7 @@ import type { SessionManager } from "./session/session-manager.ts";
 import type { BashSettings, ModeSettings, ToolDefaults, ToolManager } from "./tool/manager.ts";
 import type { Static, TSchema } from "typebox";
 
-// session 子包引用在飞的模型类型（`Live.model`、快照的已解析模型）：`model-wire.ts` 已进 check-layering
+// session 子包引用在飞的模型类型（`SessionState.model`、快照的已解析模型）：`model-wire.ts` 已进 check-layering
 // 的 R2 合法住址清单，session 直接 import 它即可——这里经根 types.ts 的转发保留无害，让既有消费者
 // 少一条 import 路径；定义独占在 `model-wire.ts`（`Model` 已是纯记录）。
 export type { Model };
@@ -646,7 +646,7 @@ export function uuidv7(timestampMs?: number): string {
 
 // 会话视图与收据（端口的会话语言，ADR-0035/0036）：domain 在边界上见到的数据形状——端口声明
 // （agent-repository.ts）只声明动词，这些形状是动词交出去的东西。`SessionLedgerView` 在共享节里
-// （context 子包也消费它，ContextManager 的进件）；会话行/分支族（SessionState / BranchGraph /
+// （context 子包也消费它，ContextManager 的进件）；会话行/分支族（SessionRecord / BranchGraph /
 // SessionRow 一族与收据）随 2026-11-24 的合并住本模块文末的 session 节——两者同属一份限界上下文，
 // 不再分家。
 
@@ -767,8 +767,8 @@ export type AgentEvent =
 /**
  * 一次运行的事件去向（自 agent.ts 收编）。
  *
- * 被 await，所以运行只在它发出的东西被处理完之后才安顿；箭头本身由 `Agent` 关在 `agentState` 与
- * 会话袋上，运行只是带着走。
+ * 被 await，所以运行只在它发出的东西被处理完之后才安顿；箭头本身由 `Agent` 关在 live 半与
+ * 会话记录上，运行只是带着走。
  */
 export type AgentEventSink = (agentEvent: AgentEvent) => Promise<void> | void;
 
@@ -798,11 +798,14 @@ export interface QueuedPrompt {
 export type PromptBehavior = "steer" | "followUp";
 
 /**
- * 一次进行中的 run：调用方用来停止它的句柄，以及 run 留下的 run 本地句柄（自 agent-state.ts 收编）。
+ * 一次进行中的 run：调用方用来停止它的句柄，以及 run 留下的 run 本地句柄（自 session-state.ts 收编）。
  *
  * abort controller 是各层 abort 的落脚点——session 的、hub 的、进程关停的。promise/resolve 对是
  * 这条 run 的 context 句柄："等待这条 run 落定"由 promise 兑现，而触发 resolve 的正是结束这条 run
  * 的引擎，所以这一对跟着 run 走，不寄存在任何更长寿的地方。
+ *
+ * 它只是句柄，不是数据袋：运行级的读数（partial、model、retrying）住在 {@link SessionState} 上，
+ * 因为读它们的是投影与 `settle`，而那些读者手上只有会话状态（ADR-0076）。
  */
 export interface ActiveRun {
 	abortController: AbortController;
@@ -813,33 +816,31 @@ export interface ActiveRun {
 }
 
 /**
- * 本进程已知的一个 session，装在一个袋里：活的那一半（自 agent-state.ts 收编）。
+ * 一个 session 在进程里活着的那一半（自 session-state.ts 收编；ADR-0075、ADR-0076、ADR-0077）。
  *
- * 持久的那一半刻意不在这里（ADR-0013）：session 的会话记录是一对文件，每个需要它的操作都
- * 现开现放——run 在开头开一个并持有到结束，命令开一个只持有一个调用的长度。剩下的正是文件回答
- * 不了的——排了什么队、在跑什么、还没落盘的是什么。订阅者也不在这里：分发经构造注入的
- * {@link SessionSubscription} 表住在编排层自己的订阅簿记上（ADR-0047），不在这只袋上。进程重启刻意丢弃全部
- * 状态：会话记录从文件重放，活的那一半本来就是盘上没有的部分。
- */
-export interface AgentState {
-	/** 这个状态属于哪个 session；即它的 key，随身携带免得调用方重复传。 */
-	readonly sessionId: string;
-	/** session 活的那一半：进行中的、盘上没有的。 */
-	readonly live: Live;
-}
-
-/**
- * 一个 session 进行中的、盘上没有的东西（自 agent-state.ts 收编）。
+ * 持久的那一半刻意不在这里（ADR-0013）：会话记录是一对文件，每个需要它的操作都现开现放——run 在
+ * 开头开一份并持有到结束，命令开一份只持有一个调用的长度。这里剩下的正是文件回答不了的：排了什么队、
+ * 在跑什么、还没落盘的是什么。运行的那只账本也不在这里（ADR-0076）：它是运行的实参，进表会让表重新
+ * 装上一份会话记录。
+ *
+ * 它不携带会话 id（ADR-0075）：表以 id 为键持有它（`Agent.sessionStateMap`），而键在取出之后就不跟着
+ * 走了——需要 id 的方法显式收一个字符串，需要内容的方法收这一只。
+ *
+ * **它什么时候出生**（ADR-0077）：第一次**写入**要它的时候——出生、开始一次运行、恢复、交审批答案，
+ * 以及显式激活（`openAgent` / mount）。**观察不创建**：`snapshotOf`、侧栏行、订阅都走一次性的临时
+ * 值（`sessionStateOf`），用完即弃；一个只被看着的会话在表里没有条目，于是「表里有它」继续等于
+ * 「它有文件回答不了的东西」（驻留判据、删除否决、`isRunning` 都读这一条）。空闲且没有排队消息时它
+ * 随运行的结束路径出表。
  *
  * 两个队列装的是 run 中途接收、还没被 run 取走的消息——取走的消息在取走点落盘，所以没消费的只存在
  * 这里。`activeRun` 是在飞的 run；`partial` 是它正在写的 assistant 消息，run 中途接上的窗口需要
  * 这些字符；`model` 是 run 的流式来源，run 中途的快照要从 run 回答而不是重新查一遍——run 在飞时
- * 用 Live，空闲时用袋。`retrying` / `retryAttempt` 是重试策略对外的一面；`suspended` 标记 run
- * 停在审批闸门处。
+ * 用这里，空闲时从会话记录现查。`retrying` / `retryAttempt` 是重试策略对外的一面（`settle` 在运行槽
+ * 清空之后仍读它）；`suspended` 标记 run 停在审批闸门处。
  *
  * 进程重启刻意丢弃全部：排队的消息丢了，订阅者重新挂，session 文件不会丢——这正是丢弃可承受的原因。
  */
-export interface Live {
+export interface SessionState {
 	/** 引到正在跑的 turn 里的消息，每个 turn 结束时取走。 */
 	steeringQueue: PendingMessageQueue;
 	/** 等 run 结束的消息，在 run 本该停下的地方取走。 */
@@ -1065,6 +1066,10 @@ export interface GlobalSubscription {
  * 三者是备选、不是可同时设置的字段：被提示的运行除了崩溃留下的之外没有可恢复的，带答案的恢复
  * 运行没有新消息，而「继续」两者都没有——它的第一个动作是对上一次运行留下的尾部继续跑，尾部有
  * 悬空调用就按正常闸门执行，没有就从当前上下文再发一次请求（ADR-0070）。
+ *
+ * 它是**入口**的类型，不进引擎（ADR-0079）：`startRun` 只取其中的 prompt（技能点名展开之后），
+ * {@link Agent.runFromStart} 的恢复遍取 answers / resume，两个都是 `Agent` 的私有方法。交给
+ * `runLoop` 的只剩那条要不要写的消息（`RunInput.prompt`）——循环不需要知道这次运行是怎么起步的。
  */
 export type RunStart =
 	| { prompt: Message; answers?: undefined; resume?: undefined }
@@ -1072,26 +1077,50 @@ export type RunStart =
 	| { prompt?: undefined; answers?: undefined; resume: true };
 
 /**
- * 一次运行的全部入参：四个槽位（ADR-0071）——运行要用的服务全在 `Agent` 自己身上，这里只递
- * 「循环自己造不出来的东西」：两只半（live 半与账本袋）、一份请求窗口、一个起点。其余一切
- * （模型、工具链、目录基准、事件出口、固定开销）由循环开头从 `this` 与这两只半上现取一次、
- * 整轮固定（ADR-0069 的冻结语义不变，住址从入口移到循环开头）：运行期间再改磁盘上的全局设置，
- * 下一次运行才生效。随消息变化的东西——账本视图、压缩阶梯、`context` hook 的改写、system
- * 消息组装——仍由循环按请求现做。运行局部的机械（abort controller、重试泵、两个闸门）不进这里。
+ * 一次运行的全部入参：四个槽位（ADR-0071、[0074](adr/0074-runinput-scope-scalars.md)、
+ * [0076](adr/0076-run-bag-is-a-parameter.md)、[0078](adr/0078-runinput-carries-no-live-half.md)、
+ * [0079](adr/0079-start-fenced-off-from-the-loop.md)）——运行要用的服务全在 `Agent` 自己身上，
+ * 这里只递「循环自己造不出来的东西」：两个作用域值（会话 id 与工作目录）、一份请求窗口、一条待写的
+ * 消息。**没有任何对象带方法，也没有账本，也没有会话状态**：账本是运行自己的参数
+ * （`runLoop(input, session)`），会话状态由循环开头按 `sessionId` 从表里现取。
+ *
+ * 起点也不进来（ADR-0079）：`RunStart` 的三个变体在入口就被兑现成「恢复遍跑完的窗口 + 一条要不要写
+ * 的消息」，循环只认识后者。三个变体里只有 `prompt` 那个有消息要写，另外两个（审批答案、「继续」）
+ * 的产物已经作为工具结果在窗口里。
+ *
+ * 会话状态不进这里（ADR-0078）：循环自己的身体只用它五个字段——模型槽位、在飞运行、两条队列、
+ * 挂起位——另外三个（`partial`、`retrying`、`retryAttempt`）只被循环接上的事件 sink 与重试泵读。
+ * 把整只袋当槽位递，签名就替这层边界宣称了一件它管不着的读：入参看起来是「这次运行的值」，而这只
+ * 袋是会话在进程里的那一半，循环只是它的写者之一。
+ *
+ * 其余一切（模型、工具链、事件出口、固定开销）由循环开头从 `this`、会话状态与两个作用域值上现取
+ * 一次、整轮固定（ADR-0069 的冻结语义不变，住址从入口移到循环开头）：运行期间再改磁盘上的全局设置，
+ * 下一次运行才生效。随消息变化的东西——账本视图、压缩阶梯、`context` hook 的改写、system 消息组装
+ * ——仍由循环按请求现做。运行局部的机械（abort controller、重试泵、两个闸门）不进这里。
  */
 export interface RunInput {
-	/** 这次运行写瞬态的对象：两条队列、在飞运行、模型槽位（`live.model`）、partial、重试与挂起位（ADR-0013 的 live 半）。 */
-	agentState: AgentState;
-	/** 运行袋：开跑时重放一次盘得到的 会话记录，整条运行只带这一只（ADR-0013）。 */
-	session: Session;
+	/**
+	 * 这次运行属于哪个会话：也是它从表里取会话状态、交给工具执行的键。
+	 *
+	 * 会话状态不携带 id（ADR-0075），所以每次运行的 `sessionId` 与 `cwd` 是入口显式递进来的值，
+	 * 不做派生（ADR-0076）。
+	 */
+	sessionId: string;
+	/** 会话的工作目录，绝对路径：相对路径基准与命令起点。会话记录上有同一份，运行只带这一个值。 */
+	cwd: string;
 	/**
 	 * 请求窗口，只有三样：对话消息（账本视图的副本，循环随写随新）、开头的 system prompt
 	 * （入口拼好的 `basePrompt`，整轮这一份）与请求携带的工具（同一数组也是执行链解析所依据的
 	 * 声明数组，ADR-0011）。
 	 */
 	context: Context;
-	/** 这次运行的起点：被提示、带审批答案的恢复、或纯「继续」，三者备选（ADR-0070）。 */
-	start: RunStart;
+	/**
+	 * 这次运行要在第一个取走点写进账本的那条消息——只有被提示的运行有（ADR-0066）。
+	 *
+	 * 带答案的恢复与「继续」没有它：它们的上下文已经带着恢复遍关闭悬空调用得到的结果，第一轮
+	 * 直接从请求开始，不写、也不回显任何消息（ADR-0070、ADR-0079）。
+	 */
+	prompt: Message | undefined;
 }
 
 /** 一次请求的工具面：活跃名单与同一派生查表所得的声明数组，一次派生（ADR-0011，自 agent.ts 收编）。 */
@@ -1117,7 +1146,7 @@ export type DanglingToolCall = {
  * per-session 字段，所以测试把自己的编排层打开一个会话来驱动它（`openAgent`），拥有服务的宿主把
  * 每份 会话记录 打开到它保有的那一个上。装配的解析规则（`assemble`）与冷读（`readSessionSnapshot`）
  * 住在 agent.ts 尾部同一节——「每个会话由什么形状描述」只写一次，激活半（seed 半）就是
- * {@link Agent.assembleAgentStateBySession}。
+ * {@link Agent.assembleSessionState}。
  *
  * 这些字段没有一个是会话*状态*。本类协调的服务——账本、各设置簇的持有者（模型目录、UI 视图、
  * 工具表、接缝、prompt builder、传输层）——各自持有自己的纯数据状态
@@ -1206,7 +1235,7 @@ export interface OpenAgentOptions {
 	/**
 	 * 本会话发请求用的模型端口（根 model-port.ts，票 01）。smoke 传假端口，让运行可以在没有供应商
 	 * 密钥的情况下被驱动。只有编排层的构造读它——装配从不发送任何东西，这正是它不在
-	 * {@link AssembleAgentStateOptions} 里的原因。
+	 * {@link AssembleSessionStateOptions} 里的原因。
 	 */
 	modelPort: ModelPort;
 	/**
@@ -1220,7 +1249,7 @@ export interface OpenAgentOptions {
 }
 
 /**
- * {@link Agent.assembleAgentStateBySession} 需要什么：会话记录，仅此而已（自 agent.ts 收编）。
+ * {@link Agent.assembleSessionState} 需要什么：会话记录，仅此而已（自 agent.ts 收编）。
  *
  * 有意比 {@link OpenAgentOptions} 窄。差别是权威性：这扇门属于编排层，所以服务是*它自己的*
  * ——调用方无法递给它第二只 `ModelManager` 或自己的工具表，这正是 `adopt` 曾允许而无人检查的
@@ -1231,7 +1260,7 @@ export interface OpenAgentOptions {
  * 都不收它：会话的模型是一个设置事实，装配在每次打开时从磁盘现读；出生时的选择由
  * `createAndPrompt` 在装配之前落到会话记录自己的快照上。
  */
-export interface AssembleAgentStateOptions {
+export interface AssembleSessionStateOptions {
 	/** 要装配并放进表里的 会话记录；它自带工作目录。 */
 	session: Session;
 }
@@ -1692,7 +1721,7 @@ export interface SessionDefaultSetting {
 /**
  * session 的 `.json` 那一半：session 的**持久状态**——它是谁（身份半）加上它此刻的所有选择
  * （选择半），作为一个原子重写的快照。名字里的 state 对着账本说：`.json` 回答「这个会话**现在**
- * 是什么」，`.jsonl` 回答「它经历过什么」；也对着 `AgentState` 说：那是活的一半（盘上没有、重启
+ * 是什么」，`.jsonl` 回答「它经历过什么」；也对着 `SessionState` 说：那是活的一半（盘上没有、重启
  * 即丢），这里是盘上的那一半。
  *
  * 前五个字段是 v4 header 携带的身份——session 是谁、何时创建、在哪儿打开、从哪个文件 fork 而来。
@@ -1708,7 +1737,7 @@ export interface SessionDefaultSetting {
  * `model`——两者之间的翻译只存在于两处：fill 路径在进入时合并，`stateOf`（session-manager.ts）在输出
  * 时拆开。盘上再无其他变化：版本号不动，旧 session 照旧读取。
  */
-export interface SessionState {
+export interface SessionRecord {
 	version: number;
 	id: string;
 	/** session 创建时的 ISO 时间戳；文件名以同一时刻开头。 */
@@ -1943,7 +1972,7 @@ export interface Session {
 	 */
 	fileCreated: boolean;
 	/**
-	 * session 自己的选择——`.json` 快照的设置半，从盘上快照的扁平字段（`SessionState`，上文）在
+	 * session 自己的选择——`.json` 快照的设置半，从盘上快照的扁平字段（`SessionRecord`，上文）在
 	 * 内存里重新组合；load 路径和 `stateOf`（session-manager.ts）是盘↔内存仅有的两个翻译点。
 	 * thinking level 住在 `model` 里面而不是旁边：session 的 level 和它的行是输入框一起发送的
 		 * 一个选择，所以内存把它们作为一个对象持有。每个选择字段在选定之前缺席，与盘上字段一致；

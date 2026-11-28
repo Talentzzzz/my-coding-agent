@@ -7,8 +7,8 @@
 import type {
 	Agent,
 	AgentEvent,
-	AgentState,
 	Hooks,
+	SessionState,
 	Message,
 	ModelSelection,
 	Session,
@@ -28,14 +28,14 @@ interface AgentInternals {
 	/** 停掉一个会话的运行并等它安静（`closeAll` 的单数形式）。 */
 	close(id: string): Promise<void>;
 	/** 编排层此刻为这个 id 持有活半吗（运行中、排队中、或停在审批闸门上）。 */
-	hasLiveHalf(id: string): boolean;
+	hasSessionState(id: string): boolean;
 	isRunning(id: string): boolean;
 	applyModelSelection(id: string, modelSelection: ModelSelection): void;
 	approvalsOf(session: Session): Record<string, boolean>;
 	withLiveFields(sessionRow: SessionRow): SessionRow;
-	agentStateMap: Map<string, AgentState>;
-	liveHalfOf(session: Session): AgentState;
-	compact(agentState: AgentState, session: Session, now: number, signal?: AbortSignal): Promise<Message[]>;
+	sessionStateMap: Map<string, SessionState>;
+	sessionStateOf(session: Session): SessionState;
+	compact(sessionState: SessionState, session: Session, now: number, signal?: AbortSignal): Promise<Message[]>;
 	/**
 	 * 在第一个请求之前关闭悬空调用的恢复机件（ADR-0072 起是私有方法，不再从 domain 导出）。
 	 *
@@ -90,5 +90,5 @@ export function approvalsOf(agent: Agent, id: string): Record<string, boolean> {
 export function maybeCompact(agent: Agent, id: string, now: number, signal?: AbortSignal): Promise<Message[]> {
 	const internals = internalsOf(agent);
 	const session = internals.sessionManager.open(id);
-	return internals.compact(internals.agentStateMap.get(id) ?? internals.liveHalfOf(session), session, now, signal);
+	return internals.compact(internals.sessionStateMap.get(id) ?? internals.sessionStateOf(session), session, now, signal);
 }

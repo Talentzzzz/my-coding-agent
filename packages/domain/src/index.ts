@@ -22,9 +22,7 @@ export type {
 	ActiveRun,
 	AgentConfig,
 	AgentSessionEvent,
-	AgentState,
 	CreateSessionAgentOptions,
-	Live,
 	MessageDelta,
 	OpenAgentOptions,
 	PendingApproval,
@@ -35,6 +33,7 @@ export type {
 	SessionHistory,
 	SessionPhase,
 	SessionSnapshot,
+	SessionState,
 	SessionSubscription,
 	GlobalSubscription,
 	SubscriptionOwner,
@@ -247,7 +246,7 @@ export {
 	resolveSettings,
 	selectModelRow,
 } from "./agent/agent.ts";
-// 路径语义自 paths.ts 迁入根 types.ts（§2.3）；`sessionPath` / `sessionStatePath` /
+// 路径语义自 paths.ts 迁入根 types.ts（§2.3）；`sessionPath` / `sessionRecordPath` /
 // `sessionJsonlPath` 迁 infra 的 session-store（文件对命名规则是存储布局知识），`sessionsDir` /
 // `setSessionsDir` 随端口注入消亡。
 // 会话的值类型与服务的出口（ADR-0035）：行词汇与施加半已下沉 infra，包对外的面只剩会话视图的
@@ -276,7 +275,7 @@ export {
 	type SessionGroup,
 	type Session,
 	type SessionAppendResult,
-	type SessionState,
+	type SessionRecord,
 	type SessionRow,
 } from "./agent/types.ts";
 export { type SessionLedgerView } from "./agent/types.ts";
@@ -284,7 +283,7 @@ export {
 	type SessionDefaultSetting,
 	type SessionManagerOptions,
 } from "./agent/types.ts";
-export { createAgentState, createLive } from "./agent/agent-state.ts";
+export { createSessionState } from "./agent/session-state.ts";
 // 压缩检查点作为包在这些标签里的 user 消息穿过快照 `messages` 走上 wire，所以标签是 wire 事实：
 // 客户端靠它们认出摘要。
 export {

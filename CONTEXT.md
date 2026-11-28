@@ -35,16 +35,33 @@ _Avoid_: 压缩管理器、session 包的压缩半、prompt builder
 _Avoid_: 压缩管理器、ContextManager（那是阶梯与记录的**服务**名，不是算法半）
 
 **RunInput**：
-一次运行的全部入参，四个槽位（ADR-0071）：`agentState`（live 半，模型走 `live.model` 槽位）、
-`session`（运行袋）、`context`（请求窗口：messages + system + tools 三样）、`start`（`RunStart`
-三变体整体）。没有依赖面；运行要用的服务是 `Agent` 自己。清零、登记、收尾与 prompt 折叠在运行
-入口（`startRun`），其余派生由循环开头从 `this` 与两只半上现取一次、整轮冻结（ADR-0069 语义不变）。
-_Avoid_: LoopOptions、参数袋、loopOptions、把派生产物当参数递
+一次运行的全部入参，四个槽（ADR-0071、ADR-0074、ADR-0076、ADR-0078、ADR-0079）：`sessionId`、`cwd`
+（两个作用域值）、`context`（请求窗口：messages + system + tools 三样）、`prompt`（第一个取走点要写进
+账本的那条消息，只有被提示的运行有）。全部是值：没有方法、回调，没有账本袋，也没有会话状态与起点——
+账本是运行自己的**参数**（`runLoop(input, session)`），会话状态由循环开头按 `sessionId` 从表里现取
+（入参里放整只袋，等于替循环宣称它并不读的字段），`RunStart` 的三变体在入口就被兑现成「恢复遍跑完的
+窗口 + 一条要不要写的消息」，循环不认识「继续」与审批答案。没有依赖面，运行要用的服务是 `Agent` 自己。
+清零、登记、收尾与 prompt 折叠在运行入口（`startRun`），恢复遍在 `runFromStart`（与它同一层），其余
+派生由循环开头从 `this`、会话状态与两个作用域值上现取一次、整轮冻结（ADR-0069 语义不变）。
+_Avoid_: LoopOptions、参数袋、loopOptions、把派生产物当参数递、把句柄或回调塞进入参
+
+**SessionState（活的那一半）**：
+一个会话在进程里活着的那一半：两条队列、在飞运行、partial、重试与挂起位。进程按会话 id 把它放在
+编排层的表里（`Agent.sessionStateMap`），**它自己不携带 id**（ADR-0075）：需要 id 的方法显式收字符
+串，需要内容的方法收它。它也不装账本（ADR-0076）：账本是运行自己的参数。
+**它在第一次写入时出生，观察不创建**（ADR-0077）：出生、开始一次运行、恢复、交审批答案或显式激活
+时造一只并进表；快照、侧栏行与订阅只造一只用完即弃的临时值，用完就丢——于是「表里有它」继续等于
+「这个会话有文件回答不了的东西」。持久的那一半不在这里：会话记录是一对文件（`SessionRecord` 是它
+在盘上的形状），每次操作现开现放（ADR-0013）。进程重启丢弃全部。代码里它的参数与局部变量按类型名
+小写叫 `sessionState`；「live 半」是它的概念词，只留在散文里。
+_Avoid_: AgentState、Live、拿 SessionState 指盘上那份（盘上那份叫 SessionRecord）
 
 **run bag（运行袋）**：
 一次运行开跑时重放一次盘得到的会话记录，整条运行只带这一只；落选择的写经 `Agent.recordSelection`
-进行——需要另开全新袋时由编排层在自己的会话表上开，没有第二条开袋路径（ADR-0013）。
-_Avoid_: 会话缓存、session 副本
+进行——需要另开全新袋时由编排层在自己的会话表上开，没有第二条开袋路径（ADR-0013）。它是运行的
+**写目标**，所以不能按 id 重开一只副本（`persist: false` 的会话更没有文件可开）：它作为参数一路递给
+循环与 `prepareRequest`（ADR-0076），不进表、不进会话状态、也不做入参的槽位。
+_Avoid_: 会话缓存、session 副本、运行句柄
 
 ### 分层与存储
 
@@ -86,3 +103,30 @@ _Avoid_: 提示词模板、规则（rules 是另一层，带作用域）、`.cla
 ADR-0053），随后注入 domain、造出编排层（`createSessionAgent`，订阅与行都在它身上）并交给
 trigger。
 _Avoid_: boot、CLI
+
+### 类型与边界
+
+**Context（请求容器）**：
+一次模型请求的完整输入——`messages`、`system`、`tools`。类型住根 `model-wire.ts` 的词汇内核；编排层的
+`prepareRequest` 是它的装配点，不是它的归属。
+_Avoid_: 把 context/ 子包说成它的家；叫它「上下文策略」。
+
+**contextWindow**：
+模型事实：一次请求能装多少 token 的静态上限。策略的触发线由它现算。
+_Avoid_: 与策略、容器混称。
+
+**类型之家（root types.ts）**：
+agent 包的 `agent/types.ts` 是**唯一**的类型住址（ADR-0055）：共享内核、引擎与 hook 契约、编排层与设置
+组合、八个子包原先各自的 types.ts 都在这里。子包一律向它 import；它仍是运行期叶子（除 node 内建与
+typebox 外零本仓依赖）。
+_Avoid_: 把它读成「公共倾倒场」；把子包间的 import 限制读成「子域不能互用」。
+
+**子域（subdomain）**：
+agent 上下文内部的八个子包，按权威划分：session 管账本、tool 管工具、context 管预算、model 管模型列表
+与配置。不是限界上下文。
+_Avoid_: 把子包称作「限界上下文」——上下文边界是语义边界，不是目录边界。
+
+**限界上下文（bounded context）**：
+一门领域语言的适用范围。核心是 `packages/domain` 整包（子包 + 编排层 + 共享内核合起来才构成完整的
+agent 语言）；infra 是顺从者（模型 wire 翻译住它的 `llm/`），trigger / web 是下游，Anthropic 是外部。
+_Avoid_: 把「domain 是一个上下文」读成「内部可以随便互用」。

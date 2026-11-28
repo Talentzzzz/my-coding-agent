@@ -297,8 +297,8 @@ try {
 	// re-open 成为一次诚实的冷读：活半在场时的 baseline 读的是袋里的在飞状态。
 	check(
 		"the settled run's state is gone, so the re-open is an honest cold one",
-		await until(() => !internalsOf(rig.agent).hasLiveHalf(laneId), 10_000),
-		String(internalsOf(rig.agent).hasLiveHalf(laneId)),
+		await until(() => !internalsOf(rig.agent).hasSessionState(laneId), 10_000),
+		String(internalsOf(rig.agent).hasSessionState(laneId)),
 	);
 
 	const baselinesBefore = baselinesOn(wireClient, laneId);

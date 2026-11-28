@@ -10,7 +10,7 @@ import type {
 	SessionAppendResult,
 	SessionHistory,
 	SessionLedgerView,
-	SessionState,
+	SessionRecord,
 	Skill,
 	Usage,
 } from "@my-agent/domain";
@@ -53,30 +53,30 @@ export class AgentFileStore implements AgentRepository {
 		return this.sessions.isDeleting(id);
 	}
 
-	load(absPath: string, at?: { id: string | null; descend?: boolean }): { state: SessionState; view: SessionLedgerView } {
+	load(absPath: string, at?: { id: string | null; descend?: boolean }): { record: SessionRecord; view: SessionLedgerView } {
 		return this.sessions.load(absPath, at);
 	}
 
-	readSnapshot(absPath: string): SessionState {
+	readSnapshot(absPath: string): SessionRecord {
 		return this.sessions.readSnapshot(absPath);
 	}
 
-	writeSnapshot(absJsonl: string, sessionState: SessionState): void {
-		this.sessions.writeSnapshot(absJsonl, sessionState);
+	writeSnapshot(absJsonl: string, sessionRecord: SessionRecord): void {
+		this.sessions.writeSnapshot(absJsonl, sessionRecord);
 	}
 
 	remove(id: string): Promise<void> {
 		return this.sessions.remove(id);
 	}
 
-	getSessionPairList(): Promise<{ absJsonl: string; state: SessionState }[]> {
+	getSessionPairList(): Promise<{ absJsonl: string; record: SessionRecord }[]> {
 		return this.sessions.getSessionPairList();
 	}
 
 	appendMessage(
 		absJsonl: string,
 		message: Message,
-		request: { id: string; state: SessionState; birth: boolean },
+		request: { id: string; record: SessionRecord; birth: boolean },
 	): SessionAppendResult {
 		return this.sessions.appendMessage(absJsonl, message, request);
 	}
@@ -112,8 +112,8 @@ export class AgentFileStore implements AgentRepository {
 		return this.sessions.loadHistoryPage(absJsonl, options);
 	}
 
-	forkLedger(source: string, target: string, atId: string | null, sessionState: SessionState): void {
-		this.sessions.forkLedger(source, target, atId, sessionState);
+	forkLedger(source: string, target: string, atId: string | null, sessionRecord: SessionRecord): void {
+		this.sessions.forkLedger(source, target, atId, sessionRecord);
 	}
 
 	mtimeOf(absJsonl: string): number {

@@ -44,7 +44,7 @@ import {
 	type Session,
 	compactionSummaryOf,
 } from "@my-agent/domain";
-import { AgentFileStore, sessionStatePath, sessionPath } from "@my-agent/infra";
+import { AgentFileStore, sessionRecordPath, sessionPath } from "@my-agent/infra";
 import { createFakeModelPort, type FakeModelPort } from "./fake-model-port.ts";
 import { approvalsOf, internalsOf, maybeCompact } from "./agent-internals.ts";
 
@@ -559,7 +559,7 @@ async function exerciseFileFormat(): Promise<void> {
 	];
 	await writeFile(path, `${lines.join("\n")}\n`, "utf8");
 	await writeFile(
-		sessionStatePath(path),
+		sessionRecordPath(path),
 		`${JSON.stringify({ version: CURRENT_SESSION_VERSION, id, timestamp: createdAt, cwd: resolvePath(root) }, null, "\t")}\n`,
 		"utf8",
 	);
@@ -584,7 +584,7 @@ async function exerciseFileFormat(): Promise<void> {
 
 	// A state change rewrites the snapshot in place and leaves the stream alone.
 	sessionManager.setTitle(session, "a name of its own");
-	const metaText = await readFile(sessionStatePath(path), "utf8");
+	const metaText = await readFile(sessionRecordPath(path), "utf8");
 	check("a state change lands on the snapshot", JSON.parse(metaText).title === "a name of its own", metaText.slice(0, 80));
 	check("and the stream is untouched by it", (await readFile(path, "utf8")) === text, "");
 
@@ -952,7 +952,7 @@ async function writeIdleSession(storeDir: string, workDir: string, sourceFile: s
 	// `cwd` 指名，与存放位置无关。
 	const file = join(storeDir, "idle-session.jsonl");
 	await writeFile(
-		sessionStatePath(file),
+		sessionRecordPath(file),
 		`${JSON.stringify({ version: CURRENT_SESSION_VERSION, id: "idle-session", timestamp: new Date(at).toISOString(), cwd: resolvePath(workDir) }, null, "\t")}\n`,
 		"utf8",
 	);

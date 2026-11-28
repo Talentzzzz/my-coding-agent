@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-// 会话行的公开词汇（SessionState / 侧栏行族 / 分支族）住根 types.ts（agent 包的限界上下文，
+// 会话行的公开词汇（SessionRecord / 侧栏行族 / 分支族）住根 types.ts（agent 包的限界上下文，
 // 2026-11-24 起本包没有 types.ts；被 case/protocol 与 infra 经包出口消费）——`SessionLedgerView`
 // 与它们同住一份。ADR-0035 起行词汇是 infra 的私有实现，本文件不再 import 任何 entry 类型——袋说
 // 会话的语言（视图 + 记录动词）。
@@ -27,7 +27,7 @@ import type {
 	SessionLedgerView,
 	SessionManagerOptions,
 	SessionRow,
-	SessionState,
+	SessionRecord,
 	Usage,
 } from "../types.ts";
 import { UnknownSessionError, type AgentRepository } from "../agent-repository.ts";
@@ -88,17 +88,17 @@ function sessionCwdMatches(metaCwd: string | undefined, cwd: string): boolean {
  * 不可能的——它们没有存储形态；活值由持有 host 的调用方从进程内快照覆盖。冷行一律报 `idle`，
  * 审批只属于活进程，快照上的 `resumable` 标记点亮的是「可继续」（ADR-0070）。
  */
-function buildSessionRow(agentRepository: AgentRepository, absJsonlPath: string, sessionState: SessionState): SessionRow | null {
+function buildSessionRow(agentRepository: AgentRepository, absJsonlPath: string, sessionRecord: SessionRecord): SessionRow | null {
 	try {
-		const resumable = sessionState.resumable === true || sessionState.pendingApproval === true;
+		const resumable = sessionRecord.resumable === true || sessionRecord.pendingApproval === true;
 		return {
-			id: sessionState.id,
+			id: sessionRecord.id,
 			// 路径在这里解析一次（行是分组的键，见 `groupSessionsByDirectory`）：手写的会话文件里那个
 			// 工作目录可能是 `~` 或 shell 风格的盘符路径，两侧的分组都只认这一个值。
-			cwd: sessionState.cwd === "" ? "" : resolvePath(sessionState.cwd),
-			createTime: new Date(sessionState.timestamp).getTime(),
+			cwd: sessionRecord.cwd === "" ? "" : resolvePath(sessionRecord.cwd),
+			createTime: new Date(sessionRecord.timestamp).getTime(),
 			modifyTime: agentRepository.mtimeOf(absJsonlPath),
-			title: sessionState.title ?? "新会话",
+			title: sessionRecord.title ?? "新会话",
 			phase: "idle",
 			...(resumable ? { resumable: true } : {}),
 		};
@@ -119,15 +119,15 @@ function sortSessionRows(sessions: SessionRow[]): SessionRow[] {
  * `resumable` 缓存是唯一始终存在的字段：盘上缺席按 false 读，旧版的 `pendingApproval` 标记也按
  * 可继续读（ADR-0070）。
  */
-function sessionSettingOf(sessionState: SessionState): Session["settings"] {
+function sessionSettingOf(sessionRecord: SessionRecord): Session["settings"] {
 	return {
-		cwd: sessionState.cwd,
-		...(sessionState.title === undefined ? {} : { title: sessionState.title }),
-		...(sessionState.model === undefined && sessionState.thinkingLevel === undefined
+		cwd: sessionRecord.cwd,
+		...(sessionRecord.title === undefined ? {} : { title: sessionRecord.title }),
+		...(sessionRecord.model === undefined && sessionRecord.thinkingLevel === undefined
 			? {}
-			: { model: { ...sessionState.model, ...(sessionState.thinkingLevel === undefined ? {} : { thinkingLevel: sessionState.thinkingLevel }) } }),
-		...(sessionState.mode === undefined ? {} : { mode: sessionState.mode }),
-		resumable: sessionState.resumable === true || sessionState.pendingApproval === true,
+			: { model: { ...sessionRecord.model, ...(sessionRecord.thinkingLevel === undefined ? {} : { thinkingLevel: sessionRecord.thinkingLevel }) } }),
+		...(sessionRecord.mode === undefined ? {} : { mode: sessionRecord.mode }),
+		resumable: sessionRecord.resumable === true || sessionRecord.pendingApproval === true,
 	};
 }
 
@@ -163,7 +163,7 @@ export function recordedSelectionOf(
  */
 function recordedModelOf(
 	model: Session["settings"]["model"],
-): Pick<SessionState, "model" | "thinkingLevel"> {
+): Pick<SessionRecord, "model" | "thinkingLevel"> {
 	if (model === undefined) return {};
 	const { name, modelId, thinkingLevel } = model;
 	return {
@@ -174,13 +174,13 @@ function recordedModelOf(
 
 /**
  * 一个 session 的内存状态写出的盘上快照：从重组的 `settings` 字段重建扁平的
- * {@link SessionState}。
+ * {@link SessionRecord}。
  *
  * 盘↔内存翻译中写文件的那个方向——端口的 `writeSnapshot` 序列化它，`getState` 把同样的形状交给
  * 读者。身份字段来自袋自己：版本号始终是本构建的（读取侧拒绝其他一切），创建时间戳在袋上传递，
  * 因为文件名无法把它无损地还回来。
  */
-function stateOf(session: Session): SessionState {
+function stateOf(session: Session): SessionRecord {
 	const setting = session.settings;
 	return {
 		version: CURRENT_SESSION_VERSION,
@@ -234,18 +234,18 @@ function newSessionPairPath(storeDir: string, sessionId: string): string {
  * 路径可以指两半中的任何一个：手里拿着 `.jsonl` 的调用方传它，快照在同一 stem 上找到。
  */
 export function fillSession(absFilePath: string, agentRepository: AgentRepository): Session {
-	const { state, view } = agentRepository.load(absFilePath);
+	const { record, view } = agentRepository.load(absFilePath);
 	// 袋要的是流路径：`.json` 形式的入参按 ADR-0008 的 stem 配对换算成 `.jsonl`（同一 stem 的另一半）。
 	const resolved = resolvePath(absFilePath);
 	const absJsonl = resolved.endsWith(".json") ? resolved.replace(/\.json$/, ".jsonl") : resolved;
 	return {
-		sessionId: state.id,
-		timestamp: state.timestamp,
+		sessionId: record.id,
+		timestamp: record.timestamp,
 		sessionFileAbsPath: absJsonl,
 		sessionDirAbsPath: dirname(absJsonl),
 		persist: true,
 		fileCreated: true,
-		settings: sessionSettingOf(state),
+		settings: sessionSettingOf(record),
 		messages: view.messages,
 		messageIds: view.messageIds,
 		...(view.checkpointRowId === undefined ? {} : { checkpointRowId: view.checkpointRowId }),
@@ -443,13 +443,13 @@ export class SessionManager {
 		if (session.persist && session.sessionFileAbsPath !== undefined) {
 			const receipt = this.agentRepository.appendMessage(session.sessionFileAbsPath, message, {
 				id: generateId(session),
-				state: stateOf(session),
+				record: stateOf(session),
 				// 诞生的意图是袋上的事实（ADR-0035）：没诞生过的袋才允许建对——被删会话的陈旧袋
 				// 在这一位上被 infra 的复活守卫接住，而不是诈尸成半个会话。
 				birth: !session.fileCreated,
 			});
 			if (receipt.created) session.fileCreated = true;
-			// 诞生写入的快照已经在 request.state 里带着刚派生的标题；只在已诞生的文件上补重写
+			// 诞生写入的快照已经在 request.record 里带着刚派生的标题；只在已诞生的文件上补重写
 			// （袋与盘的设置半就此对齐——快照是整体重写的，这与 recordMeta 的路径同一份机械）。
 			if (derivedTitle && !receipt.created) {
 				this.agentRepository.writeSnapshot(session.sessionFileAbsPath, stateOf(session));
@@ -676,7 +676,7 @@ export class SessionManager {
 	 * `.json` 快照的扁平形状，从 session 的重组 setting 重建：身份和当前选择。构建出的 session 上
 	 * 始终存在。
 	 */
-	getState(session: Session): SessionState {
+	getState(session: Session): SessionRecord {
 		return stateOf(session);
 	}
 
@@ -748,7 +748,7 @@ export class SessionManager {
 		const newSessionId = createSessionId();
 		const timestamp = new Date().toISOString();
 		const absNewSessionFile = newSessionPairPath(absDir, newSessionId);
-		const sessionState: SessionState = {
+		const sessionRecord: SessionRecord = {
 			version: CURRENT_SESSION_VERSION,
 			id: newSessionId,
 			timestamp,
@@ -759,7 +759,7 @@ export class SessionManager {
 			...(sourceMeta.mode === undefined ? {} : { mode: sourceMeta.mode }),
 			...(sourceMeta.resumable === true || sourceMeta.pendingApproval === true ? { resumable: true } : {}),
 		};
-		this.agentRepository.forkLedger(absSourceJsonl, absNewSessionFile, entryId, sessionState);
+		this.agentRepository.forkLedger(absSourceJsonl, absNewSessionFile, entryId, sessionRecord);
 
 		return { sessionId: newSessionId, sessionFileAbsPath: absNewSessionFile };
 	}
@@ -776,7 +776,7 @@ export class SessionManager {
 			const pairs = await this.agentRepository.getSessionPairList();
 			// 行构建是同步的（快照 + stat，两半都是文件表面）：整表一次成形，不再逐行并发。
 			return pairs
-				.map((pair) => buildSessionRow(this.agentRepository, pair.absJsonl, pair.state))
+				.map((pair) => buildSessionRow(this.agentRepository, pair.absJsonl, pair.record))
 				.filter((row): row is SessionRow => row !== null);
 		} catch {
 			signal?.throwIfAborted();
@@ -833,13 +833,13 @@ export class SessionManager {
 		if (absPath === undefined) return undefined;
 		// 定位那一半是快照读取，尽力而为：读不了或版本不对的文件不把其他 session 藏起来，也只让
 		// 这一行缺席。
-		let sessionState: SessionState;
+		let sessionRecord: SessionRecord;
 		try {
-			sessionState = this.agentRepository.readSnapshot(absPath);
+			sessionRecord = this.agentRepository.readSnapshot(absPath);
 		} catch {
 			return undefined;
 		}
-		return buildSessionRow(this.agentRepository, absPath, sessionState) ?? undefined;
+		return buildSessionRow(this.agentRepository, absPath, sessionRecord) ?? undefined;
 	}
 
 	/**

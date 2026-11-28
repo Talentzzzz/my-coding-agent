@@ -18,7 +18,7 @@ import {
 	type Session,
 	type SessionAppendResult,
 	type SessionLedgerView,
-	type SessionState,
+	type SessionRecord,
 } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
 import { createFakeModelPort } from "./fake-model-port.ts";
@@ -75,9 +75,9 @@ function checkViewAligned(label: string, session: Session, sessionLedgerView: Se
 }
 
 /** 袋的设置半与快照读半的对齐：`stateOf` 重建的扁平字段就是盘上那份。 */
-function checkStateAligned(label: string, session: Session, sessionState: SessionState): void {
+function checkStateAligned(label: string, session: Session, sessionRecord: SessionRecord): void {
 	const rebuilt = sessionManager.getState(session);
-	check(label, JSON.stringify(rebuilt) === JSON.stringify(sessionState), `${JSON.stringify(rebuilt)} vs ${JSON.stringify(sessionState)}`);
+	check(label, JSON.stringify(rebuilt) === JSON.stringify(sessionRecord), `${JSON.stringify(rebuilt)} vs ${JSON.stringify(sessionRecord)}`);
 }
 
 try {

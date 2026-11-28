@@ -4,7 +4,7 @@
 
 - **实况**（现在长什么样）在 [`../architecture.md`](../architecture.md)。
 - **结论清单**（哪些结论作废、哪些还在）在 [`../notes.md`](../notes.md) 第一节。
-- **术语**（现在的词是什么意思）在 [`../../AGENTS.md`](../../AGENTS.md) 的 `## 术语`。
+- **术语**（现在的词是什么意思）在 [`../../CONTEXT.md`](../../CONTEXT.md)，一句话索引在 [`../../AGENTS.md`](../../AGENTS.md) 的 `## 术语`。
 
 三处都不重复理由：ADR 是理由唯一的家，另外两处只链接过来。
 
@@ -94,6 +94,13 @@
 | [0070](0070-resume-run-start-and-live-approvals.md) | 「继续」成为正式运行入口——`RunStart` 第三变体 `{ resume: true }`、`Agent.resume`、`POST /api/sessions/:id/resume` → 202；`resumableOf` 为唯一判据；审批只由 `live.suspended`（已安顿）产生，abort 只停不弃；快照显示缓存 `pendingApproval` → `resumable`（旧字段兼容读） | 已接受，已落地（2026-11-28；`npm run check` 绿、`smoke-resume` 及 approval / session / sidebar / mux / subscribe 系列 smoke 全绿；projection 的标题断言与 stream 的旧读端点为本任务前既有失败）；取代 0015 的冷启动审批点半与 0005 §5 的 abort 即弃置措辞，`SessionPhase`（0060）与结束重启主体不变 |
 | [0071](0071-runinput-four-slots.md) | `RunInput` 收敛为四槽——`agentState` / `session` / `context`（messages + system + tools 三样）/ `start`（`RunStart` 三变体整体）；模型走 `live.model` 槽位、工具链与固定开销由循环开头就地派生、整轮冻结；`ContextRequest` 直接收 `Model` | 已接受，已落地（2026-11-28；`npm run check` 绿、runloop 相关 smoke 全绿）；取代 0069 的派生住址半（入口备好 → 循环开头就地派生），冻结语义与决定 1/3 不变 |
 | [0072](0072-tool-chain-retired.md) | 工具链接缝退场——`ToolChain` 类型族删除，七个收链的文件级机件收回 `Agent` 私有方法、直接调 `ToolManager` 与 hooks 闸门；grant 旁路住进 `prepareToolCall`；恢复机件停止导出、smoke 改经探针驱动；死代码 `runToolCall` 删除 | 已接受，已落地（2026-11-28；两个 tsc 与 token/分层守卫绿、runloop 相关 smoke 全绿）；取代 0071 决定 2 的 toolChain 半与 0016 的「文件级机件以回调抵达」措辞，四槽位与冻结语义不变 |
+| [0073](0073-runinput-ledger-slot-is-data.md) | `RunInput` 的账本槽钉死为**纯数据**袋（`session: Session`）——方法住 `this`、在用到它的那一行调 manager；会话身份从 `agentState.sessionId` 取。同日试过的 `RunLedger` 句柄方案否决并回滚 | 已接受，已落地（2026-11-29；`npm run check` 绿、runloop 与投影相关 smoke 全绿，`smoke-projection` 只剩票前既有的一条标题断言）；结论方式被 [0074](0074-runinput-scope-scalars.md) 部分取代（袋改由 live 半携带），「入参不带方法」与句柄否决两条不变 |
+| [0074](0074-runinput-scope-scalars.md) | `RunInput` 只带值——`agentState` / `sessionId` / `cwd` / `context` / `start`，无方法、无袋；账本袋改由 `agentState.live.session` 携带，入口放、`finally` 拿，只活一次运行 | 已接受，已落地（2026-11-29；`npm run check` 绿、runloop 与投影相关 smoke 全绿，`smoke-projection` 只剩票前既有的一条标题断言）；部分取代 0073 的结论方式，放宽 0013 的「表里没有 session」一格（run-scoped 字段） |
+| [0075](0075-live-half-carries-no-id.md) | live 半不携带会话 id——删掉 `AgentState` 外壳，表是 `Map<string, Live>`，id 由需要它的方法显式收（`emitEvent(sessionId, …)`）或从 `session.sessionId` 现读 | 已接受，已落地（2026-11-29；`npm run check` 绿，八个 smoke 全绿，`smoke-stream` 的三条与 `smoke-projection` 的一条为票前既有失败）；部分取代 0013 决定 1 的外壳形状与 0074 的 `agentState` 槽名，0013 / 0074 的其余决定不变 |
+| [0076](0076-run-bag-is-a-parameter.md) | 运行袋是参数不是状态——删掉 `Live.session`，`runLoop(input, session)`，`RunInput` 五槽不变，`ActiveRun` 保持纯句柄 | 已接受，已落地（2026-11-29；`npm run check` 绿，六个核心 smoke 全绿，`smoke-stream` / `smoke-projection` 的失败为票前既有）；取代 0074 决定 2 的落点，0013「表里没有会话记录」恢复完整，0074 决定 1/3/4 不变 |
+| [0077](0077-session-state-named-and-born-on-write.md) | `SessionState` 归活的会话、盘上那份改名 `SessionRecord`；状态在第一次写入时出生，观察不创建（`sessionStateOf` 的临时值） | 已接受，已落地（2026-11-29；`npm run check` 绿，七个核心 smoke 全绿）；更名 0075 / 0076 正文里的 `Live`，行为零变化，驻留规则第一次写成决定 |
+| [0078](0078-runinput-carries-no-live-half.md) | `RunInput` 不装会话状态——四槽 `sessionId` / `cwd` / `context` / `start`，循环开头按 id 从表里现取会话状态；`prepareRequest` 多收一个 `sessionState` 实参；删掉 `appendMessageEntry` / `drainTranscribed` 从不读的 `sessionState` 参数 | 已接受，已落地（2026-11-29；`npm run check` 绿，八个核心 smoke 全绿，`smoke-projection` 一条与 `smoke-stream` 三条为票前既有失败）；取代 0071 决定 1 的第一个槽，0071 决定 2 与 0074 / 0076 的「入参只带值」不变 |
+| [0079](0079-start-fenced-off-from-the-loop.md) | 起点在循环之外兑现——恢复遍搬出 `runLoop` 进 `runFromStart`，`RunInput.start` 换成 `prompt`（只有被提示的运行有），`executeToolCalls` 一族不再收永远为空的 `answers` | 已接受，已落地（2026-11-29；`npm run check` 绿，恢复遍相关的十二个 smoke 全绿，`smoke-projection` 一条与 `smoke-stream` 三条为票前既有失败）；取代 0071 的 `start` 槽与 0070 的投递方式，三变体、`resumableOf`、abort 只停不弃不变 |
 
 ## 写法
 

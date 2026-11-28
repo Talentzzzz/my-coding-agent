@@ -10,10 +10,10 @@ import {
 	type Agent,
 	type SessionRow,
 	type Session,
-	type SessionState,
+	type SessionRecord,
 	type ModelConfig,
 } from "@my-agent/domain";
-import { AgentFileStore, sessionStatePath } from "@my-agent/infra";
+import { AgentFileStore, sessionRecordPath } from "@my-agent/infra";
 import type { ClientFrame, ConnectionItem, ServerFrame, ServerMessage } from "@my-agent/domain";
 import { createSessionAgent, isBusyPhase } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
@@ -246,11 +246,11 @@ try {
 			heard += 1;
 		},
 	});
-	check("watching it did not assemble anything", !internalsOf(agent).hasLiveHalf(afterStop), String(internalsOf(agent).hasLiveHalf(afterStop)));
+	check("watching it did not assemble anything", !internalsOf(agent).hasSessionState(afterStop), String(internalsOf(agent).hasSessionState(afterStop)));
 	fake.setResponses([fakeAssistantMessage("seen")]);
 	await agent.prompt(afterStop, "does the watcher hear this");
 	check("the watcher heard the run's events without any rebinding", heard > 0, `${heard} events`);
-	check("nothing stays live after the run", !internalsOf(agent).hasLiveHalf(afterStop), String(internalsOf(agent).hasLiveHalf(afterStop)));
+	check("nothing stays live after the run", !internalsOf(agent).hasSessionState(afterStop), String(internalsOf(agent).hasSessionState(afterStop)));
 	// 行的诞生发布与 idle 重新发布都是异步读；等 idle 那次，而不是猜测运行结束时哪次已落地。
 	check("and the row says idle", await until(() => sessionRowList.some((row) => row.id === afterStop && row.phase === "idle")), JSON.stringify(sessionRowList.filter((row) => row.id === afterStop)));
 	agent.unsubscribe(watchOwner, afterStop);
@@ -275,11 +275,11 @@ try {
 	const statePathOf = (id: string): string => {
 		const jsonl = store.locate(id);
 		if (jsonl === undefined) throw new Error(`no session file for ${id}`);
-		return sessionStatePath(jsonl);
+		return sessionRecordPath(jsonl);
 	};
 	// 兼容情形：没有该字段的快照——一个旧文件，或被手工剥掉的标记——读作不可继续，即使
 	// ledger 仍持有那个悬着的调用。
-	const strippedState = JSON.parse(await readFile(statePathOf(strippedId), "utf8")) as SessionState;
+	const strippedState = JSON.parse(await readFile(statePathOf(strippedId), "utf8")) as SessionRecord;
 	check("precondition: the second parked snapshot carries the resumable marker", strippedState.resumable === true, JSON.stringify(strippedState));
 	delete strippedState.resumable;
 	delete strippedState.pendingApproval;

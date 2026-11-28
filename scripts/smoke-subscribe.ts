@@ -212,7 +212,7 @@ const releases: (() => void | Promise<void>)[] = [];
 async function born(text: string, cwd?: string): Promise<string> {
 	rig.transport.setResponses([fakeAssistantMessage(`answered: ${text}`)]);
 	const id = await rig.birth({ text, ...(cwd === undefined ? {} : { cwd }) });
-	await until(() => !internalsOf(rig.agent).hasLiveHalf(id));
+	await until(() => !internalsOf(rig.agent).hasSessionState(id));
 	return id;
 }
 
@@ -251,7 +251,7 @@ try {
 	const run = rig.agent.prompt(inFlightId, "门口的下一轮");
 	void run;
 	releases.push(release);
-	await until(() => internalsOf(rig.agent).hasLiveHalf(inFlightId) && isBusyPhase(rig.agent.snapshot(inFlightId).phase));
+	await until(() => internalsOf(rig.agent).hasSessionState(inFlightId) && isBusyPhase(rig.agent.snapshot(inFlightId).phase));
 	view.open(inFlightId);
 	// 活半的订阅与快照在同一个同步块里，open 返回时帧已经在 sink 上。
 	const liveFirst = view.frames(inFlightId)[0];
@@ -541,7 +541,7 @@ try {
 		JSON.stringify(viewC.frames(otherId)),
 	);
 	// 恢复的那一轮跑完后会话离开活半，收尾时不会留下一个还在写文件的袋。
-	await until(() => !internalsOf(rig.agent).hasLiveHalf(approvalId));
+	await until(() => !internalsOf(rig.agent).hasSessionState(approvalId));
 
 	process.stdout.write("断线：此后跑一轮、再删除，假 sink 上不再出现新帧\n");
 	const goneId = await born("一条断线之后还在跑的会话");

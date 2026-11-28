@@ -14,7 +14,7 @@ import { createFakeModelPort } from "./fake-model-port.ts";
 import {
 	CURRENT_SESSION_VERSION,
 	type Agent,
-	type AgentState,
+	type SessionState,
 	createSessionAgent,
 	createToolManager,
 	fillSession,
@@ -142,8 +142,8 @@ function sessionsOf(agent: Agent): SessionManager {
  * never the object that serves them. A cast into the orchestrator's private table, because the
  * probe wants `undefined` rather than a throw, and the state object is not the facade's to give.
  */
-function entryOf(agent: Agent, id: string): AgentState | undefined {
-	return (agent as unknown as { agentStateMap: Map<string, AgentState> }).agentStateMap.get(id);
+function entryOf(agent: Agent, id: string): SessionState | undefined {
+	return (agent as unknown as { sessionStateMap: Map<string, SessionState> }).sessionStateMap.get(id);
 }
 
 /**
@@ -263,11 +263,11 @@ try {
 	const landing = await agent.createAndPrompt(root, "出生的第一条消息", undefined, BIRTH_SELECTION);
 	// hold 簿记已迁入 SessionManager（票 03）：表面之外不再有计数表可断言，外部行为是出生自己留下
 	// 的状态——失败的出生运行散了自己的袋，文件已在盘上，没有多出来的活半。
-	check("the birth leaves the session idle", !internalsOf(agent).hasLiveHalf(landing), String(internalsOf(agent).hasLiveHalf(landing)));
+	check("the birth leaves the session idle", !internalsOf(agent).hasSessionState(landing), String(internalsOf(agent).hasSessionState(landing)));
 
 	process.stdout.write("the file is the whole session\n");
 	sessionsOf(agent).appendMessage(bagOf(agent, landing), userMessage("survives the reap"));
-	check("and nothing was ever assembled for it", !internalsOf(agent).hasLiveHalf(landing), String(internalsOf(agent).hasLiveHalf(landing)));
+	check("and nothing was ever assembled for it", !internalsOf(agent).hasSessionState(landing), String(internalsOf(agent).hasSessionState(landing)));
 
 	process.stdout.write("the JSONL file is what survives\n");
 	check(
@@ -330,7 +330,7 @@ try {
 	const secondFork = openFile(agent.forkFrom(parentId, entryOne));
 	check("the source keeps its own leaf", bagOf(agent, parentId).leafId === leafBefore);
 	check("its file is byte-identical afterwards", (await readFile(parentFile, "utf8")) === before);
-	check("nothing was assembled by any of the forks", !internalsOf(agent).hasLiveHalf(parentId), String(internalsOf(agent).hasLiveHalf(parentId)));
+	check("nothing was assembled by any of the forks", !internalsOf(agent).hasSessionState(parentId), String(internalsOf(agent).hasSessionState(parentId)));
 
 	process.stdout.write("a fork and its parent run side by side\n");
 	const forkBefore = JSON.stringify(messagesOf(bagOf(agent, forkedId)));
@@ -361,7 +361,7 @@ try {
 	const onDisk = openFile(forkedId);
 	const cold = agent.forkFrom(forkedId, onDisk.leafId);
 	check("an on-disk session forks too", cold !== forkedId && cold !== parentId, cold);
-	check("it is not running until someone holds it", !internalsOf(agent).hasLiveHalf(cold), String(internalsOf(agent).hasLiveHalf(cold)));
+	check("it is not running until someone holds it", !internalsOf(agent).hasSessionState(cold), String(internalsOf(agent).hasSessionState(cold)));
 	const coldFile = openFile(cold);
 	check("its branch ends where it was told to", coldFile.leafId === onDisk.leafId);
 	check("the other fork is a session of its own", secondFork.sessionId !== forkedId && secondFork.sessionId !== cold);
@@ -491,7 +491,7 @@ try {
 	// hold 的存在性校验随簿记退场（票 03）：id 是否有所指现在是 Manager 的地址解析。facade 的
 	// 窄读对无所指的 id 回答「没有」——不拼装、不出生。
 	check("an unknown id resolves to no file", agent.fileAbsPathOf("0123456789abcdef") === undefined);
-	check("and nothing entered the registry", !internalsOf(agent).hasLiveHalf("0123456789abcdef"), String(internalsOf(agent).hasLiveHalf("0123456789abcdef")));
+	check("and nothing entered the registry", !internalsOf(agent).hasSessionState("0123456789abcdef"), String(internalsOf(agent).hasSessionState("0123456789abcdef")));
 
 	process.stdout.write("the settings files name the tools a session that never chose opens on\n");
 	// The global default tool set is a settings field, and the mode pointer is the session's own
@@ -588,7 +588,7 @@ try {
 	try {
 		const readId = await http.agent.createAndPrompt(root, "read me", undefined, BIRTH_SELECTION);
 		sessionsOf(http.agent).appendMessage(bagOf(http.agent, readId), userMessage("and me"));
-		check("the session is idle before the read", !internalsOf(http.agent).hasLiveHalf(readId), String(internalsOf(http.agent).hasLiveHalf(readId)));
+		check("the session is idle before the read", !internalsOf(http.agent).hasSessionState(readId), String(internalsOf(http.agent).hasSessionState(readId)));
 
 		const firstRead = await readCold(http.agent, readId);
 		check("a cold read answers 200", firstRead.status === 200, `status=${firstRead.status}`);
@@ -1078,10 +1078,10 @@ try {
 		// The door is class-private (`hold` / `createAndPrompt` are the verbs a caller spells);
 		// this block exercises the table itself — first-come-wins, membership, the delete exit — so it
 		// reaches in the same way `entryOf` does, the cast the one road across.
-		const door = agent as unknown as { assembleAgentStateBySession(options: { session: Session }): Promise<AgentState> };
-		const agentState = await door.assembleAgentStateBySession({ session });
-		check("open is the one way in, and the id answers it", entryOf(agent, session.sessionId) === agentState);
-		check("re-opening an id keeps the state already there", (await door.assembleAgentStateBySession({ session })) === agentState);
+		const door = agent as unknown as { assembleSessionState(options: { session: Session }): Promise<SessionState> };
+		const sessionState = await door.assembleSessionState({ session });
+		check("open is the one way in, and the id answers it", entryOf(agent, session.sessionId) === sessionState);
+		check("re-opening an id keeps the state already there", (await door.assembleSessionState({ session })) === sessionState);
 		// No file behind it, so forgetting the state is the whole removal — and only that half, which
 		// is why the second attempt refuses as an id nothing names.
 		await agent.deleteSessionBySessionId(session.sessionId);
@@ -1188,7 +1188,7 @@ try {
 
 	process.stdout.write("shutdown settles everything\n");
 	await agent.closeAll();
-	check("nothing is left running", !internalsOf(agent).hasLiveHalf(landing) && !internalsOf(agent).hasLiveHalf(created), "a live half survived shutdown");
+	check("nothing is left running", !internalsOf(agent).hasSessionState(landing) && !internalsOf(agent).hasSessionState(created), "a live half survived shutdown");
 } finally {
 	// The store was pointed at a scratch directory, so removing it takes every session this run
 	// wrote with it.

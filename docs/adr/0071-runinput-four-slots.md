@@ -7,6 +7,14 @@
 原样保留。0069 决定 1（`startRun` 是唯一入口、包住生命周期与收尾）与决定 3（`prepareRequest`
 只做随消息变化的部分）不变。
 
+注记（2026-11-29）：账本槽的**形状**由 [0073](0073-runinput-ledger-slot-is-data.md) 钉死——纯数据袋
+`session: Session`，同日的 `RunLedger` 句柄方案被否决并回滚。四槽、决定 2/3 与代价不变。
+注记（2026-11-29）：决定 1 的**第一个槽退场**——会话状态不再进 `RunInput`，循环按 `sessionId` 从表里
+现取（[0078](0078-runinput-carries-no-live-half.md)）；四槽变四槽但换了成员（`sessionId` / `cwd` /
+`context` / `start`），决定 2 的派生住址与冻结语义不变。
+注记（2026-11-29）：`start` 槽随后也退场——起点在入口被兑现，循环只收 `prompt`
+（[0079](0079-start-fenced-off-from-the-loop.md)）；决定 2 与冻结语义仍不变。
+
 ## 背景
 
 0069 把每运行一次的准备收进 `startRun`，产物全部作为值装进 `RunInput` 递给 `runLoop`——十四个
