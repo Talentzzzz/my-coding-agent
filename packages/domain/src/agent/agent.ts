@@ -1064,9 +1064,9 @@ export class Agent {
 	 * 服务端在第一条消息之前完全无状态：id、两个文件、模式指针、模型选择都在这一次调用里诞生。顺序
 	 * 是承重的——`requireDirectory` 先敲定落点 → 出生要带的选择就地校验（模式名、模型选择的完整性，
 	 * 都在铸造之前；失败发生在盘上与表里都还没有任何东西的时候）→ `createSession` 一次铸成完整的袋 →
-	 * 装配进表 → 把第一条消息交给运行（引擎在第一个取走点追加它，此刻文件出生，快照序列化带着
-	 * mode/selection，ADR-0066）。每一步都在使用下一步产出之物，而落盘只发生在第一次 drain：失败
-	 * 发生在它之前时，盘上什么都没有。
+	 * 装配进表 → 把第一条消息交给运行（入口的 `runFromStart` 在循环之前追加它，此刻文件出生，快照
+	 * 序列化带着 mode/selection，ADR-0066、ADR-0080）。每一步都在使用下一步产出之物，而落盘发生在
+	 * 进入循环之前：失败发生在它之前时，盘上什么都没有。
 	 *
 	 * `cwd` 是落点，不是已经校验过的前提：解析成绝对路径，不是现存目录的路径（包括本机已有会话的
 	 * 目录被挪走的情形，ADR-0068）以 {@link InvalidDirectoryError} 拒绝。
@@ -1075,9 +1075,9 @@ export class Agent {
 	 * wire id 两半——出生不替调用方挑默认行，默认值归调用方（前端）决定；缺了就报错。模式在这里校验后
 	 * 随袋一起铸成快照。
 	 *
-	 * 这条消息只交给运行：出生写入发生在引擎的第一个取走点（ADR-0066），与排队消息同一条规则。输入
-	 * 写入或其余写盘抛错时把刚进表的状态删掉再 rethrow——失败的出生不向外递 id，表里也不留一只指向
-	 * 半个会话的袋。运行自身的失败走引擎自己的失败处理（合成错误消息），不在这里。
+	 * 这条消息只交给运行：出生写入由入口在循环之前做（`runFromStart`，ADR-0066、ADR-0080），不排在
+	 * 任何取走点上。输入写入或其余写盘抛错时把刚进表的状态删掉再 rethrow——失败的出生不向外递 id，
+	 * 表里也不留一只指向半个会话的袋。运行自身的失败走引擎自己的失败处理（合成错误消息），不在这里。
 	 */
 	async createAndPrompt(
 		cwd: string,
@@ -1638,19 +1638,19 @@ export class Agent {
 	 * 运行为它没等到的调用收尾（ADR-0070）。恢复遍扫的是**账本视图**（`session.messages`），不是入口
 	 * 抄的一份副本——从入口到这里没有任何东西往账本接入消息（并发的输入进的是队列，不是账本）。
 	 *
-	 * 挂起（本次运行据以恢复的 grant 没有真正过闸门）在任何请求与任何写入之前结束这次运行：挂起位
+	 * 挂起（本次运行据以恢复的 grant 没有真正过闸门）在任何请求与起点消息的写入之前结束这次运行：挂起位
 	 * 留在会话状态上、`agent_end` 照发、队列留给恢复运行——出口与循环里的挂起是同一个。
 	 *
-	 * 起点消息也在这里写（ADR-0080）：恢复遍之后、循环之前，`appendMessageEntry` 落盘、再 `message_start`
-	 * / `message_end` 回显。写失败发布失败帧并抛既有的输入写入错误——它现在发生在任何 `turn_start`
-	 * 之前，所以失败的出生不再留下一个没有 `turn_end` 的孤立 `turn_start`。被提示的运行才有这条消息；
-	 * 带答案的恢复与「继续」一个字都不写。
+	 * 起点消息（`message` 实参）也在这里写（ADR-0080）：恢复遍之后、循环之前，`appendMessageEntry` 落盘、
+	 * 再 `message_start` / `message_end` 回显。写失败发布失败帧并抛既有的输入写入错误——它现在发生在任何
+	 * `turn_start` 之前，所以失败的出生不再留下一个没有 `turn_end` 的孤立 `turn_start`。被提示的运行才有
+	 * 这条消息；带答案的恢复与「继续」一个字都不写。
 	 *
 	 * 返回这次运行产出的消息：恢复遍关闭的调用在前，循环的响应与工具结果在后。
 	 */
 	private async runFromStart(
 		start: RunStart,
-		prompt: Message | undefined,
+		message: Message | undefined,
 		input: RunInput,
 		session: Session,
 		sessionState: SessionState,
@@ -1676,7 +1676,7 @@ export class Agent {
 			);
 			// 恢复出的工具结果已经在 `dispatchEvent` 的 `message_end` 里写进账本，所以这里只收集返回
 			// 值，不再往请求窗口里补一份副本（ADR-0080）。
-			for (const message of recovered.messages) recoveredMessages.push(message);
+			for (const recoveredMessage of recovered.messages) recoveredMessages.push(recoveredMessage);
 			if (recovered.suspended === true) {
 				// 恢复遍仍在闸前停下（被 grant 的调用由旁路放行，剩下的可能只有自定义 hook），所以这次
 				// 运行以与上一次相同的方式结束——并为相同的理由留住队列。
@@ -1686,18 +1686,18 @@ export class Agent {
 			}
 		}
 
-		if (prompt !== undefined) {
+		if (message !== undefined) {
 			try {
-				this.appendMessageEntry(session, prompt);
+				this.appendMessageEntry(session, message);
 			} catch (error) {
 				// 第一条消息都没能落盘：这次运行没有任何账本可报告，合成一条 assistant 错误消息反而会把
 				// 失败的出生写成一条以 assistant 开头的会话（ADR-0066）。发布失败帧（若有人看着）后原样
 				// 穿出去，让调用方知道请求没被受理。
-				this.publishFailure(session.sessionId, messageOf(error));
+				this.publishFailure(input.sessionId, messageOf(error));
 				throw new InputWriteError(error);
 			}
-			await emit({ type: "message_start", message: prompt });
-			await emit({ type: "message_end", message: prompt });
+			await emit({ type: "message_start", message: message });
+			await emit({ type: "message_end", message: message });
 		}
 
 		const produced = await this.runLoop(input, session);
@@ -2645,9 +2645,9 @@ export class Agent {
 	 * 排空一条队列，把每条消息在取走的那一刻写进 会话记录。
 	 *
 	 * 写搭在 drain 上、而不是搭在引擎的回显上：把消息从队列上拿下来，正是运行对它担起责任的时刻，
-	 * 所以账本在那里获得它，「既不在队列里也不在存储里」的缝隙永远不会打开。运行自己的 prompt 走
-	 * 同一条规则，只是它不是从队列上取的——引擎在第一个取走点写它（ADR-0066）。回显从不落盘 user
-	 * 消息，所以没有什么需要被标记为已写。
+	 * 所以账本在那里获得它，「既不在队列里也不在存储里」的缝隙永远不会打开。运行自己的那条 user 消息
+	 * 不在这里写：入口在循环之前写它（`runFromStart`，ADR-0080）；排队消息仍在各自的取走点写
+	 * （ADR-0002）。回显从不落盘 user 消息，所以没有什么需要被标记为已写。
 	 */
 	private drainTranscribed(pendingMessageQueue: PendingMessageQueue, session: Session): Message[] {
 		const messages = pendingMessageQueue.drain();
@@ -3177,9 +3177,9 @@ export class Agent {
 		}
 		if (agentEvent.type === "message_end" || agentEvent.type === "agent_end") sessionState.partial = undefined;
 		if (agentEvent.type === "message_end") {
-			// 回显从不落盘 user 消息：每一条到达引擎时都已经写好——运行自己的 prompt 与排队消息都在
-			// 各自的取走点写（ADR-0066、ADR-0002）。引擎通告的其余东西没有别的写者，在这里按现状
-			// 写下——落到这里时内容已是定稿（写边界是最后一次改写）。
+			// 回显从不落盘 user 消息：每一条到达引擎时都已经写好——运行自己的那条 user 消息由入口在
+			// 循环之前写（`runFromStart`，ADR-0080），排队消息仍在各自的取走点写（ADR-0002）。引擎通告
+			// 的其余东西没有别的写者，在这里按现状写下——落到这里时内容已是定稿（写边界是最后一次改写）。
 			if (agentEvent.message.role !== "user") {
 				this.appendMessageEntry(session, agentEvent.message);
 			}

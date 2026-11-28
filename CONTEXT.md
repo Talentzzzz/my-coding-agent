@@ -111,7 +111,8 @@ _Avoid_: boot、CLI
 **请求窗口的冻结半**：
 请求容器进循环的那一半——`system` 与 `tools`，整轮一份、运行期间不变；类型上是 `Context` 去掉
 `messages` 的那一半。`messages` 不在其中：它每轮由 `prepareRequest` 从账本重放（ADR-0080）。
-_Avoid_: 把它叫成「上下文」「context」（那是容器与策略的名字）
+_Avoid_: 把它叫成「上下文」或「上下文策略」、拿它当容器——这条针对的是概念；`RunInput` 第三槽的字段名
+`context` 是另一件事（ADR-0080 保留的命名，不违反本条）
 
 **Context（请求容器）**：
 一次模型请求的完整输入——`messages`、`system`、`tools`。类型住根 `model-wire.ts` 的词汇内核；编排层的
