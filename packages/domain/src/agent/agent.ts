@@ -330,11 +330,15 @@ export class Agent {
 			this.sessionManager.sessionDefaults(),
 			this.toolManager.getToolNameList(),
 		);
-		// 一条等待中的审批*就是*账本里悬空的调用（ADR-0005 §5），但它只属于**本进程内真正停在
-		// 闸门上、且已经安顿的运行**（ADR-0070）：冷启动或中断留下的悬空调用不在此列，它们点亮的是
-		// `resumable`，由「继续」重新过闸门。运行在飞时（包括挂起那一拍还在落盘的 turn_end）也不读，
-		// 那是一个正在落地的结果，不是等人的问题。
-		const pendingApprovals = sessionState.suspended && sessionState.activeRun === undefined ? danglingApprovalsOf(session.messages) : [];
+		// 悬空集仍是账本里链尾 assistant 没被回答的全部调用，问题集只是其中受闸的那些（ADR-0005 §5）：
+		// 停驻的批里未受闸的兄弟调用也悬空，但没有人会为它们回答，所以它们不点亮审批卡片。派生走
+		// `danglingApprovals`，与 `pendingApprovals(id)` 同源。
+		//
+		// 问题集只属于**本进程内真正停在闸门上、且已经安顿的运行**（ADR-0070）：冷启动或中断留下的
+		// 悬空调用不在此列，它们点亮的是 `resumable`，由「继续」重新过闸门。运行在飞时（包括挂起那一
+		// 拍还在落盘的 turn_end）也不读，那是一个正在落地的结果，不是等人的问题。
+		const pendingApprovals =
+			sessionState.suspended && sessionState.activeRun === undefined ? this.danglingApprovals(session) : [];
 		// 继续只在没有运行在飞时成立；挂起的运行也留下可继续的尾巴，但界面用审批表非空让它让位。
 		const resumable = sessionState.activeRun === undefined && resumableOf(session.messages);
 		return sessionSnapshot({
@@ -2559,14 +2563,18 @@ export class Agent {
 	// ---------------------------------------------------------------------------- 审批
 
 	/**
-	 * 会话记录 仍在等的工具调用，以审批流看到的形状。
+	 * 会话记录 仍在等的**问题**，以审批流看到的形状：悬空调用里受闸的那些。
 	 *
-	 * 从账本派生、从不持有（ADR-0005 §5）：一个正在等的审批*就是*视图里的悬空调用，答案经 REST 抵达
-	 * 关闭它。运行在飞时一个都不报——在飞的调用是一个正在落地的结果，不是等人的问题；等答案的调用
-	 * 是那些运行已经结束的。
+	 * 从账本派生、从不持有（ADR-0005 §5）：一个正在等的审批*就是*视图里一条悬空的、受闸的调用，
+	 * 答案经 REST 抵达关闭它。受闸与否由本会话此刻生效的审批表现读（{@link approvalsOf}，
+	 * {@link approvalToolsOf} 取其中带 true 的名字），所以停驻期间改模式，问题集跟着变。停驻的批里
+	 * 未受闸的兄弟调用同样悬空，但它们不是问题：没有人为它们回答，端点也不会接受对它们的答案。
+	 *
+	 * 运行在飞时一个都不报——在飞的调用是一个正在落地的结果，不是等人的问题；等答案的调用是那些
+	 * 运行已经结束的。
 	 */
 	private danglingApprovals(session: Session): PendingApproval[] {
-		return danglingApprovalsOf(session.messages);
+		return danglingApprovalsOf(session.messages, new Set(approvalToolsOf(this.approvalsOf(session))));
 	}
 
 	/**
@@ -2605,6 +2613,10 @@ export class Agent {
 	 * 批是端点的单位，不是会话的单位：一次模型响应停在门口可以留下多个悬空调用，而恢复遍只认这次
 	 * 答案点名的那些，其余一律当孤儿关闭。所以端点把一批放在同一次调用里送进来，运行从同一个恢复遍
 	 * 里为每个调用找到自己的答案。
+	 *
+	 * 问题集是悬空 ∩ 受闸（{@link danglingApprovals}）：停驻的批里未受闸的兄弟调用也悬空，但它们不在
+	 * `pending` 里，答案里这些 id 会在这里被静默丢弃——端点会先一步以 409 拒绝这些多发的 id，所以
+	 * 只有绕过端点的调用方看得到这一层。行为不变。
 	 *
 	 * 没有任何东西在等的 id 被忽略：调用方先检查过、又回答了它。答案没有点名的悬空调用由恢复遍作为
 	 * 孤儿关闭——这正是崩溃留下多个调用时，恢复后的请求仍对供应商合法的原因。
@@ -2975,7 +2987,14 @@ export function danglingToolCallsOf(messages: readonly Message[]): DanglingToolC
 }
 
 /**
- * 同一个派生，以审批流看到的形状（`PendingApproval`）：横幅、端点的 409 检查、deny 清扫读它。
+ * 同一个派生，收窄到**问题**：悬空调用里受闸的那些，以审批流看到的形状（`PendingApproval`）——
+ * 横幅、端点的 409 检查、deny 清扫读它。
+ *
+ * 两个集合要分开（ADR-0005 §5 的派生化）：**悬空 = 链尾 assistant 里没被回答的全部调用**，
+ * **问题 = 悬空 ∩ 受闸**。一批调用停在闸门上时，同批未受闸的兄弟也悬空（它们没有执行、也没有
+ * 结果），但没有人会为它们回答，它们也不该出现在卡片上；`gatedToolNames` 就是那道筛子，由调用方
+ * 从此刻生效的审批表现读后递进来。恢复遍仍读 {@link danglingToolCallsOf} 而不是本函数：它要关闭的
+ * 是**全部**悬空调用，不只是问题。
  *
  * 与 {@link danglingToolCallsOf} 同一份不变量、同一次扫描（{@link tailAssistantOf}）。
  *
@@ -2984,12 +3003,12 @@ export function danglingToolCallsOf(messages: readonly Message[]): DanglingToolC
  * 悬空：清空只掏空模型看到的内容，消息本身还在视图里回答它的 call。运行在飞时不读——那是一个
  * 正在落地的结果，不是等人的问题，由调用点自己判断。
  */
-function danglingApprovalsOf(messages: readonly Message[]): PendingApproval[] {
+function danglingApprovalsOf(messages: readonly Message[], gatedToolNames: ReadonlySet<string>): PendingApproval[] {
 	const tail = tailAssistantOf(messages);
 	if (tail === undefined) return [];
 	const pendingApprovalList: PendingApproval[] = [];
 	for (const block of tail.assistantMessage.content) {
-		if (block.type !== "toolCall" || tail.answered.has(block.id)) continue;
+		if (block.type !== "toolCall" || tail.answered.has(block.id) || !gatedToolNames.has(block.name)) continue;
 		pendingApprovalList.push({
 			toolCallId: block.id,
 			toolName: block.name,
