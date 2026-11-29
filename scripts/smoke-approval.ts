@@ -1274,6 +1274,106 @@ try {
 	await abortedBatchRig.close();
 }
 
+// ---------------------------------------------------------------------------------------------------
+// 11. 停驻期间把闸打开：卡片消失，而「继续」仍可达（ADR-0090 后果 · E4）。
+//
+// 「继续」的拒绝条件必须与**真的有问题在等**同源，而不是与停驻标志同源：停驻时标志为真，改模式
+// 之后问题集（悬空 ∩ 受闸）已空、`phase` 回到 idle、卡片消失——这时再点「继续」不能 409，否则
+// 界面给的那条路是死的。恢复遍按新规则把这些悬空调用当非受闸自动放行，所以「继续」等于**不经过
+// 审批就执行了它们**，与「停驻期间把闸打开」的语义一致（ADR-0090 后果）。
+//
+// 旧 `toolCallId` 的答案仍被端点 409 拒绝：没有卡片就没有可答的东西。这条断言放在「继续」之前
+// ——那之后它命中的是「调用已经关闭」，钉不住端点对问题集的覆盖校验。
+// ---------------------------------------------------------------------------------------------------
+
+process.stdout.write("\nungating a parked batch leaves continue the way through\n");
+
+const ungatedResumeWatchdog = deadline("the un-gated resume checks", 60_000);
+const ungatedResumeRig = await openSuspendedBatchRig();
+try {
+	const wire = await connect(muxUrl(ungatedResumeRig.url));
+	await wire.open(ungatedResumeRig.sessionId);
+	check(
+		"the prompt was accepted",
+		(await prompt(ungatedResumeRig.url, ungatedResumeRig.sessionId, "read, glob, and grep")) === 202,
+	);
+
+	// 第一步：停驻。一个问题、一个结果都没有——「真的有问题在等」的前提。
+	const asked = await waitForApprovalCount(wire, ungatedResumeRig.sessionId, 1);
+	const askedList = asked?.pendingApprovals ?? [];
+	check(
+		"the batch parked on its one gated call",
+		askedList.length === 1 && askedList[0]?.toolName === "read",
+		JSON.stringify(askedList),
+	);
+	const parkedResults = ungatedResumeRig.agent
+		.snapshot(ungatedResumeRig.sessionId)
+		.messages.filter((message) => message.role === "toolResult");
+	check(
+		"and nothing in the batch has a result while it is parked",
+		parkedResults.length === 0,
+		JSON.stringify(parkedResults.map((message) => ({ toolName: message.toolName, content: message.content }))),
+	);
+
+	// 第二步：问题还在等时「继续」是 409——这条不变，本票不放松它。
+	const refused = await request(ungatedResumeRig.url, "POST", `/api/sessions/${ungatedResumeRig.sessionId}/resume`);
+	check("while the question stands, continue is refused", refused.status === 409, `status ${refused.status}`);
+
+	// 第三步：把闸打开。派生立刻变：卡片消失、阶段回 idle、账本尾部仍可继续。
+	internalsOf(ungatedResumeRig.agent).toolManager.applyToolDefaults({ approval: { read: false } });
+	const ungated = ungatedResumeRig.agent.snapshot(ungatedResumeRig.sessionId);
+	check(
+		"the card is gone once the call is no longer gated",
+		ungated.pendingApprovals.length === 0,
+		JSON.stringify(ungated.pendingApprovals),
+	);
+	check("and the phase is back to idle", ungated.phase === "idle", ungated.phase);
+	check("and the tail is still resumable", ungated.resumable === true, String(ungated.resumable));
+
+	const lateAnswer = await request(ungatedResumeRig.url, "POST", `/api/sessions/${ungatedResumeRig.sessionId}/approvals`, {
+		answers: askedList.map((question) => ({ toolCallId: question.toolCallId, approved: true })),
+	});
+	check("an answer for the un-gated call is still refused", lateAnswer.status === 409, `status ${lateAnswer.status}`);
+
+	const continued = await request(ungatedResumeRig.url, "POST", `/api/sessions/${ungatedResumeRig.sessionId}/resume`);
+	check("continue is accepted once the question is gone", continued.status === 202, `status ${continued.status}`);
+
+	// 恢复遍把三条当成非受闸的悬空调用一并放行：三条结果齐全、全部成功、没有一条被当孤儿关闭，
+	// 模型拿到它们之后再作答（第二段剧本）。
+	const settledEnd = Date.now() + 10_000;
+	let closedLedger = "";
+	for (;;) {
+		closedLedger = JSON.stringify(ungatedResumeRig.agent.snapshot(ungatedResumeRig.sessionId).messages);
+		if (closedLedger.includes("the suspended batch closed") || Date.now() > settledEnd) break;
+		await sleep(50);
+	}
+	const resumedResults = ungatedResumeRig.agent
+		.snapshot(ungatedResumeRig.sessionId)
+		.messages.filter((message): message is ToolResultMessage => message.role === "toolResult");
+	check(
+		"the resumed pass closed all three calls",
+		resumedResults.length === 3,
+		JSON.stringify(resumedResults.map((message) => ({ toolName: message.toolName, isError: message.isError }))),
+	);
+	check(
+		"and every one of them succeeded",
+		resumedResults.length === 3 && resumedResults.every((message) => message.isError !== true),
+		JSON.stringify(
+			resumedResults.map((message) => ({ toolName: message.toolName, isError: message.isError, content: message.content })),
+		),
+	);
+	check(
+		"none of them was closed as an unanswered orphan",
+		!closedLedger.includes("was left unanswered"),
+		closedLedger,
+	);
+	check("and the model answered after the three results", closedLedger.includes("the suspended batch closed"), "");
+	await wire.close();
+} finally {
+	clearTimeout(ungatedResumeWatchdog);
+	await ungatedResumeRig.close();
+}
+
 process.stdout.write(failures === 0 ? "\napproval ok\n" : `\n${failures} FAILED\n`);
 process.exitCode = failures === 0 ? 0 : 1;
 

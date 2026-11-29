@@ -2655,9 +2655,16 @@ export class Agent {
 	 * 从账本重放出的上下文接着跑，不写任何用户消息（ADR-0070）。
 	 *
 	 * 第三种运行入口：出生、被提示、审批恢复之外的「继续」。它校验账本尾部确有没跑完的事
-	 * （{@link resumableOf}），没有在飞运行、也没有停在闸门的运行，然后以 `resume: true` 起步。
-	 * 尾部若有悬空调用，引擎的恢复遍让它们走**正常闸门**重新执行——需要审批时再次挂起，所以
-	 * 「继续」不是一次授权；没有悬空调用时，第一个请求直接拿现有上下文再问一次模型。
+	 * （{@link resumableOf}），没有在飞运行、也没有**真有受闸的问题在等**的停驻运行，然后以
+	 * `resume: true` 起步。尾部若有悬空调用，引擎的恢复遍让它们走**正常闸门**重新执行——需要审批
+	 * 时再次挂起，所以「继续」不是一次授权；没有悬空调用时，第一个请求直接拿现有上下文再问一次
+	 * 模型。
+	 *
+	 * 拒绝条件与「真的有问题在等」同源，而不是与停驻标志同源（ADR-0090 后果 · E4）：停驻期间改
+	 * 模式，问题集（悬空 ∩ 受闸，{@link danglingApprovals}）变空之后卡片就消失了，侧边栏给的是
+	 * 「继续」——这时若还按标志拒绝，界面给的那条路就是死的，而已经没有任何东西可答。放行之后
+	 * `startRun` 在开头清掉标志，恢复遍把非受闸的悬空调用自动放行，所以这等于**不经过审批就执行了
+	 * 它们**，与「停驻期间把闸打开」的语义一致；冷启动（标志为假）本来就走这条路（ADR-0070）。
 	 *
 	 * 同步起步：`sessionManager.open` 与装配、注册都在同一条同步链上，到 `startRun` 的第一次
 	 * await 之前没有让出，所以 202 契约与 prompt 相同。未知 id 沿 `open` 抛
@@ -2670,7 +2677,9 @@ export class Agent {
 		if (sessionState.activeRun !== undefined) {
 			throw new Error("A run is already in flight: the session cannot be resumed");
 		}
-		if (sessionState.suspended) {
+		// 停驻标志只说「这次运行停在闸门上结束了」；问题集空了就没有可答的东西——停驻期间改模式
+		// 把它们从受闸改成不受闸，正是这个形状，此时「继续」必须可达（ADR-0090 后果 · E4）。
+		if (sessionState.suspended && this.danglingApprovals(session).length > 0) {
 			throw new Error("The session is waiting for an approval answer: answer it instead of resuming");
 		}
 		if (!resumableOf(session.messages)) {
