@@ -85,7 +85,14 @@ if (resume && dangling.some(d => gated(d))): // 纯「继续」：整批重新�
   归零；模型在恢复运行里继续作答。
 - **一条都不执行**：非受闸的两件本来会跑，现在没有它们的真实内容（用可辨认的真文件/匹配断言"未读到"）。
 
-### 4. 审计
+### 4. 改 `scripts/smoke-approval-recovery.ts` 的全跑第 3 节「孤儿」（约 `:226-269`）
+
+它现在造的是**不受闸**的两个悬空 `read`，靠 prompt 的恢复遍把它们当孤儿关闭。新规则下非受闸的悬空
+调用会**自动放行**（真的执行），所以这一节要么把两个调用设成受闸（保留「孤儿清扫」的演示，
+`openSession({ approval: { read: true } })`），要么改断言成「下一次运行自动跑掉它们」。选前者，并在
+注释里写清新规则为什么让非受闸的悬空兄弟不再是孤儿。
+
+### 5. 审计
 
 `scripts/smoke-approval-queue.ts` / `scripts/smoke-approval-endpoint.ts`：逐条 grep
 `toolResult`、`pendingApprovals.length === 3` 相关断言，确认没有「同批其余先跑」的假设；有就改，没有

@@ -2054,6 +2054,17 @@ body:not([data-pane="branch"]) .branch-view {
 	color: var(--dsw-state-error);
 }
 
+/*
+ * 否决即整批：卡片上唯一解释「拒绝一条 = 放弃全部」的地方，坐在条目与动作按钮之间。静音色，
+ * 因为它解释规则而不是发出第二个警告 —— 警告色已经属于状态条与边框。
+ */
+.approval-veto-hint {
+	padding: 8px 14px 0;
+	color: var(--dsw-label-tertiary);
+	font-size: var(--dsw-fs-caption);
+	line-height: var(--dsw-lh-caption);
+}
+
 /* ------------------------------------------------------------------ composer */
 
 /*

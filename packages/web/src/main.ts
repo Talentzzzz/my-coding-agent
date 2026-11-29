@@ -1396,7 +1396,8 @@ function main(): void {
 	 * 一批审批一张卡片：每项默认允许，可以单独翻成拒绝，最后由一次提交把整批答案送回。
 	 *
 	 * 默认允许让常见情形只花一次点击；「全部拒绝」与 Escape 是反向的整批手势，不必逐项翻。
-	 * 提交是唯一的后端往返：一批答案必须由同一次恢复遍消费。
+	 * 提交是唯一的后端往返：一批答案必须由同一次恢复遍消费。这批是一个决定 —— 拒绝任意一条
+	 * 都会放弃整批，所以出现拒绝后其余「允许」置灰，已拒绝的条目仍可撤销。
 	 */
 	function approvalBatchCard(pending: ViewState["approvals"]): HTMLElement {
 		const card = element("div", "approval-card");
@@ -1408,6 +1409,24 @@ function main(): void {
 
 		const decisions = new Map<string, boolean>(pending.map((approval) => [approval.toolCallId, true]));
 		const body = element("div", "approval-body-wrap approval-batch");
+		const choices: { toolCallId: string; allow: HTMLButtonElement; deny: HTMLButtonElement }[] = [];
+		/**
+		 * 重画所有条目的两种状态。
+		 *
+		 * 否决是整批的：出现任意一条拒绝，其余仍为「允许」的条目就不能再被授予 —— 否则屏幕上会
+		 * 同时写着「这批已被放弃」和一组仍可点的允许。已拒绝的条目保留自己的「允许」，那是撤销
+		 * 这条拒绝的唯一入口；「拒绝」始终可点，把一条翻成拒绝永远不会被挡住。
+		 */
+		const repaint = (): void => {
+			const vetoed = [...decisions.values()].some((approved) => !approved);
+			for (const choice of choices) {
+				const approved = decisions.get(choice.toolCallId) ?? true;
+				choice.allow.setAttribute("aria-pressed", String(approved));
+				choice.deny.setAttribute("aria-pressed", String(!approved));
+				choice.allow.disabled = vetoed && approved;
+			}
+		};
+
 		for (const approval of pending) {
 			const item = element("div", "approval-item");
 			const headline = element("div", "approval-headline");
@@ -1418,8 +1437,7 @@ function main(): void {
 			const allow = element("button", "button approval-choice-allow", "允许", { type: "button", "aria-pressed": "true" });
 			const paint = (approved: boolean): void => {
 				decisions.set(approval.toolCallId, approved);
-				allow.setAttribute("aria-pressed", String(approved));
-				deny.setAttribute("aria-pressed", String(!approved));
+				repaint();
 			};
 			deny.addEventListener("click", () => paint(false));
 			allow.addEventListener("click", () => paint(true));
@@ -1428,8 +1446,14 @@ function main(): void {
 			choice.append(deny, allow);
 			item.append(choice);
 			body.append(item);
+			choices.push({ toolCallId: approval.toolCallId, allow, deny });
 		}
+		repaint();
 		card.append(body);
+
+		// 这批调用是一个决定：拒绝任意一条，整批都不执行（spec「实现」§5、ADR-0090）。默认全允许，
+		// 所以最常见的路径不需要这句话；它解释的是为什么一按「拒绝」，其他条目的「允许」就灰了。
+		card.append(element("div", "approval-veto-hint", "拒绝任意一条将放弃本批全部操作"));
 
 		// 一次提交就是一次后端往返：把整批决定放进同一个请求，恢复遍才会为每个调用找到答案。
 		let submitting = false;
