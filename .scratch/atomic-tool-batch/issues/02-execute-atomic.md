@@ -102,6 +102,12 @@ return executeAll(prepared, batch)                          // 串行/并行选�
 - 若你能用真实运行更完整地演示（账本里没有任何 toolResult、调用全部悬空），优先那样；不行就用上面
   这条并写清为什么。
 
+**(d) 改 `scripts/smoke-session.ts` 的 `exerciseDeactivatedToolBatch`**（约 `:1380-1417`）：它那条批是
+`[read, bash]`，而 `bash` 被模式停用（不在声明面）——按新语义这**整批作废**：两条都不跑、`bash` 以
+`not found` 收场、`read` 以「同批未执行」收场，原来「全部 start 先于任何 end」的调度断言随之失效。
+把这一节改写成钉住新结局（批作废、没有工具真的跑、两条结果都在），节名与注释一起改；不要删掉这个
+场景。
+
 ## 不要做
 
 - 不改 `failToolCalls`（截断整批判失败，spec E2）、不动 wire/mux 帧、不动 trigger 端点。
