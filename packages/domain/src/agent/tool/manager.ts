@@ -498,17 +498,28 @@ export class ToolManager {
 	}
 
 	/**
-	 * 在第一个请求之前，关闭运行带着进来的悬空调用。
+	 * 在第一个请求之前，把运行带着进来的这一整批悬空调用收尾。
 	 *
-	 * 结束重启架构的恢复机件（ADR-0005 §5）：答案用它自己关闭调用——grant 让调用走与活跃批相同的
-	 * 步骤重跑（解析、校验、审批、执行），所以恢复的调用与模型刚发出的无从区分；deny 合成它的
-	 * reason 点名的结果。没有答案点名的调用，以合成的错误结果关闭。每个被关闭的调用发出活跃批中的
-	 * 对应者会发出的事件，所以窗口与 store 获知它的方式与其他工具结果一样。
+	 * 结束重启架构的恢复机件（ADR-0005 §5）：一次停驻留下的悬空调用是一整批，所以恢复遍也按「一批
+	 * 是一个决定」收尾（ADR-0090）。判定顺序固定，四条短路先于执行：
 	 *
-	 * 恢复中途仍要问人的调用——本次运行据以恢复的 grant 并未真正过审批——让那个调用继续悬空，恢复遍
-	 * 接着处理余下的悬空调用：不需要审批的照跑，调用方见到 `suspended` 就不发请求、结束运行，恰如
-	 * 活跃批的 suspend。于是「在等什么」仍然恰好是悬空的那些调用（ADR-0086）。纯「继续」没有答案：
-	 * 悬空调用重新过审批，需要审批时再次挂起（ADR-0070）。
+	 * - **否决优先**：答案里只要有一条 `approved: false`，整批关闭——被拒的写它自己的 `reason`（没
+	 *   有就写「用户拒绝」那句），其余写「同批被否决」并点名被拒的工具。已 grant 的也不执行：拒绝
+	 *   任意一条等于放弃整批。
+	 * - **半套答案整批按「未答」关闭**（E3）：不是「继续」而批里仍有受闸调用没被答案点名——崩溃在
+	 *   两个答案之间留下的形状——就一条都不执行，整批写「没等到结果」的孤儿文本。半个应答的批不是
+	 *   可执行的批，grant 过的那条也不该偷偷跑掉。
+	 * - **纯「继续」整批重新挂起**：`resume` 且批里仍有受闸调用，就一个结果都不写、把 `suspended`
+	 *   交回调用方，运行不发请求就结束，恰如活跃批的停驻；那些调用重新出现在审批卡片上（ADR-0070）。
+	 * - **其余整批执行**：非受闸的悬空调用在这里**自动放行**——停驻时它们也没跑，所以它们不可能有
+	 *   答案，恢复遍不能把它们当孤儿（这是「一批是一个决定」的必然配套）；受闸而 grant 的照跑。答案
+	 *   表只装用户真的答过的，自动放行不会写下隐式 grant。
+	 * - **准备失败整批作废**（E5）：停驻期间工具可能从声明面消失、参数也可能已经不再合法，所以整批
+	 *   先准备；任一失败就整批一条都不执行，逐个写错误结果。它复用作废那一条的合成文本
+	 *   （{@link ToolManager.abortToolCallBatch}），所以同一套措辞只有一处。
+	 *
+	 * 每个被关闭或执行的调用发出活跃批中的对应者会发出的事件，所以窗口与 store 获知它的方式与其他
+	 * 工具结果一样；恢复的调用与模型刚发出的无从区分。
 	 *
 	 * 入参是这次恢复的纯数据与一批的执行上下文：声明面、cwd、审批映射与事件出口都由调用方给定，所以
 	 * 本方法不读账本、也不认会话（ADR-0082、ADR-0083、ADR-0089）。
@@ -520,50 +531,80 @@ export class ToolManager {
 	): Promise<ExecutedToolCallBatch> {
 		const answers = recovery?.answers ?? {};
 		const resume = recovery?.resume === true;
-		const toolResultMessageList: ToolResultMessage[] = [];
-		let suspended = false;
+		const gated = (toolCall: ToolCall): boolean => batch.approval[toolCall.name] === true;
 
-		for (const { toolCall } of dangling) {
-			const answer = answers[toolCall.id];
-			// grant 走与活跃批相同的路径重跑；「继续」没有答案，也让调用走同一条路——于是它重新
-			// 过闸门，需要审批时再次挂起（ADR-0070）。
-			if ((answer !== undefined && answer.approved) || (answer === undefined && resume)) {
-				const prepared = this.prepareToolCall(batch.declaredTools, toolCall, batch.signal);
-				// 审批是引擎自己的下一步（ADR-0087）：仍被闸着的调用留作问题，恢复遍继续往下走——
-				// 批里其余调用照跑，所以悬空的集合仍然恰好等于要问人的集合。
-				const awaitingApprovalToolCallIds = this.toolCallIdsAwaitingApproval(batch.approval, answers, [prepared]);
-				if (awaitingApprovalToolCallIds.has(toolCall.id)) {
-					suspended = true;
-					continue;
-				}
-				await batch.emit({
-					type: "tool_execution_start",
-					toolCallId: toolCall.id,
-					toolName: toolCall.name,
-					args: toolCall.arguments,
-				});
-				const result =
-					prepared.failure !== undefined ? prepared.failure : await this.executePreparedToolCall(prepared, batch);
-				await batch.emit({
-					type: "tool_execution_end",
-					toolCallId: toolCall.id,
-					toolName: toolCall.name,
-					result,
-					isError: result.isError === true,
-				});
-				const toolResultMessage = createToolResultMessage(toolCall, result);
-				await batch.emit({ type: "message_start", message: toolResultMessage });
-				await batch.emit({ type: "message_end", message: toolResultMessage });
-				toolResultMessageList.push(toolResultMessage);
-				continue;
+		// 第一段：否决优先。一条 deny 关掉整批，grant 的也不执行（ADR-0090 决定 4）。
+		const deniedToolCallList = dangling.filter(({ toolCall }) => answers[toolCall.id]?.approved === false);
+		if (deniedToolCallList.length > 0) {
+			const deniedToolCallIds = new Set(deniedToolCallList.map(({ toolCall }) => toolCall.id));
+			// 被拒的工具名按调用顺序、去重：同名的两条 deny 只点名一次。
+			const deniedToolNameList = [...new Set(deniedToolCallList.map(({ toolCall }) => toolCall.name))];
+			const toolResultMessageList: ToolResultMessage[] = [];
+			for (const { toolCall } of dangling) {
+				const text = deniedToolCallIds.has(toolCall.id)
+					? (answers[toolCall.id]?.reason ?? `The user denied permission to run ${toolCall.name}.`)
+					: `Tool call "${toolCall.name}" was not executed: the batch was vetoed because "${deniedToolNameList.join(", ")}" was denied.`;
+				toolResultMessageList.push(await this.synthesizeToolResult(toolCall, text, batch.emit));
 			}
-			const text =
-				answer !== undefined
-					? answer.reason ?? `The user denied permission to run ${toolCall.name}.`
-					: `Tool call "${toolCall.name}" was left unanswered: the run that issued it ended before a result landed. Issue the call again if it is still needed.`;
-			toolResultMessageList.push(await this.synthesizeToolResult(toolCall, text, batch.emit));
+			return { messages: toolResultMessageList };
 		}
-		return { messages: toolResultMessageList, suspended: suspended || undefined };
+
+		// 第二段：崩溃留下的半套答案（E3）——整批按「未答」关闭，grant 过的也不例外。
+		const hasUnansweredGatedToolCall = dangling.some(
+			({ toolCall }) => gated(toolCall) && answers[toolCall.id] === undefined,
+		);
+		if (!resume && hasUnansweredGatedToolCall) {
+			const toolResultMessageList: ToolResultMessage[] = [];
+			for (const { toolCall } of dangling) {
+				toolResultMessageList.push(
+					await this.synthesizeToolResult(
+						toolCall,
+						`Tool call "${toolCall.name}" was left unanswered: the run that issued it ended before a result landed. Issue the call again if it is still needed.`,
+						batch.emit,
+					),
+				);
+			}
+			return { messages: toolResultMessageList };
+		}
+
+		// 第三段：纯「继续」仍被闸着——整批重新挂起，与活跃批的停驻同一个出口（ADR-0070）。
+		if (resume && dangling.some(({ toolCall }) => gated(toolCall))) {
+			return { messages: [], suspended: true };
+		}
+
+		// 第四段：整批准备。任一失败 → 整批作废，合成文本与活跃批共用那一处（E5）。
+		const preparedToolCallList = dangling.map(({ toolCall }) =>
+			this.prepareToolCall(batch.declaredTools, toolCall, batch.signal),
+		);
+		const failedToolCallList = preparedToolCallList.filter((prepared) => prepared.failure !== undefined);
+		if (failedToolCallList.length > 0) {
+			return { messages: await this.abortToolCallBatch(preparedToolCallList, failedToolCallList, batch) };
+		}
+
+		// 第五段：整批执行——非受闸的悬空调用在这里自动放行，受闸而 grant 的照跑。
+		const toolResultMessageList: ToolResultMessage[] = [];
+		for (const prepared of preparedToolCallList) {
+			const toolCall = prepared.toolCall;
+			await batch.emit({
+				type: "tool_execution_start",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				args: toolCall.arguments,
+			});
+			const result = await this.executePreparedToolCall(prepared, batch);
+			await batch.emit({
+				type: "tool_execution_end",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				result,
+				isError: result.isError === true,
+			});
+			const toolResultMessage = createToolResultMessage(toolCall, result);
+			await batch.emit({ type: "message_start", message: toolResultMessage });
+			await batch.emit({ type: "message_end", message: toolResultMessage });
+			toolResultMessageList.push(toolResultMessage);
+		}
+		return { messages: toolResultMessageList };
 	}
 
 	/**

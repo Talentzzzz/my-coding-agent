@@ -1015,63 +1015,99 @@ try {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// 8. 拒绝只关闭它点名的那个调用，同一批里被允许的照跑。
+// 8. 拒绝即作废：只要有一条被拒，整批关闭，已允许的也不执行（ADR-0090 决定 4）。
 //
-// 批是呈现与交付的单位，不是决定的单位：逐条作答，所以一条 deny 不连坐另外两条——模型最终拿到三条
-// 结果，其中一条是「用户拒绝」。ADR-0086 把这条语义从默认行为变成钉住的行为。
+// 批是一个决定：停驻时一个结果都不写（上一节的前提）；答案里出现一条 `approved: false`，整批关闭
+// ——被拒那条得到用户/默认拒绝理由，其余写「同批被否决」。兄弟调用本来会跑，现在它们的真实内容
+// 一个字都不该出现：下面用真文件与真匹配断言「没读到」，而不是只读错误标志。
 // ---------------------------------------------------------------------------------------------------
 
-process.stdout.write("\none denial closes one call while the rest still run\n");
+process.stdout.write("\none denial vetoes the whole batch\n");
 
-const mixedAnswerWatchdog = deadline("the mixed-answer checks", 60_000);
-const mixedAnswerRig = await openBatchRig();
+const vetoWatchdog = deadline("the vetoed-batch checks", 60_000);
+const vetoRig = await openSuspendedBatchRig();
 try {
-	const wire = await connect(muxUrl(mixedAnswerRig.url));
-	await wire.open(mixedAnswerRig.sessionId);
-	check("the prompt was accepted", (await prompt(mixedAnswerRig.url, mixedAnswerRig.sessionId, "read three notes")) === 202);
+	const wire = await connect(muxUrl(vetoRig.url));
+	await wire.open(vetoRig.sessionId);
+	check(
+		"the prompt was accepted",
+		(await prompt(vetoRig.url, vetoRig.sessionId, "read, glob, and grep")) === 202,
+	);
 
-	const asked = await waitForApprovalCount(wire, mixedAnswerRig.sessionId, 3);
+	const asked = await waitForApprovalCount(wire, vetoRig.sessionId, 1);
 	const askedList = asked?.pendingApprovals ?? [];
-	const [first, second, third] = askedList;
-	if (first === undefined || second === undefined || third === undefined) {
-		throw new Error("the batch did not park with three questions");
-	}
-	const answered = await request(mixedAnswerRig.url, "POST", `/api/sessions/${mixedAnswerRig.sessionId}/approvals`, {
-		answers: [
-			{ toolCallId: first.toolCallId, approved: true },
-			{ toolCallId: second.toolCallId, approved: false },
-			{ toolCallId: third.toolCallId, approved: true },
-		],
-	});
-	check("one request carried three mixed answers", answered.status === 200, `status ${answered.status}`);
+	check(
+		"the batch parked on its one gated call",
+		askedList.length === 1 && askedList[0]?.toolName === "read",
+		JSON.stringify(askedList),
+	);
 
-	const answerEnd = Date.now() + 10_000;
-	let answered_ = "";
+	// 前提（上一节已断言，这里保留一句）：停驻时整批一个结果都没有。
+	const parkedResults = vetoRig.agent.snapshot(vetoRig.sessionId).messages.filter((message) => message.role === "toolResult");
+	check(
+		"and nothing in the batch has a result while it is parked",
+		parkedResults.length === 0,
+		JSON.stringify(parkedResults.map((message) => ({ toolName: message.toolName, content: message.content }))),
+	);
+
+	const answered = await request(vetoRig.url, "POST", `/api/sessions/${vetoRig.sessionId}/approvals`, {
+		answers: askedList.map((question) => ({ toolCallId: question.toolCallId, approved: false })),
+	});
+	check("the deny was accepted", answered.status === 200, `status ${answered.status}`);
+
+	await waitForNewApprovalCount(wire, vetoRig.sessionId, 0);
+	const vetoEnd = Date.now() + 10_000;
+	let vetoMessages = "";
 	for (;;) {
-		answered_ = JSON.stringify(mixedAnswerRig.agent.snapshot(mixedAnswerRig.sessionId).messages);
-		if (answered_.includes("all three closed") || Date.now() > answerEnd) break;
+		vetoMessages = JSON.stringify(vetoRig.agent.snapshot(vetoRig.sessionId).messages);
+		if (vetoMessages.includes("the suspended batch closed") || Date.now() > vetoEnd) break;
 		await sleep(50);
 	}
-	const results = mixedAnswerRig.agent.snapshot(mixedAnswerRig.sessionId).messages.filter(
+	const vetoResults = vetoRig.agent.snapshot(vetoRig.sessionId).messages.filter(
 		(message): message is ToolResultMessage => message.role === "toolResult",
 	);
-	const resultOfCall = (toolCallId: string) => results.find((message) => message.toolCallId === toolCallId);
+	const vetoTextOf = (message: ToolResultMessage): string => JSON.stringify(message.content);
+	const deniedResult = vetoResults.find((message) => message.toolName === "read");
+	const vetoedResults = vetoResults.filter((message) => message.toolName !== "read");
 	check(
-		"the two granted calls ran",
-		resultOfCall(first.toolCallId)?.isError !== true && resultOfCall(third.toolCallId)?.isError !== true,
-		JSON.stringify(results.map((message) => ({ toolCallId: message.toolCallId, isError: message.isError }))),
+		"the whole batch was closed",
+		vetoResults.length === 3,
+		JSON.stringify(vetoResults.map((message) => ({ toolName: message.toolName, isError: message.isError }))),
 	);
 	check(
-		"the denied call got the user's refusal as its result",
-		resultOfCall(second.toolCallId)?.isError === true &&
-			JSON.stringify(resultOfCall(second.toolCallId)?.content).includes("denied permission to run read"),
-		JSON.stringify(resultOfCall(second.toolCallId)?.content),
+		"the denied call got the refusal as its result",
+		deniedResult?.isError === true &&
+			JSON.stringify(deniedResult.content).includes("denied permission to run read"),
+		JSON.stringify(deniedResult?.content),
 	);
-	check("and the model answered after all three results", answered_.includes("all three closed"), "");
+	check(
+		"and the two siblings were vetoed rather than run",
+		vetoedResults.length === 2 &&
+			vetoedResults.every((message) => message.isError === true && vetoTextOf(message).includes("vetoed")),
+		JSON.stringify(vetoedResults.map((message) => vetoTextOf(message))),
+	);
+	// 「一条都不执行」读作「真实内容一个字都没出现」：glob 本来会匹配到 note.md，grep 本来会读到它的
+	// 内容——被否决之后这两件都没有发生。
+	check(
+		"nothing ran: the glob never saw the real match",
+		!vetoedResults.some((message) => vetoTextOf(message).includes("note.md")),
+		JSON.stringify(vetoedResults.map((message) => vetoTextOf(message))),
+	);
+	check(
+		"and the grep never searched the real file",
+		!vetoedResults.some((message) => vetoTextOf(message).includes("note")),
+		JSON.stringify(vetoedResults.map((message) => vetoTextOf(message))),
+	);
+	check(
+		"nothing is left pending after the veto",
+		vetoRig.agent.snapshot(vetoRig.sessionId).pendingApprovals.length === 0,
+		JSON.stringify(vetoRig.agent.snapshot(vetoRig.sessionId).pendingApprovals),
+	);
+	check("and the model answered after the three results", vetoMessages.includes("the suspended batch closed"), "");
 	await wire.close();
 } finally {
-	clearTimeout(mixedAnswerWatchdog);
-	await mixedAnswerRig.close();
+	clearTimeout(vetoWatchdog);
+	await vetoRig.close();
 }
 
 // ---------------------------------------------------------------------------------------------------
