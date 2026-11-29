@@ -16,6 +16,9 @@
 （[0079](0079-start-fenced-off-from-the-loop.md)）；决定 2 与冻结语义仍不变。
 注记（2026-11-29）：`context` 槽只剩 system + tools（`messages` 每轮由 `prepareRequest` 从账本重放），
 `prompt` 槽退场——入参自此只剩三槽，见 [0080](0080-runinput-frozen-half.md)。
+注记（2026-11-29）：`context` 槽随后回到**整只请求容器**（messages + system + tools）——窗口由运行
+持有、落账即入窗，不再每轮重放；账本也从 `runLoop` 的实参挪到会话状态上。见
+[0081](0081-context-is-the-run-window.md)；决定 2 的派生住址与冻结语义、0074/0078 的「入参只带值」不变。
 
 ## 背景
 

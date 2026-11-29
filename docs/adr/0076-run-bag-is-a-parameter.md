@@ -11,6 +11,10 @@
 `RunInput` 退场，循环按 `sessionId` 从表里现取；决定 1（袋是实参）、决定 2（`Live.session` 不存在）
 与决定 4（`ActiveRun` 纯句柄）不变。
 
+注记（2026-11-29）：决定 1 的**落点**由 [0081](0081-context-is-the-run-window.md) 取代——运行袋改挂
+`SessionState.session`（入口放、`finishRun` 拿），于是 `runLoop(input)` 只有一个入参。本篇的
+「不能按 id 重开副本」「袋是运行的写目标」两条前提原样成立，变的只是它放哪儿。
+
 ## 背景
 
 0074 的形状判断是对的：`RunInput` 只装值，不装袋。它错的是落点——袋被挂到 `live.session` 上，于是

@@ -820,8 +820,8 @@ export interface ActiveRun {
  *
  * 持久的那一半刻意不在这里（ADR-0013）：会话记录是一对文件，每个需要它的操作都现开现放——run 在
  * 开头开一份并持有到结束，命令开一份只持有一个调用的长度。这里剩下的正是文件回答不了的：排了什么队、
- * 在跑什么、还没落盘的是什么。运行的那只账本也不在这里（ADR-0076）：它是运行的实参，进表会让表重新
- * 装上一份会话记录。
+ * 在跑什么、还没落盘的是什么。运行的那只账本**在**这里（ADR-0081）：它只在运行期间有值，入口放、
+ * 收尾拿，所以空闲的会话状态仍然准确回答「这个会话此刻没在做什么」。
  *
  * 它不携带会话 id（ADR-0075）：表以 id 为键持有它（`Agent.sessionStateMap`），而键在取出之后就不跟着
  * 走了——需要 id 的方法显式收一个字符串，需要内容的方法收这一只。
@@ -847,6 +847,14 @@ export interface SessionState {
 	followUpQueue: PendingMessageQueue;
 	/** 在飞的 run，session 空闲时没有。 */
 	activeRun?: ActiveRun;
+	/**
+	 * 这次运行的账本（写目标）：入口在登记运行时放进、运行收尾时拿掉（ADR-0081）。
+	 *
+	 * 必须与入口打开的那只是同一只——按 id 重开一份副本写不到 leaf 与出生标记上，`persist: false`
+	 * 的会话更没有文件可开（ADR-0076）。它只在运行期间有值，所以放在这里不改变「空闲的会话状态
+	 * 只回答这个会话此刻没在做什么」；`RunInput` 因此不用带袋（ADR-0078）。
+	 */
+	session?: Session;
 	/** run 正在写的 assistant 消息，空闲时没有。 */
 	partial: Message | undefined;
 	/** 在飞的 run 的流式来源模型，空闲时没有。 */
@@ -1078,14 +1086,13 @@ export type RunStart =
 
 /**
  * 一次运行的入参：三个槽位（ADR-0071、[0074](adr/0074-runinput-scope-scalars.md)、
- * [0076](adr/0076-run-bag-is-a-parameter.md)、[0078](adr/0078-runinput-carries-no-live-half.md)、
+ * [0078](adr/0078-runinput-carries-no-live-half.md)、
  * [0079](adr/0079-start-fenced-off-from-the-loop.md)、
- * [0080](adr/0080-runinput-frozen-half.md)）——运行要用的服务全在 `Agent` 自己身上，这里只递「循环
- * 自己造不出来的东西」：两个作用域值（会话 id 与工作目录）与请求窗口的**冻结半**（system + tools，
- * 整轮这一份）。**没有任何对象带方法，也没有账本，也没有会话状态，也没有消息数组**：账本是运行自己的
- * 参数（`runLoop(input, session)`），会话状态由循环开头按 `sessionId` 从表里现取，而 `messages` 每轮
- * 由 {@link Agent.prepareRequest} 从账本重放——它既不是循环的入参，也不需要入口为它抄一份副本
- * （ADR-0080）。
+ * [0081](adr/0081-context-is-the-run-window.md)）——运行要用的服务全在 `Agent` 自己身上，这里只递
+ * 两个作用域值（会话 id 与工作目录）与**整只请求窗口**（`Context`：messages + system + tools）。
+ * `messages` 是运行袋投影的那只数组本身，入口装好之后由循环与 `prepareRequest` 就地推进，不是每轮
+ * 重放出来的副本。**没有任何对象带方法，也没有账本，也没有会话状态**：账本挂在会话状态上（ADR-0081，
+ * `runLoop(input)` 只有一个入参），会话状态由循环开头按 `sessionId` 从表里现取。
  *
  * 起点也不进来（ADR-0079）：`RunStart` 的三个变体在入口就被兑现成「恢复遍跑完的账本 + 一条要不要写
  * 的消息」，循环只认识队列与请求。三个变体里只有 `prompt` 那个有消息要写，而那条消息的写盘与回显都
@@ -1112,14 +1119,14 @@ export interface RunInput {
 	/** 会话的工作目录，绝对路径：相对路径基准与命令起点。会话记录上有同一份，运行只带这一个值。 */
 	cwd: string;
 	/**
-	 * 请求窗口的冻结半：开头的 system prompt（入口拼好的 `basePrompt`，整轮这一份）与请求携带的
-	 * 工具（同一数组也是执行链解析所依据的声明数组，ADR-0011）。
+	 * 请求窗口（`Context` 三样：messages + system + tools），入口在循环之前拼好（ADR-0081）。
 	 *
-	 * 它是 `Context` 去掉 `messages` 的那一半（ADR-0080）：消息每轮由 `prepareRequest` 从账本重放，
-	 * 所以既不在入参里，也不需要入口为它建一份会过期的副本。字段集合不得扩张——`messages` 不许以
-	 * 任何名字长回来。
+	 * `system` 与 `tools` 整轮不变：入口折好的 `basePrompt` 与请求携带的声明数组（后者也是执行链
+	 * 解析所依据的同一份，ADR-0011）。`messages` 是**运行袋投影的那只数组本身**——不是副本、也不
+	 * 每轮重放：每一次落账都由 `adoptAppend` 原地推进它，压缩的结果由 `prepareRequest` 把窗口重新
+	 * 指向新视图（ADR-0081）。循环只认这一只窗口。
 	 */
-	context: Omit<Context, "messages">;
+	context: Context;
 }
 
 /** 一次请求的工具面：活跃名单与同一派生查表所得的声明数组，一次派生（ADR-0011，自 agent.ts 收编）。 */
