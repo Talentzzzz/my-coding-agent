@@ -1,7 +1,7 @@
 # 02 批作废与停驻：`executeToolCalls` 进入即全跑
 
 Type: task
-Status: ready-for-agent
+Status: done
 Blocked by: 01
 
 ## 目标（一句话）
@@ -129,3 +129,53 @@ node scripts/smoke-approval-endpoint.ts
 
 - 逐条跑，别并行。报告里列出「哪一节红、为什么它是预期的」。
 - 收尾：`Status: done`，`## 结果` 写改动、命令、结果（含预期红的明确说明）。
+
+## 结果
+
+**实现**
+
+- `executeToolCalls` 重写为三段：整批准备 → 判定（准备失败 = 作废，有受闸 = 停驻）→ 整批全跑；
+  中止在准备之后直接返回 `{ messages: [] }`。新增私有 `abortToolCallBatch`：对每个 prepared 发
+  start → end → message_start → message_end（与 `failToolCalls` 同形），失败的名字按调用顺序去重，
+  其余合成「同批没跑」的错误结果。
+- `executeToolCallsSequential` / `executeToolCallsParallel` 删掉 `awaitingApprovalToolCallIds` 形参、
+  跳过分支，以及原子准备之后已不可达的 `prepared.failure` 分支；`suspended` 固定 `undefined`。
+  并行路径执行阶段的 `Operation aborted` 与两处 `break` 原样保留（spec E1 只改「中止落在准备中」）。
+- 文档：`executeToolCalls` 的两条短路（作废 / 停驻）、`abortToolCallBatch`、两条执行路径、
+  `toolCallIdsAwaitingApproval`（「据此让整批悬空」）、`ExecutedToolCallBatch.suspended`（整批不执行、
+  零结果）。
+
+**smoke**
+
+- `smoke-approval.ts` 第 7 节重写：三件合法、只有一件受闸 → 停驻时 `pendingApprovals` 只有受闸的
+  `read`（`gated.txt`），账本里一条 `toolResult` 都没有；grant 后三条结果齐全。
+- 新增第 9 节「坏参数批不弹卡片」：复用 `openMixedBatchRig`；通道上每一帧都无待审批、快照无 pending；
+  三条结果齐全（坏那条是校验错误，另两条含 `another call in the same batch`）；运行继续到第二段剧本。
+- 新增第 10 节「abort 不写结果」：已中止的 signal 进入 → 零消息、零事件、fixture 未进入；另用参数
+  getter 在准备第一件时同步中止，造出「中止落在准备中」——旧实现会给它写 `Operation aborted`，
+  新实现零结果。
+- `smoke-session.ts` 的 `exerciseDeactivatedToolBatch` 改写：批提及被停用的 `bash` → 整批作废，
+  两条结果都在且都是错误（`bash` 是 not found，`read` 是「同批未执行」），模型照常作答；原来
+  「全部 start 先于任何 end」的调度断言删除。
+
+**偏离票**
+
+1. 第 7 节的 rig 第三件用 `grep`（不受闸）而不是第二次 `read`：审批映射按**工具名**闸门，
+   同名两次 `read` 不可能一件受闸、一件不受闸。受闸的仍是 `read` 读 `gated.txt`。
+2. 第 10 节在票给的「进入时已中止」之外补了「中止落在准备中」的判别用例：前者对旧实现同样零产物，
+   不能当红灯用。
+
+**验证**（逐条、未并行；merge `integration/atomic-tool-batch` 后重跑）
+
+- `npm run check` → 0
+- `node scripts/smoke-approval.ts` → **1，预期红**：第 7 节 `and every one of them succeeded`。
+  停驻后 grant 只放行受闸那条，未受闸的两条兄弟在恢复遍里仍按孤儿关闭（`was left unanswered`）；
+  「非受闸自动放行」属于票 03 的 `recoverPendingToolCalls`，本票按要求不动它。该断言钉的是最终语义，
+  票 03 落地后转绿。
+- 第 8 节 `one denial closes one call while the rest still run` 在本票后**仍是绿的**（与票的预期
+  相反）：否决整批同样住在恢复遍，票 03 重写它之后才会变红。
+- `node scripts/smoke-tools.ts` → 0
+- `node scripts/smoke-modes.ts` → 0
+- `node scripts/smoke-session.ts` → 0
+- `node scripts/smoke-approval-queue.ts` → 0
+- `node scripts/smoke-approval-endpoint.ts` → 0
