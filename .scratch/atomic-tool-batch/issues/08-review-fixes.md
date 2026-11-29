@@ -1,7 +1,7 @@
 # 08 code-review 修复：过时口径、settle 假忙、去重
 
 Type: task
-Status: ready-for-agent
+Status: done
 Blocked by: 07（全部实现票已合入 integration）
 
 ## 背景
@@ -110,3 +110,70 @@ node scripts/smoke-stream.ts       # 预期 3 条既有红（cold read 405 / unk
 - 前十条 + check 全绿；两条既有红与上面逐条同名同数。
 - 逐条跑，别并行（并行负载会造成 mux 握手假超时）。
 - 收尾：`Status: done` + `## 结果`：逐条命令 exit、每一条审查发现的处理（修了/为何不修）。
+
+## 结果
+
+**改动**：源码 3 个文件、smoke 3 个、文档与旧票 6 个。
+
+- **A1（真 bug）**：`settle` 的 `stillBusy` 改为
+  `(sessionState.followUpQueue.size > 0 && !sessionState.suspended) || sessionState.retrying === true`。
+  判据与「停驻」同源而不是与问题集同源；注释写明「排队消息只有在会被某个运行取走时才是忙」及 E4
+  形状下旧判据会永久等待。
+- **A2（先红后绿）**：`smoke-approval-queue.ts` 新增第 3 节：流式期间排 followUp → 停驻
+  （`queued===1`、`pendingApprovals===1`）→ `applyToolDefaults({ approval: { read: false } })` 开闸 →
+  问题集空、`queued` 仍 1、`phase==="idle"` → 用 `Promise.race` + 5 秒计时器断言 `settle` 必须返回 →
+  `resume` 排空队列、工具结果落地。改实现前该节唯一失败即 `settle returns…`（`timed out`），改后 exit 0。
+- **B3**：`AGENTS.md` 的 `approval` 条目改成事实——审批一步只在 `executeToolCalls` 第二段调一次，恢复遍
+  不再经它，而按同一张映射判受闸、并据答案 / 否决 / 停驻收尾。
+- **B4**：`agent.ts` 恢复遍停驻处注释改成实际语义：只有纯「继续」且仍有受闸调用才整批停驻，`RunStart`
+  保证那时没有 grant，半套答案按 E3 整批关闭。
+- **B5**：`pendingApprovals` 与 `respondApprovals` 两处文档改成 E3 语义：答案少点名一个受闸调用，整批按
+  「未答」关闭（兑现为零，不是三分之一）；非受闸的漏答悬空调用自动放行，不是孤儿。
+- **C6**：`docs/adr/README.md` 的 0090 行改为「已接受，已落地（…）」。
+- **C7**：ADR-0090 决定 2 的合成文本由单数 `(<失败的名字>)` 改为 `(失败的名字，逗号分隔)`，与
+  `abortToolCallBatch` 连列所有失败名一致。
+- **C8**：spec 的「收尾」补票 07（E4「继续」可达）的结果指针与 07 合入后的最终复跑。
+- **C9**：票 02 的「结果」改成实际：并行路径两处 `break` 中失败分支那处随分支删除，只留中止那处。
+- **C10**：`manager.ts` 恢复遍文档里两处「重新挂起」→「重新停驻」。
+- **C11**：`packages/web/src/main.ts` 给 `choices` 元素加本文件内的非导出类型 `ApprovalChoice`。
+- **D12**：抽 `ToolManager.emitToolResult(toolCall, result, emit)`（`tool_execution_end` + 两个消息事件 +
+  返回消息），`failToolCalls` / `abortToolCallBatch` / 恢复遍执行段 / `executeToolCallsSequential` /
+  `synthesizeToolResult` 共用；`tool_execution_start` 仍留各调用点。并行路径共用同一 helper，但把消息
+  事件先记账、`Promise.all` 之后按调用顺序重放——事件顺序与改前逐字相同（全部 start → 各自 end →
+  按调用顺序的消息对），账本顺序不变。
+- **D13**：删掉 `toolCallIdsAwaitingApproval` 的 `answersByToolCallId` 形参、`ToolCallAnswer` import 与
+  方法体里对应规则；文档改成两条规则并写明第三条由恢复遍的否决 / 自动放行判定承担；同步 ADR-0087
+  顶部的 0090 注记。
+- **D14**：`smoke-session.ts` 新增 `exerciseParallelBatchScheduling`：合法两件并行批（`read` + `glob`，
+  都不受闸）断言全部 `tool_execution_start` 早于任何 `tool_execution_end`。
+- **E15**：`smoke-approval.ts` 第 7 节补「作答后的三条结果按调用顺序」断言（`read` → `glob` → `grep`）。
+
+**偏离 / 未修**
+
+- D12 的并行路径没有把 `emitToolResult` 的三件事件都立刻发出，而是把消息对延迟重放：这是为满足本票
+  「事件顺序必须与现在逐字相同」的硬约束，同时保住账本按调用顺序。
+- ADR-0090「取代」清单里原写「三条规则不变」，随 D13 在语义上已不成立，一并改成「判断结果不变——
+  第三条随本篇改由恢复遍承担」（D13 只点名 0087 的注记，这是同一条事实的连带修正）。
+- ADR-0086 / 0087 正文里的历史「重新挂起」措辞未动：C10 只点名 `manager.ts` 的恢复遍文档，那两处
+  是当时写下的历史陈述。ADR-0087 顶部 0089 注记里的「三条规则」也未动（0090 注记已改写）。
+
+**验证**（逐条、未并行；首轮全跑，merge 后重跑 check 与被改过的 smoke）
+
+| 命令 | exit | 备注 |
+|---|---|---|
+| `npm run check` | 0 | tsc（五模块 + web）、tokens、layering |
+| `node scripts/smoke-approval.ts` | 0 | 含新增「三条结果按调用顺序」 |
+| `node scripts/smoke-approval-recovery.ts` | 0 | |
+| `node scripts/smoke-approval-queue.ts` | 0 | 含新增 E4 / settle 超时断言 |
+| `node scripts/smoke-approval-endpoint.ts` | 0 | |
+| `node scripts/smoke-tools.ts` | 0 | |
+| `node scripts/smoke-modes.ts` | 0 | |
+| `node scripts/smoke-session.ts` | 0 | 含新增「并行批全部 start 先于任何 end」 |
+| `node scripts/smoke-resume.ts` | 0 | |
+| `node scripts/smoke-replay.ts` | 0 | |
+| `node scripts/smoke-projection.ts` | 1 | 既有红 1 条：`a new root is named from the message it started with the conversation starts here` |
+| `node scripts/smoke-stream.ts` | 1 | 既有红 3 条：`a cold read answers 405`、`an unknown session is a 404 405`、`TypeError: Cannot read properties of undefined (reading 'messages')` |
+
+- merge：`git merge integration/atomic-tool-batch` → `Already up to date`（integration 在 `66d9c08`，即本
+  分支的父提交）；重跑 `npm run check` 0、`smoke-approval` 0、`smoke-approval-queue` 0、`smoke-session` 0。
+- 两条既有红与票前同名同数（1 + 3），未改 `smoke-projection.ts` / `smoke-stream.ts`。
