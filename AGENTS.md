@@ -48,7 +48,7 @@
 - **frames**——会话语义到帧的纯函数；"已经看到哪儿"归编排层的私有订阅记录。
 - **connection**——`WebSocketConnection`：协议机械 + 有界写侧（4 MiB / 10 秒，超限 1013 关连接）。
 - **hold**——会话文件对的文件级闸，住 infra 的 `session-store.ts`；碰撞以 `UnknownSessionError` 拒绝，domain 只见拒绝。
-- **approval**——引擎自己的显式一步（`ToolManager.toolCallIdsAwaitingApproval`，`executeToolCalls` 的第二段与恢复遍各显式调一次）：一批调用准备完之后它回答「哪些要问人」。一批是一个决定：任一步短路则整批不跑；拒绝任意一条等于放弃整批（[ADR-0090](docs/adr/0090-atomic-tool-batch.md)）。准备失败 → 整批作废（逐个写错误结果、不弹卡片）；任一受闸 → 整批停驻（一个结果都不写、全部调用留作悬空，卡片只报受闸的那些）；整批答案一次到达，恢复遍按 `toolCallId` 续跑。审批只属于活进程。
+- **approval**——引擎自己的显式一步（`ToolManager.toolCallIdsAwaitingApproval`，`executeToolCalls` 的第二段调一次）：一批调用准备完之后它回答「哪些要问人」；恢复遍不再经它，而是按同一张映射判受闸、并据答案 / 否决 / 停驻收尾。一批是一个决定：任一步短路则整批不跑；拒绝任意一条等于放弃整批（[ADR-0090](docs/adr/0090-atomic-tool-batch.md)）。准备失败 → 整批作废（逐个写错误结果、不弹卡片）；任一受闸 → 整批停驻（一个结果都不写、全部调用留作悬空，卡片只报受闸的那些）；整批答案一次到达，恢复遍按 `toolCallId` 续跑。审批只属于活进程。
 - **resume**——`POST /api/sessions/{id}/resume`：不写 user 消息、直接用账本重放跑；悬空调用重新过审批。
 - **tool set / mode**——会话只存模式指针；模式 = 工具集 + 每工具审批映射的命名预设，内置默认模式不存储。
 - **fork**——另写一对会话文件，复制当前值；fork 出来的会话没有出身字段。

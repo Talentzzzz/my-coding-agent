@@ -88,6 +88,17 @@ interface DraftSession {
 	createTime: number;
 }
 
+/**
+ * 批审批卡片里的一条：调用 id 与它的两个按钮。
+ *
+ * 只在本文件用，所以按 AGENTS.md 与 `DraftSession` 一样留在客户端——`types.ts` 只收导出类型。
+ */
+interface ApprovalChoice {
+	toolCallId: string;
+	allow: HTMLButtonElement;
+	deny: HTMLButtonElement;
+}
+
 /** 一次失败的请求该说什么。状态码是它的一部分：404 和 409 意味着不同的事。 */
 function describe(error: unknown): string {
 	if (error instanceof ApiError) return error.message;
@@ -1409,7 +1420,7 @@ function main(): void {
 
 		const decisions = new Map<string, boolean>(pending.map((approval) => [approval.toolCallId, true]));
 		const body = element("div", "approval-body-wrap approval-batch");
-		const choices: { toolCallId: string; allow: HTMLButtonElement; deny: HTMLButtonElement }[] = [];
+		const choices: ApprovalChoice[] = [];
 		/**
 		 * 重画所有条目的两种状态。
 		 *

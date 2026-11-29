@@ -1007,6 +1007,13 @@ try {
 			afterAnswer.map((message) => ({ toolName: message.toolName, isError: message.isError, content: message.content })),
 		),
 	);
+	// 顺序按调用顺序（spec「一批的结果按调用顺序落地」）：read(gated) → glob → grep。
+	const answerOrder = JSON.stringify(afterAnswer.map((message) => message.toolName));
+	check(
+		"and they landed in call order",
+		answerOrder === JSON.stringify(["read", "glob", "grep"]),
+		JSON.stringify(afterAnswer.map((message) => ({ toolName: message.toolName, content: message.content }))),
+	);
 	check("and the model answered after the three results", closed.includes("the suspended batch closed"), "");
 	await wire.close();
 } finally {

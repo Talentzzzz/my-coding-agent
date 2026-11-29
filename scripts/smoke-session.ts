@@ -1416,6 +1416,44 @@ async function exerciseDeactivatedToolCall(): Promise<void> {
 	await internalsOf(agent).close(sidOf(agent));
 }
 
+/**
+ * A clean parallel batch announces every start before the first end.
+ *
+ * This is the scheduling assertion the atomic-batch rewrite dropped when the batch it used to pin
+ * became an abort: a batch that can run is announced whole first and then executed concurrently, so
+ * a client can show every card before any of them resolves. Two `parallel` tools (`read`, `glob`)
+ * keep it a legal batch — nothing is gated, nothing fails to prepare, nothing aborts.
+ */
+async function exerciseParallelBatchScheduling(): Promise<void> {
+	process.stdout.write("parallel batch scheduling\n");
+	await writeFile(join(root, "scheduled.txt"), "scheduled\n");
+	const agent = await openSession();
+
+	const eventTypes: string[] = [];
+	onSessionEvent(agent, (event) => {
+		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+			eventTypes.push(`${event.type}:${event.toolName}`);
+		}
+	});
+
+	recordRequests([], [
+		fakeAssistantMessage([fakeToolCall("read", { path: "scheduled.txt" }), fakeToolCall("glob", { pattern: "*.txt" })]),
+		fakeAssistantMessage("done"),
+	]);
+	await within("the run", 10_000, agent.prompt(sidOf(agent), "read and glob"));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
+
+	const startCount = eventTypes.filter((entry) => entry.startsWith("tool_execution_start")).length;
+	const firstEnd = eventTypes.findIndex((entry) => entry.startsWith("tool_execution_end"));
+	check(
+		"a clean parallel batch announces both starts before the first end",
+		startCount === 2 && firstEnd === 2,
+		JSON.stringify(eventTypes),
+	);
+
+	await internalsOf(agent).close(sidOf(agent));
+}
+
 /** An unknown mode name is refused before anything moves, so the session keeps the pointer it had. */
 async function exerciseUnknownTool(): Promise<void> {
 	process.stdout.write("unknown tool\n");
@@ -2013,6 +2051,7 @@ try {
 	await exerciseActiveTools();
 	await exerciseDeactivatedToolCall();
 	await exerciseDeactivatedToolBatch();
+	await exerciseParallelBatchScheduling();
 	await exerciseFileDiffReport();
 	await exerciseBranching();
 	await exerciseBranchToolConfig();

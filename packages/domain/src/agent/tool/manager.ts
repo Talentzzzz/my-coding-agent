@@ -11,13 +11,13 @@
 // 只决定发什么，不决定发给谁；审批映射也由引擎现读、整批共用。
 
 import type {
+	AgentEvent,
 	DanglingToolCall,
 	ExecutedToolCallBatch,
 	RunRecoveryOptions,
 	Tool,
 	ToolBatchContext,
 	ToolCall,
-	ToolCallAnswer,
 	ToolResult,
 	ToolResultMessage,
 	ToolUpdateCallback,
@@ -387,17 +387,7 @@ export class ToolManager {
 				details: {},
 				isError: true,
 			};
-			await batch.emit({
-				type: "tool_execution_end",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				result,
-				isError: result.isError === true,
-			});
-			const toolResultMessage = createToolResultMessage(toolCall, result);
-			await batch.emit({ type: "message_start", message: toolResultMessage });
-			await batch.emit({ type: "message_end", message: toolResultMessage });
-			toolResultMessageList.push(toolResultMessage);
+			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.emit));
 		}
 		return { messages: toolResultMessageList };
 	}
@@ -441,7 +431,7 @@ export class ToolManager {
 		if (failedToolCallList.length > 0) {
 			return { messages: await this.abortToolCallBatch(preparedToolCallList, failedToolCallList, batch) };
 		}
-		const awaitingApprovalToolCallIds = this.toolCallIdsAwaitingApproval(batch.approval, {}, preparedToolCallList);
+		const awaitingApprovalToolCallIds = this.toolCallIdsAwaitingApproval(batch.approval, preparedToolCallList);
 		if (awaitingApprovalToolCallIds.size > 0) return { messages: [], suspended: true };
 
 		// 第三段：整批全跑——能走到这里，每个调用都已经准备好、也没有一个要问人。
@@ -483,17 +473,7 @@ export class ToolManager {
 				createErrorToolResult(
 					`Tool call "${toolCall.name}" was not executed: another call in the same batch could not run (${failedToolNameList.join(", ")}). Re-issue the batch once the arguments are valid.`,
 				);
-			await batch.emit({
-				type: "tool_execution_end",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				result,
-				isError: result.isError === true,
-			});
-			const toolResultMessage = createToolResultMessage(toolCall, result);
-			await batch.emit({ type: "message_start", message: toolResultMessage });
-			await batch.emit({ type: "message_end", message: toolResultMessage });
-			toolResultMessageList.push(toolResultMessage);
+			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.emit));
 		}
 		return toolResultMessageList;
 	}
@@ -510,7 +490,7 @@ export class ToolManager {
 	 * - **半套答案整批按「未答」关闭**（E3）：不是「继续」而批里仍有受闸调用没被答案点名——崩溃在
 	 *   两个答案之间留下的形状——就一条都不执行，整批写「没等到结果」的孤儿文本。半个应答的批不是
 	 *   可执行的批，grant 过的那条也不该偷偷跑掉。
-	 * - **纯「继续」整批重新挂起**：`resume` 且批里仍有受闸调用，就一个结果都不写、把 `suspended`
+	 * - **纯「继续」整批重新停驻**：`resume` 且批里仍有受闸调用，就一个结果都不写、把 `suspended`
 	 *   交回调用方，运行不发请求就结束，恰如活跃批的停驻；那些调用重新出现在审批卡片上（ADR-0070）。
 	 * - **其余整批执行**：非受闸的悬空调用在这里**自动放行**——停驻时它们也没跑，所以它们不可能有
 	 *   答案，恢复遍不能把它们当孤儿（这是「一批是一个决定」的必然配套）；受闸而 grant 的照跑。答案
@@ -568,7 +548,7 @@ export class ToolManager {
 			return { messages: toolResultMessageList };
 		}
 
-		// 第三段：纯「继续」仍被闸着——整批重新挂起，与活跃批的停驻同一个出口（ADR-0070）。
+		// 第三段：纯「继续」仍被闸着——整批重新停驻，与活跃批的停驻同一个出口（ADR-0070）。
 		if (resume && dangling.some(({ toolCall }) => gated(toolCall))) {
 			return { messages: [], suspended: true };
 		}
@@ -593,17 +573,7 @@ export class ToolManager {
 				args: toolCall.arguments,
 			});
 			const result = await this.executePreparedToolCall(prepared, batch);
-			await batch.emit({
-				type: "tool_execution_end",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				result,
-				isError: result.isError === true,
-			});
-			const toolResultMessage = createToolResultMessage(toolCall, result);
-			await batch.emit({ type: "message_start", message: toolResultMessage });
-			await batch.emit({ type: "message_end", message: toolResultMessage });
-			toolResultMessageList.push(toolResultMessage);
+			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.emit));
 		}
 		return { messages: toolResultMessageList };
 	}
@@ -629,17 +599,7 @@ export class ToolManager {
 
 			const result = await this.executePreparedToolCall(prepared, batch);
 
-			await batch.emit({
-				type: "tool_execution_end",
-				toolCallId: toolCall.id,
-				toolName: toolCall.name,
-				result,
-				isError: result.isError === true,
-			});
-			const toolResultMessage = createToolResultMessage(toolCall, result);
-			await batch.emit({ type: "message_start", message: toolResultMessage });
-			await batch.emit({ type: "message_end", message: toolResultMessage });
-			toolResultMessageList.push(toolResultMessage);
+			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.emit));
 
 			if (batch.signal?.aborted) {
 				break;
@@ -660,6 +620,10 @@ export class ToolManager {
 		preparedToolCallList: readonly PreparedToolCall[],
 		batch: ToolBatchContext,
 	): Promise<ExecutedToolCallBatch> {
+		// 并行路径共用 `emitToolResult`，但事件顺序与其余几条路径逐字相同：end 随各次完成立刻发，
+		// 消息对必须等整批跑完、按调用顺序发（账本因此仍是调用顺序）。所以每个调用拿到一只只把消息
+		// 事件记账的 emit，`Promise.all` 之后再按调用顺序重放。
+		const deferredMessageEventList: MessageEchoEvent[][] = [];
 		const toolResultMessageEntryList: (() => Promise<ToolResultMessage>)[] = [];
 
 		for (const prepared of preparedToolCallList) {
@@ -671,27 +635,22 @@ export class ToolManager {
 				args: toolCall.arguments,
 			});
 
+			const deferredMessageEventListOfCall: MessageEchoEvent[] = [];
+			deferredMessageEventList.push(deferredMessageEventListOfCall);
+			const emitOfCall: ToolBatchContext["emit"] = async (agentEvent) => {
+				if (agentEvent.type === "message_start" || agentEvent.type === "message_end") {
+					deferredMessageEventListOfCall.push(agentEvent);
+					return;
+				}
+				await batch.emit(agentEvent);
+			};
+
 			toolResultMessageEntryList.push(async () => {
 				if (batch.signal?.aborted) {
-					const result = createErrorToolResult("Operation aborted");
-					await batch.emit({
-						type: "tool_execution_end",
-						toolCallId: toolCall.id,
-						toolName: toolCall.name,
-						result,
-						isError: result.isError === true,
-					});
-					return createToolResultMessage(toolCall, result);
+					return this.emitToolResult(toolCall, createErrorToolResult("Operation aborted"), emitOfCall);
 				}
 				const result = await this.executePreparedToolCall(prepared, batch);
-				await batch.emit({
-					type: "tool_execution_end",
-					toolCallId: toolCall.id,
-					toolName: toolCall.name,
-					result,
-					isError: result.isError === true,
-				});
-				return createToolResultMessage(toolCall, result);
+				return this.emitToolResult(toolCall, result, emitOfCall);
 			});
 			if (batch.signal?.aborted) {
 				break;
@@ -699,14 +658,13 @@ export class ToolManager {
 		}
 
 		const orderedToolResultMessages = await Promise.all(toolResultMessageEntryList.map((entry) => entry()));
-		const toolResultMessageList: ToolResultMessage[] = [];
-		for (const toolResultMessage of orderedToolResultMessages) {
-			await batch.emit({ type: "message_start", message: toolResultMessage });
-			await batch.emit({ type: "message_end", message: toolResultMessage });
-			toolResultMessageList.push(toolResultMessage);
+		for (const deferredMessageEventListOfCall of deferredMessageEventList) {
+			for (const deferredMessageEvent of deferredMessageEventListOfCall) {
+				await batch.emit(deferredMessageEvent);
+			}
 		}
 
-		return { messages: toolResultMessageList };
+		return { messages: orderedToolResultMessages };
 	}
 
 	/**
@@ -752,11 +710,13 @@ export class ToolManager {
 	 * 这一批里哪些调用要问人——引擎审批步骤的数据半边。
 	 *
 	 * 名字说的是它问什么，不是它做什么：它不批准任何调用，只交回「这批里哪几个 `toolCallId` 在等
-	 * 一个人的裁决」。输入是这一批里「能跑」的那些（{@link ToolManager.prepareToolCall} 的产物）、
-	 * 这次运行的答案（按 `toolCallId` 为键）与引擎递进来的有效审批映射（按工具名为键）。三条规则，
-	 * 全在这里看得见：跑不了的调用不问（`failure` 进不了本方法的结果）、答案点名的调用不问（用户
-	 * 已经对这一次作出裁决——允许即授权，拒绝由恢复遍自己合成结果，根本不走这里）、其余按审批映射
-	 * 问。
+	 * 一个人的裁决」。输入是这一批里「能跑」的那些（{@link ToolManager.prepareToolCall} 的产物）与
+	 * 引擎递进来的有效审批映射（按工具名为键）。两条规则，全在这里看得见：跑不了的调用不问
+	 * （`failure` 进不了本方法的结果）、其余按审批映射问。
+	 *
+	 * 第三条「答案点名的调用不问」不在这里：恢复遍不再经这个方法判答案，它自己按同一张映射判受闸，
+	 * 并据答案 / 否决 / 停驻收尾——带答案的调用根本走不到这一步（ADR-0090）。所以本方法只收审批
+	 * 映射，不收答案表。
 	 *
 	 * 返回的是要问的 `toolCallId` 集合，而不是把决定写回入参：调用方据此让**整批**悬空——一个结果
 	 * 都不写，于是「在等什么」= 悬空 ∩ 受闸，卡片只报这个集合里的调用（ADR-0005 §5、ADR-0090）。
@@ -764,13 +724,11 @@ export class ToolManager {
 	 */
 	private toolCallIdsAwaitingApproval(
 		approvalByToolName: Record<string, boolean>,
-		answersByToolCallId: Record<string, ToolCallAnswer>,
 		preparedToolCallList: readonly PreparedToolCall[],
 	): ReadonlySet<string> {
 		const awaitingApprovalToolCallIds = new Set<string>();
 		for (const preparedToolCall of preparedToolCallList) {
 			if (preparedToolCall.failure !== undefined) continue;
-			if (answersByToolCallId[preparedToolCall.toolCall.id] !== undefined) continue;
 			if (approvalByToolName[preparedToolCall.toolCall.name] === true) {
 				awaitingApprovalToolCallIds.add(preparedToolCall.toolCall.id);
 			}
@@ -860,6 +818,31 @@ export class ToolManager {
 		};
 	}
 
+	/**
+	 * 用一个结果关闭一个调用：发 `tool_execution_end`，再发结果消息的 start / end，交回那条消息。
+	 *
+	 * 批的各条结局——截断、作废、停驻后的恢复、串行与并行执行、合成的否决——落成同一种事件形状，
+	 * 所以它只有这一处。`tool_execution_start` 仍留各调用点：并行路径必须在 `Promise.all` 之前把整批
+	 * start 发完，而「公告这一批开跑」与「关闭这个调用」是两件事（ADR-0090）。
+	 */
+	private async emitToolResult(
+		toolCall: ToolCall,
+		result: ToolResult<unknown>,
+		emit: ToolBatchContext["emit"],
+	): Promise<ToolResultMessage> {
+		await emit({
+			type: "tool_execution_end",
+			toolCallId: toolCall.id,
+			toolName: toolCall.name,
+			result,
+			isError: result.isError === true,
+		});
+		const toolResultMessage = createToolResultMessage(toolCall, result);
+		await emit({ type: "message_start", message: toolResultMessage });
+		await emit({ type: "message_end", message: toolResultMessage });
+		return toolResultMessage;
+	}
+
 	/** 用合成的错误结果关闭一个未答调用，带上活跃批会带的事件。 */
 	private async synthesizeToolResult(
 		toolCall: ToolCall,
@@ -872,18 +855,7 @@ export class ToolManager {
 			toolName: toolCall.name,
 			args: toolCall.arguments,
 		});
-		const result = createErrorToolResult(text);
-		await emit({
-			type: "tool_execution_end",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			result,
-			isError: result.isError === true,
-		});
-		const toolResultMessage = createToolResultMessage(toolCall, result);
-		await emit({ type: "message_start", message: toolResultMessage });
-		await emit({ type: "message_end", message: toolResultMessage });
-		return toolResultMessage;
+		return this.emitToolResult(toolCall, createErrorToolResult(text), emit);
 	}
 
 	/**
@@ -1021,6 +993,9 @@ type PreparedToolCall = {
 };
 
 type ToolUpdateSink = (toolResult: ToolResult<unknown>) => Promise<void> | void;
+
+/** 两个消息回显事件：并行路径要先把它们记账、再按调用顺序重放（事件顺序与其余路径逐字相同）。 */
+type MessageEchoEvent = Extract<AgentEvent, { type: "message_start" | "message_end" }>;
 
 // ---------------------------------------------------------------------------- tools.json 的层形状
 
