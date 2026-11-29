@@ -4,8 +4,9 @@
 //   1. grant 即恢复：应答启动一次 run，其恢复趟让点名的调用直接重跑（grant 即授权，不再过门，
 //      ADR-0072），run 在同一个回合循环里继续；
 //   2. denial 即关闭：悬着的调用得到应答理由指名的结果，模型对它作答；
-//   3. 孤儿关闭：没有应答指名的悬调用——崩溃留下的形状——在下一次 run 的入口（prompt 或
-//      resume）以合成的错误结果关闭，所以第一个请求是 provider 合法的；
+//   3. 孤儿关闭与自动放行：受闸而没有答案的悬空调用——崩溃留下的形状——在下一次 run 的入口
+//      （prompt 或 resume）按整批以合成的错误结果关闭；不受闸的悬空兄弟不再算孤儿，恢复遍直接
+//      放行它们（ADR-0090：停驻时它们也没跑，所以它们不可能有答案）；
 //   4. 恢复期间的 abort：run 像任何 run 一样停下，被恢复的调用保留自己的结果，没有任何 denial
 //      骑在 abort 上——abort 的拒绝不走审批链；
 //   5. 信箱也是恢复 run 的：被 steer 进恢复 run 的消息在取用点被排干并应答，与从 prompt 开始的
@@ -224,13 +225,17 @@ process.stdout.write("\na grant resumes the run and re-runs the call; a denial c
 }
 
 // ---------------------------------------------------------------------------------------------------
-// 3. 孤儿：崩溃留下的东西在下一次 run 的入口（prompt 或 resume）被关闭。
+// 3. 孤儿：崩溃留下的受闸调用在下一次 run 的入口（prompt 或 resume）被整批关闭。
+//
+// 这里必须先把 `read` 放进审批映射：新规则让**非受闸**的悬空兄弟在恢复遍里自动放行（ADR-0090），
+// 所以「无答案就叫孤儿」只对受闸调用成立——它们停在闸门上时兄弟也没跑，答案因此不可能存在。两个
+// 不受闸的悬空调用现在会被下一次运行直接执行掉，那是自动放行，不是清扫。
 // ---------------------------------------------------------------------------------------------------
 
-process.stdout.write("\ndangling calls no answer names are closed before the first request\n");
+process.stdout.write("\ndangling gated calls no answer names are closed before the first request\n");
 
 {
-	const agent = await openSession();
+	const agent = await openSession({ approval: { read: true } });
 	// 崩溃形状：一条回答里两个调用，身后都没有结果——一个死于批次中途的进程就这么留下它们。
 	// 两条连续的无结果 assistant 消息不是可造的夹具：合法请求过不去传输层，视图里长不出那个形状。
 	internalsOf(agent).sessionManager.appendMessage(
@@ -274,12 +279,19 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 
 {
 	const dangling = fakeAssistantMessage(fakeToolCall("read_fixture", { path: "a.txt" }, { id: "call_x" }));
+	// 一条回答里两个调用：受闸的那件与它的非受闸兄弟。恢复遍面对的正是一整批悬空调用，所以
+	// 「挂起」「作废」「放行」三个结局都在这一整批上断言。
+	const siblingDangling = fakeAssistantMessage([
+		fakeToolCall("read_fixture", { path: "a.txt" }, { id: "call_x" }),
+		fakeToolCall("sibling_fixture", { path: "b.txt" }, { id: "call_y" }),
+	]);
 	// 一个恢复趟能解析的工具，所以拦住它的是审批——而不是一个缺失的工具，那种机器在审批之前就
 	// 应答了。恢复机器执行读工具服务持有的表、审批读引擎递进来的映射（ADR-0087、ADR-0089），所以
 	// 工具以 fixture 而不是 `read` 命名（六个内置工具已经应答的名字会被表本身
 	// 拒绝）、经 openSession 的 test-only 表缝递入；受闸与否则按用例改那份映射。
 	/** fixture 自己的代码被进入了多少次——"被拒"读作"没有运行"。 */
 	let ranFixture = 0;
+	let ranSibling = 0;
 	const tool: Tool = {
 		name: "read_fixture",
 		label: "read_fixture",
@@ -290,10 +302,22 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 			return { content: [{ type: "text", text: "ran" }], details: {} };
 		},
 	};
+	/** 同批的非受闸兄弟：停驻时它也不跑（所以没有答案），恢复遍里它自动放行。 */
+	const siblingTool: Tool = {
+		name: "sibling_fixture",
+		label: "sibling_fixture",
+		description: "reads another file",
+		parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as never,
+		execute: async () => {
+			ranSibling += 1;
+			return { content: [{ type: "text", text: "ran sibling" }], details: {} };
+		},
+	};
 	// fixture 站点只有 settings 一半要落盘：storeDir 落到 home 之下的 sessions，无人问津。
 	const fixtureHome = join(root, "agent-home-fixture");
 	const toolManager = createToolManager({ agentRepository: new AgentFileStore({ home: fixtureHome, storeDir: join(fixtureHome, "sessions") }) });
 	toolManager.register(tool);
+	toolManager.register(siblingTool);
 	const agent = await openSession({ toolManager });
 	const internals = internalsOf(agent);
 	// 恢复遍收会话状态、运行账本与这次恢复的纯数据（ADR-0083、ADR-0084）：id、cwd 与事件出口都从
@@ -313,45 +337,59 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 	) =>
 		toolManager.recoverPendingToolCalls(dangling, recovery, internals.toolBatchOf(sessionState, session, tools, signal));
 
-	// 一次 run 会声明的工具面：这里只有那个 fixture——解析对着本请求声明过的数组按名查
+	// 一次 run 会声明的工具面：这里只有那两个 fixture——解析对着本请求声明过的数组按名查
 	// （ADR-0016），调用只能落到声明过的名字上。所以每个用例供给自己的声明面，而不是一张表加
 	// 一份名单。
-	const tools = [tool];
+	const tools = [tool, siblingTool];
 
-	/** 夹具的受闸与否就写在审批映射里：改它等于开关这道闸门，而审批读的是同一份活视图。 */
-	const gateFixture = (gated: boolean): void => toolManager.applyToolDefaults({ approval: { read_fixture: gated } });
+	/**
+	 * 夹具的受闸与否就写在审批映射里：改它等于开关这道闸门，而审批读的是同一份活视图。
+	 *
+	 * 两个名字都写，兄弟默认与主夹具同色；用例只在要造「批里只有一条受闸」时才让兄弟单独不受闸。
+	 */
+	const gateFixture = (gated: boolean, siblingGated = gated): void =>
+		toolManager.applyToolDefaults({ approval: { read_fixture: gated, sibling_fixture: siblingGated } });
 
+	// 受闸孤儿：没有答案、也不是「继续」——崩溃留下的形状。恢复遍把整批按「未答」关闭，一条都不
+	// 执行。非受闸的兄弟不再是孤儿（新规则），所以这里先把它也闸上，让"清扫"这个词有对象。
+	gateFixture(true);
 	const on = await recover(recoverState, bagOf(agent), danglingToolCallsOf([dangling]), undefined, tools, undefined);
 	check(
-		"an unanswered orphan is closed with the sweep's sentence",
-		on.messages.some((message) => message.role === "toolResult" && textOf(message).includes("was left unanswered")),
+		"an unanswered gated orphan is closed with the sweep's sentence",
+		on.messages.length === 1 &&
+			on.messages[0]?.isError === true &&
+			textOf(on.messages[0]).includes("was left unanswered"),
 		JSON.stringify(on.messages.map((message) => `${message.role}:${textOf(message)}`)),
 	);
+	check("and the fixture's own code never saw it", ranFixture === 0, String(ranFixture));
 
-	// 纯「继续」没有答案：悬空调用重新过审批（ADR-0070），受闸就再次挂起——不写任何结果，run 在
-	// 自己的请求之前结束，与活批次被挂起时一模一样。能走到审批的前提是调用先解析到了实例：fixture
-	// 在声明面上，所以拦住它的是审批，而不是"未知工具"——那条错误在审批之前就应答了。
-	gateFixture(true);
+	// 纯「继续」没有答案：悬空调用重新过审批（ADR-0070），受闸就整批再次挂起——一个结果都不写，
+	// run 在自己的请求之前结束，与活批次被挂起时一模一样。同批的非受闸兄弟也一行不动：挂起是整批
+	// 的，它没有答案，也不该被提前放行。能走到审批的前提是调用先解析到了实例：fixture 在声明面上，
+	// 所以拦住它的是审批，而不是"未知工具"——那条错误在审批之前就应答了。
+	gateFixture(true, false);
 	const resuspended = await recover(
 		recoverState,
 		bagOf(agent),
-		danglingToolCallsOf([dangling]),
+		danglingToolCallsOf([siblingDangling]),
 		{ resume: true },
 		tools,
 		undefined,
 	);
 	check(
-		"re-suspended: the continued call stayed a question and nothing was written",
+		"re-suspended: the continued gated call stayed a question and nothing was written",
 		resuspended.suspended === true && resuspended.messages.length === 0,
 		JSON.stringify({
 			suspended: resuspended.suspended,
 			messages: resuspended.messages.map((message) => message.role),
 		}),
 	);
+	check("and the non-gated sibling was not run ahead of the answer", ranSibling === 0, String(ranSibling));
 
 	// 一个这次 run 未曾声明的名字的 grant：只有声明面不同——调用被以未知名字得到的那句话关闭，
 	// fixture 自己的代码从未被进入。这正是声明面回答的那一半：表持有工具，而拒绝 run 的是本请求
 	// 声明过什么；解析在审批之前，所以这一趟连审批都走不到，grant 的旁路也轮不到它。
+	gateFixture(true, false);
 	const outside = await recover(
 		recoverState,
 		bagOf(agent),
@@ -372,6 +410,7 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 	// grant 即授权（ADR-0087 的旁路）：答案点名的调用不进审批那一步——用户已经对这次调用做出了
 	// 裁决，再问一遍只会让恢复遍原地打转（审批映射仍闸着它，而 grant 只对这一次）。fixture 得以
 	// 真的运行，结果照常落账。
+	gateFixture(true, false);
 	const granted = await recover(
 		recoverState,
 		bagOf(agent),
@@ -388,6 +427,122 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 		JSON.stringify(granted.messages.map((message) => textOf(message))),
 	);
 	check("and the fixture's own code ran", ranFixture === 1, String(ranFixture));
+
+	// 否决整批（ADR-0090 决定 4）：答案里只要有一条 deny，整批关闭——已 grant 的兄弟也不执行。被拒
+	// 那条写它自己的理由，其余写「同批被否决」并点名被拒的工具。
+	const vetoed = await recover(
+		recoverState,
+		bagOf(agent),
+		danglingToolCallsOf([siblingDangling]),
+		{ answers: { call_x: { approved: false, reason: "the operator said no" }, call_y: { approved: true } } },
+		tools,
+		undefined,
+	);
+	const vetoedTextOf = (toolCallId: string): string => {
+		const found = vetoed.messages.find((message) => message.role === "toolResult" && message.toolCallId === toolCallId);
+		return textOf(found);
+	};
+	check(
+		"one denial closes every call in the batch",
+		vetoed.messages.length === 2 && vetoed.messages.every((message) => message.isError === true),
+		JSON.stringify(vetoed.messages.map((message) => textOf(message))),
+	);
+	check(
+		"the denied call got the user's own reason",
+		vetoedTextOf("call_x").includes("the operator said no"),
+		vetoedTextOf("call_x"),
+	);
+	check(
+		"and the granted sibling was vetoed rather than run",
+		vetoedTextOf("call_y").includes("vetoed") && vetoedTextOf("call_y").includes("read_fixture"),
+		vetoedTextOf("call_y"),
+	);
+	check(
+		"with neither fixture's code entered",
+		ranFixture === 1 && ranSibling === 0,
+		`read=${ranFixture} sibling=${ranSibling}`,
+	);
+
+	// 非受闸的悬空调用自动放行（ADR-0090）：停驻时兄弟也没跑，所以它们不可能有答案；恢复遍不能
+	// 把它们当孤儿，而是与受闸的 grant 一样整批执行。answer 表只装用户真的答过的，所以 grant 记账
+	// 没有被这一次隐式伪造。
+	gateFixture(false, false);
+	const released = await recover(
+		recoverState,
+		bagOf(agent),
+		danglingToolCallsOf([siblingDangling]),
+		undefined,
+		tools,
+		undefined,
+	);
+	check(
+		"a batch of non-gated dangling calls is released, not closed as orphans",
+		released.messages.length === 2 && released.messages.every((message) => message.isError !== true),
+		JSON.stringify(released.messages.map((message) => textOf(message))),
+	);
+	check(
+		"and both fixtures really ran",
+		ranFixture === 2 && ranSibling === 1,
+		`read=${ranFixture} sibling=${ranSibling}`,
+	);
+
+	// 半套答案（E3）：崩溃在两个受闸调用之间留下——只有一个拿到 grant。整批按「未答」关闭，grant
+	// 的那一条也不执行：半个应答的批不是可执行的批。
+	gateFixture(true, true);
+	const halfAnswered = await recover(
+		recoverState,
+		bagOf(agent),
+		danglingToolCallsOf([siblingDangling]),
+		{ answers: { call_x: { approved: true } } },
+		tools,
+		undefined,
+	);
+	check(
+		"half an answer closes the whole batch as unanswered",
+		halfAnswered.messages.length === 2 && halfAnswered.messages.every((message) => textOf(message).includes("was left unanswered")),
+		JSON.stringify(halfAnswered.messages.map((message) => textOf(message))),
+	);
+	check(
+		"and the granted call was not run either",
+		ranFixture === 2 && ranSibling === 1,
+		`read=${ranFixture} sibling=${ranSibling}`,
+	);
+
+	// 恢复遍的准备失败（E5）：停驻期间工具从声明面消失。grant 的那件准备不出来，整批作废——同批
+	// 已能准备的那件写「同批没跑」，一件都不执行，也没有卡片。
+	gateFixture(false, false);
+	const prepareFailed = await recover(
+		recoverState,
+		bagOf(agent),
+		danglingToolCallsOf([siblingDangling]),
+		{ answers: { call_x: { approved: true } } },
+		[siblingTool],
+		undefined,
+	);
+	const prepareFailedTextOf = (toolCallId: string): string => {
+		const found = prepareFailed.messages.find((message) => message.role === "toolResult" && message.toolCallId === toolCallId);
+		return textOf(found);
+	};
+	check(
+		"a batch that cannot be prepared is aborted whole",
+		prepareFailed.messages.length === 2 && prepareFailed.messages.every((message) => message.isError === true),
+		JSON.stringify(prepareFailed.messages.map((message) => textOf(message))),
+	);
+	check(
+		"the call that could not be prepared got its own reason",
+		prepareFailedTextOf("call_x").includes("Tool read_fixture not found"),
+		prepareFailedTextOf("call_x"),
+	);
+	check(
+		"and the prepared sibling says the batch did not run",
+		prepareFailedTextOf("call_y").includes("another call in the same batch"),
+		prepareFailedTextOf("call_y"),
+	);
+	check(
+		"with the sibling's code never entered",
+		ranFixture === 2 && ranSibling === 1,
+		`read=${ranFixture} sibling=${ranSibling}`,
+	);
 
 	await internals.close(sidOf(agent));
 }

@@ -1,7 +1,7 @@
 # 03 恢复遍原子化：否决优先、非受闸自动放行、准备失败作废
 
 Type: task
-Status: ready-for-agent
+Status: done
 Blocked by: 02
 
 ## 目标（一句话）
@@ -119,3 +119,56 @@ node scripts/smoke-replay.ts
 
 - 全绿。逐条跑，别并行。
 - 收尾：`Status: done`，`## 结果` 写改动、命令、结果与审计结论。
+
+## 结果
+
+**实现**
+
+- `recoverPendingToolCalls` 按判定顺序重写为五段：否决优先（deny 一条 → 整批关闭：被拒的写自己的
+  `reason`，没有就用「用户拒绝」那句；其余写点名被拒工具的 `vetoed` 句子）→ 半套答案整批按「未答」
+  关闭（E3）→ 纯「继续」仍有受闸调用则整批挂起（零消息、`suspended: true`）→ 整批准备，任一失败
+  复用票 02 的 `abortToolCallBatch` 整批作废（E5，同一套合成文本）→ 整批执行，非受闸的悬空调用自动
+  放行、受闸而 grant 的照跑。
+- 删掉逐调用重读审批映射、逐调用决定「继续悬空」的旧结构；`suspended` 不再在循环里累加。答案表只
+  装用户真的答过的：自动放行不写隐式 grant。
+- 方法文档重写：四条短路的次序、自动放行与停驻的配套关系、E3/E5。
+
+**smoke**
+
+- `smoke-approval-recovery.ts` 单元段：孤儿用例改为受闸孤儿；纯「继续」补一条非受闸兄弟（挂起时它
+  也没有结果）；新增否决整批、非受闸自动放行、半套答案（E3）、准备失败整批作废（E5）四组断言，
+  全部以 fixture 自己的进入次数作为「跑了没有」的证据。
+- `smoke-approval-recovery.ts` 全跑第 3 节：两个悬空 `read` 先 `openSession({ approval: { read: true } })`
+  闸上，保留孤儿清扫的演示；注释写清新规则为什么让非受闸的悬空兄弟不再是孤儿。
+- `smoke-approval.ts` 第 8 节重写为「拒绝即作废」：用 `openSuspendedBatchRig`（`read` 读 `gated.txt`
+  受闸，`glob` / `grep` 不受闸）。停驻时零结果作为前提 → deny → 三条结果齐全、被拒那条带拒绝理由、
+  另两条含 `vetoed`、`pendingApprovals` 归零、模型在恢复运行里继续作答；并用「glob 没看到 `note.md`、
+  grep 没读到 `note`」钉住「一条都不执行」。
+- `smoke-approval.ts` 第 7 节（`and every one of them succeeded`）转绿：grant 之后的恢复遍把非受闸的
+  `glob` / `grep` 自动放行，三条结果都成功。
+
+**审计**
+
+- `smoke-approval-queue.ts` / `smoke-approval-endpoint.ts`：逐条 grep `toolResult` 与
+  `pendingApprovals.length` 相关断言，只有单受闸批与三受闸批的停驻/应答/拒绝形状，没有「同批其余
+  先跑」的假设 —— 审计过、零改动。
+
+**偏离票**
+
+1. 单元段的夹具拆成两个（`read_fixture` 受闸、`sibling_fixture` 非受闸），闸门助手扩成两个名字：
+   审批映射按工具名闸门，同一个名字造不出「批里一条受闸、一条不受闸」。
+2. E5 用例把声明面收成 `[siblingTool]`：grant 的 `read_fixture` 以 `Tool read_fixture not found` 失败、
+   已能准备的兄弟写「同批没跑」，正是「停驻期间工具从声明面消失」的形状。
+3. 其余按票逐条落地，未改 `executeToolCalls` / `failToolCalls`、投影、端点与 `sessionState.suspended`
+   的置位点。
+
+**验证**（逐条、未并行；merge `integration/atomic-tool-batch` 为 Already up to date，之后在同一棵树上重跑）
+
+- `npm run check` → 0
+- `node scripts/smoke-approval-recovery.ts` → 0
+- `node scripts/smoke-approval.ts` → 0（含转绿的第 7 节）
+- `node scripts/smoke-approval-queue.ts` → 0
+- `node scripts/smoke-approval-endpoint.ts` → 0
+- `node scripts/smoke-resume.ts` → 0
+- `node scripts/smoke-session.ts` → 0
+- `node scripts/smoke-replay.ts` → 0
