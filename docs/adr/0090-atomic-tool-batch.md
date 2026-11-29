@@ -1,7 +1,8 @@
 # 0090：一批调用是一个决定——作废与停驻两条短路
 
-日期：2026-11-29 · 状态：已接受（实现与冒烟归 atomic-tool-batch 的 01–03 号票，清单与结果见
-`.scratch/atomic-tool-batch/spec.md`「测试」；本篇归 04 号文档票，只跑 `npm run check`，零源码改动）
+日期：2026-11-29 · 状态：已接受，已落地（01–03 号票是实现与冒烟，04 号票是本篇与同族文档，06 号票做
+全量验收：`npm run check` 与 spec「验收」的十条 smoke 全部 exit 0，逐条命令与既有红的同色说明见
+`.scratch/atomic-tool-batch/spec.md`「收尾」）
 
 取代：[0086](0086-batch-approval-per-call-decisions.md) 决定 3 与决定 4（「同一批里其余调用继续执行」
 与「裁决逐调用」的语义半）、「后果」一节的代价一（「问题未答之前，同批不受闸的调用已经执行了」）与
@@ -17,7 +18,7 @@
 没有被取代的：0005 §5 的结束重启、只停不弃与答案经一次 REST 批量抵达；审批是**派生**而不是持有
 （0086）；审批是引擎的显式一步 `ToolManager.toolCallIdsAwaitingApproval`（0087）；工具批的住址、
 `ToolBatchContext` 与事件唯一出口（0089、[0083](0083-dispatch-event-only-outlet.md)）；审批只属于活进程
-（[0070](0070-resume-run-start-and-live-approvals.md)）；`failToolCalls` 的截断语义（0086 E2）；
+（[0070](0070-resume-run-start-and-live-approvals.md)）；`failToolCalls` 的截断语义（spec 的 E2）；
 wire / mux 帧、逐条允许 / 拒绝的卡片，以及恢复遍按 `toolCallId` 配对续跑。
 
 ## 背景
@@ -116,7 +117,7 @@ wire / mux 帧、逐条允许 / 拒绝的卡片，以及恢复遍按 `toolCallId
 
 **E6 三条都受闸。** 卡片三条，拒任意一条 → 整批作废、三条都写结果；全 grant → 三条一起跑。
 
-**没有变的：** `failToolCalls` 仍整批按截断判失败（0086 E2）；wire / mux 帧不新增字段；`ToolManager`
+**没有变的：** `failToolCalls` 仍整批按截断判失败（spec 的 E2）；wire / mux 帧不新增字段；`ToolManager`
 仍是批的住址（0089）；审批仍只属于活进程（0070），重启后的悬空调用仍是「可继续」标记而不是卡片。
 
 ## 不可逆性与代价

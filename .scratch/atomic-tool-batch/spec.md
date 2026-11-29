@@ -1,6 +1,6 @@
 # 原子工具批：一批调用是一个决定
 
-Status: ready-for-agent
+Status: done
 
 ## 问题
 
@@ -222,3 +222,41 @@ node scripts/smoke-replay.ts
 - 原子语义让一次参数笔误多花一轮往返。
 - 改动横跨 domain（批执行 + 投影）与 trigger（端点语义）、testing 面很大；恢复遍的三条新规则
   （否决优先、自动放行、准备失败作废）必须逐条写进 smoke，否则很容易只改对一半。
+
+## 收尾
+
+2026-11-29 · 票 06（`ticket/06-acceptance`）· 全量验收完成，`Status: done`。
+
+**逐条验证**（逐条跑，未并行；合入 `integration/atomic-tool-batch` 后重跑，结果相同）
+
+| 命令 | exit | 备注 |
+|---|---|---|
+| `npm run check` | 0 | tsc（五模块 + web）、`tokens ok: 137 defined, 111 referenced`、`layering ok` |
+| `node scripts/smoke-approval.ts` | 0 | 含「坏参数批不弹卡片」「abort 不写结果」「拒绝即作废」与混批卡片只剩受闸 |
+| `node scripts/smoke-approval-recovery.ts` | 0 | 否决优先、非受闸自动放行、半套答案、准备失败作废各节 |
+| `node scripts/smoke-approval-queue.ts` | 0 | |
+| `node scripts/smoke-approval-endpoint.ts` | 0 | |
+| `node scripts/smoke-tools.ts` | 0 | |
+| `node scripts/smoke-modes.ts` | 0 | |
+| `node scripts/smoke-session.ts` | 0 | |
+| `node scripts/smoke-resume.ts` | 0 | |
+| `node scripts/smoke-replay.ts` | 0 | |
+
+**既有红（票前既有失败，同色、不算回归）**
+
+- `node scripts/smoke-projection.ts` → exit 1，一条：`a new root is named from the message it started
+  with the conversation starts here`。
+- `node scripts/smoke-stream.ts` → exit 1，三条：`a cold read answers 405`、`an unknown session is a
+  404 405`、`TypeError: Cannot read properties of undefined (reading 'messages')`。
+- 同色判据：对票前基线 `b7c0e4f` 另起 worktree 重跑这两条，得到的节名与条数逐条一致；票 01–06 未改
+  `scripts/smoke-projection.ts` / `scripts/smoke-stream.ts`。
+
+**回归修复**：无。十条命令首轮即全绿，无需按「实现漏了 spec / 脚本仍按旧语义」二选一动手。
+
+**本票的文档改动**
+
+- 交叉引用卫生：`packages/domain/src/agent/tool/manager.ts`、`packages/domain/src/agent/agent.ts`
+  里描述作废 / 停驻 / 「问题 = 悬空 ∩ 受闸」的注释补上 `docs/adr/0090-atomic-tool-batch.md` 的引用
+  （只加引用，语义未动）。
+- `docs/adr/0090-atomic-tool-batch.md`：状态行改为「已接受，已落地」，证据即上表；两处把 spec 的 E2
+  误写成「0086 E2」的地方改为「spec 的 E2」。
