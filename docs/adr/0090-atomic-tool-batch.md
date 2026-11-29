@@ -10,8 +10,9 @@
 「要让挂起的批什么都先不跑，就必须引入『这批里哪些是问题』的状态，或让审批名单去重新问一次闸门」
 的论证（本篇选的正是它否掉的那一侧，理由见「决定」第 5 条与「不可逆性与代价」）、
 [0087](0087-approval-is-an-explicit-step.md) 决定 2 里由恢复遍处置 deny 的那半（「拒绝只关闭它点名的
-那一个」；「哪些要问人」的三条规则不变）、[0089](0089-tool-batch-into-tool-manager.md) 决定 1 里
-`executeToolCalls` 的语义句（「准备 → 审批 → 串行 / 并行执行」的三步措辞），以及
+那一个」；「哪些要问人」的判断结果不变——第三条「答案点名的调用不问」随本篇改由恢复遍承担）、
+[0089](0089-tool-batch-into-tool-manager.md) 决定 1 里 `executeToolCalls` 的语义句（「准备 → 审批 →
+串行 / 并行执行」的三步措辞），以及
 [0005](0005-stateless-session-architecture.md) §5 的派生化（改为「悬空 = 全部调用，问题 = 悬空 ∩
 受闸」）。
 
@@ -62,7 +63,7 @@ wire / mux 帧、逐条允许 / 拒绝的卡片，以及恢复遍按 `toolCallId
 2. **准备失败 = 批作废（abort）。** 任一调用准备不出来（名字不在本请求的声明面、参数过不了 schema、
    已中止）→ 整批不执行，逐个写错误结果，**不弹审批卡片**，运行继续，模型收到结果后重发。作废结果
    与 `failToolCalls` 同形：失败的调用写它自己的错误，其余写
-   `Tool call "<name>" was not executed: another call in the same batch could not run (<失败的名字>).
+   `Tool call "<name>" was not executed: another call in the same batch could not run (失败的名字，逗号分隔).
    Re-issue the batch once the arguments are valid.` 短路点在 `ToolManager.executeToolCalls`：准备
    循环之后、审批之前。
 3. **有受闸调用 = 批停驻（suspend）。** 任一调用受本批有效审批映射管辖 → 整批不执行，**一个结果都不

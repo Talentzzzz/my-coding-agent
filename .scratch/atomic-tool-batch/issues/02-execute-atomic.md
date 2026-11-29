@@ -140,7 +140,8 @@ node scripts/smoke-approval-endpoint.ts
   其余合成「同批没跑」的错误结果。
 - `executeToolCallsSequential` / `executeToolCallsParallel` 删掉 `awaitingApprovalToolCallIds` 形参、
   跳过分支，以及原子准备之后已不可达的 `prepared.failure` 分支；`suspended` 固定 `undefined`。
-  并行路径执行阶段的 `Operation aborted` 与两处 `break` 原样保留（spec E1 只改「中止落在准备中」）。
+  并行路径执行阶段的 `Operation aborted` 与中止那处 `break` 原样保留（spec E1 只改「中止落在准备
+  中」）；失败分支的那处 `break` 随分支一起删除。
 - 文档：`executeToolCalls` 的两条短路（作废 / 停驻）、`abortToolCallBatch`、两条执行路径、
   `toolCallIdsAwaitingApproval`（「据此让整批悬空」）、`ExecutedToolCallBatch.suspended`（整批不执行、
   零结果）。

@@ -6,6 +6,8 @@
 //      因此在工具结果之后而非之前到达会话记录；
 //   2. 停止（abort）只停不弃（ADR-0070）：队列随被停的运行丢掉，悬空调用留在账本里并标记可
 //      继续；点「继续」后它重新过闸门，审批再次出现。
+//   3. 停驻之后把闸打开（ADR-0090 后果 · E4）：问题集空了而队列仍非空。那些消息只有一次由人发起
+//      的运行会来取，所以它不是「忙」——`settle` 必须返回，回归时这里是超时 FAIL 而不是整只脚本挂死。
 //
 //   node scripts/smoke-approval-queue.ts
 //
@@ -277,6 +279,75 @@ process.stdout.write("\nan abandoned approval drops what was queued, and settle 
 	check(
 		"the session still runs after the stop",
 		indexOfText(agent, "assistant", "still works") !== -1,
+		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
+	);
+	await internalsOf(agent).close(sidOf(agent));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 3. 停驻之后把闸打开（ADR-0090 后果 · E4）：队列里还有 followUp，而问题集已经空了——`settle`
+// 仍必须返回。
+//
+// 票 01 把「问题集」收窄成 悬空 ∩ 受闸 之后，这个形状一度被判成「忙」：队列非空、问题集空，也没有
+// 运行会来排空，`settle` / `closeAll` 于是永远不返回。这里的等待带 5 秒超时：回归是 FAIL，而不是
+// 整只脚本挂死。
+// ---------------------------------------------------------------------------------------------------
+
+process.stdout.write("\nopening the gate on a parked run does not leave settle waiting on its queue\n");
+
+{
+	const gate = gatedApi([1]);
+	const agent = await openSession({ approval: { read: true }, modelPort: gate.modelPort });
+	fake.setResponses([
+		fakeAssistantMessage(fakeToolCall("read", { path: "notes.txt" })),
+		fakeAssistantMessage("after the grant"),
+		fakeAssistantMessage("answered the queued message"),
+	]);
+
+	void agent.prompt(sidOf(agent), "read the notes", promptOptions);
+	await untilHeld(gate, 1);
+	await agent.prompt(sidOf(agent), "and also this", promptOptions);
+	gate.release(1);
+	await internalsOf(agent).settle(sidOf(agent));
+
+	const parked = agent.snapshot(sidOf(agent));
+	check(
+		"the run parked with one queued message and one question",
+		parked.queued.length === 1 && parked.pendingApprovals.length === 1,
+		`queued=${parked.queued.length} pending=${parked.pendingApprovals.length}`,
+	);
+
+	// 把闸打开：问题集空了，但队列里那条消息还在等一次由人发起的运行。
+	internalsOf(agent).toolManager.applyToolDefaults({ approval: { read: false } });
+	const ungated = agent.snapshot(sidOf(agent));
+	check("the question is gone once the gate is open", ungated.pendingApprovals.length === 0, JSON.stringify(ungated.pendingApprovals));
+	check("the queued message is still waiting", ungated.queued.length === 1, String(ungated.queued.length));
+	check("and the phase is idle", ungated.phase === "idle", ungated.phase);
+
+	// 直接 await 会让回归挂死整只脚本：5 秒不返回就是 FAIL，然后照常走「继续」把收尾跑完。
+	let timer: NodeJS.Timeout | undefined;
+	const settled = await Promise.race([
+		internalsOf(agent).settle(sidOf(agent)).then(() => "settled" as const),
+		new Promise<"timed out">((resolve) => {
+			timer = setTimeout(() => resolve("timed out"), 5_000);
+		}),
+	]);
+	if (timer !== undefined) clearTimeout(timer);
+	check("settle returns: a parked queue waits for a run, it is not work", settled === "settled", settled);
+
+	agent.resume(sidOf(agent));
+	await internalsOf(agent).settle(sidOf(agent));
+
+	const resumed = agent.snapshot(sidOf(agent));
+	check("continue drained the queue", resumed.queued.length === 0, String(resumed.queued.length));
+	check(
+		"and the tool result landed",
+		indexOfText(agent, "toolResult", "notes.txt") !== -1,
+		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
+	);
+	check(
+		"the model answered the queued message",
+		indexOfText(agent, "assistant", "answered the queued message") !== -1,
 		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
 	await internalsOf(agent).close(sidOf(agent));

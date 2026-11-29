@@ -253,6 +253,10 @@ node scripts/smoke-replay.ts
 
 **回归修复**：无。十条命令首轮即全绿，无需按「实现漏了 spec / 脚本仍按旧语义」二选一动手。
 
+**票 07（E4 补票）与最终复跑**：停驻期间把闸打开后「继续」仍可达（`ticket/07-e4`，结果见
+`issues/07-e4-resume-after-ungate.md` 的「结果」）。07 合入后再跑一次全量：`npm run check` exit 0，
+十条 smoke 全绿，两条既有红与上表同名同数。
+
 **本票的文档改动**
 
 - 交叉引用卫生：`packages/domain/src/agent/tool/manager.ts`、`packages/domain/src/agent/agent.ts`
