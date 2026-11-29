@@ -24,6 +24,11 @@
 （`executeToolCalls` 的第二段与恢复遍各一次，仍不经任何注册表）。决定 2 的三条规则与
 `ReadonlySet<string>` 返回值不变。
 
+**2026-11-29 注（[0090](0090-atomic-tool-batch.md)）**：决定 2 的三条规则（哪些要问人）不变；其中由
+恢复遍处置 deny 的那半——「拒绝只关闭它点名的那一个」——由 0090 取代：答案里任一条 `approved: false`
+即整批作废，已 grant 的也不执行。批停驻时整批不执行、一个结果都不写，`pendingApprovals` 只报悬空里
+受闸的那些。
+
 取代它的是：引擎里与 `prepareRequest` 同级的一次显式声明 `Agent.approveToolCalls`。
 
 ## 背景

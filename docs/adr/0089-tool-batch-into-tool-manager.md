@@ -24,6 +24,10 @@
 `awaitingApprovalToolCallIds`。决定 1–7、三条规则与 `ReadonlySet<string>` 形状不变——旧名字读起来像
 「去批准这些调用」，而它只回答「哪些要问人」。本篇与 0087 里描述过去的句子保留旧名。
 
+**2026-11-29 注（[0090](0090-atomic-tool-batch.md)）**：决定 1 里 `executeToolCalls` 的语义句由 0090
+取代——三步变成「准备 → 判定（作废 / 停驻 / 全跑）」：准备失败即整批作废，有受闸调用即整批停驻，两条
+短路都不发生才执行，进入即全跑。住址、`ToolBatchContext`、`emit` 出口与恢复遍的配对续跑不变。
+
 ## 背景
 
 [0072](0072-tool-chain-retired.md) 把 `ToolChain` 收回 `Agent` 私有方法之后，`agent.ts` 里留下一整段
