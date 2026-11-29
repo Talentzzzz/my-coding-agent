@@ -74,10 +74,11 @@ wire / mux 帧、逐条允许 / 拒绝的卡片，以及恢复遍按 `toolCallId
    报受闸的那些，端点的答案覆盖校验也只看它们。派生仍是账本 + 快照设置，不新增簿记字段。
 
 这两侧都不需要新簿记。问题集不是存下来的「这批里哪些是问题」，而是**现算**：
-`Agent.danglingApprovals(session)` 把账本里的悬空调用（`danglingToolCallsOf`）与
-`approvalToolsOf(this.approvalsOf(session))` 给出的受闸工具名集合求交，`danglingApprovalsOf` 多收
-一个 `ReadonlySet<string>` 形参；快照与 `pendingApprovals` 走同一处，所以「悬空」与「问题」永远是
-同一次读取的两个投影。闸门也不再是需要重新问的 hook：0087 之后它就是设置里的 `approval` 映射
+`Agent.danglingApprovals(session)` 取 `approvalToolsOf(this.approvalsOf(session))` 作为受闸工具名
+集合，`danglingApprovalsOf` 多收一个 `ReadonlySet<string>` 形参，只报悬空调用里名字落在集合中的
+那些；快照与 `pendingApprovals` 走同一处，所以「悬空」与「问题」永远是同一次读取的两个投影。恢复遍
+要的是全部悬空调用（`danglingToolCallsOf`），它仍然不过这道筛子。闸门也不再是需要重新问的 hook：
+0087 之后它就是设置里的 `approval` 映射
 （0086 写作时还是 `before_tool` 处理器），按名字过滤是纯的，而这张映射本来就被每批现读一次、随
 `ToolBatchContext.approval` 交给工具服务（0089）。于是 0086 列出的两条代价——引状态、重问闸门——
 在这里都不成立：没有新字段，也没有一次钩子调用。

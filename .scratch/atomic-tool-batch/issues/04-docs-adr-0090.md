@@ -1,7 +1,7 @@
 # 04 文档：ADR-0090 与四处同步
 
 Type: task
-Status: ready-for-agent
+Status: done
 Blocked by: 无（可与 01、05 并行）
 
 ## 目标（一句话）
@@ -73,3 +73,40 @@ node scripts/check-tokens.ts packages/web/src/tokens.css packages/web/src/style.
 - 自检：`grep -rn "其余照跑\|照跑" docs/ AGENTS.md CONTEXT.md`（中文，用编辑器工具或 rg 均可）——
   只允许出现在描述**过去**或被取代语义的句子里，且同句带 0090 链接。
 - 收尾：`Status: done`，`## 结果` 列出新增/改动的文件与自检结论。
+
+## 结果
+
+2026-11-29 · 分支 `ticket/04-docs`。
+
+**新增 / 改动**
+
+- 新增 `docs/adr/0090-atomic-tool-batch.md`：五条不变量、两条短路点（`executeToolCalls` /
+  `recoverPendingToolCalls`）、中止不属短路、对 0086 否掉那一侧的正面回应（问题集 = 悬空 ∩ 快照设置里的
+  受闸名，现算；不引状态、不重问 hook）、同行对照（Gemini CLI / Claude Code / Codex）、后果（可观察的
+  变慢、一次笔误多一轮、E3–E6）与不可逆性。
+- `docs/adr/0086-batch-approval-per-call-decisions.md`：顶部 2026-11-29 注（决定 3 / 4 与「后果」代价一）。
+- `docs/adr/0087-approval-is-an-explicit-step.md`：顶部注（决定 2 的 deny 半）。
+- `docs/adr/0089-tool-batch-into-tool-manager.md`：顶部注（决定 1 的 `executeToolCalls` 语义句）。
+- `docs/adr/0005-stateless-session-architecture.md`：§5 派生化注记（指向 0090）。
+- `docs/adr/README.md`：加 0090 行；0086 行补 0090 取代注。
+- `docs/architecture.md`：循环第 5 步、扩展点审批条、决策表审批行。
+- `AGENTS.md`：`approval` 条目。
+
+**验证**
+
+- `npm run check` exit 0（合并 `integration/atomic-tool-batch` 前后各一次；tsc ×2、check-tokens、
+  check-layering 全绿）。
+- `node scripts/check-tokens.ts packages/web/src/tokens.css packages/web/src/style.css` exit 0
+  （`tokens ok: 137 defined, 111 referenced`）。
+- 自检 `照跑` / `其余照`：命中的是无关语义（`architecture.md:366` 的 compaction「照跑」、0002 / 0074 的
+  「其余照旧」）；审批语义的旧措辞只留在 0086 / 0087 正文与 0086 的 README 行（被取代的历史描述，各自
+  带 0090 注 / 链接）。新增与改写的段落里没有「同批其余照跑」的说法。
+- `CONTEXT.md`：无跨引用——全文 4 处审批相关提及（`:11`、`:45`、`:58-59`）都不描述短路语义，未改。
+- 本票自己的提交零源码 / smoke / web / spec 改动（合并带的改动来自票 01、05）。
+
+**与票的偏离**
+
+- 循环第 5 步原文的「`afterToolCall` 跑 `after_tool`」在 hook 面退场（0088）后已是死句；按新语义重写
+  该步时一并删除，否则同一句会既描述已删的接缝、又描述新批语义。
+- 0005 §5 采用顶部同格式注记（票允许「改措辞或用同格式注记」），未动正文；权威说法在 0090。
+
