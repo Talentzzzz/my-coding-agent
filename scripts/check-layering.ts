@@ -8,7 +8,7 @@
 //   R1b 成员禁令——trigger 不得拼写的成员访问：原 `check-server-facade` 的
 //       bannedMembers 面随 server 包退役迁到这里继续扫（spec §6；ADR-0012/0023 族——会话操作
 //       走 Agent 公开面，hold 簿记对传输层与应用层零感知）。
-//   R2  子包隔离——domain/src/agent/ 的八个子包（context / hooks / instructions / model /
+//   R2  子包隔离——domain/src/agent/ 的七个子包（context / instructions / model /
 //       session / skill / systemprompt / tool；model 子包随 ADR-0054 回归：模型簇的持有者与行/目录
 //       管理词汇住这里，ADR-0053 起不再管理发请求）只准 import 根
 //       types.ts、根 agent-repository.ts、根 model-port.ts、根 model-wire.ts（票 01 的词汇半）、
@@ -16,9 +16,9 @@
 //       import，哪怕单向（spec §6 R2、§2.2；context 子包 2026-11-22 自
 //       session 拆出，ADR-0037；曾并入 session，ADR-0031；prompt 包并入，ADR-0032；同日再拆成
 //       systemprompt / instructions，ADR-0038——两者的组合点住编排层 `agent.ts` 的
-//       `prepareRequest`（ADR-0039 取消了根上的中间文件），所以没有新增跨包边；hooks 子包同日自
-//       agent 根的 hooks.ts 立起，ADR-0041——写边界的字节上限折回 `agent.ts` 而非进子包，正是这条规则的
-//       后果：它要复用 tool 包的 `truncate`，两个包都装不下它；skill 子包 2026-11-22 立起，ADR-0042
+//       `prepareRequest`（ADR-0039 取消了根上的中间文件），所以没有新增跨包边；写边界的字节上限折回
+//       `agent.ts` 而非进子包，正是这条规则的后果：它要复用 tool 包的 `truncate`，两个包都装不下它；
+//       skill 子包 2026-11-22 立起，ADR-0042
 //       ——清单进 prompt 的那一次调用同样住 `prepareRequest`，清单带文件路径、模型用 `read` 读
 //       正文，所以 tool/ 里没有 skill 工具）。被别的子包
 //       消费的定义独占在根——
@@ -132,14 +132,14 @@ function normalize(path: string): string {
 	return path.replaceAll("\\", "/");
 }
 
-// R2 的扫描面：domain/src/agent/ 下的八个子包目录，与子包向上的四处合法住址（根 types.ts、根
+// R2 的扫描面：domain/src/agent/ 下的七个子包目录，与子包向上的四处合法住址（根 types.ts、根
 // agent-repository.ts——端口归一文件，ADR-0034；根 model-port.ts——模型端口的归一文件，spec：
 // 模型端口；根 model-wire.ts——模型词汇的内核文件，票 01）。agent 根不是子包：`agent.ts` 从不被任何子包
 // import，所以它能同时 import 三个 prompt 子包（systemprompt / instructions / skill）、把它们串起来
 // （ADR-0039、ADR-0042），也能 import tool 包的
-// `truncate` 做写边界的兜底（折进 `agent.ts` 的写边界一节，ADR-0041）。
+// `truncate` 做写边界的兜底（折进 `agent.ts` 的写边界一节）。
 const domainAgentDir = resolve(packagesRoot, "domain", "src", "agent");
-const subpackageDirs = ["context", "hooks", "instructions", "model", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
+const subpackageDirs = ["context", "instructions", "model", "session", "skill", "systemprompt", "tool"].map((name) => normalize(resolve(domainAgentDir, name)));
 const rootTypesFile = normalize(resolve(domainAgentDir, "types.ts"));
 const rootRepositoryFile = normalize(resolve(domainAgentDir, "agent-repository.ts"));
 const rootModelPortFile = normalize(resolve(domainAgentDir, "model-port.ts"));

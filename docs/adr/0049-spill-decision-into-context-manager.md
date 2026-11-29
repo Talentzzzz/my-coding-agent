@@ -7,6 +7,9 @@ tsc；`smoke-tools` 全绿，含 spill 四条断言）
 不取代：0037 的搬包（session → context）、[0036](0036-agent-repository-one-interface.md) 的
 `writeIfAbsent` 端口、[0041](0041-hooks-subpackage.md) 的写边界兜底。
 
+**2026-11-29 注**：`archiveToolResult` 已随 hook 面整体删除（[0088](0088-hook-surface-retired.md)）；
+`spillIfOversized`、`spillPathFor` 与写边界原样。
+
 ## 背景
 
 [0037](0037-context-split-from-session.md) 把超大结果归档搬进 `context/`，理由是它与阶梯回答同

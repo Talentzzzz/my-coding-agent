@@ -9,7 +9,6 @@ import { join } from "node:path";
 // 上下文」），只是时机在结果诞生的那一刻；两处判定同住 `ContextManager`（2026-11-23，ADR-0049），
 // 本文件只剩纯机械：门槛、路径推导、头尾折视图——没有状态、不碰端口、不碰 node:fs。
 import type { ToolResultContent } from "../types.ts";
-import type { AgentRepository } from "../agent-repository.ts";
 
 /**
  * 完整正文离开 context、移入文件的 tool result 大小门槛。
@@ -90,33 +89,3 @@ export function spillView(toolResultContent: ToolResultContent, text: string, re
 	return [{ type: "text", text: `${head}${omitted}${tail}` }, ...toolResultContent.filter((block) => block.type !== "text")];
 }
 
-/**
- * 把一个工具结果整体归档，并以 `after_tool` 处理器返回的内容作答。
- *
- * 这是**写侧决定**在 hook 里的显式入口：hook 已经决定要约束这一条结果，所以它不问门槛、直接归档。
- * 写边界上那次自动判定不在这里——它是 {@link ContextManager.spillIfOversized}，两者共用本文件的
- * 路径推导与折视图。
- *
- * 这条接缝现在承载的写侧规则是：**改写即定稿**——账本保存的正是处理器返回的内容，所以要约束一个
- * 结果，全文必须先去别处。这里就是那个别处，一次调用完成：它把结果的文本整体写在工作目录之下
- * （`.my-agent/tool-results/`，与写边界自己兜底相同的路径推导），并以点名该文件的头尾视图作答，
- * 需要其余部分的模型自己去读回来。文件写不下的结果原样返回，而不是「截断+一个不存在的路径」
- * ——写边界仍会约束它。
- *
- * `cwd` 由处理器自己提供：hook 事件只点名会话，归档到哪个目录是处理器闭包里的事。
- * 归档端口由编排层递入（构造注入，实例归它持有）。
- *
- * ```ts
- * hooks.on("after_tool", (event) => archiveToolResult(event, cwd, agentRepository));
- * ```
- */
-export function archiveToolResult(
-	event: { sessionId: string; toolCallId: string; toolName: string; content: ToolResultContent },
-	cwd: string,
-	agentRepository: AgentRepository,
-): { content: ToolResultContent } {
-	const text = spillText(event.content);
-	const { absPath, relPath } = spillPathFor(cwd, event.sessionId, event.toolName, event.toolCallId);
-	if (!agentRepository.writeIfAbsent(absPath, text)) return { content: event.content };
-	return { content: spillView(event.content, text, relPath, SPILL_KEEP_CHARS) };
-}

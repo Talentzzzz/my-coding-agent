@@ -28,6 +28,7 @@ import {
 	type Agent,
 	type Tool,
 	type Session,
+	type SessionState,
 	type ModelConfig,
 	type ToolManager,
 } from "@my-agent/domain";
@@ -267,16 +268,16 @@ process.stdout.write("\ndangling calls no answer names are closed before the fir
 	await internalsOf(agent).close(sidOf(agent));
 }
 
-// 恢复机器自己的面：每个 run 第一次请求之前都会调用它（ADR-0072 起是 `Agent` 的私有方法），这里
-// 经 agent-internals 的探针直接驱动——不经过编排层、也不开一次 run。
+// 恢复机器自己的面：每个 run 第一次请求之前都会调用它（ADR-0089 起归 `ToolManager`），这里经
+// agent-internals 的探针直接驱动——不经过编排层、也不开一次 run。
 process.stdout.write("\nthe recovery pass on its own: orphans closed, continues re-gated, grants run\n");
 
 {
 	const dangling = fakeAssistantMessage(fakeToolCall("read_fixture", { path: "a.txt" }, { id: "call_x" }));
-	// 一个恢复趟能解析的工具，所以拦住它的是一次重新挂起的门——而不是一个缺失的工具，那种
-	// 机器在任何 hook 运行之前就应答了。恢复机器（ADR-0072 起）执行读它身上的表、闸门读它身上的
-	// hooks 注册表，所以工具以 fixture 而不是 `read` 命名（六个内置工具已经应答的名字会被表本身
-	// 拒绝）、经 openSession 的 test-only 表缝递入；闸门裁决按需注册、用完即摘。
+	// 一个恢复趟能解析的工具，所以拦住它的是审批——而不是一个缺失的工具，那种机器在审批之前就
+	// 应答了。恢复机器执行读工具服务持有的表、审批读引擎递进来的映射（ADR-0087、ADR-0089），所以
+	// 工具以 fixture 而不是 `read` 命名（六个内置工具已经应答的名字会被表本身
+	// 拒绝）、经 openSession 的 test-only 表缝递入；受闸与否则按用例改那份映射。
 	/** fixture 自己的代码被进入了多少次——"被拒"读作"没有运行"。 */
 	let ranFixture = 0;
 	const tool: Tool = {
@@ -295,51 +296,49 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 	toolManager.register(tool);
 	const agent = await openSession({ toolManager });
 	const internals = internalsOf(agent);
-	const recover = internals.recoverPendingToolCalls.bind(internals);
+	// 恢复遍收会话状态、运行账本与这次恢复的纯数据（ADR-0083、ADR-0084）：id、cwd 与事件出口都从
+	// 账本上现取，所以探针自己造一只不进表的 live 半，把这次练习的账本作为实参递进来——恢复遍照生产
+	// 写事件与结果，只是没有编排层、也没有一次 run。练习只断言落下的结果消息，不观察事件流。
+	const recoverState = internals.sessionStateOf(bagOf(agent));
+	// 恢复遍本身归工具服务（ADR-0089）：声明面、cwd、审批映射与事件出口由编排层的上下文打包，
+	// 探针拿到的 `toolBatchOf` 与生产是同一条路——事件仍经 `dispatchEvent` 落账，只是没有一次 run。
+	type RecoverArgs = Parameters<ToolManager["recoverPendingToolCalls"]>;
+	const recover = (
+		sessionState: SessionState,
+		session: Session,
+		dangling: RecoverArgs[0],
+		recovery: RecoverArgs[1],
+		tools: readonly Tool<any>[],
+		signal: AbortSignal | undefined,
+	) =>
+		toolManager.recoverPendingToolCalls(dangling, recovery, internals.toolBatchOf(sessionState, session, tools, signal));
 
 	// 一次 run 会声明的工具面：这里只有那个 fixture——解析对着本请求声明过的数组按名查
 	// （ADR-0016），调用只能落到声明过的名字上。所以每个用例供给自己的声明面，而不是一张表加
 	// 一份名单。
-	const declared = [tool];
+	const tools = [tool];
 
-	/** 恢复趟的事件出口：本练习只断言落下的结果消息，不观察事件流。 */
-	const emitted = (): void => {};
+	/** 夹具的受闸与否就写在审批映射里：改它等于开关这道闸门，而审批读的是同一份活视图。 */
+	const gateFixture = (gated: boolean): void => toolManager.applyToolDefaults({ approval: { read_fixture: gated } });
 
-	/** 调用抵达门的次数，让"在门之前被拒"可观察。 */
-	let gatesAsked = 0;
-	/** 应答"挂起"、并统计自己被问过几次的门：经注册表临时装上。 */
-	const suspendWhileAsked = internals.hooks.on("before_tool", () => {
-		gatesAsked += 1;
-		return { suspend: true };
-	});
-
-	const on = await recover(
-		danglingToolCallsOf([dangling]),
-		undefined,
-		declared,
-		sidOf(agent),
-		process.cwd(),
-		undefined,
-		emitted,
-	);
+	const on = await recover(recoverState, bagOf(agent), danglingToolCallsOf([dangling]), undefined, tools, undefined);
 	check(
 		"an unanswered orphan is closed with the sweep's sentence",
 		on.messages.some((message) => message.role === "toolResult" && textOf(message).includes("was left unanswered")),
 		JSON.stringify(on.messages.map((message) => `${message.role}:${textOf(message)}`)),
 	);
 
-	// 纯「继续」没有答案：悬空调用走正常闸门重新执行（ADR-0070），再次挂起的门让恢复就地停下——
-	// 不写任何结果，run 在自己的请求之前结束，与活批次被挂起时一模一样。门能被问到的唯一前提
-	// 是调用先解析到了实例：fixture 在声明面上，所以拦截它的是门，而不是"未知工具"——那条
-	// 错误在任何门运行之前就应答了。
+	// 纯「继续」没有答案：悬空调用重新过审批（ADR-0070），受闸就再次挂起——不写任何结果，run 在
+	// 自己的请求之前结束，与活批次被挂起时一模一样。能走到审批的前提是调用先解析到了实例：fixture
+	// 在声明面上，所以拦住它的是审批，而不是"未知工具"——那条错误在审批之前就应答了。
+	gateFixture(true);
 	const resuspended = await recover(
+		recoverState,
+		bagOf(agent),
 		danglingToolCallsOf([dangling]),
 		{ resume: true },
-		declared,
-		sidOf(agent),
-		process.cwd(),
+		tools,
 		undefined,
-		emitted,
 	);
 	check(
 		"re-suspended: the continued call stayed a question and nothing was written",
@@ -349,22 +348,17 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 			messages: resuspended.messages.map((message) => message.role),
 		}),
 	);
-	/** 这个用例留下的计数：下面两趟以它为基准测差值。 */
-	const gatesAfterResuspend = gatesAsked;
-	// 这扇门只属于上一个用例——grant 的用例不该再被它拦住。
-	suspendWhileAsked();
 
 	// 一个这次 run 未曾声明的名字的 grant：只有声明面不同——调用被以未知名字得到的那句话关闭，
 	// fixture 自己的代码从未被进入。这正是声明面回答的那一半：表持有工具，而拒绝 run 的是本请求
-	// 声明过什么；解析在闸门之前，grant 的旁路（ADR-0072）轮不到它。
+	// 声明过什么；解析在审批之前，所以这一趟连审批都走不到，grant 的旁路也轮不到它。
 	const outside = await recover(
+		recoverState,
+		bagOf(agent),
 		danglingToolCallsOf([dangling]),
 		{ answers: { call_x: { approved: true } } },
 		[],
-		sidOf(agent),
-		process.cwd(),
 		undefined,
-		emitted,
 	);
 	const closedOutside = outside.messages[0];
 	check(
@@ -372,28 +366,25 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 		outside.messages.length === 1 && closedOutside?.isError === true && textOf(closedOutside).includes("Tool read_fixture not found"),
 		JSON.stringify(outside.messages.map((message) => textOf(message))),
 	);
-	// 门被上面重新挂起的那趟问过——「继续」那个用例——而这趟不得给它加数：在门之前发生的拒绝
-	// 让计数停在原处。
-	check("and the gate was not asked about it", gatesAsked === gatesAfterResuspend, `${gatesAfterResuspend} -> ${gatesAsked}`);
+	check("and it was never a question", outside.suspended !== true, JSON.stringify({ suspended: outside.suspended }));
 	check("with the fixture's own code never entered", ranFixture === 0, String(ranFixture));
 
-	// grant 即授权（ADR-0072 的旁路）：答案点名的调用不再过 before_tool——用户已经对这次调用做出
-	// 了裁决，再问一遍只会让恢复遍原地打转。fixture 得以真的运行，结果照常落账。
+	// grant 即授权（ADR-0087 的旁路）：答案点名的调用不进审批那一步——用户已经对这次调用做出了
+	// 裁决，再问一遍只会让恢复遍原地打转（审批映射仍闸着它，而 grant 只对这一次）。fixture 得以
+	// 真的运行，结果照常落账。
 	const granted = await recover(
+		recoverState,
+		bagOf(agent),
 		danglingToolCallsOf([dangling]),
 		{ answers: { call_x: { approved: true } } },
-		declared,
-		sidOf(agent),
-		process.cwd(),
+		tools,
 		undefined,
-		emitted,
 	);
 	check(
-		"a granted call runs without re-asking the gate",
+		"a granted call runs without being asked again, even with the gate on",
 		granted.messages.length === 1 &&
 			granted.messages[0]?.isError !== true &&
-			textOf(granted.messages[0]).includes("ran") &&
-			gatesAsked === gatesAfterResuspend,
+			textOf(granted.messages[0]).includes("ran"),
 		JSON.stringify(granted.messages.map((message) => textOf(message))),
 	);
 	check("and the fixture's own code ran", ranFixture === 1, String(ranFixture));

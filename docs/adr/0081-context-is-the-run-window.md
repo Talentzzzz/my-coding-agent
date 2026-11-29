@@ -14,6 +14,19 @@
 0002 的排队消息落盘点、0066 的 `InputWriteError`、0078 的「入参只带值、不带句柄与状态」、0079 的恢复遍
 与三变体、0035 的「视图由 infra 投影、记录动词住 context 包」全部成立。
 
+注记（2026-11-29）：决定 3 与决定 5 里「`runLoop(input)` 只有一个入参」的字面由
+[0082](0082-runinput-retired-two-arguments.md) 取代——循环收 `(sessionState, context)` 两个实参，会话状态
+不再按 id 从表里现取；上面「没有被取代的」列举里 0078 的「不带状态」半也随之退场（「不带句柄与回调」不变）。
+决定 5 的其余（账本挂会话状态、入口放 `finishRun` 拿）与决定 1 / 2 / 4 / 6 不变。
+
+注记（2026-11-29）：决定 5 的**落点**随后也由 [0084](0084-run-ledger-is-a-parameter.md) 取代——账本从
+`SessionState.session` 移出，成为 `runLoop` 与其机件的实参；决定 1 / 2 / 3 / 4 / 6（窗口、落账即入窗、
+压缩写回、两处守卫）全部成立。
+
+注记（2026-11-29）：决定 3 里「`newMessageList` 仍是『这次运行产出的消息』」那一句由
+[0085](0085-agent-end-carries-nothing.md) 取代——清单与返回值一起退场，`agent_end` 不再带载荷；决定 3
+的「循环只读写窗口」本身不变。
+
 ## 背景
 
 0080 把消息赶出了入参：`RunInput.context` 只剩 `system` + `tools`，`messages` 每轮由 `prepareRequest`

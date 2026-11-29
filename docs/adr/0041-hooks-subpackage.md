@@ -3,6 +3,9 @@
 日期：2026-11-22 · 状态：已接受，**已落地**（`npm run check` 绿——五模块 R1、七子包 R2；smoke-session /
 smoke-tools / smoke-sessions / smoke-approval 全绿；公开面、wire、盘上格式与行为零变化）
 
+**2026-11-29：本 ADR 已被 [0088](0088-hook-surface-retired.md) 整体取代**——hook 面退场，本子包删除，
+下面全部内容仅作历史。
+
 不取代任何 ADR——是对 [0030](0030-five-module-layering.md) / [0037](0037-context-split-from-session.md) /
 [0038](0038-prompt-split-systemprompt-instructions.md) 子包清单的**增补**（第七个），并就地判定形状半继续
 住根 `types.ts`（0033 的跨包词汇条款）。

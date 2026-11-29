@@ -1,8 +1,8 @@
 // agent 包的限界上下文（分层重构 §2.3、ADR-0033）：本模块是 agent 包**唯一**的类型之家——消息与
 // tool result 的词汇、`Tool`、模型事实族、无自然属主的政策常量
 // （`ARG_TRIM_TOOLS` 一族、压缩检查点标签 `COMPACTION_SUMMARY_*`）、引擎契约、编排层与设置组合，
-// 以及（2026-11-24 起）八个子包原先各自 types.ts 里的全部形状——context 的服务输入产物、hooks 的
-// 接缝契约、instructions / skill / systemprompt 的形状、session 的行/分支族与袋、tool 的 diff 报告
+// 以及（2026-11-24 起）子包原先各自 types.ts 里的全部形状——context 的服务输入产物、
+// instructions / skill / systemprompt 的形状、session 的行/分支族与袋、tool 的 diff 报告
 // 与工具自用类型。子包不再有自己的 types.ts（ADR-0043 的「单主子包类型的家」被这一条取代），一律
 // `import ... from "../types.ts"`。
 //
@@ -422,11 +422,6 @@ export interface Tool<TParameters extends TSchema = TSchema, TDetails = unknown,
 	 */
 	settingsKey?: keyof ToolDefaults;
 	/**
-	 * schema 校验之前对原始 tool call 参数的可选兼容垫片。
-	 * 必须返回一个匹配 `TParameters` 的对象。
-	 */
-	prepareArguments?: (args: unknown) => Static<TParameters>;
-	/**
 	 * 成功 result 中 `structuredContent` 的 JSON Schema。声明了它的工具应当始终设置
 	 * `structuredContent`。
 	 */
@@ -477,13 +472,11 @@ export interface ToolResult<T = JsonValue | undefined> {
 	/**
 	 * 不抛异常地报告失败。模型看到的 `content` 是一个错误 result，如同抛出的错误，但 `details` 和
 	 * `structuredContent` 为 UI 和程序化调用方保留。
+	 *
+	 * 引擎自己合成的错误结果（未知工具、闸门拦截、中止、截断、抛出）也置位它，所以消费方看到置位时
+	 * 不能假定它出自某个工具的作者。
 	 */
 	isError?: boolean;
-	/**
-	 * 提示 agent 应在当前工具批次之后停止。
-	 * 只有批次中每个已收尾的 tool result 都设为 true 时才会提前终止。
-	 */
-	terminate?: boolean;
 }
 
 /**
@@ -493,7 +486,21 @@ export interface ToolResult<T = JsonValue | undefined> {
  */
 export type ToolUpdateCallback<T = unknown> = (toolResult: ToolResult<T>) => void;
 
-/** 工具结果如何携带内容：按顺序排列的文本与图片块（原 hooks.ts 的派生别名，随共享内核入住）。 */
+/**
+ * 一次调用校验的结果：通过了没有，没通过的话给模型的那条错误结果是什么。
+ *
+ * 校验（名字在不在本轮的名单里、参数合不合工具的 schema）不通过时不是一个异常，而是这个类型——
+ * 那条结果就是模型读到的东西，与工具自己抛出后落成的那条同形。通过的调用不携带参数：校验不改写
+ * 参数，交给工具的就是这条调用自己的 `arguments`。
+ */
+export interface ValidatedResult {
+	/** 校验是否通过。 */
+	ok: boolean;
+	/** 没通过时给模型的错误结果：通过时为 undefined。 */
+	failure?: ToolResult<unknown>;
+}
+
+/** 工具结果如何携带内容：按顺序排列的文本与图片块（随共享内核入住）。 */
 export type ToolResultContent = ToolResult<unknown>["content"];
 
 // 工具改动的 diff 报告（`DiffLine` / `FileDiff`）与工具的其余自用形状同住本模块文末的 tool 节
@@ -718,13 +725,6 @@ export interface RunRecoveryOptions {
 	resume?: boolean;
 }
 
-/** hooks 运行完毕后一次工具调用的最终结果。 */
-export interface ToolCallOutcome {
-	toolCall: ToolCall;
-	result: ToolResult<unknown>;
-	isError: boolean;
-}
-
 /**
  * 一次运行为 UI 更新发出的事件。
  *
@@ -733,7 +733,7 @@ export interface ToolCallOutcome {
  */
 export type AgentEvent =
 	| { type: "agent_start" }
-	| { type: "agent_end"; messages: Message[] }
+	| { type: "agent_end" }
 	// 轮次生命周期——一轮是一次 assistant 响应加上随之的工具调用/结果
 	| { type: "turn_start" }
 	| { type: "turn_end"; message: Message; toolResults: ToolResultMessage[] }
@@ -764,20 +764,12 @@ export type AgentEvent =
 	  }
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError: boolean };
 
-/**
- * 一次运行的事件去向（自 agent.ts 收编）。
- *
- * 被 await，所以运行只在它发出的东西被处理完之后才安顿；箭头本身由 `Agent` 关在 live 半与
- * 会话记录上，运行只是带着走。
- */
-export type AgentEventSink = (agentEvent: AgentEvent) => Promise<void> | void;
-
 // ============================================================================
 // 编排的类型之家（2026-11-22 类型归拢：agent 根八个文件的导出类型随 JSDoc 搬进本节）
 //
-// 一次运行的生命周期（队列、live 半、事件面、hooks 三动词）与编排层的装配契约（AgentConfig、
+// 一次运行的生命周期（队列、live 半、事件面）与编排层的装配契约（AgentConfig、
 // 两个 options 与工厂 options）、投影（快照族）与设置组合。定义原属主文件只留运行期值——
-// 构造器、投影函数、hooks 注册表——类型的唯一事实源从这一节起算。
+// 构造器、投影函数——类型的唯一事实源从这一节起算。
 // ============================================================================
 
 /**
@@ -820,8 +812,8 @@ export interface ActiveRun {
  *
  * 持久的那一半刻意不在这里（ADR-0013）：会话记录是一对文件，每个需要它的操作都现开现放——run 在
  * 开头开一份并持有到结束，命令开一份只持有一个调用的长度。这里剩下的正是文件回答不了的：排了什么队、
- * 在跑什么、还没落盘的是什么。运行的那只账本**在**这里（ADR-0081）：它只在运行期间有值，入口放、
- * 收尾拿，所以空闲的会话状态仍然准确回答「这个会话此刻没在做什么」。
+ * 在跑什么、还没落盘的是什么。运行的那只账本也不在这里（ADR-0084）：它是这次运行的写目标，从入口
+ * 作为实参进引擎，所以空闲的会话状态仍然准确回答「这个会话此刻没在做什么」。
  *
  * 它不携带会话 id（ADR-0075）：表以 id 为键持有它（`Agent.sessionStateMap`），而键在取出之后就不跟着
  * 走了——需要 id 的方法显式收一个字符串，需要内容的方法收这一只。
@@ -847,14 +839,6 @@ export interface SessionState {
 	followUpQueue: PendingMessageQueue;
 	/** 在飞的 run，session 空闲时没有。 */
 	activeRun?: ActiveRun;
-	/**
-	 * 这次运行的账本（写目标）：入口在登记运行时放进、运行收尾时拿掉（ADR-0081）。
-	 *
-	 * 必须与入口打开的那只是同一只——按 id 重开一份副本写不到 leaf 与出生标记上，`persist: false`
-	 * 的会话更没有文件可开（ADR-0076）。它只在运行期间有值，所以放在这里不改变「空闲的会话状态
-	 * 只回答这个会话此刻没在做什么」；`RunInput` 因此不用带袋（ADR-0078）。
-	 */
-	session?: Session;
 	/** run 正在写的 assistant 消息，空闲时没有。 */
 	partial: Message | undefined;
 	/** 在飞的 run 的流式来源模型，空闲时没有。 */
@@ -1064,10 +1048,6 @@ export interface GlobalSubscription {
 	gone?(sessionId: string): void;
 }
 
-// hooks 的形状半（`HookMap` / `HookName` / `HookEvent` / `HookResult` / `Hooks`）随 2026-11-24 的
-// 合并住本模块文末的 hooks 节（机制仍住 hooks 子包的 registry.ts、ADR-0041）：编排层与宿主的契约
-// 归本模块，下面 `AgentConfig` 与工具链裁决签名直接引用它们，不再有 type-only 的跨文件边。
-
 /**
  * 一次运行的起点：打开它的那条消息，或恢复用来关闭悬空调用的答案（自 agent.ts 收编）。
  *
@@ -1083,51 +1063,6 @@ export type RunStart =
 	| { prompt: Message; answers?: undefined; resume?: undefined }
 	| { prompt?: undefined; answers: Record<string, ToolCallAnswer>; resume?: undefined }
 	| { prompt?: undefined; answers?: undefined; resume: true };
-
-/**
- * 一次运行的入参：三个槽位（ADR-0071、[0074](adr/0074-runinput-scope-scalars.md)、
- * [0078](adr/0078-runinput-carries-no-live-half.md)、
- * [0079](adr/0079-start-fenced-off-from-the-loop.md)、
- * [0081](adr/0081-context-is-the-run-window.md)）——运行要用的服务全在 `Agent` 自己身上，这里只递
- * 两个作用域值（会话 id 与工作目录）与**整只请求窗口**（`Context`：messages + system + tools）。
- * `messages` 是运行袋投影的那只数组本身，入口装好之后由循环与 `prepareRequest` 就地推进，不是每轮
- * 重放出来的副本。**没有任何对象带方法，也没有账本，也没有会话状态**：账本挂在会话状态上（ADR-0081，
- * `runLoop(input)` 只有一个入参），会话状态由循环开头按 `sessionId` 从表里现取。
- *
- * 起点也不进来（ADR-0079）：`RunStart` 的三个变体在入口就被兑现成「恢复遍跑完的账本 + 一条要不要写
- * 的消息」，循环只认识队列与请求。三个变体里只有 `prompt` 那个有消息要写，而那条消息的写盘与回显都
- * 归入口（`runFromStart`，ADR-0080）；另外两个（审批答案、「继续」）的产物已经作为工具结果在账本里。
- *
- * 会话状态不进这里（ADR-0078）：循环自己的身体只用它五个字段——模型槽位、在飞运行、两条队列、
- * 挂起位——另外三个（`partial`、`retrying`、`retryAttempt`）只被循环接上的事件 sink 与重试泵读。
- * 把整只袋当槽位递，签名就替这层边界宣称了一件它管不着的读：入参看起来是「这次运行的值」，而这只
- * 袋是会话在进程里的那一半，循环只是它的写者之一。
- *
- * 其余一切（模型、工具链、事件出口、固定开销）由循环开头从 `this`、会话状态与两个作用域值上现取
- * 一次、整轮固定（ADR-0069 的冻结语义不变，住址从入口移到循环开头）：运行期间再改磁盘上的全局设置，
- * 下一次运行才生效。随消息变化的东西——账本视图、压缩阶梯、`context` hook 的改写、system 消息组装
- * ——仍由循环按请求现做。运行局部的机械（abort controller、重试泵、两个闸门）不进这里。
- */
-export interface RunInput {
-	/**
-	 * 这次运行属于哪个会话：也是它从表里取会话状态、交给工具执行的键。
-	 *
-	 * 会话状态不携带 id（ADR-0075），所以每次运行的 `sessionId` 与 `cwd` 是入口显式递进来的值，
-	 * 不做派生（ADR-0076）。
-	 */
-	sessionId: string;
-	/** 会话的工作目录，绝对路径：相对路径基准与命令起点。会话记录上有同一份，运行只带这一个值。 */
-	cwd: string;
-	/**
-	 * 请求窗口（`Context` 三样：messages + system + tools），入口在循环之前拼好（ADR-0081）。
-	 *
-	 * `system` 与 `tools` 整轮不变：入口折好的 `basePrompt` 与请求携带的声明数组（后者也是执行链
-	 * 解析所依据的同一份，ADR-0011）。`messages` 是**运行袋投影的那只数组本身**——不是副本、也不
-	 * 每轮重放：每一次落账都由 `adoptAppend` 原地推进它，压缩的结果由 `prepareRequest` 把窗口重新
-	 * 指向新视图（ADR-0081）。循环只认这一只窗口。
-	 */
-	context: Context;
-}
 
 /** 一次请求的工具面：活跃名单与同一派生查表所得的声明数组，一次派生（ADR-0011，自 agent.ts 收编）。 */
 export interface ActiveTools {
@@ -1155,7 +1090,7 @@ export type DanglingToolCall = {
  * {@link Agent.assembleSessionState}。
  *
  * 这些字段没有一个是会话*状态*。本类协调的服务——账本、各设置簇的持有者（模型目录、UI 视图、
- * 工具表、接缝、prompt builder、传输层）——各自持有自己的纯数据状态
+ * 工具表、prompt builder、传输层）——各自持有自己的纯数据状态
  * （ADR-0005 §1–2）；曾经是 `Agent` 私有会话字段的东西已不在：运行期瞬态是运行自己的局部变量
  * （ADR-0005 §5），审批从账本派生，时间戳从文件派生，装配则骑在 open 收进本类所持那张表的状态上
  * （ADR-0013）。
@@ -1195,13 +1130,6 @@ export interface AgentConfig {
 	 * 的实例，那些实例执行所用的按请求值经 `execute` 的 `run` 抵达（ADR-0011）。
 	 */
 	toolManager: ToolManager;
-	/**
-	 * 每次分发都经过的接缝：`context`、`before_tool`（审批闸门）、`after_tool`。
-	 *
-	 * 与工厂安装默认处理器的是同一个实例，因为加处理器的宿主注册在它们之后、精修它们的决定——同一个实例见
-	 * {@link AgentConfig.hooks}（`Agent` 上那个字段是 private）。
-	 */
-	hooks: Hooks;
 	/**
 	 * domain 对存储的唯一端口（ADR-0036）：会话文件对、home JSON 文件族、tool-results 归档与项目
 	 * 指示收集住在同一个接口上。
@@ -1500,9 +1428,9 @@ export interface Settings {
 }
 
 // ============================================================================
-// 子包类型的统一之家（2026-11-24：八个子包各自的 types.ts 全部并入本模块，删除）
+// 子包类型的统一之家（2026-11-24：子包各自的 types.ts 全部并入本模块，删除）
 //
-// 本模块自此是 **agent 包的限界上下文**：子包（context / hooks / instructions / model / session /
+// 本模块自此是 **agent 包的限界上下文**：子包（context / instructions / model / session /
 // skill / systemprompt / tool）不再有自己的 types.ts，凡是被跨包消费、被编排层消费、被上层从属主
 // 消费的形状，都只在这里定义一份。子包向上一律 `import ... from "../types.ts"`——R2 的合法住址从
 // 「四处 + 各自的 types.ts」收成「四处」，因为后者已经不存在。
@@ -1614,60 +1542,6 @@ export interface ContextOutcome {
 		contextTokens: number;
 	};
 	failure?: string;
-}
-
-// ----------------------------------------------------------------------------
-// hooks（原 hooks/types.ts，ADR-0041、ADR-0043）
-// ----------------------------------------------------------------------------
-
-/** 处理器的答案，或它的 promise：审批闸门在用户作答之前无法作答。 */
-type MaybePromise<T> = T | Promise<T>;
-
-/**
- * 每次运行都经过的接缝（自 hooks.ts 收编；机制自 2026-11-22 住 `hooks/` 子包，ADR-0041）。
- *
- * 处理器只返回它决定的部分，没有处理器的 hook 什么也不改变。{@link Hooks.apply} 按注册顺序运行
- * 处理器，后注册的在前者的答案上精修，而不是整体推翻决定。每有一个消费者就往这张映射里加一条；
- * 在有东西调用 hook 之前，加一条是空操作。
- *
- * 每个事件都点出其运行所属的会话。这个面本身是进程级配置（ADR-0006 §6）：一个 `Hooks` 服务本进程
- * 跑的所有会话，所以需要靠闭包才知道自己会话的处理器，就成了这条接缝本来要消灭的 per-session
- * 对象。处理器拿这个 id 现取其余一切——工作目录、会话记录、审批映射。
- */
-export interface HookMap {
-	/** 改写给供应商的内容。默认：全新的 system 消息 + 账本的消息。 */
-	context: (event: { sessionId: string; messages: Message[]; systemPrompt: string }) => MaybePromise<
-		{ messages?: Message[]; systemPrompt?: string } | undefined
-	>;
-	/** 在工具调用之前运行。默认：审批闸门。 */
-	before_tool: (event: { sessionId: string; toolCallId: string; toolName: string; args: unknown }) => MaybePromise<
-		{ block?: { reason: string }; args?: unknown; terminate?: boolean; suspend?: boolean } | undefined
-	>;
-	/**
-	 * 在结果上运行。默认：无——改写即定稿，`agent.ts` 里的写边界是没人约束过的结果的兜底。
-	 */
-	after_tool: (event: {
-		sessionId: string;
-		toolCallId: string;
-		toolName: string;
-		content: ToolResultContent;
-		isError: boolean;
-	}) => MaybePromise<{ content?: ToolResultContent } | undefined>;
-}
-
-export type HookName = keyof HookMap;
-
-/** hook 收到的东西：它的事件，已带上先前处理器设置的字段。 */
-export type HookEvent<TName extends HookName> = Parameters<HookMap[TName]>[0];
-
-/** hook 的答案：其处理器设置的字段，无人设置时为 undefined。 */
-export type HookResult<TName extends HookName> = Awaited<ReturnType<HookMap[TName]>>;
-
-export interface Hooks {
-	/** 注册一个处理器。它排在已注册的处理器之后；返回的函数用于移除它。 */
-	on<TName extends HookName>(name: TName, handler: HookMap[TName]): () => void;
-	/** 按顺序运行一个 hook 的处理器，以它们共同决定的结果作答。 */
-	apply<TName extends HookName>(name: TName, hookEvent: HookEvent<TName>): Promise<HookResult<TName>>;
 }
 
 // ----------------------------------------------------------------------------
@@ -2219,6 +2093,39 @@ export interface ToolFillContext {
 export interface ToolManagerOptions {
 	/** domain 对存储的唯一端口：工具簇设置文件（`tools.json`，迁移源 `settings.json`）的读写经它。 */
 	agentRepository: AgentRepository;
+}
+
+/**
+ * 一批工具调用交给工具服务的执行上下文（ADR-0089）。
+ *
+ * 批的每一项都会随请求或运行变化，所以都随实参抵达，不存进表：声明面是本轮请求的投影（判活的
+ * 结果由引擎给定）、cwd 是本会话的执行基准、审批映射由引擎现读一次、signal 是这次运行的
+ * abort。`emit` 是引擎的事件出口——工具服务只构造事件，不落账、不扇出，所以它仍然不认会话。
+ *
+ * 审批映射整批共用而不是逐调用重读：它是会话的设置，同一批里不会变；恢复遍也按这个口径一次
+ * 读够（原来逐调用重放账本，现在一次）。
+ */
+export interface ToolBatchContext {
+	/** 本轮请求声明过的实例数组：判活归引擎，工具服务只按它解析名字。 */
+	declaredTools: readonly Tool<any>[];
+	/** 本批所属会话的工作目录：工具 `execute` 的第三个实参。 */
+	cwd: string;
+	/** 本会话当前生效的审批映射：整批共用，引擎现读一次。 */
+	approval: Record<string, boolean>;
+	/** 这次运行的 abort signal。 */
+	signal: AbortSignal | undefined;
+	/** 事件出口：引擎的 `dispatchEvent`——落账与扇出仍归编排层（ADR-0083）。 */
+	emit: (agentEvent: AgentEvent) => Promise<void>;
+}
+
+/** 一批调用的产物：落到账本的消息，以及审批是否挂起了这一批。 */
+export interface ExecutedToolCallBatch {
+	messages: ToolResultMessage[];
+	/**
+	 * 审批挂起了这个批：要问人的调用没有结果、继续悬空，批里其余调用照常执行并留下结果，运行不发
+	 * 请求就结束——等的答案从任何运行之外抵达，宿主经一次恢复运行续上这些调用。
+	 */
+	suspended?: boolean;
 }
 
 // ============================================================================

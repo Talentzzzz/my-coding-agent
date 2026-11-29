@@ -5,7 +5,8 @@
 取代：[0069](0069-run-settings-frozen-per-run.md) 的**派生住址**——「入口备好、循环只消费」改为
 「循环开头就地派生、整轮冻结」；冻结语义（每运行一次读盘、运行期间改全局设置下一次运行生效）
 原样保留。0069 决定 1（`startRun` 是唯一入口、包住生命周期与收尾）与决定 3（`prepareRequest`
-只做随消息变化的部分）不变。
+只做随消息变化的部分）不变。（其中的 `overheadTokens` 半句后来回到 `prepareRequest`，见文末 2026-11-29
+注记。）
 
 注记（2026-11-29）：账本槽的**形状**由 [0073](0073-runinput-ledger-slot-is-data.md) 钉死——纯数据袋
 `session: Session`，同日的 `RunLedger` 句柄方案被否决并回滚。四槽、决定 2/3 与代价不变。
@@ -19,6 +20,12 @@
 注记（2026-11-29）：`context` 槽随后回到**整只请求容器**（messages + system + tools）——窗口由运行
 持有、落账即入窗，不再每轮重放；账本也从 `runLoop` 的实参挪到会话状态上。见
 [0081](0081-context-is-the-run-window.md)；决定 2 的派生住址与冻结语义、0074/0078 的「入参只带值」不变。
+注记（2026-11-29）：决定 2 里**`overheadTokens` 的派生住址**改回使用点——它不再在循环开头量一次，
+改由 `prepareRequest` 在每次请求的填充链开头按冻结的 `context.system` 与 `context.tools` 量一次
+（[0051](0051-compaction-measures-whole-request.md) 决定 4 的原住址）。冻结的只是值，不是量测的住址：
+运行期间改盘上的 prompt 来源仍是下一次运行生效；这一改让触发线在每一次请求上都与它将要发送的
+prompt／声明同源，且在有人未来于运行中改动窗口的 system/tools 时不会静默过期。代价回到 0051 记过的
+那一条——每次请求一次 `JSON.stringify` 声明；决定 2 的其余派生与冻结语义不变。
 
 ## 背景
 
@@ -44,9 +51,9 @@
    - `start`——起点三变体整体递入（`RunStart`，ADR-0070）：被提示、带审批答案的恢复、纯继续。
 2. **循环开头就地派生、整轮冻结。** `runLoop` 的第一段从 `this` 与两只半上现取一次：模型读
    `live.model` 槽位（入口写入、`finally` 清空）、signal 读 `live.activeRun.abortController`、
-   `cwd` 读袋的设置半、`emit` 现造箭头、`toolChain` 就地装配（闸门闭包捕获 `start.answers`）、
-   `overheadTokens` 按 `context.system` 与 `context.tools` 量一次。冻结语义与 0069 完全一致：
-   运行期间再改磁盘上的全局设置，下一次运行才生效。
+   `cwd` 读袋的设置半、`emit` 现造箭头、`toolChain` 就地装配（闸门闭包捕获 `start.answers`）。
+   冻结语义与 0069 完全一致：运行期间再改磁盘上的全局设置，下一次运行才生效。（`overheadTokens`
+   不在此列：它随请求在 `prepareRequest` 里量，见文首 2026-11-29 注记。）
 3. **`ContextRequest` 直接收 `Model`。** 「一次请求的配置就是模型本身」（`createModel` 的纪律）：
    窗口、预算与档位都在记录上，`ContextRequest` 不再另列 `contextWindow` / `maxTokens` /
    `thinkingLevel` 三字段让编排层拆回配置行；`compact()` 的 `createModel` 往返随之消亡——摘要

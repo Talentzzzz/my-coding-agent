@@ -37,7 +37,10 @@
    `basePrompt`，并量一次 `overheadTokens`。运行期间再改这三个全局文件，**下一次运行生效**。
 3. **`prepareRequest` 只做随消息变化的部分。** 账本重放（`compactFor`）、`context` hook 改写、
    system 消息组装，以及用冻结的工具面组装请求。它不再读设置、不再构造模型、不再记录选择、不再
-   拼 prompt，直接返回 `Context`（`AgentRequestUpdate` 退场）。
+   拼 prompt，直接返回 `Context`（`AgentRequestUpdate` 退场）。（2026-11-29 注记：`overheadTokens`
+   的量测回到这里——每次请求按冻结的 prompt 与声明量一次，见
+   [0071](0071-runinput-four-slots.md) 文首注记。它是冻结值的纯算术：不读盘、不重拼 prompt、不构造
+   模型，本条其余不变；被搬走的仍是那几件读盘与拼装。）
 4. **`runLoop` 只收已备好的 `RunInput`。** 恢复遍、双循环、取走点、流、工具、`agent_end` 原样
    保留；模型是常量、工具链整轮固定，不再有每请求的换入与 `live.model` 重写。
 5. **`recordSelection` 的调用点从「首个请求」上移到「运行开始」**，且只在 `session.fileCreated`

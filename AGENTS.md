@@ -16,7 +16,7 @@
 
 - `packages/domain`——无头 agent：`agent.ts`（编排、命令、审批、投影、一次运行的引擎）、
   `agent-repository.ts`（存储端口）、`model-port.ts`（模型端口）、`model-wire.ts`（模型词汇），
-  以及八个子包：`model` / `context` / `hooks` / `instructions` / `session` / `systemprompt` /
+  以及七个子包：`model` / `context` / `instructions` / `session` / `systemprompt` /
   `skill` / `tool`。对存储与模型只认自己声明的端口。
 - `packages/trigger`——传输面：`node:http`、REST 命令 + 一条常驻 WebSocket mux、静态文件。订阅表与
   交付顺序在 `Agent` 身上，`MuxController` 四个动词，`MuxServer` 以连接集合判活。
@@ -48,17 +48,16 @@
 - **frames**——会话语义到帧的纯函数；"已经看到哪儿"归编排层的私有订阅记录。
 - **connection**——`WebSocketConnection`：协议机械 + 有界写侧（4 MiB / 10 秒，超限 1013 关连接）。
 - **hold**——会话文件对的文件级闸，住 infra 的 `session-store.ts`；碰撞以 `UnknownSessionError` 拒绝，domain 只见拒绝。
-- **approval**——`before_tool` 对要问的调用 suspend、结束本轮且不写结果；整批答案到达后恢复遍按 `toolCallId` 续跑。审批只属于活进程。
-- **resume**——`POST /api/sessions/{id}/resume`：不写 user 消息、直接用账本重放跑；悬空调用重新过闸门。
+- **approval**——引擎自己的显式一步（`ToolManager.toolCallIdsAwaitingApproval`，`executeToolCalls` 的第二段与恢复遍各显式调一次）：一批调用准备完之后它回答「哪些要问人」，那些调用不执行、不留结果，同批其余照跑；整批答案一次到达，恢复遍按 `toolCallId` 续跑，拒绝只关闭它点名的那个调用。审批只属于活进程。
+- **resume**——`POST /api/sessions/{id}/resume`：不写 user 消息、直接用账本重放跑；悬空调用重新过审批。
 - **tool set / mode**——会话只存模式指针；模式 = 工具集 + 每工具审批映射的命名预设，内置默认模式不存储。
 - **fork**——另写一对会话文件，复制当前值；fork 出来的会话没有出身字段。
 - **branch**——同一会话内的另一条路径；`branch(entryId)` 移 leaf，分支图覆盖整份日志。
 - **compaction**——先截工具调用参数、再清可重取结果、最后模型摘要；日志永远保留全文。
-- **hook**——三个进程级接缝：`context`、`before_tool`、`after_tool`（改写即定稿）。
 - **retry**——供应商瞬时失败在引擎之下重试（`retryAssistantCall`）；失败的尝试从不记账。
 - **queue**——流式期间接受的消息：`steer` 在下个取走点注入，`followUp` 等本轮结束。
 - **assembly**——`agent.ts` 里的装配：`assemble(...)` 与 `createSessionAgent()`；产物是 live 半，不是会话记录。
-- **SessionState**——一个会话在内存里的那一半：两条队列、在飞运行、partial、重试与挂起位；表以 id 键控，**id 不在它身上**（ADR-0075），**第一次写入时才出生、观察不创建**（ADR-0077）；会话记录每次操作重放。
+- **SessionState**——一个会话在内存里的那一半：两条队列、在飞运行、partial、重试与挂起位；表以 id 键控，**id 不在它身上**（ADR-0075），**第一次写入时才出生、观察不创建**（ADR-0077）；运行账本是运行时实参、不在它身上（ADR-0084）；会话记录每次操作重放。
 - **cwd**——按会话的相对路径基准与命令起点，**不是围栏**；也是列表的过滤词。
 - **directory**——侧边栏分组，只是视图；组名与「删除」都是客户端的视图决定。
 - **event**——一个 `AgentSessionEvent`：`AgentEvent` 与会话自己的成员扁平合并。
@@ -99,7 +98,7 @@ npm run desktop:dev                 # 同上，但由 Vite 服务客户端
   （`GET /api/models` 只报 `hasApiKey`）。
 - 客户端对供应商 SDK 一无所知，只看得到协议消息。
 - 不加新的运行时依赖，除非先删掉一个，或在提交里解释为什么。
-- 第一版不做委派（子代理）、插件和 MCP。要加，先改这条规则与架构文档，再动代码。
+- 第一版不做委派（子代理）、hook 面、插件和 MCP。要加，先改这条规则与架构文档，再动代码。
 - 加一个端点 = trigger 控制器上一个方法 + `createRoutes()` 里一条记录；`Router` 之外没有东西解释 URL。
   mux 的上行帧不是端点——`open` / `cancel` 不走 URL。
 - 改完代码跑 `npm run check` 和对应的 smoke（都不需要供应商密钥；清单见 README「验证一次构建」）。

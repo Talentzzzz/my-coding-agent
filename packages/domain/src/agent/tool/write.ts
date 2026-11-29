@@ -3,13 +3,14 @@ import type { Tool } from "../types.ts";
 import { dirname } from "node:path";
 import { Type, type Static } from "typebox";
 import { displayToolPath, resolveToolPath } from "./workdir.ts";
+import { NullableOptional } from "./optional.ts";
 import { DIFF_MAX_ROWS, fileDiff } from "./diff.ts";
 import { textResult, throwIfAborted } from "../types.ts";
 
 const parameters = Type.Object({
 	path: Type.String({ description: "File path. Relative paths resolve against the working directory; absolute paths are taken as they are." }),
 	content: Type.String({ description: "Complete file content. Trailing newline is added when missing." }),
-	overwrite: Type.Optional(
+	overwrite: NullableOptional(
 		Type.Boolean({ description: "Replace an existing file. Defaults to false; use edit for small changes." }),
 	),
 });

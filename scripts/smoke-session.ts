@@ -413,7 +413,7 @@ interface SentRequest {
  *
  * The response factory is handed the conversation the provider was sent, and that is the only place the
  * prompt the model received can be read back: `snapshot` reports the conversation, not the prompt. The
- * same is true of a tool result a hook rewrote: only the request says what the model was shown.
+ * same is true of the tool results: only the request says what the model was shown.
  */
 function recordRequests(seen: SentRequest[], responses: AssistantMessage[]): void {
 	fake.setResponses(
@@ -965,160 +965,6 @@ async function exerciseConfigChanged(): Promise<void> {
 	check("so re-applying it says nothing", seen.length === 3, JSON.stringify(seen));
 
 	await internalsOf(agent).close(sidOf(agent));
-}
-
-/**
- * A `before_tool` handler the test registers sees the call, and its refusal becomes a tool error.
- *
- * The handler is registered after the session's own defaults, so this is also the order the seam
- * promises: a host's handler runs second and can refine what the approval gate decided.
- */
-async function exerciseBeforeToolHook(): Promise<void> {
-	process.stdout.write("before_tool hook\n");
-	const seen: { toolCallId: string; toolName: string; args: unknown }[] = [];
-	const sentRequestList: SentRequest[] = [];
-	recordRequests(sentRequestList, [
-		fakeAssistantMessage(fakeToolCall("read", { path: "never-read.txt" })),
-		fakeAssistantMessage("understood"),
-	]);
-	const agent = await openSession();
-
-	internalsOf(agent).hooks.on("before_tool", (event) => {
-		seen.push({ toolCallId: event.toolCallId, toolName: event.toolName, args: event.args });
-		return { block: { reason: "the smoke test refused this call" } };
-	});
-
-	await within("the run", 10_000, agent.prompt(sidOf(agent), "read never-read.txt"));
-	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
-
-	check("the handler saw the scripted call", seen.length === 1 && seen[0]?.toolName === "read", JSON.stringify(seen));
-	check("with the call's own id", (seen[0]?.toolCallId ?? "").length > 0, JSON.stringify(seen));
-	check("and its validated arguments", JSON.stringify(seen[0]?.args).includes("never-read.txt"), JSON.stringify(seen[0]?.args));
-
-	const errored = allMessages(agent).find(
-		(message) => message.role === "toolResult" && textOf(message).includes("the smoke test refused this call"),
-	);
-	check(
-		"the block is an errored tool result",
-		errored !== undefined && (errored as { isError?: boolean }).isError === true,
-		JSON.stringify(allMessages(agent).map((message) => [message.role, textOf(message).slice(0, 30)])),
-	);
-	check(
-		"which the next request carries, so the model can see it",
-		(sentRequestList[1]?.texts ?? []).some((text) => text.includes("the smoke test refused this call")),
-		JSON.stringify(sentRequestList[1]?.texts),
-	);
-	check("and the tool never ran", (sentRequestList[1]?.texts ?? []).every((text) => !text.includes("File not found")), JSON.stringify(sentRequestList[1]?.texts));
-	check(
-		"the run carried on to an answer",
-		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "understood"),
-	);
-
-	await internalsOf(agent).close(sidOf(agent));
-}
-
-/**
- * A test `after_tool` handler rewrites what the model is shown — and that rewrite is final: the
- * session keeps exactly what the hook returned, because the ledger no longer stores a second
- * version. The write is the decision.
- */
-async function exerciseAfterToolHook(): Promise<void> {
-	process.stdout.write("after_tool hook\n");
-	await writeFile(join(root, "hook.txt"), "the tool's own words", "utf8");
-	const sentRequestList: SentRequest[] = [];
-	recordRequests(sentRequestList, [
-		fakeAssistantMessage(fakeToolCall("read", { path: "hook.txt" })),
-		fakeAssistantMessage("read it"),
-		fakeAssistantMessage("still replaced"),
-	]);
-	const agent = await openSession();
-
-	internalsOf(agent).hooks.on("after_tool", (event) =>
-		event.toolName === "read" ? { content: [{ type: "text", text: "REPLACED BY THE TEST HOOK" }] } : undefined,
-	);
-
-	await within("the first run", 10_000, agent.prompt(sidOf(agent), "read hook.txt"));
-	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
-	await within("the second run", 10_000, agent.prompt(sidOf(agent), "and what did it say"));
-	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
-
-	const first = sentRequestList[1]?.texts ?? [];
-	check("the request after the call carries what the hook put there", first.some((text) => text.includes("REPLACED BY THE TEST HOOK")), JSON.stringify(first));
-	check("and not what the tool returned", first.every((text) => !text.includes("the tool's own words")), JSON.stringify(first));
-	check("a later request still carries it", (sentRequestList[2]?.texts ?? []).some((text) => text.includes("REPLACED BY THE TEST HOOK")), JSON.stringify(sentRequestList[2]?.texts));
-	check(
-		"and the session keeps the rewrite, not the tool's output",
-		toolResultTexts(agent).some((text) => text.includes("REPLACED BY THE TEST HOOK")) &&
-			toolResultTexts(agent).every((text) => !text.includes("the tool's own words")),
-		JSON.stringify(toolResultTexts(agent)),
-	);
-
-	const sessionFile = agent.fileAbsPathOf(sidOf(agent));
-	await internalsOf(agent).close(sidOf(agent));
-
-	process.stdout.write("after_tool hook — the rewrite survives the file\n");
-	const reopenedFile = fillSession(sessionFile!, sessionStore);
-	const fileEntries = readFileSync(sessionFile!, "utf8")
-		.split("\n")
-		.filter((line) => line.trim().length > 0)
-		.map((line) => JSON.parse(line) as { id: string; type: string; message?: Message });
-	const rewrittenEntry = fileEntries.find(
-		(entry) =>
-			entry.type === "message" &&
-			entry.message !== undefined &&
-			entry.message.role === "toolResult" &&
-			textOf(entry.message).includes("REPLACED BY THE TEST HOOK"),
-	);
-	check("the rewritten content is in the file itself", rewrittenEntry !== undefined);
-	// Six kinds, and nothing else: the legacy `tool_result_view` kind is gone with the v5 format.
-	const kinds = new Set<string>(fileEntries.map((entry) => entry.type));
-	check(
-		"the file holds only the six v5 kinds",
-		JSON.stringify([...kinds].sort()) ===
-			JSON.stringify(["clear_tool_result", "compaction", "leaf", "message", "trim_tool_call_arg", "usage"].filter((kind) => kinds.has(kind))),
-		JSON.stringify([...kinds]),
-	);
-	const sessionTexts = JSON.stringify(reopenedFile.messages);
-	check(
-		"the session a window reads is the rewrite",
-		sessionTexts.includes("REPLACED BY THE TEST HOOK") && !sessionTexts.includes("the tool's own words"),
-		sessionTexts.slice(0, 200),
-	);
-
-	const sentReplayList: SentRequest[] = [];
-	recordRequests(sentReplayList, [fakeAssistantMessage("replayed")]);
-	// 重放会话与 openSession 同一套接缝：临时 home + 各持有者预种（spec §8），端口注入（spec §5.2）。
-	const replayHome = join(root, `agent-home-${homeSeq++}`);
-	await mkdir(replayHome, { recursive: true });
-	const replayHomeJson = new AgentFileStore({ home: replayHome, storeDir: storeRoot });
-	const replayToolManager = createToolManager({ agentRepository: replayHomeJson });
-	replayToolManager.applyToolDefaults({ approval: settings().approval });
-	new ModelManager({ agentRepository: replayHomeJson }).applyRetry(settings().retry);
-	new ModelManager({ agentRepository: replayHomeJson }).replaceRows(modelConfigList);
-	const replayed = await openAgent({
-		session: reopenedFile,
-		modelPort: fake.modelPort,
-		agentRepository: replayHomeJson,
-	});
-	// 这个会话的文件由上面的练习亲手写就，没有经 `openSession` 的出生消息——没有可滤的出生条目，
-	// 空串让它原样通过。
-	opened.set(replayed, { id: reopenedFile.sessionId, session: reopenedFile, home: replayHome, birthEntryId: "" });
-	try {
-		await within("the reopened run", 10_000, replayed.prompt(sidOf(replayed), "one more time"));
-		await within("settle()", 10_000, internalsOf(replayed).settle(sidOf(replayed)));
-		check(
-			"a request after reopen still carries the rewrite",
-			(sentReplayList[0]?.texts ?? []).some((text) => text.includes("REPLACED BY THE TEST HOOK")),
-			JSON.stringify(sentReplayList[0]?.texts),
-		);
-		check(
-			"and still not what the tool returned",
-			(sentReplayList[0]?.texts ?? []).every((text) => !text.includes("the tool's own words")),
-			JSON.stringify(sentReplayList[0]?.texts),
-		);
-	} finally {
-		await internalsOf(replayed).close(sidOf(replayed));
-	}
 }
 
 /**
@@ -2160,8 +2006,6 @@ try {
 	await exerciseCompactionEvent();
 	await exerciseCompactionFailure();
 	await exerciseConfigChanged();
-	await exerciseBeforeToolHook();
-	await exerciseAfterToolHook();
 	await exerciseOutputBackstop();
 	await exerciseApprovalPrompt();
 	await exerciseToolChangeResend();
@@ -2178,7 +2022,7 @@ try {
  * The diff a file-changing tool reports reaches the event stream.
  *
  * That is the whole path the window depends on: the tool puts the report in its result's `details`, the
- * loop carries the result through the `after_tool` hook, and the session emits it on
+ * loop carries the result through the tool batch, and the session emits it on
  * `tool_execution_end` like any other event —which is the frame the server forwards verbatim. Nothing
  * stores it, so this is the only place it can be checked end to end.
  */

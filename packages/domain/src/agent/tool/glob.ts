@@ -3,6 +3,7 @@ import type { Tool } from "../types.ts";
 import { isAbsolute, resolve } from "node:path";
 import { Type, type Static } from "typebox";
 import { displayToolPath, resolveToolPath } from "./workdir.ts";
+import { NullableOptional } from "./optional.ts";
 import { truncateList } from "./truncate.ts";
 import { textResult, throwIfAborted } from "../types.ts";
 
@@ -23,7 +24,7 @@ const parameters = Type.Object({
 	pattern: Type.String({
 		description: 'Glob pattern such as "**/*.ts" or "src/**/test_*.py", matched against paths relative to the search root',
 	}),
-	path: Type.Optional(Type.String({ description: "Directory to search in. Defaults to the working directory." })),
+	path: NullableOptional(Type.String({ description: "Directory to search in. Defaults to the working directory." })),
 });
 
 export type GlobParams = Static<typeof parameters>;
@@ -48,7 +49,7 @@ export async function runGlob(
 	hooks: { signal?: AbortSignal; onUpdate?: (partial: ReturnType<typeof textResult>) => void } = {},
 ): Promise<ReturnType<typeof textResult>> {
 	throwIfAborted(hooks.signal);
-	const absRoot = globParams.path === undefined ? cwd : resolveToolPath(cwd, globParams.path);
+	const absRoot = globParams.path == null ? cwd : resolveToolPath(cwd, globParams.path);
 	const info = await stat(absRoot).catch(() => undefined);
 	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(cwd, absRoot)}`);
 

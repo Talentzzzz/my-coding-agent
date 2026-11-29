@@ -69,10 +69,23 @@
    错，而不是合成第二条模型看得见的结果。`register()` 是**测试接缝**：只加新名字，同名（含内置）抛错，
    Map 对象与已有条目永不替换——「表不可变」在这里的意思是**值不可变、键集可单调增长**。填充是懒的：
    首次访问一次填满六个（一次填满而不是按名字造，否则表旁边就得有第二份名字清单）。
+
+   **（2026-11-29 修正：公开面加两法——`select(名单)` 把本轮名单投影成声明数组，`validateCall(名单,
+   toolCall)` 解析并校验一个调用。查表与校验是同一个服务的两半，所以校验从引擎搬进来；`execute` 本身
+   仍是「不判活、不校验」的转发器，判活的名单由调用方给定、本类不推导。`validation.ts` 随之从 agent 根
+   搬进 `tool/`——R2 子包隔离不允许旧位置。）**
 4. **引擎全量改道**。`manager.execute(...)` 是**生产代码唯一**调 `Tool.execute` 的地方；引擎不再夹带实例
    （`PreparedToolCall.tool` 之类全部退场），执行、恢复机器、两条批次路径都收同一个 Manager。判活仍归
    引擎：一次请求派生一个 `ReadonlySet<string>` 的**活跃名单**，由 `activeTool(manager, activeNames, name)`
    先问名单、再问表，`Tool <name> not found` 仍只由引擎在 `prepareToolCall` 一处产出。
+
+   **（2026-11-29 修正：该消息改由 `ToolManager.validateCall` 产出——仍只有一处，引擎只是把它落成错误
+   结果；执行链的形参随之从 `tools` 改名 `declaredTools`，读作「本轮声明」而不是「全部工具」。）**
+
+   **（2026-11-29 注，[0089](0089-tool-batch-into-tool-manager.md)：公开面再加三个批入口
+   `executeToolCalls` / `failToolCalls` / `recoverPendingToolCalls` 与它们共用的私有步骤。表仍然只装
+   结构；批的每一步收一只 `ToolBatchContext`（声明面、cwd、审批映射、signal、`emit`），审批映射与
+   事件出口由引擎递入，所以本类仍不认会话——「一张实例表」的形态与单写者判据不变。）**
 5. **`Context.tools` 仍是必填的声明载体**。它的元素是**表里的实例引用**，按本轮名单取子集，数组每请求
    新建；`toToolDeclaration` 削薄、`streamAssistantResponse` 发送、压缩摘要那次 `tools: []` 都不改道
    ——传输层读的仍是声明，引擎执行的仍是实例，只是两者现在指向同一张表。

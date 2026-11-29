@@ -3,6 +3,7 @@ import type { Tool, ToolResult } from "../types.ts";
 import { resolve } from "node:path";
 import { Type, type Static } from "typebox";
 import { displayToolPath, resolveToolPath } from "./workdir.ts";
+import { NullableOptional } from "./optional.ts";
 import { DEFAULT_EXCLUDES } from "./glob.ts";
 import { truncate, truncateList } from "./truncate.ts";
 import { textResult, throwIfAborted } from "../types.ts";
@@ -14,9 +15,9 @@ const MAX_LINE_LENGTH = 400;
 
 const parameters = Type.Object({
 	pattern: Type.String({ description: "Regular expression (JavaScript syntax) to search for" }),
-	path: Type.Optional(Type.String({ description: "Directory to search. Defaults to the working directory." })),
-	include: Type.Optional(Type.String({ description: 'Glob for files to search, for example "**/*.ts"' })),
-	fixed: Type.Optional(Type.Boolean({ description: "Treat pattern as literal text instead of a regex" })),
+	path: NullableOptional(Type.String({ description: "Directory to search. Defaults to the working directory." })),
+	include: NullableOptional(Type.String({ description: 'Glob for files to search, for example "**/*.ts"' })),
+	fixed: NullableOptional(Type.Boolean({ description: "Treat pattern as literal text instead of a regex" })),
 });
 
 export type GrepParams = Static<typeof parameters>;
@@ -41,7 +42,7 @@ export async function runGrep(
 	hooks: { signal?: AbortSignal; onUpdate?: (toolResult: ToolResult<unknown>) => void } = {},
 ): Promise<ToolResult<unknown>> {
 	throwIfAborted(hooks.signal);
-	const absRoot = grepParams.path === undefined ? cwd : resolveToolPath(cwd, grepParams.path);
+	const absRoot = grepParams.path == null ? cwd : resolveToolPath(cwd, grepParams.path);
 	const info = await stat(absRoot).catch(() => undefined);
 	if (!info?.isDirectory()) throw new Error(`Not a directory: ${displayToolPath(cwd, absRoot)}`);
 

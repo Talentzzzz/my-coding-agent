@@ -27,7 +27,7 @@
 // may hold a session open through a *subscription*:
 // a subscription takes no hold, so wherever a check needs the host to outlive a request it takes a
 // hold of its own (the bench hold), exactly as `smoke-stream` and `smoke-mux` do.
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as createTcpServer } from "node:net";
@@ -43,7 +43,7 @@ import { createServer } from "@my-agent/trigger";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import { mountSession } from "./mount-session.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
-import type { PendingApproval, ServerFrame, ServerMessage, SessionPhase, SessionRow } from "@my-agent/domain";
+import type { PendingApproval, ServerFrame, ServerMessage, SessionPhase, SessionRow, ToolResultMessage } from "@my-agent/domain";
 import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session, type SessionRecord } from "@my-agent/domain";
 import { AgentFileStore, sessionRecordPath } from "@my-agent/infra";
 import { internalsOf } from "./agent-internals.ts";
@@ -940,6 +940,140 @@ try {
 	await batchRig.close();
 }
 
+// ---------------------------------------------------------------------------------------------------
+// 7. 一批里只有需要审批的调用成为问题（ADR-0086）。
+//
+// 钉的是名单：悬停点之后、不需要审批的调用照跑并留下结果；参数过不了校验的调用在闸门之前就以错误
+// 结果收场，从不进名单。于是卡片上的问题集恰好等于悬空调用集——「在等什么」不靠额外簿记。
+// ---------------------------------------------------------------------------------------------------
+
+process.stdout.write("\na batch asks only about the calls that need approval\n");
+
+const mixedWatchdog = deadline("the mixed batch checks", 60_000);
+const mixedRig = await openMixedBatchRig();
+try {
+	const wire = await connect(muxUrl(mixedRig.url));
+	await wire.open(mixedRig.sessionId);
+	check(
+		"the prompt was accepted",
+		(await prompt(mixedRig.url, mixedRig.sessionId, "read, glob, and a broken read")) === 202,
+	);
+
+	const asked = await waitForApprovalCount(wire, mixedRig.sessionId, 1);
+	const askedList = asked?.pendingApprovals ?? [];
+	check(
+		"one question, and it is the gated call",
+		askedList.length === 1 &&
+			askedList[0]?.toolName === "read" &&
+			JSON.stringify(askedList[0]?.args).includes("gated.txt"),
+		JSON.stringify(askedList),
+	);
+
+	// 停在闸门上那一刻的账本：不受闸的那件已经有结果，坏参数的那件以错误结果收场——两者都不是问题。
+	const parked = mixedRig.agent.snapshot(mixedRig.sessionId).messages;
+	const resultOf = (name: string) =>
+		parked.filter((message): message is ToolResultMessage => message.role === "toolResult" && message.toolName === name);
+	const globResults = resultOf("glob");
+	check(
+		"the un-gated call already ran, without waiting for the answer",
+		globResults.length === 1 && globResults[0]?.isError !== true,
+		JSON.stringify(globResults),
+	);
+	const parkedReadResults = resultOf("read");
+	check(
+		"and the call that could not run was settled with an error instead of a question",
+		parkedReadResults.length === 1 && parkedReadResults[0]?.isError === true,
+		JSON.stringify(parkedReadResults.map((message) => ({ isError: message.isError, content: message.content }))),
+	);
+
+	const answered = await request(mixedRig.url, "POST", `/api/sessions/${mixedRig.sessionId}/approvals`, {
+		answers: askedList.map((question) => ({ toolCallId: question.toolCallId, approved: true })),
+	});
+	check("the one answer was accepted", answered.status === 200, `status ${answered.status}`);
+
+	await waitForNewApprovalCount(wire, mixedRig.sessionId, 0);
+	const closedEnd = Date.now() + 10_000;
+	let closed = "";
+	for (;;) {
+		closed = JSON.stringify(mixedRig.agent.snapshot(mixedRig.sessionId).messages);
+		if (closed.includes("the mixed batch closed") || Date.now() > closedEnd) break;
+		await sleep(50);
+	}
+	const afterAnswer = mixedRig.agent.snapshot(mixedRig.sessionId).messages.filter(
+		(message): message is ToolResultMessage => message.role === "toolResult" && message.toolName === "read",
+	);
+	check(
+		"the gated call ran after the answer",
+		afterAnswer.length === 2 && afterAnswer.some((message) => message.isError !== true),
+		JSON.stringify(afterAnswer.map((message) => ({ isError: message.isError, content: message.content }))),
+	);
+	check("and the model answered after the batch", closed.includes("the mixed batch closed"), "");
+	await wire.close();
+} finally {
+	clearTimeout(mixedWatchdog);
+	await mixedRig.close();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 8. 拒绝只关闭它点名的那个调用，同一批里被允许的照跑。
+//
+// 批是呈现与交付的单位，不是决定的单位：逐条作答，所以一条 deny 不连坐另外两条——模型最终拿到三条
+// 结果，其中一条是「用户拒绝」。ADR-0086 把这条语义从默认行为变成钉住的行为。
+// ---------------------------------------------------------------------------------------------------
+
+process.stdout.write("\none denial closes one call while the rest still run\n");
+
+const mixedAnswerWatchdog = deadline("the mixed-answer checks", 60_000);
+const mixedAnswerRig = await openBatchRig();
+try {
+	const wire = await connect(muxUrl(mixedAnswerRig.url));
+	await wire.open(mixedAnswerRig.sessionId);
+	check("the prompt was accepted", (await prompt(mixedAnswerRig.url, mixedAnswerRig.sessionId, "read three notes")) === 202);
+
+	const asked = await waitForApprovalCount(wire, mixedAnswerRig.sessionId, 3);
+	const askedList = asked?.pendingApprovals ?? [];
+	const [first, second, third] = askedList;
+	if (first === undefined || second === undefined || third === undefined) {
+		throw new Error("the batch did not park with three questions");
+	}
+	const answered = await request(mixedAnswerRig.url, "POST", `/api/sessions/${mixedAnswerRig.sessionId}/approvals`, {
+		answers: [
+			{ toolCallId: first.toolCallId, approved: true },
+			{ toolCallId: second.toolCallId, approved: false },
+			{ toolCallId: third.toolCallId, approved: true },
+		],
+	});
+	check("one request carried three mixed answers", answered.status === 200, `status ${answered.status}`);
+
+	const answerEnd = Date.now() + 10_000;
+	let answered_ = "";
+	for (;;) {
+		answered_ = JSON.stringify(mixedAnswerRig.agent.snapshot(mixedAnswerRig.sessionId).messages);
+		if (answered_.includes("all three closed") || Date.now() > answerEnd) break;
+		await sleep(50);
+	}
+	const results = mixedAnswerRig.agent.snapshot(mixedAnswerRig.sessionId).messages.filter(
+		(message): message is ToolResultMessage => message.role === "toolResult",
+	);
+	const resultOfCall = (toolCallId: string) => results.find((message) => message.toolCallId === toolCallId);
+	check(
+		"the two granted calls ran",
+		resultOfCall(first.toolCallId)?.isError !== true && resultOfCall(third.toolCallId)?.isError !== true,
+		JSON.stringify(results.map((message) => ({ toolCallId: message.toolCallId, isError: message.isError }))),
+	);
+	check(
+		"the denied call got the user's refusal as its result",
+		resultOfCall(second.toolCallId)?.isError === true &&
+			JSON.stringify(resultOfCall(second.toolCallId)?.content).includes("denied permission to run read"),
+		JSON.stringify(resultOfCall(second.toolCallId)?.content),
+	);
+	check("and the model answered after all three results", answered_.includes("all three closed"), "");
+	await wire.close();
+} finally {
+	clearTimeout(mixedAnswerWatchdog);
+	await mixedAnswerRig.close();
+}
+
 process.stdout.write(failures === 0 ? "\napproval ok\n" : `\n${failures} FAILED\n`);
 process.exitCode = failures === 0 ? 0 : 1;
 
@@ -1045,6 +1179,10 @@ async function openRig(): Promise<Rig> {
  */
 async function openBatchRig(): Promise<Rig> {
 	const root = await mkdtemp(join(tmpdir(), "my-agent-approval-batch-"));
+	// 三个文件真实存在，三条 read 才真的是「跑掉了」——伪装的成功比失败更难看出问题。
+	await Promise.all(
+		["one.txt", "two.txt", "three.txt"].map((name) => writeFile(join(root, name), `${name}\n`, "utf8")),
+	);
 	const transport = createFakeTransport();
 	transport.setResponses([
 		fakeAssistantMessage([
@@ -1053,6 +1191,53 @@ async function openBatchRig(): Promise<Rig> {
 			fakeToolCall("read", { path: "three.txt" }),
 		]),
 		fakeAssistantMessage("all three closed"),
+	]);
+	const settingsHome = await seedApprovalGate(root, modelConfigList);
+	const agent = createSessionAgent({
+		modelPort: transport.modelPort,
+		agentRepository: rigPorts(settingsHome),
+	});
+	const graph = await serve(agent, root);
+	const { id: sessionId, session } = await mountSession(agent, {
+		root,
+	});
+	await agent.refreshRow(sessionId);
+
+	return {
+		root,
+		agent,
+		sessionId,
+		session,
+		url: graph.url,
+		close: async () => {
+			await graph.close();
+			await rm(settingsHome, { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+			await rm(storeRoot, { recursive: true, force: true }).catch(() => {});
+		},
+	};
+}
+
+/**
+ * 一批三件事：一件受闸（`read` 的 `gated.txt`）、一件不受闸（`glob`）、一件过不了校验（`read` 的
+ * `path` 是数字）。
+ *
+ * 这正是「整批先校验、再过闸门」要处分的形状：问题只有一件，跑掉的那件与坏掉的那件都不该占名单里
+ * 的位置（ADR-0086）。第二段剧本是恢复运行作答之后的那句话。
+ */
+async function openMixedBatchRig(): Promise<Rig> {
+	const root = await mkdtemp(join(tmpdir(), "my-agent-approval-mixed-"));
+	// 受闸的那个调用有一个真文件可读，不受闸的 glob 有一个真匹配：三件的结局各自可辨。
+	await writeFile(join(root, "gated.txt"), "gated\n", "utf8");
+	await writeFile(join(root, "note.md"), "# note\n", "utf8");
+	const transport = createFakeTransport();
+	transport.setResponses([
+		fakeAssistantMessage([
+			fakeToolCall("read", { path: "gated.txt" }),
+			fakeToolCall("glob", { pattern: "*.md" }),
+			fakeToolCall("read", { path: 42 }),
+		]),
+		fakeAssistantMessage("the mixed batch closed"),
 	]);
 	const settingsHome = await seedApprovalGate(root, modelConfigList);
 	const agent = createSessionAgent({

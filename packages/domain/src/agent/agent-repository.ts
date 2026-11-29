@@ -248,7 +248,7 @@ export interface AgentRepository {
 	// ── tool-results 归档（分层重构 spec §4.3）──过大的 tool result 整体离开 context、落到工作目录
 	// 之下的 `.my-agent/tool-results/`。**只写**——今天没有任何代码读归档（模型用 read 工具），读
 	// 不进端口；**清理不发明**（今天不存在这套逻辑，零行为变化约束下不做）。实例由编排层持有
-	// （构造注入），经参数表递给 `ContextManager`（`spillIfOversized` 的写半）与 `archiveToolResult`。
+	// （构造注入），经参数表递给 `ContextManager`（`spillIfOversized` 的写半）。
 	/**
 	 * 整体写一个归档文件：不存在才写 + mkdir；写入失败（含目录建不出）返回 false，调用方回落到
 	 * 硬截断，而不是展示一条指名了不存在文件的通知。

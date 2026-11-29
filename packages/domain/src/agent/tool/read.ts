@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import type { Tool, ToolResult } from "../types.ts";
 import { Type, type Static } from "typebox";
 import { displayToolPath, resolveToolPath } from "./workdir.ts";
+import { NullableOptional } from "./optional.ts";
 import { textResult, throwIfAborted } from "../types.ts";
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
@@ -9,8 +10,8 @@ const MAX_LINES = 2_000;
 
 const parameters = Type.Object({
 	path: Type.String({ description: "File path. Relative paths resolve against the working directory; absolute paths are taken as they are." }),
-	offset: Type.Optional(Type.Integer({ minimum: 1, description: "First line to read, 1-based" })),
-	limit: Type.Optional(Type.Integer({ minimum: 1, description: `Maximum lines to read, default ${MAX_LINES}` })),
+	offset: NullableOptional(Type.Integer({ minimum: 1, description: "First line to read, 1-based" })),
+	limit: NullableOptional(Type.Integer({ minimum: 1, description: `Maximum lines to read, default ${MAX_LINES}` })),
 });
 
 export type ReadParams = Static<typeof parameters>;

@@ -3,6 +3,7 @@ import type { Tool, ToolResult, ToolUpdateCallback } from "../types.ts";
 import { Type, type Static } from "typebox";
 import { DEFAULT_BASH_SETTINGS, type BashSettings } from "../types.ts";
 import { defaultLauncher } from "./shell.ts";
+import { NullableOptional } from "./optional.ts";
 import { truncate } from "./truncate.ts";
 import type { BashHooks } from "../types.ts";
 import { textResult, throwIfAborted } from "../types.ts";
@@ -12,10 +13,10 @@ const UPDATE_INTERVAL_MS = 150;
 
 const parameters = Type.Object({
 	command: Type.String({ description: "Shell command to run, starting in the working directory" }),
-	description: Type.Optional(
+	description: NullableOptional(
 		Type.String({ description: "Short description of what the command does, shown to the user" }),
 	),
-	timeout_ms: Type.Optional(
+	timeout_ms: NullableOptional(
 		Type.Integer({
 			minimum: 1,
 			description:
@@ -59,7 +60,7 @@ export async function runBash(
 	bashSettings: BashSettings = DEFAULT_BASH_SETTINGS,
 ): Promise<ToolResult<unknown>> {
 	throwIfAborted(bashHooks.signal);
-	const capped = bashParams.timeout_ms !== undefined && bashParams.timeout_ms > bashSettings.maxTimeoutMs;
+	const capped = bashParams.timeout_ms != null && bashParams.timeout_ms > bashSettings.maxTimeoutMs;
 	const timeoutMs = Math.min(bashParams.timeout_ms ?? bashSettings.defaultTimeoutMs, bashSettings.maxTimeoutMs);
 	const launcher = defaultLauncher();
 

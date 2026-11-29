@@ -41,6 +41,12 @@
    smoke 改经 `agent-internals.ts` 的探针驱动（与 `compact` 同一模式，
    [ADR-0052](0052-model-port-and-context-convergence.md) 的「smoke 测试缝」先例）。死代码 `runToolCall` / `RunToolCallOptions`（本构建无调用者）一并删除。
 
+   **（2026-11-29 注，[0089](0089-tool-batch-into-tool-manager.md)：决定 2 的「工具批收回 `Agent`
+   私有方法」半被取代——批处理机件迁入 `ToolManager`，`recoverPendingToolCalls` 成为那里的公开入口。
+   决定 1、3 与「引用 `ToolManager`、不夹带实例」的判据不变；`ToolChain` 仍然不存在，退场结论不变。
+   决定 4 的探针仍然经 `agent-internals.ts`，只是形状跟着批的住址改成 `toolManager` +
+   `toolBatchOf`。）**
+
 ## 代价
 
 `prepareToolCall` / 恢复趟的参数面加宽（`declared` / `sessionId` / `answers` 显式列出）；恢复

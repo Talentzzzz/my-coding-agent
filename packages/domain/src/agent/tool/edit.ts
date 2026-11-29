@@ -2,6 +2,7 @@ import { readFile, stat, writeFile } from "node:fs/promises";
 import type { Tool } from "../types.ts";
 import { Type, type Static } from "typebox";
 import { displayToolPath, resolveToolPath } from "./workdir.ts";
+import { NullableOptional } from "./optional.ts";
 import { DIFF_MAX_ROWS, diffText, fileDiff } from "./diff.ts";
 import { textResult, throwIfAborted } from "../types.ts";
 
@@ -9,7 +10,7 @@ const parameters = Type.Object({
 	path: Type.String({ description: "File path. Relative paths resolve against the working directory; absolute paths are taken as they are." }),
 	old_string: Type.String({ description: "Exact text to replace, including indentation, as it appears in read" }),
 	new_string: Type.String({ description: "Replacement text. Use an empty string to delete the matched text." }),
-	replace_all: Type.Optional(Type.Boolean({ description: "Replace every occurrence. Defaults to false." })),
+	replace_all: NullableOptional(Type.Boolean({ description: "Replace every occurrence. Defaults to false." })),
 });
 
 export type EditParams = Static<typeof parameters>;

@@ -6,8 +6,6 @@
 // 耦合点：测试缝只有一个地方需要跟着改。
 import type {
 	Agent,
-	AgentEvent,
-	Hooks,
 	SessionState,
 	Message,
 	ModelSelection,
@@ -15,14 +13,13 @@ import type {
 	SessionManager,
 	SessionRow,
 	Tool,
-	ToolCall,
-	ToolResultMessage,
+	ToolBatchContext,
+	ToolManager,
 } from "@my-agent/domain";
 
 /** `Agent` 里生产不用、只有冒烟要看的那一面。字段名与类里的 private 成员逐字对应。 */
 interface AgentInternals {
 	readonly sessionManager: SessionManager;
-	readonly hooks: Hooks;
 	/** 运行同步：等到没有在飞运行、没有排队后续、也不在退避重试。 */
 	settle(id: string): Promise<void>;
 	/** 停掉一个会话的运行并等它安静（`closeAll` 的单数形式）。 */
@@ -36,23 +33,20 @@ interface AgentInternals {
 	sessionStateMap: Map<string, SessionState>;
 	sessionStateOf(session: Session): SessionState;
 	compact(sessionState: SessionState, session: Session, now: number, signal?: AbortSignal): Promise<Message[]>;
+	/** 本进程的工具表（ADR-0011）：恢复遍随 ADR-0089 迁到它身上，冒烟直接驱动那里。 */
+	toolManager: ToolManager;
 	/**
-	 * 在第一个请求之前关闭悬空调用的恢复机件（ADR-0072 起是私有方法，不再从 domain 导出）。
+	 * 一批工具调用的执行上下文（ADR-0089）：声明面、cwd、审批映射与事件出口由编排层打包。
 	 *
-	 * 冒烟用它直接驱动恢复趟——不经过编排层、也不开一次运行。参数形状在此内联：这几个类型不出
-	 * domain 的公开面，结构相同即可。
+	 * 冒烟造一只不进表的 live 半与这次练习的账本，用本方法拿到与生产同形的上下文——事件仍经
+	 * `dispatchEvent` 落账，只是没有一次运行在驱动。
 	 */
-	recoverPendingToolCalls(
-		dangling: readonly { toolCall: ToolCall }[],
-		recovery:
-			| { answers?: Record<string, { approved: boolean; reason?: string }>; resume?: boolean }
-			| undefined,
-		declared: readonly Tool<any>[],
-		sessionId: string,
-		cwd: string,
+	toolBatchOf(
+		sessionState: SessionState,
+		session: Session,
+		declaredTools: readonly Tool<any>[],
 		signal: AbortSignal | undefined,
-		agentEventSink: (agentEvent: AgentEvent) => Promise<void> | void,
-	): Promise<{ messages: ToolResultMessage[]; terminate: boolean; suspended?: boolean }>;
+	): ToolBatchContext;
 }
 
 export function internalsOf(agent: Agent): AgentInternals {

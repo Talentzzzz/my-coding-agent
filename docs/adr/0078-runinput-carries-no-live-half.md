@@ -9,6 +9,10 @@
 取代者：[0079](0079-start-fenced-off-from-the-loop.md)（同日）把本篇四槽里的 `start` 换成 `prompt`——起点由
 入口兑现、恢复遍搬出循环；本篇的其余决定（会话状态不进入参、两处空转参数、`prepareRequest` 收实参）不变。
 
+注记（2026-11-29）：决定 1 与决定 2 的**会话状态半**由 [0082](0082-runinput-retired-two-arguments.md) 取代
+——会话状态回到循环的实参（`runLoop(sessionState, context)`），`RunInput` 整个退场；「两处空转参数」、
+决定 3 的「内部方法逐项收实参」与 [0074](0074-runinput-scope-scalars.md)「入参只带值」不变。
+
 ## 背景
 
 0071 把 live 半留成第一个槽，理由写在它的「背景」里：入参只该装四样不可推导的东西，live 半是其中之

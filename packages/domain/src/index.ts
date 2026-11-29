@@ -15,7 +15,7 @@ export { Agent } from "./agent/agent.ts";
 // 恢复机件随 ADR-0016 住进 `agent.ts`、随 ADR-0072 收成私有方法（smoke 经 agent-internals 探针驱动）；
 // 这里只出账本词汇的纯函数。
 export { danglingToolCallsOf } from "./agent/agent.ts";
-// 编排的类型之家（2026-11-22 类型归拢）：AgentConfig、运行契约、live 半、事件面、hooks、快照族、
+// 编排的类型之家（2026-11-22 类型归拢）：AgentConfig、运行契约、live 半、事件面、快照族、
 // 设置组合与工厂 options 一起住根 `agent/types.ts` 的编排节；Agent 类仍住 `agent.ts`，包对外的
 // 名字不变。
 export type {
@@ -39,15 +39,6 @@ export type {
 	SubscriptionOwner,
 	Settings,
 	UsageTotals,
-} from "./agent/types.ts";
-// hooks 契约的形状半住 agent 根的 types.ts（2026-11-24 子包 types.ts 并入；机制仍住 hooks 子包的
-// registry.ts、ADR-0041）。
-export type {
-	HookEvent,
-	HookMap,
-	HookName,
-	HookResult,
-	Hooks,
 } from "./agent/types.ts";
 // 模型行的公开词汇（ModelConfig / ModelOption / ModelInput / ModelSelection）与档位随类型归拢住
 // 共享内核；`ModelChoice` 随票 01 的词汇半归根 model-wire.ts——包对外的名字不变。
@@ -197,13 +188,11 @@ export {
 	REFETCHABLE_TOOLS,
 } from "./agent/context/clear.ts";
 // 超大结果归档自 2026-11-22 随上下文策略一起搬进 context 包（ADR-0037）；2026-11-23 起写侧的判定
-// 收进 `ContextManager.spillIfOversized`（ADR-0049），这里只剩两样：hook 的显式归档入口与归档路径
-// 推导（smoke 与 infra 的注释用它核对布局）。落盘仍走 AgentRepository 的 `writeIfAbsent`。
-// 两个符号同属「smoke 测试缝」——不再是子包公开面，经根门面继续可达。
-export { archiveToolResult, spillPathFor } from "./agent/context/spill.ts";
-// hooks 的形状半（HookMap 族）随类型归拢住根 types.ts；注册表自 2026-11-22 起住 `agent/hooks/`
-// 子包（ADR-0041），写边界的两个上限随 `truncate` 的复用折进 `agent.ts` 的「写边界」一节。
-export { createHooks } from "./agent/hooks/index.ts";
+// 收进 `ContextManager.spillIfOversized`（ADR-0049），这里只剩归档路径推导（smoke 与 infra 的注释
+// 用它核对布局）。落盘仍走 AgentRepository 的 `writeIfAbsent`。「smoke 测试缝」——不再是子包公开面，
+// 经根门面继续可达。
+export { spillPathFor } from "./agent/context/spill.ts";
+// 写边界的两个上限随 `truncate` 的复用折进 `agent.ts` 的「写边界」一节。
 export { boundToolContent, MAX_TOOL_RESULT_BYTES } from "./agent/agent.ts";
 export type { ToolResultContent } from "./agent/types.ts";
 // 模型行的公开词汇（ModelConfig / ModelOption / ModelInput / ModelSelection）与档位随类型归拢住
@@ -294,8 +283,10 @@ export {
 export { recordedSelectionOf } from "./agent/session/session-manager.ts";
 export {
 	type BashSettings,
-	createToolManager,
+	type ExecutedToolCallBatch,
 	type ModeSettings,
+	type ToolBatchContext,
+	createToolManager,
 	fillTools,
 	narrowToKnown,
 	ToolManager,
