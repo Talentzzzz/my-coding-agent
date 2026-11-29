@@ -45,7 +45,11 @@ node scripts/smoke-replay.ts
    `node scripts/smoke-stream.ts` 三条。若条数或节名变了，当回归处理。
 4. 顺手核对 spec 自己列的检查项都在：坏参数批不弹卡片、拒绝即作废、abort 不写结果、混批卡片只剩
    受闸、恢复遍的否决优先 / 自动放行 / 准备失败作废。
-5. 全部绿之后：把 `.scratch/atomic-tool-batch/spec.md` 的 `Status:` 改成 `done`（或本仓库收尾惯用
+5. 顺手做一次交叉引用卫生：描述「作废 / 停驻 / 问题 = 悬空 ∩ 受闸」的源码注释若只引了被取代的
+   ADR（0005 §5、0086、0087、0089）而没有引 `docs/adr/0090-atomic-tool-batch.md`，补上 0090 的
+   链接（`packages/domain/src/agent/tool/manager.ts`、`packages/domain/src/agent/agent.ts`、
+   `packages/domain/src/agent/types.ts`）。只加引用，不改语义。
+6. 全部绿之后：把 `.scratch/atomic-tool-batch/spec.md` 的 `Status:` 改成 `done`（或本仓库收尾惯用
    值），并在文件末尾追加一节 `## 收尾`，写日期、验证证据（命令 + 结果）。
 
 ## 不要做
