@@ -60,9 +60,10 @@ return executeAll(prepared, batch)                          // 串行/并行选�
   失败名字按调用顺序、去重。合成结果与 `failToolCalls` 同形（`isError: true`）。
 - 停驻分支**不发任何事件、不写任何结果**：悬空的调用集合 = 整批，问题集合 = 受闸子集（票 01 的派生）。
 - 删掉两条执行路径的 `awaitingApprovalToolCallIds` 形参与 `if (awaiting…has(id)) continue` 分支；
-  两条路径现在进入即全跑，`suspended` 的返回值固定 `undefined`。中止（`batch.signal.aborted`）在批
-  中间的行为保持「不执行剩下的、不写结果」（`messages: []` 已由入口覆盖，执行路径里的
-  `Operation aborted` 分支按 spec 一并删掉——中止不写结果）。
+  两条路径现在进入即全跑，`suspended` 的返回值固定 `undefined`。
+- **执行阶段的中止处理原样保留**（`Operation aborted` 结果与 `break`）：spec 的 E1 只改「中止落在
+  **准备**中」那一拍，已经开始执行的批还是「跑完能跑的、剩下的留悬空」。原子准备之后
+  `prepared.failure` 分支在执行路径里已不可达，删掉可以，但要在 `## 结果` 里说明。
 - `hasSequentialToolCall` 的判断位置不变（全跑之前判一次）。
 
 ### 2. 文档
