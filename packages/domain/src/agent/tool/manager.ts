@@ -403,45 +403,98 @@ export class ToolManager {
 	}
 
 	/**
-	 * 执行一批助手工具调用：其中任何一个如此说时就串行，否则并行。
+	 * 执行一批助手工具调用：准备、判定，然后整批全跑、整批停驻或整批作废。
 	 *
-	 * 三段：**先把整批准备完**（解析、校验、中止判定），再跑**审批**这一步，最后才动手执行。准备与
-	 * 审批都不碰工具，所以这一批「要问人什么」在任何调用跑起来之前就定了形状——问题集不取决于谁先
-	 * 跑完、也不取决于第一个要问的调用在批里的位置。名字不在本请求声明面里、参数过不了 schema 的
-	 * 调用在审批之前就以错误结果收场，从不被拿去问人：没人能跑的调用不是该去请求许可的调用
-	 * （ADR-0086、ADR-0087）。
+	 * 三段里的前两段都不碰工具，所以这一批「有没有问题」在任何调用跑起来之前就定了形状：
 	 *
-	 * 要问人的调用不执行、不留结果，而同一批里不需要审批的调用照跑。于是悬空的调用仍然**恰好**等于
-	 * 要问人的调用——卡片上的问题集与「下一次恢复要关闭什么」是同一份东西，ADR-0005 §5 的派生化
-	 * 不靠额外的簿记。
+	 * - **准备失败 → 批作废**：名字不在本请求声明面里、参数过不了 schema 的调用让整批一条都不执行。
+	 *   每个调用都写一条错误结果（失败的那个写它自己的原因，其余写「同批没跑」），**不弹审批卡片**，
+	 *   运行继续——模型收到结果后重发。没人能跑的批不是该去请求许可的批（ADR-0086、ADR-0087）。
+	 * - **有受闸调用 → 批停驻**：整批一条都不执行、**一个结果都不写**，全部调用留作悬空，运行不发
+	 *   请求就结束。问题集合 = 悬空 ∩ 受闸（ADR-0090）：卡片只问受闸的那些，答案从运行之外抵达、
+	 *   由一次恢复运行续上（ADR-0005 §5）。
+	 * - **中止 → 什么也不写**：中止既不作废也不停驻，一条结果都不留，悬空调用交给下一次运行的恢复遍
+	 *   （ADR-0090 的边界 E1）。
+	 * - **都干净 → 整批全跑**：其中任何一个如此说（`executionMode`）时就串行，否则并行。
 	 *
 	 * 批由调用点从 assistant 消息上派生好再递进来，本方法不收回整条消息：同一个数组在调用点还要判
 	 * `hasMoreToolCalls` 与截断分支（{@link ToolManager.failToolCalls}），派生只发生一处才不会两边
 	 * 漂移（ADR-0083 决定 5 的同一条判据——实参只带得动它真正读的东西）。
 	 *
-	 * 模式从声明的实例上读：一个调用的行为是工具的属性，而实例是本请求声明过的东西（ADR-0016 的解析
-	 * 不变量）。只为本次运行可调用的调用读它——会话已关掉的名字在开始之前就以错误作答，否则让它的模式
-	 * 参与调度，会让整批围绕一个永不运行的调用安排（一个被禁用的 `bash` 把读批变成串行，正是让它成为
-	 * 一个判断而非一次查找的案例）。
+	 * 串行/并行的判断只看本请求声明过的实例：一个调用的行为是工具的属性，而实例是本请求声明过的
+	 * 东西（ADR-0016 的解析不变量）。不在声明面上的名字在准备那一步就让批作废，轮不到它参与调度。
 	 */
 	async executeToolCalls(toolCalls: readonly ToolCall[], batch: ToolBatchContext): Promise<ExecutedToolCallBatch> {
-		// 第一段：整批准备。中止之后不再准备余下的调用：它们保持悬空，由下一次运行的恢复遍接手。
+		// 第一段：整批准备。中止之后不再准备余下的调用——它们保持悬空，由下一次运行的恢复遍接手。
 		const preparedToolCallList: PreparedToolCall[] = [];
 		for (const toolCall of toolCalls) {
 			if (batch.signal?.aborted) break;
 			preparedToolCallList.push(this.prepareToolCall(batch.declaredTools, toolCall, batch.signal));
 		}
-		// 第二段：审批——引擎的显式一步（ADR-0087）：它只回答「这批里哪些调用要问人」。活跃批没有答案
-		// 表（这些调用是模型刚发出的，只在恢复遍里才有 grant 可言，ADR-0079），所以传空表；它只看
-		// 「能跑」的那些，所以跑不了的调用从不被问。
+		// 中止既不作废也不停驻：一条结果都不写、一个批状态都不留（ADR-0090 的边界 E1）。
+		if (batch.signal?.aborted) return { messages: [] };
+
+		// 第二段：判定。准备失败是作废（不弹卡片、运行继续），有受闸调用是停驻（不写结果、整批悬空）。
+		// 批里没有答案表：这些调用是模型刚发出的，只在恢复遍里才有 grant 可言（ADR-0079）。
+		const failedToolCallList = preparedToolCallList.filter((prepared) => prepared.failure !== undefined);
+		if (failedToolCallList.length > 0) {
+			return { messages: await this.abortToolCallBatch(preparedToolCallList, failedToolCallList, batch) };
+		}
 		const awaitingApprovalToolCallIds = this.toolCallIdsAwaitingApproval(batch.approval, {}, preparedToolCallList);
+		if (awaitingApprovalToolCallIds.size > 0) return { messages: [], suspended: true };
+
+		// 第三段：整批全跑——能走到这里，每个调用都已经准备好、也没有一个要问人。
 		const hasSequentialToolCall = toolCalls.some(
 			(toolCall) => batch.declaredTools.find((tool) => tool.name === toolCall.name)?.executionMode === "sequential",
 		);
 		if (hasSequentialToolCall) {
-			return this.executeToolCallsSequential(preparedToolCallList, awaitingApprovalToolCallIds, batch);
+			return this.executeToolCallsSequential(preparedToolCallList, batch);
 		}
-		return this.executeToolCallsParallel(preparedToolCallList, awaitingApprovalToolCallIds, batch);
+		return this.executeToolCallsParallel(preparedToolCallList, batch);
+	}
+
+	/**
+	 * 作废一批：整批一条都不执行，每个调用都写一条错误结果；事件序与
+	 * {@link ToolManager.failToolCalls} 同形（start → end → message_start → message_end）。
+	 *
+	 * 失败的那个调用取它在准备阶段拿到的错误；其余调用合成「同批没跑」——它们自己没错，但也不该
+	 * 被执行：它们的语义前提（同批那个调用跑成功）从未成立。审批不走这一步：没人能跑的批不是该去
+	 * 请求许可的批，所以作废从不弹卡片。
+	 */
+	private async abortToolCallBatch(
+		preparedToolCallList: readonly PreparedToolCall[],
+		failedToolCallList: readonly PreparedToolCall[],
+		batch: ToolBatchContext,
+	): Promise<ToolResultMessage[]> {
+		// 失败的名字按调用顺序、去重：同名的两次坏参数只点名一次。
+		const failedToolNameList = [...new Set(failedToolCallList.map((prepared) => prepared.toolCall.name))];
+		const toolResultMessageList: ToolResultMessage[] = [];
+		for (const prepared of preparedToolCallList) {
+			const toolCall = prepared.toolCall;
+			await batch.emit({
+				type: "tool_execution_start",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				args: toolCall.arguments,
+			});
+			const result =
+				prepared.failure ??
+				createErrorToolResult(
+					`Tool call "${toolCall.name}" was not executed: another call in the same batch could not run (${failedToolNameList.join(", ")}). Re-issue the batch once the arguments are valid.`,
+				);
+			await batch.emit({
+				type: "tool_execution_end",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				result,
+				isError: result.isError === true,
+			});
+			const toolResultMessage = createToolResultMessage(toolCall, result);
+			await batch.emit({ type: "message_start", message: toolResultMessage });
+			await batch.emit({ type: "message_end", message: toolResultMessage });
+			toolResultMessageList.push(toolResultMessage);
+		}
+		return toolResultMessageList;
 	}
 
 	/**
@@ -513,20 +566,18 @@ export class ToolManager {
 		return { messages: toolResultMessageList, suspended: suspended || undefined };
 	}
 
+	/**
+	 * 串行跑完一整批：进入即全跑，所以这里没有跳过分支，也没有准备的失败——那两种结局在
+	 * {@link ToolManager.executeToolCalls} 的判定段就已经离开。
+	 */
 	private async executeToolCallsSequential(
 		preparedToolCallList: readonly PreparedToolCall[],
-		awaitingApprovalToolCallIds: ReadonlySet<string>,
 		batch: ToolBatchContext,
 	): Promise<ExecutedToolCallBatch> {
 		const toolResultMessageList: ToolResultMessage[] = [];
 
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			// 要问人的调用不执行、也不被通告——窗口不会为一个从未运行的调用显示卡片；它留作问题，
-			// 与恢复遍稍后关闭的是同一条调用。批里其余调用照跑，所以「在等什么」仍然只有它。
-			if (awaitingApprovalToolCallIds.has(toolCall.id)) {
-				continue;
-			}
 			await batch.emit({
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
@@ -534,8 +585,7 @@ export class ToolManager {
 				args: toolCall.arguments,
 			});
 
-			const result =
-				prepared.failure !== undefined ? prepared.failure : await this.executePreparedToolCall(prepared, batch);
+			const result = await this.executePreparedToolCall(prepared, batch);
 
 			await batch.emit({
 				type: "tool_execution_end",
@@ -554,45 +604,30 @@ export class ToolManager {
 			}
 		}
 
-		return { messages: toolResultMessageList, suspended: awaitingApprovalToolCallIds.size > 0 ? true : undefined };
+		return { messages: toolResultMessageList };
 	}
 
+	/**
+	 * 并行跑完一整批：进入即全跑，所以这里没有跳过分支，也没有准备的失败——那两种结局在
+	 * {@link ToolManager.executeToolCalls} 的判定段就已经离开。
+	 *
+	 * 执行阶段的中止仍然原样保留：开始执行之后运行被砍，已经能跑的那几件跑完并留下结果，排到但还没
+	 * 开跑的那件以 `Operation aborted` 收场（ADR-0090 的边界 E1 只改「中止落在准备中」那一拍）。
+	 */
 	private async executeToolCallsParallel(
 		preparedToolCallList: readonly PreparedToolCall[],
-		awaitingApprovalToolCallIds: ReadonlySet<string>,
 		batch: ToolBatchContext,
 	): Promise<ExecutedToolCallBatch> {
-		const toolResultMessageEntryList: ToolResultMessageEntry[] = [];
+		const toolResultMessageEntryList: (() => Promise<ToolResultMessage>)[] = [];
 
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			// 与串行路径同理：要问人的调用得不到事件也得不到结果，批里其余调用照跑——它自己的问题
-			// 不能替别的调用作答，也不能让它们陪着等。
-			if (awaitingApprovalToolCallIds.has(toolCall.id)) {
-				continue;
-			}
 			await batch.emit({
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
 				args: toolCall.arguments,
 			});
-
-			if (prepared.failure !== undefined) {
-				const result = prepared.failure;
-				await batch.emit({
-					type: "tool_execution_end",
-					toolCallId: toolCall.id,
-					toolName: toolCall.name,
-					result,
-					isError: result.isError === true,
-				});
-				toolResultMessageEntryList.push(createToolResultMessage(toolCall, result));
-				if (batch.signal?.aborted) {
-					break;
-				}
-				continue;
-			}
 
 			toolResultMessageEntryList.push(async () => {
 				if (batch.signal?.aborted) {
@@ -621,9 +656,7 @@ export class ToolManager {
 			}
 		}
 
-		const orderedToolResultMessages = await Promise.all(
-			toolResultMessageEntryList.map((entry) => (typeof entry === "function" ? entry() : Promise.resolve(entry))),
-		);
+		const orderedToolResultMessages = await Promise.all(toolResultMessageEntryList.map((entry) => entry()));
 		const toolResultMessageList: ToolResultMessage[] = [];
 		for (const toolResultMessage of orderedToolResultMessages) {
 			await batch.emit({ type: "message_start", message: toolResultMessage });
@@ -631,10 +664,7 @@ export class ToolManager {
 			toolResultMessageList.push(toolResultMessage);
 		}
 
-		return {
-			messages: toolResultMessageList,
-			suspended: awaitingApprovalToolCallIds.size > 0 ? true : undefined,
-		};
+		return { messages: toolResultMessageList };
 	}
 
 	/**
@@ -686,9 +716,9 @@ export class ToolManager {
 	 * 已经对这一次作出裁决——允许即授权，拒绝由恢复遍自己合成结果，根本不走这里）、其余按审批映射
 	 * 问。
 	 *
-	 * 返回的是要问的 `toolCallId` 集合，而不是把决定写回入参：调用方让这些调用悬空、照跑批里其余
-	 * 调用，于是「悬空的调用」恰好等于「要问人的调用」（ADR-0005 §5、ADR-0086）。映射随批抵达、
-	 * 整批共用——它是会话的设置，同一个批里不会变。
+	 * 返回的是要问的 `toolCallId` 集合，而不是把决定写回入参：调用方据此让**整批**悬空——一个结果
+	 * 都不写，于是「在等什么」= 悬空 ∩ 受闸，卡片只报这个集合里的调用（ADR-0005 §5、ADR-0090）。
+	 * 映射随批抵达、整批共用——它是会话的设置，同一个批里不会变。
 	 */
 	private toolCallIdsAwaitingApproval(
 		approvalByToolName: Record<string, boolean>,
@@ -949,13 +979,6 @@ type PreparedToolCall = {
 };
 
 type ToolUpdateSink = (toolResult: ToolResult<unknown>) => Promise<void> | void;
-
-/**
- * 一条并行批里排队的结果消息：已经定稿的值，或者等它完成才发的那段工作。
- *
- * 消息是这批唯一向后传的东西——事件在各自完成时就地发掉了——所以把一个调用收尾成消息就够了。
- */
-type ToolResultMessageEntry = ToolResultMessage | (() => Promise<ToolResultMessage>);
 
 // ---------------------------------------------------------------------------- tools.json 的层形状
 

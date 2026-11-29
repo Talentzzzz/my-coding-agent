@@ -31,6 +31,7 @@ import {
 	type AssistantMessage,
 	type ModelPort,
 	type Context,
+	type ToolResultMessage,
 } from "@my-agent/domain";
 import { AgentFileStore, type SimpleStreamOptions } from "@my-agent/infra";
 import { approvalsOf, internalsOf } from "./agent-internals.ts";
@@ -1366,34 +1367,20 @@ async function exerciseDeactivatedToolCall(): Promise<void> {
 }
 
 /**
- * A deactivated sequential tool does not make the batch it appears in sequential.
+ * A batch that mentions a deactivated tool is aborted whole.
  *
- * The mode is a property of the instance, and the table answers for every instance — so a batch
- * that mentions a tool this run may not call must be judged over the calls that will actually run.
- * Read as the table answers, a switched-off `bash` would flip a read batch to sequential, which is a
- * scheduling decision taken on behalf of a call that is answered with an error before it starts.
- *
- * What a mode does is observable in the event order: a parallel batch announces every call it will
- * run before the first result lands, a sequential one announces each call as it reaches it. Both
- * calls are scripted into one answer, `bash` first-class and refused.
+ * The mode is a property of the instance, and the declared face is what this run may call — so a
+ * batch that mentions a tool this run may not call cannot be prepared. The abort is the batch's,
+ * not the call's: both calls are closed with error results and neither runs, so the `read`
+ * beside a switched-off `bash` never touches the directory either. The old scheduling assertion
+ * ("all starts before any end") no longer holds — nothing executes — so this pins the outcome the
+ * abort leaves instead: two results, both errors, and the model answering afterwards.
  */
 	async function exerciseDeactivatedToolBatch(): Promise<void> {
 	process.stdout.write("deactivated tool in a batch\n");
 	await writeFile(join(root, "batch.txt"), "batch\n");
 	const agent = await openSession({ modes: [{ name: "no-bash", tools: ["read", "glob", "grep", "edit"], approval: NO_GATES }] });
 	agent.applyConfig(sidOf(agent), { mode: "no-bash" });
-
-	const log: string[] = [];
-	/** What the `bash` call ended with, so "refused" is read off its result and not off its name. */
-	const bashEnd: { isError: boolean; text: string }[] = [];
-	onSessionEvent(agent, (event) => {
-		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
-			log.push(`${event.type === "tool_execution_start" ? "start" : "end"}:${event.toolName}`);
-		}
-		if (event.type === "tool_execution_end" && event.toolName === "bash") {
-			bashEnd.push({ isError: event.isError, text: textOf({ content: event.result?.content } as Message) });
-		}
-	});
 
 	recordRequests([], [
 		fakeAssistantMessage([fakeToolCall("read", { path: "batch.txt" }), fakeToolCall("bash", { command: "echo hi" })]),
@@ -1402,15 +1389,28 @@ async function exerciseDeactivatedToolCall(): Promise<void> {
 	await within("the run", 10_000, agent.prompt(sidOf(agent), "read the file and run echo"));
 	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
 
+	const results = allMessages(agent).filter((message): message is ToolResultMessage => message.role === "toolResult");
+	const readResult = results.find((message) => message.toolName === "read");
+	const bashResult = results.find((message) => message.toolName === "bash");
 	check(
-		"both calls were announced before either result landed",
-		JSON.stringify(log) === JSON.stringify(["start:read", "start:bash", "end:bash", "end:read"]),
-		JSON.stringify(log),
+		"both calls were closed, though neither ran",
+		results.length === 2 && readResult?.isError === true && bashResult?.isError === true,
+		JSON.stringify(results.map((message) => ({ toolName: message.toolName, isError: message.isError, text: textOf(message) }))),
+	);
+	check(
+		"and the runnable read was settled as unexecuted because its sibling could not run",
+		readResult !== undefined && textOf(readResult).includes("another call in the same batch"),
+		readResult === undefined ? "no read result" : textOf(readResult),
 	);
 	check(
 		"and the deactivated bash ended as a not-found error, not a run",
-		bashEnd.length === 1 && bashEnd[0]?.isError === true && bashEnd[0]?.text.includes("not found") === true,
-		JSON.stringify(bashEnd),
+		bashResult !== undefined && textOf(bashResult).includes("not found"),
+		bashResult === undefined ? "no bash result" : textOf(bashResult),
+	);
+	check(
+		"and the run carried on to the model's answer",
+		allMessages(agent).some((message) => message.role === "assistant" && textOf(message) === "done"),
+		JSON.stringify(allMessages(agent).map((message) => `${message.role}:${textOf(message)}`)),
 	);
 
 	await internalsOf(agent).close(sidOf(agent));

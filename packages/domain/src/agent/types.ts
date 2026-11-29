@@ -2122,8 +2122,8 @@ export interface ToolBatchContext {
 export interface ExecutedToolCallBatch {
 	messages: ToolResultMessage[];
 	/**
-	 * 审批挂起了这个批：要问人的调用没有结果、继续悬空，批里其余调用照常执行并留下结果，运行不发
-	 * 请求就结束——等的答案从任何运行之外抵达，宿主经一次恢复运行续上这些调用。
+	 * 审批停驻了这一批：整批一条都不执行、**一个结果都不写**，全部调用留作悬空，运行不发请求就
+	 * 结束——等的答案从任何运行之外抵达，宿主经一次恢复运行续上这些调用（ADR-0090）。
 	 */
 	suspended?: boolean;
 }

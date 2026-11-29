@@ -6,7 +6,7 @@
 //
 //   node scripts/smoke-approval.ts
 //
-// Five sections, each on its own graph, so one failure does not cascade into the next:
+// Each section runs on its own graph, so one failure does not cascade into the next:
 //
 //   1. the round trip — the request reaches the lane, the answer arrives over REST, the settlement
 //      comes back on the lane, and a refused answer (an unknown `toolCallId`) leaves no frame behind;
@@ -43,7 +43,7 @@ import { createServer } from "@my-agent/trigger";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import { mountSession } from "./mount-session.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
-import type { PendingApproval, ServerFrame, ServerMessage, SessionPhase, SessionRow, ToolResultMessage } from "@my-agent/domain";
+import type { AgentSessionEvent, PendingApproval, ServerFrame, ServerMessage, SessionPhase, SessionRow, Tool, ToolResultMessage } from "@my-agent/domain";
 import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session, type SessionRecord } from "@my-agent/domain";
 import { AgentFileStore, sessionRecordPath } from "@my-agent/infra";
 import { internalsOf } from "./agent-internals.ts";
@@ -941,25 +941,26 @@ try {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// 7. 一批里只有需要审批的调用成为问题（ADR-0086）。
+// 7. 一批里只要有一条受闸，整批停驻：一个结果都不写，问题只有受闸的那条。
 //
-// 钉的是名单：悬停点之后、不需要审批的调用照跑并留下结果；参数过不了校验的调用在闸门之前就以错误
-// 结果收场，从不进名单。于是卡片上的问题集恰好等于悬空调用集——「在等什么」不靠额外簿记。
+// 停驻是原子的（ADR-0090 决定 3）：悬空的是整批，问题集合 = 悬空 ∩ 受闸，所以停在闸门上时账本里
+// 一条 `toolResult` 都没有——不存在「不受闸的兄弟已经跑掉」这种中间态。批了之后整批一起跑，模型
+// 拿到三条结果再作答。
 // ---------------------------------------------------------------------------------------------------
 
-process.stdout.write("\na batch asks only about the calls that need approval\n");
+process.stdout.write("\na batch with one gated call parks whole and asks once\n");
 
-const mixedWatchdog = deadline("the mixed batch checks", 60_000);
-const mixedRig = await openMixedBatchRig();
+const suspendedWatchdog = deadline("the suspended batch checks", 60_000);
+const suspendedRig = await openSuspendedBatchRig();
 try {
-	const wire = await connect(muxUrl(mixedRig.url));
-	await wire.open(mixedRig.sessionId);
+	const wire = await connect(muxUrl(suspendedRig.url));
+	await wire.open(suspendedRig.sessionId);
 	check(
 		"the prompt was accepted",
-		(await prompt(mixedRig.url, mixedRig.sessionId, "read, glob, and a broken read")) === 202,
+		(await prompt(suspendedRig.url, suspendedRig.sessionId, "read, glob, and grep")) === 202,
 	);
 
-	const asked = await waitForApprovalCount(wire, mixedRig.sessionId, 1);
+	const asked = await waitForApprovalCount(wire, suspendedRig.sessionId, 1);
 	const askedList = asked?.pendingApprovals ?? [];
 	check(
 		"one question, and it is the gated call",
@@ -969,49 +970,48 @@ try {
 		JSON.stringify(askedList),
 	);
 
-	// 停在闸门上那一刻的账本：不受闸的那件已经有结果，坏参数的那件以错误结果收场——两者都不是问题。
-	const parked = mixedRig.agent.snapshot(mixedRig.sessionId).messages;
-	const resultOf = (name: string) =>
-		parked.filter((message): message is ToolResultMessage => message.role === "toolResult" && message.toolName === name);
-	const globResults = resultOf("glob");
+	// 停在闸门上那一刻的账本：整批一条结果都没有。兄弟调用不是「先跑了」，而是与受闸那条一起悬着。
+	const parked = suspendedRig.agent.snapshot(suspendedRig.sessionId).messages;
+	const parkedResults = parked.filter((message) => message.role === "toolResult");
 	check(
-		"the un-gated call already ran, without waiting for the answer",
-		globResults.length === 1 && globResults[0]?.isError !== true,
-		JSON.stringify(globResults),
-	);
-	const parkedReadResults = resultOf("read");
-	check(
-		"and the call that could not run was settled with an error instead of a question",
-		parkedReadResults.length === 1 && parkedReadResults[0]?.isError === true,
-		JSON.stringify(parkedReadResults.map((message) => ({ isError: message.isError, content: message.content }))),
+		"and nothing in the batch has a result while it is parked",
+		parkedResults.length === 0,
+		JSON.stringify(parkedResults.map((message) => ({ toolName: message.toolName, content: message.content }))),
 	);
 
-	const answered = await request(mixedRig.url, "POST", `/api/sessions/${mixedRig.sessionId}/approvals`, {
+	const answered = await request(suspendedRig.url, "POST", `/api/sessions/${suspendedRig.sessionId}/approvals`, {
 		answers: askedList.map((question) => ({ toolCallId: question.toolCallId, approved: true })),
 	});
 	check("the one answer was accepted", answered.status === 200, `status ${answered.status}`);
 
-	await waitForNewApprovalCount(wire, mixedRig.sessionId, 0);
+	await waitForNewApprovalCount(wire, suspendedRig.sessionId, 0);
 	const closedEnd = Date.now() + 10_000;
 	let closed = "";
 	for (;;) {
-		closed = JSON.stringify(mixedRig.agent.snapshot(mixedRig.sessionId).messages);
-		if (closed.includes("the mixed batch closed") || Date.now() > closedEnd) break;
+		closed = JSON.stringify(suspendedRig.agent.snapshot(suspendedRig.sessionId).messages);
+		if (closed.includes("the suspended batch closed") || Date.now() > closedEnd) break;
 		await sleep(50);
 	}
-	const afterAnswer = mixedRig.agent.snapshot(mixedRig.sessionId).messages.filter(
-		(message): message is ToolResultMessage => message.role === "toolResult" && message.toolName === "read",
+	const afterAnswer = suspendedRig.agent.snapshot(suspendedRig.sessionId).messages.filter(
+		(message): message is ToolResultMessage => message.role === "toolResult",
 	);
 	check(
-		"the gated call ran after the answer",
-		afterAnswer.length === 2 && afterAnswer.some((message) => message.isError !== true),
-		JSON.stringify(afterAnswer.map((message) => ({ isError: message.isError, content: message.content }))),
+		"all three calls were closed after the answer",
+		afterAnswer.length === 3,
+		JSON.stringify(afterAnswer.map((message) => ({ toolName: message.toolName, isError: message.isError }))),
 	);
-	check("and the model answered after the batch", closed.includes("the mixed batch closed"), "");
+	check(
+		"and every one of them succeeded",
+		afterAnswer.length === 3 && afterAnswer.every((message) => message.isError !== true),
+		JSON.stringify(
+			afterAnswer.map((message) => ({ toolName: message.toolName, isError: message.isError, content: message.content })),
+		),
+	);
+	check("and the model answered after the three results", closed.includes("the suspended batch closed"), "");
 	await wire.close();
 } finally {
-	clearTimeout(mixedWatchdog);
-	await mixedRig.close();
+	clearTimeout(suspendedWatchdog);
+	await suspendedRig.close();
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1072,6 +1072,170 @@ try {
 } finally {
 	clearTimeout(mixedAnswerWatchdog);
 	await mixedAnswerRig.close();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 9. 坏参数批不弹卡片：一条准备不出来，整批作废，运行照常继续。
+//
+// 准备阶段的失败是数据而不是问题（ADR-0087）：整批一条都不执行，每条都写错误结果——坏那条写它自己
+// 的校验错误，其余写「同批没跑」——而且**从不**变成审批卡片。模型在同一轮里拿到结果后继续，运行
+// 没有停。
+// ---------------------------------------------------------------------------------------------------
+
+process.stdout.write("\na batch with bad arguments asks nothing\n");
+
+const badArgsWatchdog = deadline("the bad-arguments batch checks", 60_000);
+const badArgsRig = await openMixedBatchRig();
+try {
+	const wire = await connect(muxUrl(badArgsRig.url));
+	await wire.open(badArgsRig.sessionId);
+	check(
+		"the prompt was accepted",
+		(await prompt(badArgsRig.url, badArgsRig.sessionId, "read, glob, and a broken read")) === 202,
+	);
+
+	const runEnd = Date.now() + 10_000;
+	let messages = "";
+	for (;;) {
+		messages = JSON.stringify(badArgsRig.agent.snapshot(badArgsRig.sessionId).messages);
+		if (messages.includes("the mixed batch closed") || Date.now() > runEnd) break;
+		await sleep(50);
+	}
+	await until(() => badArgsRig.agent.snapshot(badArgsRig.sessionId).phase === "idle", 10_000);
+
+	// 不是一次快照：这一轮里通道上的**每一帧**都不得报出待审批，整轮结束后也没有留下问题。
+	const laneStatusList = statusesOf(wire, badArgsRig.sessionId);
+	check(
+		"no approval question ever appeared on the lane",
+		laneStatusList.length > 0 && laneStatusList.every((message) => message.pendingApprovals.length === 0),
+		JSON.stringify(laneStatusList.map((message) => message.pendingApprovals)),
+	);
+	check(
+		"and the snapshot holds no pending approval",
+		badArgsRig.agent.snapshot(badArgsRig.sessionId).pendingApprovals.length === 0,
+		JSON.stringify(badArgsRig.agent.snapshot(badArgsRig.sessionId).pendingApprovals),
+	);
+
+	const results = badArgsRig.agent.snapshot(badArgsRig.sessionId).messages.filter(
+		(message): message is ToolResultMessage => message.role === "toolResult",
+	);
+	const textOfResult = (message: ToolResultMessage): string => JSON.stringify(message.content);
+	const validationResults = results.filter((message) => textOfResult(message).includes("Validation failed for tool"));
+	check(
+		"all three calls were closed",
+		results.length === 3,
+		JSON.stringify(results.map((message) => ({ toolName: message.toolName, isError: message.isError }))),
+	);
+	check(
+		"the bad-argument call got its validation error",
+		validationResults.length === 1 && validationResults[0]?.isError === true,
+		JSON.stringify(validationResults.map((message) => textOfResult(message))),
+	);
+	check(
+		"and the other two say the batch did not run",
+		results.length === 3 &&
+			results
+				.filter((message) => !textOfResult(message).includes("Validation failed for tool"))
+				.every((message) => message.isError === true && textOfResult(message).includes("another call in the same batch")),
+		JSON.stringify(results.map((message) => textOfResult(message))),
+	);
+	check("the run carried on: the model answered after the aborted batch", messages.includes("the mixed batch closed"), "");
+	await wire.close();
+} finally {
+	clearTimeout(badArgsWatchdog);
+	await badArgsRig.close();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// 10. 批准备中途中止：一条结果都不写、一条事件都不发、一个工具都不跑。
+//
+// 准备是同步的，中间没有可插入的 await，所以这里直接驱动工具服务，用两种入口把「中止落在准备中」
+// 造出来：signal 已中止时进入，以及第一件在准备时（参数校验读取参数那一刻）同步中止。后一种是本票
+// 改变的语义——旧实现会给已准备好的那件写下 `Operation aborted`，新实现一条结果都不写，悬空调用
+// 留给下一次运行的恢复遍（ADR-0005 §5 的「只停不弃」）。
+// ---------------------------------------------------------------------------------------------------
+
+process.stdout.write("\nan aborted batch writes nothing\n");
+
+const abortedBatchWatchdog = deadline("the aborted-batch checks", 60_000);
+const abortedBatchRig = await openMixedBatchRig();
+try {
+	let fixtureRuns = 0;
+	// 一只会让「跑过没有」可观察的工具：它进了自己的代码就计数，所以「没跑」是零而不是猜。
+	const fixture: Tool = {
+		name: "abort_fixture",
+		label: "abort_fixture",
+		description: "counts the runs it is entered for",
+		parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as never,
+		execute: async () => {
+			fixtureRuns += 1;
+			return { content: [{ type: "text", text: "ran" }], details: {} };
+		},
+	};
+	const internals = internalsOf(abortedBatchRig.agent);
+	internals.toolManager.register(fixture);
+	const eventList: AgentSessionEvent[] = [];
+	abortedBatchRig.agent.subscribe({}, abortedBatchRig.sessionId, { event: (event) => eventList.push(event) });
+	const sessionState = internals.sessionStateOf(abortedBatchRig.session);
+
+	// (a) 已经中止的 signal 进入：一件都不准备。
+	const preAbortedController = new AbortController();
+	preAbortedController.abort();
+	const preAborted = await internals.toolManager.executeToolCalls(
+		[fakeToolCall("abort_fixture", { path: "first" }, { id: "call_pre_aborted" })],
+		internals.toolBatchOf(sessionState, abortedBatchRig.session, [fixture], preAbortedController.signal),
+	);
+	check(
+		"a batch entered with an aborted signal writes nothing",
+		preAborted.messages.length === 0 && preAborted.suspended !== true,
+		JSON.stringify({ messages: preAborted.messages, suspended: preAborted.suspended }),
+	);
+
+	// (b) 中止落在准备中：第一件的参数读取触发中止，第二件根本没被准备。
+	const midPrepController = new AbortController();
+	const abortingArguments: Record<string, string> = {};
+	Object.defineProperty(abortingArguments, "path", {
+		enumerable: true,
+		get: () => {
+			midPrepController.abort();
+			return "first";
+		},
+	});
+	const midPrep = await internals.toolManager.executeToolCalls(
+		[
+			fakeToolCall("abort_fixture", abortingArguments, { id: "call_aborted_first" }),
+			fakeToolCall("abort_fixture", { path: "second" }, { id: "call_aborted_second" }),
+		],
+		internals.toolBatchOf(sessionState, abortedBatchRig.session, [fixture], midPrepController.signal),
+	);
+	check(
+		"an abort landing during preparation writes nothing either",
+		midPrep.messages.length === 0,
+		JSON.stringify(midPrep.messages.map((message) => ({ toolName: message.toolName, content: message.content }))),
+	);
+	check(
+		"so the prepared call is not closed as 'Operation aborted'",
+		!JSON.stringify(midPrep.messages).includes("Operation aborted"),
+		JSON.stringify(midPrep.messages.map((message) => message.content)),
+	);
+	check(
+		"no tool execution was announced",
+		eventList.every((event) => event.type !== "tool_execution_start"),
+		JSON.stringify(eventList.map((event) => event.type)),
+	);
+	check("the fixture was never entered", fixtureRuns === 0, String(fixtureRuns));
+	check(
+		"and the ledger gained no tool result",
+		abortedBatchRig.agent.snapshot(abortedBatchRig.sessionId).messages.every((message) => message.role !== "toolResult"),
+		JSON.stringify(
+			abortedBatchRig.agent
+				.snapshot(abortedBatchRig.sessionId)
+				.messages.filter((message) => message.role === "toolResult"),
+		),
+	);
+} finally {
+	clearTimeout(abortedBatchWatchdog);
+	await abortedBatchRig.close();
 }
 
 process.stdout.write(failures === 0 ? "\napproval ok\n" : `\n${failures} FAILED\n`);
@@ -1238,6 +1402,53 @@ async function openMixedBatchRig(): Promise<Rig> {
 			fakeToolCall("read", { path: 42 }),
 		]),
 		fakeAssistantMessage("the mixed batch closed"),
+	]);
+	const settingsHome = await seedApprovalGate(root, modelConfigList);
+	const agent = createSessionAgent({
+		modelPort: transport.modelPort,
+		agentRepository: rigPorts(settingsHome),
+	});
+	const graph = await serve(agent, root);
+	const { id: sessionId, session } = await mountSession(agent, {
+		root,
+	});
+	await agent.refreshRow(sessionId);
+
+	return {
+		root,
+		agent,
+		sessionId,
+		session,
+		url: graph.url,
+		close: async () => {
+			await graph.close();
+			await rm(settingsHome, { recursive: true, force: true });
+			await rm(root, { recursive: true, force: true });
+			await rm(storeRoot, { recursive: true, force: true }).catch(() => {});
+		},
+	};
+}
+
+/**
+ * 一批三件事，三件都准备得出来，只有一件受闸：`read` 读 `gated.txt`（受闸）、`glob`（不受闸）、
+ * `grep`（不受闸，搜 `note.md` 的内容）。
+ *
+ * 这是「停驻整批」最纯的形状：任何一件都不该在用户作答之前留下结果，而问题只有受闸那一件。审批
+ * 映射按**工具名**闸门，所以同名的两次 `read` 不可能一件受闸、一件不受闸——第三件因此是 `grep`：
+ * 名字不同才让「只有一件受闸」成立，而三个真文件让三条结局各自可辨。第二段剧本是作答之后的那句话。
+ */
+async function openSuspendedBatchRig(): Promise<Rig> {
+	const root = await mkdtemp(join(tmpdir(), "my-agent-approval-suspended-"));
+	await writeFile(join(root, "gated.txt"), "gated\n", "utf8");
+	await writeFile(join(root, "note.md"), "# note\n", "utf8");
+	const transport = createFakeTransport();
+	transport.setResponses([
+		fakeAssistantMessage([
+			fakeToolCall("read", { path: "gated.txt" }),
+			fakeToolCall("glob", { pattern: "*.md" }),
+			fakeToolCall("grep", { pattern: "note" }),
+		]),
+		fakeAssistantMessage("the suspended batch closed"),
 	]);
 	const settingsHome = await seedApprovalGate(root, modelConfigList);
 	const agent = createSessionAgent({
