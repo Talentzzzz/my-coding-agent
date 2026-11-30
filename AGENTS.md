@@ -36,7 +36,7 @@
 - **port**——domain 自己声明的接口：存储的 `AgentRepository`（唯一）与模型的兄弟端口 `ModelPort`；实现住 infra。
 - **engine**——`Agent.runLoop`：恢复遍 + 双循环 + 每请求填充；它是 `Agent` 的私有方法，没有回调面。
 - **context**——上下文策略：请求前的压缩/截短/清空阶梯 + 写边界的超大结果归档；住 `agent/context/`。
-- **project instructions**——工作目录里的 AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules / copilot 指示文件，进循环前收一次、折成请求开头的 `<system-reminder>` user 消息（不进 system prompt，ADR-0096）。
+- **project instructions**——工作目录里的 AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules / copilot 指示文件，**只收当前工作目录一层**（不向祖先爬），进循环前收一次、折成请求开头的 `<system-reminder>` user 消息（不进 system prompt，ADR-0096、ADR-0100）。
 - **skill**——一份 `SKILL.md`（frontmatter + 正文），全局与项目级两级；prompt 只放清单与路径，正文用 `read` 取。
 - **tool**——`Tool` 的声明与执行两半同型；`ToolManager` 一张实例表，生产代码唯一 `Tool.execute` 调用点。
 - **session**——会话就是 `.json` 快照 + 同 stem 的 `.jsonl` 日志；进程里没有副本，随第一条消息出生。
@@ -55,7 +55,7 @@
 - **tool set / mode**——会话只存模式指针；模式 = 工具集 + 每工具审批映射的命名预设，内置默认模式不存储。
 - **fork**——另写一对会话文件，复制当前值；fork 出来的会话没有出身字段。
 - **branch**——同一会话内的另一条路径；`branch(entryId)` 移 leaf，分支图覆盖整份日志。
-- **compaction**——先截工具调用参数、再清可重取结果、最后模型摘要；日志永远保留全文。
+- **compaction**——先截工具调用参数、再清可重取结果、最后模型摘要；检查点分四块（摘要 / 用户原话 / 已加载技能 / 最近读过的文件），日志永远保留全文。
 - **retry**——供应商瞬时失败在引擎之下重试（`retryAssistantCall`）；失败的尝试从不记账。
 - **queue**——流式期间接受的消息：`steer` 在下个取走点注入，`followUp` 等本轮结束。
 - **assembly**——`agent.ts` 里的装配：`assemble(...)` 与 `createSessionAgent()`；产物是 live 半，不是会话记录。
