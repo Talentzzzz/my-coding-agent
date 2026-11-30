@@ -989,6 +989,14 @@ function summaryOf(body: string): string {
 /** 单份项目指示文件的大小上限：指示是指示，不是数据集。超了静默跳过。 */
 const MAX_PROJECT_INSTRUCTION_BYTES = 64 * 1024;
 
+/**
+ * 单份**懒加载**指示（`collectBelow`）的字节上限：与 `collect` 的 64 KiB 不同源，因为这一条通路的
+ * 真正约束是 domain 的 40,000 **字符**政策（ADR-0101）——一个字符最多 4 字节（UTF-8），所以
+ * 4 × 40,000 字节保证任何落在字符政策之内的文件都读得进来，包括一份 25,000 个 CJK 字符、约 75 KB
+ * 的指示；只有再大的病态文件才静默跳过，字节上限因此不会先于 40k 字符截断咬掉一份合法文件。
+ */
+const MAX_NESTED_INSTRUCTION_BYTES = 4 * 40_000;
+
 /** 单份 `SKILL.md` 的大小上限：技能是指示，不是数据集。超了静默跳过。 */
 const MAX_SKILL_FILE_BYTES = 64 * 1024;
 
@@ -1561,19 +1569,32 @@ export class AgentFileStore implements AgentRepository {
 
 	// ---------------------------------------------------------------- 项目指示收集
 
+	/**
+	 * 一个目录里命中的项目指示文件，按 `PROJECT_INSTRUCTION_FILES` 的顺序；两处收集（启动集的
+	 * `collect` 与懒加载的 `collectBelow`）共用这一遍 stat → 上限 → read → trim。
+	 *
+	 * `maxBytes` 是调用方自己那一档单文件上限（两条通路的上限不同源，见两个常量的注释）。文件不存在、
+	 * 超过上限、读不出来或正文为空时静默跳过。
+	 */
+	private async collectInDirectory(absDirectory: string, maxBytes: number): Promise<ProjectInstructionFile[]> {
+		const projectInstructionFileList: ProjectInstructionFile[] = [];
+		for (const relativePath of PROJECT_INSTRUCTION_FILES) {
+			const absPath = join(absDirectory, relativePath);
+			const info = await stat(absPath).catch(() => undefined);
+			if (!info?.isFile() || info.size > maxBytes) continue;
+			const content = await readFile(absPath, "utf8").catch(() => undefined);
+			if (content === undefined || content.trim().length === 0) continue;
+			projectInstructionFileList.push({ absPath, content: content.trim() });
+		}
+		return projectInstructionFileList;
+	}
+
 	async collect(cwd: string): Promise<ProjectInstructionFile[]> {
 		const projectInstructionFileList: ProjectInstructionFile[] = [];
 		// 认哪些名字由 domain 的 `PROJECT_INSTRUCTION_FILES` 决定；遍历是根先、最近的后——拼装
 		// prompt 时后到的条目盖过先前的。单文件过大或读不出来时静默跳过。
 		for (const absDirectory of ancestorsRootFirst(cwd)) {
-			for (const relativePath of PROJECT_INSTRUCTION_FILES) {
-				const absPath = join(absDirectory, relativePath);
-				const info = await stat(absPath).catch(() => undefined);
-				if (!info?.isFile() || info.size > MAX_PROJECT_INSTRUCTION_BYTES) continue;
-				const content = await readFile(absPath, "utf8").catch(() => undefined);
-				if (content === undefined || content.trim().length === 0) continue;
-				projectInstructionFileList.push({ absPath, content: content.trim() });
-			}
+			projectInstructionFileList.push(...(await this.collectInDirectory(absDirectory, MAX_PROJECT_INSTRUCTION_BYTES)));
 		}
 		return projectInstructionFileList;
 	}
@@ -1602,14 +1623,9 @@ export class AgentFileStore implements AgentRepository {
 
 		const projectInstructionFileList: ProjectInstructionFile[] = [];
 		for (const absEach of directories) {
-			for (const relativePath of PROJECT_INSTRUCTION_FILES) {
-				const absPath = join(absEach, relativePath);
-				const info = await stat(absPath).catch(() => undefined);
-				if (!info?.isFile() || info.size > MAX_PROJECT_INSTRUCTION_BYTES) continue;
-				const content = await readFile(absPath, "utf8").catch(() => undefined);
-				if (content === undefined || content.trim().length === 0) continue;
-				projectInstructionFileList.push({ absPath, content: content.trim() });
-			}
+			// 这一条通路的单文件上限是 `MAX_NESTED_INSTRUCTION_BYTES`：40,000 字符的政策属 domain，
+			// 这里的字节上限只挡病态文件，不能先于它咬掉一份合法的指示。
+			projectInstructionFileList.push(...(await this.collectInDirectory(absEach, MAX_NESTED_INSTRUCTION_BYTES)));
 		}
 		return projectInstructionFileList;
 	}

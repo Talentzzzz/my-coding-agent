@@ -16,7 +16,7 @@ import {
 	createToolManager,
 	inMemorySession,
 	ModelManager,
-	NESTED_INSTRUCTIONS_TITLE,
+	nestedInstructionOf,
 	openAgent,
 	SessionManager,
 	type AgentSessionEvent,
@@ -63,10 +63,12 @@ const outsideRoot = await mkdtemp(join(tmpdir(), "my-agent-nested--outside-"));
 const home = join(root, "home");
 await mkdir(home, { recursive: true });
 
-// —— 夹具：cwd 之下三层指示、一个超大的、一个只该由启动集覆盖的根文件、一个 cwd 之外的 ——
+// —— 夹具：cwd 之下三层指示、超大的两份、一个只该由启动集覆盖的根文件、一个 cwd 之外的 ——
 await mkdir(join(root, "packages", "web", "src", "deep"), { recursive: true });
 await mkdir(join(root, "packages", "tools"), { recursive: true });
 await mkdir(join(root, "bigdir"), { recursive: true });
+await mkdir(join(root, "cjksmall"), { recursive: true });
+await mkdir(join(root, "cjkbig"), { recursive: true });
 await writeFile(join(root, "AGENTS.md"), "# repo rules\n\nROOT-INSTRUCTION-MARKER\n", "utf8");
 await writeFile(join(root, "packages", "web", "CLAUDE.md"), "# web package\n\nWEB-PACKAGE-RULE\n", "utf8");
 await writeFile(join(root, "packages", "web", "src", "CLAUDE.md"), "# web src\n\nWEB-SRC-RULE\n", "utf8");
@@ -79,6 +81,15 @@ await writeFile(join(root, "packages", "web", "src", "deep", "file.ts"), "export
 await writeFile(join(root, "bigdir", "file.ts"), "export const big = 1;\n", "utf8");
 const BIG_BODY = "A".repeat(40_000);
 await writeFile(join(root, "bigdir", "CLAUDE.md"), `${BIG_BODY}TAIL-BEYOND-LIMIT`, "utf8");
+// 25,000 个字符（其中 24,986 个是 CJK，UTF-8 约 75 KB 字节）：超过旧实现在 `collectBelow` 上沿用的
+// 64 KiB 字节上限，却远在 40,000 字符政策之内——按 ADR-0101 它该整份进来。
+const CJK_SMALL_BODY = `${"规".repeat(24_986)}CJK-SMALL-TAIL`;
+// 45,000 个宽字符：超过单份 40,000 字符的上限，截断后尾部标记不该出现。
+const CJK_BIG_BODY = `${"宽".repeat(44_988)}CJK-BIG-TAIL`;
+await writeFile(join(root, "cjksmall", "file.ts"), "export const cjkSmall = 1;\n", "utf8");
+await writeFile(join(root, "cjksmall", "CLAUDE.md"), `${CJK_SMALL_BODY}\n`, "utf8");
+await writeFile(join(root, "cjkbig", "file.ts"), "export const cjkBig = 1;\n", "utf8");
+await writeFile(join(root, "cjkbig", "CLAUDE.md"), `${CJK_BIG_BODY}\n`, "utf8");
 await writeFile(join(outsideRoot, "CLAUDE.md"), "# outside\n\nOUTSIDE-RULE\n", "utf8");
 await writeFile(join(outsideRoot, "foo.ts"), "export const outside = 1;\n", "utf8");
 
@@ -115,17 +126,11 @@ const firstTextOf = (message: Message): string => {
 	return first?.type === "text" ? first.text : "";
 };
 
-/** 懒加载行投影出的消息：与写侧 `instructionsBelow` 折出来的外框同一判据。 */
-const isNestedReminder = (message: Message): boolean => {
-	if (message.role !== "user") return false;
-	const text = firstTextOf(message);
-	return text.startsWith("<system-reminder>") && text.includes(`\n${NESTED_INSTRUCTIONS_TITLE}\n`);
-};
-
-const nestedOf = (context: Context | undefined): Message[] => (context?.messages ?? []).filter(isNestedReminder);
+/** 懒加载行投影出的消息：判据用 domain 导出的共享谓词，测试不重写一份比实现更松的。 */
+const nestedOf = (context: Context | undefined): Message[] => (context?.messages ?? []).filter(nestedInstructionOf);
 const nestedTexts = (context: Context | undefined): string[] => nestedOf(context).map(firstTextOf);
 const nestedIndexes = (context: Context | undefined): number[] =>
-	(context?.messages ?? []).flatMap((message, index) => (isNestedReminder(message) ? [index] : []));
+	(context?.messages ?? []).flatMap((message, index) => (nestedInstructionOf(message) ? [index] : []));
 
 const indexOfResult = (context: Context | undefined, toolCallId: string): number =>
 	(context?.messages ?? []).findIndex((message) => message.role === "toolResult" && message.toolCallId === toolCallId);
@@ -204,7 +209,7 @@ try {
 			resultIndex >= 0 && reminderIndexes[0] === resultIndex + 1,
 			`result ${resultIndex}, reminders ${JSON.stringify(reminderIndexes)}`,
 		);
-		check("快照 messages 里看不到这条懒加载消息", !agent.snapshot(id).messages.some(isNestedReminder));
+		check("快照 messages 里看不到这条懒加载消息", !agent.snapshot(id).messages.some(nestedInstructionOf));
 		const loadedPaths = eventList.flatMap((event) => (event.type === "instruction_loaded" ? [event.path] : []));
 		check(
 			"instruction_loaded 事件发出且带相对路径（与启动集同一口径）",
@@ -346,8 +351,8 @@ try {
 		);
 	}
 
-	// ------------------------------------------------------------------ 9. 超大文件：截断 + 指路
-	process.stdout.write("超大文件：只送开头 40k，接一句指路\n");
+	// ------------------------------------------------------------------ 9. 超大文件：截断 + 指路；字节上限不先于字符政策
+	process.stdout.write("超大文件：只送开头 40k，接一句指路；字节上限不先于 40k 字符政策\n");
 	{
 		const id = await birth();
 		await prompt(id, [
@@ -366,6 +371,40 @@ try {
 			JSON.stringify({ length: texts[0]?.length, notice: texts[0]?.includes(expectedNotice), tail: texts[0]?.includes("TAIL-BEYOND-LIMIT") }),
 		);
 		check("落账的就是截断后的那一份", instructionLines(absJsonlOf(id))[0]?.text?.includes(expectedNotice) === true);
+
+		// 字节上限不能先于 40,000 字符政策咬住一份合法的指示（ADR-0101）：25,000 个 CJK 字符约 75 KB，
+		// 超过旧实现在 `collectBelow` 上沿用的 64 KiB 字节上限，却远在 40k 字符之内——它该整份进来。
+		const cjkSmallId = await birth();
+		await prompt(cjkSmallId, [
+			capture(toolTurn(fakeToolCall("read", { path: "cjksmall/file.ts" }, { id: "call-i2" }))),
+			answer(),
+		], "读一份约 75 KB 的 CJK 指示");
+		const cjkSmallTexts = nestedTexts(sentContexts.at(-1));
+		check(
+			"25,000 个 CJK 字符（约 75 KB 字节）整份进来、没有指路句",
+			cjkSmallTexts.length === 1 &&
+				cjkSmallTexts[0]?.includes(CJK_SMALL_BODY) === true &&
+				cjkSmallTexts[0]?.includes("CJK-SMALL-TAIL") === true &&
+				cjkSmallTexts[0]?.includes("[... truncated") === false,
+			JSON.stringify({ length: cjkSmallTexts[0]?.length, tail: cjkSmallTexts[0]?.includes("CJK-SMALL-TAIL"), truncated: cjkSmallTexts[0]?.includes("[... truncated") }),
+		);
+
+		// 45,000 个宽字符超过 40,000 字符：截断到 40,000 字符 + 指路句，尾部标记不出现。
+		const cjkBigId = await birth();
+		await prompt(cjkBigId, [
+			capture(toolTurn(fakeToolCall("read", { path: "cjkbig/file.ts" }, { id: "call-i3" }))),
+			answer(),
+		], "读一份 45,000 字符的宽字符指示");
+		const cjkBigTexts = nestedTexts(sentContexts.at(-1));
+		const absCjkBig = join(root, "cjkbig", "CLAUDE.md");
+		check(
+			"45,000 个宽字符截断到 40,000 字符 + 指路句，尾部标记不出现",
+			cjkBigTexts.length === 1 &&
+				cjkBigTexts[0]?.includes("宽".repeat(40_000)) === true &&
+				cjkBigTexts[0]?.includes(`[... truncated: use the read tool to read the rest of ${absCjkBig}]`) === true &&
+				cjkBigTexts[0]?.includes("CJK-BIG-TAIL") === false,
+			JSON.stringify({ length: cjkBigTexts[0]?.length, tail: cjkBigTexts[0]?.includes("CJK-BIG-TAIL") }),
+		);
 	}
 
 	// ------------------------------------------------------------------ 10. 压缩之后：行离开视图，再碰重新读盘
@@ -391,7 +430,7 @@ try {
 		check("脚本化的压缩确实发生（视图以摘要开头）", head !== undefined && compactionSummaryOf(head) !== undefined, JSON.stringify(compacted.messages.slice(0, 3).map(firstTextOf)));
 		check(
 			"压缩之后懒加载行离开视图、「已加载」为空",
-			compacted.loadedInstructions.length === 0 && compacted.messages.every((message) => !isNestedReminder(message)),
+			compacted.loadedInstructions.length === 0 && compacted.messages.every((message) => !nestedInstructionOf(message)),
 			JSON.stringify(compacted.loadedInstructions),
 		);
 		await writeFile(join(root, "packages", "web", "CLAUDE.md"), "# web package v2\n\nNEW-WEB-RULE\n", "utf8");
@@ -428,7 +467,7 @@ try {
 		const branched = sessionManager.open(id);
 		check(
 			"分支之后活跃链上没有那条懒加载行，「已加载」为空",
-			branched.loadedInstructions.length === 0 && branched.messages.every((message) => !isNestedReminder(message)),
+			branched.loadedInstructions.length === 0 && branched.messages.every((message) => !nestedInstructionOf(message)),
 			JSON.stringify(branched.loadedInstructions),
 		);
 		await prompt(id, [

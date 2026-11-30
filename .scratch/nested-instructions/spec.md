@@ -111,7 +111,8 @@ Date: 2026-11-30
 账本已经是「会话语义 = 行 + 投影」的形状（ADR-0035），加一种非消息行：
 
 - 行携带 `absPath` 与**已经带好外框的正文** `text`。外框（`<system-reminder>` + `### 标签` + 那两句话）
-  由 domain 拼好，infra 不认识这个标签——它只把 `text` 变成一条消息。
+  由 domain 拼好；infra 不解释外框的语义、原样把 `text` 变成一条消息，认出这条消息靠 domain 导出的
+  谓词（`nestedInstructionOf`）。
 - 投影：这条行合成一条 `role: "user"`、单个 text block 的消息，**不带消息 id**（与压缩摘要行同一先例：
   它是状态的投影，不是一条消息行）。位置就是行在链上的位置，因此天然落在触发它的工具结果之后；
   wire 上相邻 user 会被折成一个 turn，模型看到的是「tool result + reminder」同一个 user turn。
