@@ -147,9 +147,9 @@ class CountingStore extends AgentFileStore {
 		return super.collect(cwd);
 	}
 
-	override async collectSkills(cwd: string, designatedNames?: ReadonlySet<string>) {
+	override async collectSkills(cwd: string) {
 		this.skillReads += 1;
-		return super.collectSkills(cwd, designatedNames);
+		return super.collectSkills(cwd);
 	}
 }
 

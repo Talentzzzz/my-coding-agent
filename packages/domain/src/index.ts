@@ -124,13 +124,13 @@ export type { ModelPortRequestOptions } from "./agent/model-wire.ts";
 export type { ProjectInstructionFile } from "./agent/types.ts";
 export { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./agent/instructions/index.ts";
 // skill 子包（ADR-0042）：磁盘约定（全局 `<agent home>/skills`、项目级 `.my-agent/skills`）、
-// skill 子包的公开面是一只无状态的 `SkillManager`：清单折叠与 `/名字` 点名的提取与展开都在它身上
+// skill 子包的公开面是一只无状态的 `SkillManager`：清单折叠与 `/名字` 点名的提取都在它身上
 // （全是实例方法）；磁盘约定（目录位置与文件名）随它一并出包，infra 的 `AgentFileStore` 按约定拼路径。
 // `SKILL.md` 的解析与名字校验住 infra 的 `agent-repository.ts`——它们的消费者只有存储实现，这里不开
 // 静态例外。
 export { GLOBAL_SKILLS_DIR, PROJECT_SKILLS_DIR, SKILL_FILE_NAME, SkillManager } from "./agent/skill/index.ts";
 // 技能的唯一形状住 agent 根的 types.ts（2026-11-24 自 skill 子包迁入）：`Skill` 是一份 `SKILL.md` 的全部事实（端口的收集面，prompt
-// 折清单取名字、描述与相对路径，点名技能带 `content`；作用域只是收集方的遍历顺序，不是字段）
+// 折清单取名字、描述与相对路径；正文不进记录，点名只是让模型用 `read` 去读；作用域只是收集方的遍历顺序，不是字段）
 // ——与 `ProjectInstructionFile` 的住址纪律同形。
 export type { Skill } from "./agent/skill/index.ts";
 // RetrySettings 已随 retry 簇迁入 types.ts、所有权归 ModelManager（ADR-0028 修正），

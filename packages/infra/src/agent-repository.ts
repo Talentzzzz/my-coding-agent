@@ -887,8 +887,8 @@ export function isValidSkillName(name: string): boolean {
  * `name` 必须由 frontmatter 声明——没写 `name` 的文件不是技能，返回 `undefined`（收集方静默跳过）。
  * 正文为空的文件同样返回 `undefined`：空技能不是技能，进了清单也只是一个点了没反应的名字。
  *
- * 正文随返回值以 `content` 带回——这次读取本来就有它。带不带进最终记录是收集方按点名决定的事
- * （只有被 `/名字` 点名的技能保留 `content`，其余当场剥掉）。
+ * 正文只在解析过程中用（空正文判定与描述兜底），**不进返回值**——正文由模型按清单里的路径用
+ * `read` 取，收集方不带它。
  */
 export function parseSkillFile(text: string, absPath: string): Skill | undefined {
 	const { fields, body } = splitFrontmatter(text);
@@ -897,7 +897,7 @@ export function parseSkillFile(text: string, absPath: string): Skill | undefined
 	const name = firstLine(fields.get("name"));
 	if (name === undefined) return undefined;
 	const description = firstLine(fields.get("description")) ?? summaryOf(content);
-	return { name, description, absPath, content };
+	return { name, description, absPath };
 }
 
 /** frontmatter 里的键 → 值（已去掉引号），正文是它之后的一切。 */
@@ -1541,7 +1541,7 @@ export class AgentFileStore implements AgentRepository {
 
 	// ---------------------------------------------------------------- 技能收集（ADR-0042）
 
-	async collectSkills(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]> {
+	async collectSkills(cwd: string): Promise<Skill[]> {
 		// 根按优先级排：每一层祖先的项目级在前（近的在前），全局最后。作用域只是这个顺序，不进记录。
 		const roots: string[] = [];
 		for (const directory of ancestorsRootFirst(cwd).reverse()) {
@@ -1554,7 +1554,7 @@ export class AgentFileStore implements AgentRepository {
 		for (const root of roots) {
 			for (const name of await skillDirectories(root)) {
 				const absPath = join(root, name, SKILL_FILE_NAME);
-				const skill = await this.readSkill(absPath, designatedNames);
+				const skill = await this.readSkill(absPath);
 				if (skill === undefined || !isValidSkillName(skill.name) || seen.has(skill.name)) continue;
 				seen.add(skill.name);
 				skillList.push(skill);
@@ -1564,16 +1564,12 @@ export class AgentFileStore implements AgentRepository {
 	}
 
 	/** 读一份 `SKILL.md` 并解析；文件不存在、超上限、读不出、正文为空或没写 `name` 都回答 undefined（静默跳过）。 */
-	private async readSkill(absPath: string, designatedNames?: ReadonlySet<string>): Promise<Skill | undefined> {
+	private async readSkill(absPath: string): Promise<Skill | undefined> {
 		const info = await stat(absPath).catch(() => undefined);
 		if (!info?.isFile() || info.size > MAX_SKILL_FILE_BYTES) return undefined;
 		const text = await readFile(absPath, "utf8").catch(() => undefined);
 		if (text === undefined) return undefined;
-		const skill = parseSkillFile(text, absPath);
-		if (skill === undefined) return undefined;
-		// 点名的技能带正文（解析同一次读取带回），没点名的当场剥掉：记录里只留被点名技能的正文。
-		if (designatedNames === undefined || !designatedNames.has(skill.name)) delete skill.content;
-		return skill;
+		return parseSkillFile(text, absPath);
 	}
 
 	// ---------------------------------------------------------------- 出生落点的目录校验（ADR-0065、ADR-0068）

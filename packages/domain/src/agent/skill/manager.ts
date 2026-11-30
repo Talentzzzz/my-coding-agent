@@ -1,11 +1,14 @@
 // skill 子包的公开面（ADR-0042 的整合形态）：一只无状态、零静态动词的 `SkillManager`，把 system
-// prompt 清单的折叠与 `/名字` 点名的提取与展开收在对象上——要用这些方法就得先有一只 Manager。
+// prompt 清单的折叠与 `/名字` 点名的提取收在对象上——要用这些方法就得先有一只 Manager。
 //
 // 与 instructions 的子包分工同形——认哪些目录与文件名、怎么折成 prompt 文本住 domain，真正触盘的
 // 收集是 infra 的 `AgentFileStore.collectSkills`（端口的 `collectSkills` 唯一动词）。`SKILL.md` 的解析与名字校验
 // 不在这里：它们的唯一消费者是存储实现，住 infra 的 `agent-repository.ts`（ADR-0042）——本包只消费
 // 折好的 `Skill`，从不解析磁盘文本。与 systemprompt 同级、互不 import（R2）：清单拼进 prompt 与
-// 点名展开的那两次调用住编排层（`agent.ts` 的 `prepareContext`），本包不认识 system prompt 的形状。
+// 点名名字递交的那两次调用住编排层（`agent.ts` 的 `prepareContext`），本包不认识 system prompt 的形状。
+//
+// 点名**不是装载**：用户 `/名字` 只让模型先用 `read` 去读那份 `SKILL.md`、再动手。正文不随收集旅行，
+// 也不在这里展开——它由模型的 `read` 进对话，压缩时由检查点接住。
 import { isAbsolute, relative } from "node:path";
 import type { AgentRepository } from "../agent-repository.ts";
 import type { Message } from "../types.ts";
@@ -31,11 +34,11 @@ const MAX_LISTED_DESCRIPTION_CHARS = 240;
  *
  * - **`getSkillNameList(abs)`**——这个目录下可用的全部技能名，给前端「输入 `/` 弹出技能列表」用。
  * - **`skillsForRun(abs, prompt)`**——这一次运行要用的技能材料：收集（点名从运行的 prompt 摘出）
- *   → 产出 Skills 清单段（填 systemMessage）→ 把 prompt 里的 `/名字` 展开成技能的全部。循环里的
- *   准备请求不再碰技能——展开后的 prompt 进账本与上下文，清单段随整轮固定的 system prompt 带上。
+ *   → 产出 Skills 清单段（填 systemMessage）与点名名字表（给 system prompt 末尾那句强指令）。循环里
+ *   的准备请求不再碰技能——清单段随整轮固定的 system prompt 带上，运行 prompt 原样进账本与上下文。
  *
  * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。本类**没有静态动词**——包括
- * 只碰参数的 `skillList` / `expandPrompt` / `designatedNamesOf`：要用它们就得先有一只 `SkillManager`。
+ * 只碰参数的 `skillList` / `designatedNamesOf`：要用它们就得先有一只 `SkillManager`。
  * 存储侧要的解析与名字校验住 infra 的 `agent-repository.ts`（它们的消费者只有存储实现），不在这里开
  * 静态例外。
  */
@@ -59,24 +62,23 @@ export class SkillManager {
 	}
 
 	/**
-	 * 这一次运行要用的技能材料：收集、清单段与点名展开，一次调用拿全（进运行循环之前调一次）。
+	 * 这一次运行要用的技能材料：收集、清单段与点名名字，一次调用拿全（进运行循环之前调一次）。
 	 *
-	 * - **点名**从运行的那条 prompt 摘出（恢复运行没有 prompt，递 `undefined`——没有点名），命中
-	 *   的技能由端口带上正文（同一次读取，不是第二次读）。
+	 * - **点名**从运行的那条 prompt 摘出（恢复运行没有 prompt，递 `undefined`——没有点名），按出现
+	 *   顺序折成名字数组交回。点名不是装载：正文不进提示词，名字只用来写 system prompt 里那句
+	 *   「先用 `read` 读它的文件再动手」。
 	 * - **`section`** 是 Skills 清单段的正文，调用方填进 systemMessage；没有技能时 `undefined`，
 	 *   那一段连同标题都不出现。
-	 * - **`prompt`** 是展开后的运行提示词：开头的连续 `/名字`，与带正文的技能同名的，那一段替换
-	 *   成技能的全部（名字、描述、路径与正文）——点名即装载。这一条随后进账本与上下文，循环里的
-	 *   每个请求看见的都是展开版；没有点名时原样返回（同一引用）。未命中技能的 token 原样保留。
+	 * - **运行 prompt 一个字节都不改写**：它原样进账本与上下文，正文由模型按清单里的路径用 `read` 取。
 	 */
 	async skillsForRun(
 		cwd: string,
 		prompt: Message | undefined,
-	): Promise<{ section: string | undefined; prompt: Message | undefined }> {
-		const skills = await this.repository.collectSkills(cwd, this.designatedNamesOf(prompt));
+	): Promise<{ section: string | undefined; designated: string[] }> {
+		const skills = await this.repository.collectSkills(cwd);
 		return {
 			section: this.skillList(skills, cwd),
-			prompt: prompt === undefined ? undefined : this.expandPrompt(prompt, skills),
+			designated: [...this.designatedNamesOf(prompt)],
 		};
 	}
 
@@ -110,40 +112,10 @@ export class SkillManager {
 	}
 
 	/**
-	 * 点名技能的展开：prompt 开头的连续 `/名字`，若与某个带正文的技能同名，那一段被替换成这个
-	 * 技能的**全部**（名字、描述、路径与正文，见 {@link skillBlockOf}）——点名即装载。没有命中
-	 * 任何展开时原引用返回。
-	 *
-	 * 点名只可能出现在开头的文本里（字符串内容，或 blocks 的第一个文本块）；带图片的消息展开那
-	 * 一个块，其余块顺序不变。
-	 */
-	private expandPrompt(message: Message, skills: readonly Skill[]): Message {
-		const byName = new Map(skills.filter((skill) => skill.content !== undefined).map((skill) => [skill.name, skill]));
-		if (byName.size === 0 || message.role !== "user") return message;
-		const leading = leadingUserText(message);
-		if (leading === undefined) return message;
-		let text: string = leading;
-		const parts: string[] = [];
-		for (;;) {
-			const rest = text.replace(/^\s+/, "");
-			const match = SKILL_INVOCATION.exec(rest);
-			const skill = match === null ? undefined : byName.get(match[1]!);
-			if (match === null || skill === undefined) break;
-			parts.push(skillBlockOf(skill));
-			text = rest.slice(match[0].length);
-		}
-		if (parts.length === 0) return message;
-		const tail = text.trim();
-		const expanded = tail.length === 0 ? parts.join("\n\n") : [...parts, tail].join("\n\n");
-		if (typeof message.content === "string") return { ...message, content: expanded };
-		return { ...message, content: [{ type: "text", text: expanded }, ...message.content.slice(1)] };
-	}
-
-	/**
 	 * 一条用户消息里点名技能的名字集：**消息开头**的连续 `/名字` token。
 	 *
-	 * 只认开头且连续——「/deploy 帮我部署」是点名，"详见 /deploy 文档"不是。集合递给端口的
-	 * 点名参数：没命中任何技能的 token 无害（没有同名的技能带正文），消息原样保留。
+	 * 只认开头且连续——「/deploy 帮我部署」是点名，"详见 /deploy 文档"不是。集合由 `skillsForRun`
+	 * 折成有序名字数组，交给 system prompt 那句「先 read 再动手」的强指令；消息本身一个字节都不动。
 	 */
 	private designatedNamesOf(prompt: Message | undefined): ReadonlySet<string> {
 		const names = new Set<string>();
@@ -164,8 +136,8 @@ export class SkillManager {
 /**
  * 消息开头可点名的文本：字符串内容本身，或 blocks 的第一个块——且只有它是文本时。
  *
- * 点名的语法是「消息开头」的 `/名字`，所以图片先到（或根本没有文本）时没有点名；展开也只动被
- * 读到的那一块，图片与其余块顺序不变。
+ * 点名的语法是「消息开头」的 `/名字`，所以图片先到（或根本没有文本）时没有点名；点名只读那一块，
+ * 消息本身一个字节都不动，图片与其余块原样留在原位。
  */
 function leadingUserText(prompt: Message | undefined): string | undefined {
 	if (prompt === undefined || prompt.role !== "user") return undefined;
@@ -207,14 +179,4 @@ function skillLines(skill: Skill, cwd: string): string[] {
 function readablePathOf(absPath: string, cwd: string): string {
 	const rel = relative(cwd, absPath);
 	return rel.length > 0 && !isAbsolute(rel) ? rel.replaceAll("\\", "/") : absPath.replaceAll("\\", "/");
-}
-
-/**
- * 一个被点名的技能折成一段自足的文本：名字、描述、路径与正文——Skill 对象的全部。模型看到它
- * 就认识这份技能，既不需要清单里的那一行，也不需要按路径 `read`。
- */
-function skillBlockOf(skill: Skill): string {
-	const head = `<skill name="${skill.name}" path="${skill.absPath}">`;
-	const description = skill.description.length === 0 ? [] : [skill.description, ""];
-	return [head, ...description, skill.content ?? "", "</skill>"].join("\n");
 }

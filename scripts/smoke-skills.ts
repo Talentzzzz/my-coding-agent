@@ -40,10 +40,9 @@ try {
 	);
 	check("frontmatter 的 name 与 description 生效", parsed?.name === "deploy" && parsed?.description === "Deploy the service, carefully", JSON.stringify(parsed));
 	check(
-		"解析结果是完整的 Skill（路径与正文都进返回值）",
-		JSON.stringify(Object.keys(parsed ?? {}).sort()) === '["absPath","content","description","name"]'
-			&& parsed?.absPath === join(root, "deploy", "SKILL.md")
-			&& parsed?.content === "# Deploy\n\nRun the script.",
+		"解析结果是目录事实（路径进返回值，正文不进记录）",
+		JSON.stringify(Object.keys(parsed ?? {}).sort()) === '["absPath","description","name"]'
+			&& parsed?.absPath === join(root, "deploy", "SKILL.md"),
 		JSON.stringify(parsed),
 	);
 
@@ -84,15 +83,12 @@ try {
 	const loaded = skills.find((skill) => skill.name === "local");
 	check("收集结果只有目录事实", JSON.stringify(Object.keys(loaded ?? {}).sort()) === '["absPath","description","name"]', JSON.stringify(loaded));
 
-	// /名字 点名：命中的技能带 content（正文的全文），没点名的与不存在的名字都无害。
-	const designated = await store.collectSkills(workDir, new Set(["shared", "nope"]));
-	const designatedShared = designated.find((skill) => skill.name === "shared");
-	check("点名技能带正文", designatedShared?.content === "Nearest shared body.", JSON.stringify(designatedShared));
-	check("点名也只带最近那份的正文", designatedShared?.absPath?.includes("web") === true, JSON.stringify(designatedShared));
+	// 点名不再影响收集：端口没有点名参数，记录里也没有正文通路——正文由模型的 `read` 按清单路径取。
+	const again = await store.collectSkills(workDir);
 	check(
-		"没点名的技能不带正文",
-		designated.every((skill) => skill.name === "shared" || skill.content === undefined),
-		JSON.stringify(designated),
+		"点名不影响收集结果：同一份记录、没有正文通路",
+		JSON.stringify(again) === JSON.stringify(skills) && again.every((skill) => Object.keys(skill).sort().join() === "absPath,description,name"),
+		JSON.stringify(again),
 	);
 
 	// 工作目录之外的兄弟目录不生效：项目级技能沿祖先生效，不横向扫。
@@ -102,13 +98,13 @@ try {
 	check("同级的兄弟目录看不到 web 的技能", !siblingNames.includes("local"), JSON.stringify(siblingNames));
 	check("但祖先目录的技能仍然生效", siblingNames.includes("shared"), JSON.stringify(siblingNames));
 
-	// --------------------------------- 3. skillsForRun：清单段与点名展开一步到位
+	// --------------------------------- 3. skillsForRun：清单段与点名（点名 = 让模型去 read，不是装载）
 
-	process.stdout.write("\nSkillManager.skillsForRun：清单段与点名展开\n");
+	process.stdout.write("\nSkillManager.skillsForRun：清单段与点名\n");
 
-	// 用真 AgentFileStore 当端口的桩：skillsForRun 的收集转发它，清单与展开在 Manager 里。
+	// 用真 AgentFileStore 当端口的桩：skillsForRun 的收集转发它，清单在 Manager 里。
 	const repository = {
-		collectSkills: (abs: string, names?: ReadonlySet<string>) => store.collectSkills(abs, names),
+		collectSkills: (abs: string) => store.collectSkills(abs),
 	} as unknown as AgentRepository;
 	const manager = new SkillManager(repository);
 
@@ -133,7 +129,7 @@ try {
 		section.includes("  description: Last alphabetically") && section.includes(`  path: ${zebraPath}`),
 		JSON.stringify(section),
 	);
-	check("没有 prompt 时展开的也是 undefined", prepared.prompt === undefined, JSON.stringify(prepared.prompt));
+	check("没有 prompt 时没有点名", prepared.designated.length === 0, JSON.stringify(prepared.designated));
 	check("空技能清单不产生段落", (await new SkillManager(stubOf([])).skillsForRun(workDir, undefined)).section === undefined);
 
 	// 跨盘算不出相对路径时退回绝对路径（read 也收绝对路径）。
@@ -142,32 +138,38 @@ try {
 			.section ?? "";
 	check("跨盘退回绝对路径", otherDrive.includes("D:/elsewhere/SKILL.md"), JSON.stringify(otherDrive));
 
-	// 点名展开：prompt 开头的 /deploy 被替换成技能的全部；stub 模拟存储的点名语义——没点名不带正文。
-	const skill: Skill = {
+	// 点名只交出名字：prompt 一个字节都不改写（正文由模型按清单里的路径用 `read` 取）。
+	const deploySkill: Skill = {
 		name: "deploy",
 		description: "Deploy the service",
 		absPath: join(home, "skills", "deploy", "SKILL.md"),
-		content: "# Deploy\n\nRun the script.",
 	};
-	const deployManager = new SkillManager({
-		collectSkills: async (_abs: string, names?: ReadonlySet<string>) =>
-			names?.has("deploy") === true ? [skill] : [{ ...skill, content: undefined }],
-	} as unknown as AgentRepository);
+	const deployManager = new SkillManager(stubOf([deploySkill]));
 	const prompt: Message = { role: "user", content: "/deploy 帮我部署", timestamp: 0 };
-	const expanded = await deployManager.skillsForRun(workDir, prompt);
-	const expandedContent = expanded.prompt?.content;
+	const promptBefore = JSON.stringify(prompt);
+	const designatedRun = await deployManager.skillsForRun(workDir, prompt);
 	check(
-		"点名展开把 /名字 替换成技能的全部",
-		expanded.prompt !== prompt
-			&& expanded.prompt!.role === "user"
-			&& typeof expandedContent === "string"
-			&& expandedContent.startsWith('<skill name="deploy"')
-			&& expandedContent.endsWith("帮我部署"),
-		JSON.stringify(expanded.prompt),
+		"点名时 designated 含名字",
+		JSON.stringify(designatedRun.designated) === JSON.stringify(["deploy"]),
+		JSON.stringify(designatedRun.designated),
 	);
+	check("点名后运行 prompt 逐字节不改", JSON.stringify(prompt) === promptBefore, JSON.stringify(prompt));
+	check(
+		"点名不改变清单段",
+		designatedRun.section === (await deployManager.skillsForRun(workDir, undefined)).section,
+		JSON.stringify(designatedRun.section),
+	);
+	const twoNames = await new SkillManager(
+		stubOf([deploySkill, { name: "audit", description: "", absPath: join(home, "skills", "audit", "SKILL.md") }]),
+	).skillsForRun(workDir, { role: "user", content: "/deploy /audit 一起做", timestamp: 0 });
+	check("点名按出现顺序作答", JSON.stringify(twoNames.designated) === JSON.stringify(["deploy", "audit"]), JSON.stringify(twoNames.designated));
 	const plainPrompt: Message = { role: "user", content: "没有点名，原样返回", timestamp: 0 };
 	const untouched = await deployManager.skillsForRun(workDir, plainPrompt);
-	check("没有点名时 prompt 原引用返回", untouched.prompt === plainPrompt, JSON.stringify(untouched.prompt));
+	check(
+		"没有点名时 designated 为空、prompt 照旧",
+		untouched.designated.length === 0 && untouched.section === designatedRun.section && JSON.stringify(plainPrompt) === JSON.stringify({ role: "user", content: "没有点名，原样返回", timestamp: 0 }),
+		JSON.stringify(untouched.designated),
+	);
 
 	// getSkillNameList：前端「输入 / 弹出技能列表」要的名字清单，不带正文（真 store 的全部技能）。
 	const listedNames = await manager.getSkillNameList(workDir);
