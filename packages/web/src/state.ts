@@ -369,6 +369,10 @@ function applySessionEvent(viewState: ViewState, agentSessionEvent: AgentSession
 			if ("mode" in agentSessionEvent) snapshot.mode = agentSessionEvent.mode ?? undefined;
 			return { ...viewState, snapshot };
 		}
+		case "instruction_loaded":
+			// 懒加载的项目指示刚进了上下文（ADR-0101）：它不是消息（快照里没有它），所以这是一行
+			// 轻量提示——复用现有 note token，不进消息列表，也不影响快照。
+			return { ...viewState, items: appendNote(viewState.items, `已加载 \`${agentSessionEvent.path}\``) };
 		case "entry_appended":
 			return viewState;
 		default:
