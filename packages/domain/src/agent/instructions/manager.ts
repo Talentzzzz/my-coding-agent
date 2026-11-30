@@ -133,6 +133,23 @@ export class InstructionsManager {
 	}
 
 	/**
+	 * 一条 `<system-reminder>` 上下文消息的正文：外框、两句英文与标题对两条通路一字不差，只有标题与
+	 * 正文由调用方给（ADR-0096、ADR-0101）。抽成一处，改措辞就只有一处要改——懒加载那条通路的读侧
+	 * 谓词（`nestedInstructionOf`）认的正是这里拼出来的标题。
+	 */
+	private reminder(title: string, body: string): string {
+		return [
+			REMINDER_OPEN,
+			"As you answer the user's questions, you can use the following context:",
+			title,
+			"The user's project ships these instructions. Follow them.",
+			"",
+			body,
+			REMINDER_CLOSE,
+		].join("\n");
+	}
+
+	/**
 	 * 一份懒加载文件的块：与 {@link section} 同一个外框、同两句说明，标题换成
 	 * {@link NESTED_INSTRUCTIONS_TITLE}，一次只装一份。超单份上限时只送开头，接一句英文指路（含该
 	 * 文件的绝对路径）——模型知道自己被截断了，也拿得到取余下正文的办法。
@@ -142,15 +159,7 @@ export class InstructionsManager {
 			file.content.length > MAX_NESTED_INSTRUCTION_CHARS
 				? `${file.content.slice(0, MAX_NESTED_INSTRUCTION_CHARS)}\n[... truncated: use the read tool to read the rest of ${file.absPath}]`
 				: file.content;
-		return [
-			REMINDER_OPEN,
-			"As you answer the user's questions, you can use the following context:",
-			NESTED_INSTRUCTIONS_TITLE,
-			"The user's project ships these instructions. Follow them.",
-			"",
-			`### ${label}\n${content}`,
-			REMINDER_CLOSE,
-		].join("\n");
+		return this.reminder(NESTED_INSTRUCTIONS_TITLE, `### ${label}\n${content}`);
 	}
 
 	/**
@@ -171,15 +180,7 @@ export class InstructionsManager {
 			sections.push(`### ${label}\n${content}`);
 			if (budget <= 0) break;
 		}
-		return [
-			REMINDER_OPEN,
-			"As you answer the user's questions, you can use the following context:",
-			"# Project instructions",
-			"The user's project ships these instructions. Follow them.",
-			"",
-			sections.reverse().join("\n\n"),
-			REMINDER_CLOSE,
-		].join("\n");
+		return this.reminder("# Project instructions", sections.reverse().join("\n\n"));
 	}
 }
 

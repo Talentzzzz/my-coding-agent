@@ -148,6 +148,7 @@ node scripts/smoke-default-model.ts # 内置默认模型：常量、服务端收
 node scripts/smoke-settings.ts # resolveSettings 组合视图：模式指针 → 工具集与审批、记录的选择 → 默认行；不需要密钥
 node scripts/smoke-tool-settings.ts # 工具簇（tools.json）：读时迁移、写前重读、只动点名字段；不需要密钥
 node scripts/smoke-skills.ts   # 技能：SKILL.md 解析、全局 / 项目级收集与同名优先级、清单格式化（带路径）；不需要密钥
+node scripts/smoke-instructions-nested.ts # cwd 之下的项目指示按需进对话：碰过目录才加载、不重复、压缩/分支之后重读；不需要密钥
 node scripts/smoke-session-settings.ts # 会话簇（sessions.json）：两条队列的全局默认模式与读时迁移；不需要密钥
 node scripts/smoke-session.ts  # 流式、排队、重试、压缩、委派；不需要密钥
 node scripts/smoke-replay.ts   # 从快照重开的会话仍显示完整的工具过程：调用与结果，不只是消息；不需要密钥

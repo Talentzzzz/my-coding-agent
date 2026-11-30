@@ -1878,10 +1878,10 @@ export class Agent {
 			this.sessionManager.recordInstructionLoaded(session, nestedInstruction);
 			this.emitEvent(session.sessionId, { type: "instruction_loaded", path: nestedInstruction.label });
 		}
+		// 写完把窗口重新指向袋里的数组：写行动词经 `adoptView` 整体替换了它（ADR-0081 的同一只数组
+		// 纪律），漏掉这一步，下一次请求发出的还是旧数组。真正的对账点是 `prepareRequest` 里的同一条
+		// 断言——那里比对的是两只不同的数组，这里赋值之后没有可比的第二只。
 		context.messages = session.messages;
-		if (context.messages !== session.messages) {
-			throw new Error("the run window is not the ledger projection");
-		}
 	}
 
 	/**
