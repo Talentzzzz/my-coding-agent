@@ -1503,7 +1503,7 @@ function answerMessage(text: string, at: number): Message {
 }
 
 /**
- * A session file whose entries are stamped two hours ago.
+ * A session file whose messages are stamped two hours ago.
  *
  * A store appends with today's clock and there is no seam for a test to move it, so the fixture is
  * written by hand: whether a clear happens is a decision about the clock, and only a file can hold
@@ -1523,7 +1523,11 @@ async function writeIdleSession(storeDir: string, workDir: string, sourceFile: s
 	let clock = at;
 	for (const line of ledgerLines(sourceFile)) {
 		clock += 1_000;
-		lines.push(JSON.stringify({ ...line, timestamp: new Date(clock).toISOString() }));
+		// 「闲置两小时」必须落在**消息自己的**时间上：缓存过期判定读的是消息体的 `timestamp`，行时间
+		// 是盘上同一条记录的另一个字段（ADR-0035 之后两者本就同源，各写一次只是让夹具不依赖这一点）。
+		// 状态行（压缩、懒加载）没有消息体，仍只有行时间。
+		const message = line.type === "message" && line.message ? { ...line.message, timestamp: clock } : undefined;
+		lines.push(JSON.stringify({ ...line, timestamp: new Date(clock).toISOString(), ...(message === undefined ? {} : { message }) }));
 	}
 	await writeFile(file, `${lines.join("\n")}\n`, "utf8");
 	return file;
@@ -1556,7 +1560,7 @@ async function exercisePruning(): Promise<void> {
 	sessionManager.appendMessage(session, resultMessage("call-task", "task", "REPORT: rewrote the parser", longAgo));
 	sessionManager.appendMessage(session, answerMessage("done", longAgo));
 
-	// The entries are appended with today's stamps, so the store is rewound to the idle conversation the
+	// The entries are appended with today's clock, so the store is rewound to the idle conversation the
 	// clock test is about: this is the only way to hand a session a record that sat for two hours.
 	const fixture = await writeIdleSession(storeRoot, root, session.sessionFileAbsPath ?? "", longAgo);
 	const store2 = fillSession(fixture, sessionStore);
@@ -1564,12 +1568,13 @@ async function exercisePruning(): Promise<void> {
 	const text = (messages: readonly Message[]): string => JSON.stringify(messages);
 
 	// The clock is the newest provider call, and the message a user just typed is not one.
-	const lastCall = store2.stamps.at(-1)!;
-	check("a session fresh off a call is not expired", isCacheProbablyExpired(store2.messages, store2.stamps, lastCall + 59 * 60 * 1000) === false);
-	check("and one idle for an hour is", isCacheProbablyExpired(store2.messages, store2.stamps, lastCall + 60 * 60 * 1000) === true);
+	const lastCall = store2.messages.filter((message) => message.role === "assistant").at(-1)?.timestamp;
+	if (lastCall === undefined) throw new Error("the idle fixture should end with a provider call");
+	check("a session fresh off a call is not expired", isCacheProbablyExpired(store2.messages, lastCall + 59 * 60 * 1000) === false);
+	check("and one idle for an hour is", isCacheProbablyExpired(store2.messages, lastCall + 60 * 60 * 1000) === true);
 	check(
 		"a session with no call in it never expires",
-		isCacheProbablyExpired([{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: longAgo }], [longAgo], now) === false,
+		isCacheProbablyExpired([{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: longAgo }], now) === false,
 	);
 
 	// Which results a clear would empty: the three oldest, because the newest five are kept.
