@@ -4,9 +4,8 @@
 // 纪律，子包不再自带仓储），ADR-0036 再把六份并成一个接口 AgentRepository：会话文件对、home JSON
 // 文件族（sessions.json / models.json / tools.json 及迁移源，三簇同形、一对 read/write）、tool-results
 // 归档（只写）、项目指示收集与技能收集（ADR-0042）住在同一个接口上——注入面只有一只对象，消费方
-// 各取自己用到的那几行。infra 逐存储域实现（session-store / home-json / tool-results /
-// project-instructions / skill-store），infra 的
-// AgentFileStore 把它们组合起来满足这一个接口。端口面 = 触盘动词，袋子上的树操作不进端口。
+// 各取自己用到的那几行。infra 只有一个实现文件（agent-repository.ts），其中一个
+// `AgentFileStore` 类直接实现这一个接口。端口面 = 触盘动词，袋子上的树操作不进端口。
 // 全部形状都住根 types.ts（2026-11-24 起 agent 包的限界上下文只有那一份：子包的 types.ts 已并入）
 // ——端口说的是会话的语言，从它取用；`SessionLedgerView` 与 session 行/分支族现在同住那里。
 import type {
@@ -92,8 +91,8 @@ export class InvalidDirectoryError extends Error {
 /**
  * domain 对存储的唯一端口。一个端口读写不分（读的一半也是写的同伴——配对、提交标记、prune 都属于
  * 同一份格式知识）；会话文件对、home JSON 文件族、tool-results 归档、项目指示收集与技能收集住在
- * 同一个接口上，注入面只有一只对象。实现见 `@my-agent/infra`：逐存储域的五个类由它的
- * AgentFileStore 组合满足这一个接口；hold 闸住 session-store 的内部。
+ * 同一个接口上，注入面只有一只对象。实现见 `@my-agent/infra` 的 `agent-repository.ts`：一个
+ * `AgentFileStore` 类直接实现这一个接口；hold 闸住它的内部。
  */
 export interface AgentRepository {
 	// ── 会话文件对（ADR-0008 的两个文件就是会话本身）──

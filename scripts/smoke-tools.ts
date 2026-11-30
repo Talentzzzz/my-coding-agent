@@ -133,8 +133,8 @@ const cwd = root;
 
 async function call(name: string, args: unknown): Promise<{ text: string; details?: unknown; error?: string }> {
 	try {
-		// No config: tools without a `settingsKey` ignore it, and `bash` falls back to its shipped defaults.
-		const result = await tool(name).execute("test", args, cwd, undefined, undefined, undefined);
+		// No config: tools that declare no `needsConfig` ignore it, and `bash` falls back to its shipped defaults.
+		const result = await tool(name).execute("test", args, cwd, undefined, undefined);
 		const text = result.content
 			.map((block) => (block.type === "text" ? block.text : ""))
 			.join("");
@@ -170,7 +170,7 @@ try {
 		"base64",
 	);
 	await writeFile(join(root, "dot.png"), png);
-	const image = await tool("read").execute("test", { path: "dot.png" }, cwd, undefined, undefined, undefined);
+	const image = await tool("read").execute("test", { path: "dot.png" }, cwd, undefined, undefined);
 	const second = image.content[1];
 	const isPng = second?.type === "image" && second.mimeType === "image/png" && Buffer.from(second.data, "base64").equals(png);
 	check(
@@ -272,13 +272,19 @@ try {
 		long.error ?? long.text,
 	);
 	// The timeouts come from the tool cluster's owner, read fresh on every call: push the ceiling down
-	// through the settings and the manager's next call is capped and says so — the value never sits on
+	// through the settings and the manager's next batch is capped and says so — the value never sits on
 	// the tool instance, so no rebuild is needed for the change to land.
 	const originalBash = toolManager.toolDefaults().bash;
 	toolManager.applyToolDefaults({ bash: { defaultTimeoutMs: 60_000, maxTimeoutMs: 1_000 } });
-	const capped = await toolManager.execute("bash", "test", { command: "echo y", timeout_ms: 1_000_000 }, cwd);
+	const cappedBatch = await toolManager.executeToolCalls(
+		[{ type: "toolCall", id: "capped", name: "bash", arguments: { command: "echo y", timeout_ms: 1_000_000 } }],
+		{ declaredTools: [tool("bash")], cwd, approval: {}, signal: undefined, emit: async () => {} },
+	);
 	toolManager.applyToolDefaults({ bash: originalBash });
-	const cappedText = capped.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+	const cappedText = cappedBatch.messages
+		.flatMap((message) => message.content)
+		.map((block) => (block.type === "text" ? block.text : ""))
+		.join("");
 	check(
 		"caps at the configured ceiling and says so",
 		cappedText.includes("y") && cappedText.includes("requested 1000000 ms, capped at 1000 ms"),
@@ -394,7 +400,7 @@ async function exerciseSessionManager(): Promise<void> {
 	// summary stands for the rest, and the file keeps every line it ever wrote.
 	// 记录动词转私有（spec：模型端口与 context 包收敛）后，setup 直接走同一只端口的 record 半——
 	// ContextManager 私有方法在落盘会话上原样转发的就是这一行。
-	const replyEntryId = session.messageIds[1] ?? "";
+	const replyEntryId = session.messages[1]?.id ?? "";
 	sessionManager.adoptView(session, sessionStore.recordCompaction(sessionFileAbsPath, {
 		summary: "a summary of the first exchange",
 		firstKeptId: replyEntryId,
@@ -411,8 +417,8 @@ async function exerciseSessionManager(): Promise<void> {
 	check("and a reload reads the same checkpoint", compacted.messages[0]?.role === "user" && compactionSummaryText(compacted.messages[0]) !== undefined);
 	check(
 		"with the same entries",
-		compacted.messageIds.join() === session.messageIds.join(),
-		`${JSON.stringify(compacted.messageIds)} vs ${JSON.stringify(session.messageIds)}`,
+		compacted.messages.map((message) => message.id).join() === session.messages.map((message) => message.id).join(),
+		`${JSON.stringify(compacted.messages.map((message) => message.id))} vs ${JSON.stringify(session.messages.map((message) => message.id))}`,
 	);
 
 	check("deriveTitle ignores assistant messages", deriveTitle([reply]) === "新会话");
@@ -878,7 +884,7 @@ function exerciseCompaction(): void {
 			shouldCompact(messages, conversationOnly + 50, 100) === true,
 	);
 
-	const prepared = prepareCompaction(session.messages, session.messageIds);
+	const prepared = prepareCompaction(session.messages);
 	check("produces a preparation", prepared !== undefined);
 	if (!prepared) return;
 
@@ -889,8 +895,8 @@ function exerciseCompaction(): void {
 		`${prepared.messagesToSummarize.length} of ${messages.length}`,
 	);
 	check("cutting between turns rather than inside one", prepared.messagesToSummarize.length % 2 === 0, String(prepared.messagesToSummarize.length));
-	check("and keeping the newest turn", prepared.firstKeptEntryId === session.messageIds[messages.length - 2], String(prepared.firstKeptEntryId));
-	check("naming an entry the session record still has", session.messageIds.includes(prepared.firstKeptEntryId));
+	check("and keeping the newest turn", prepared.firstKeptEntryId === session.messages[messages.length - 2]?.id, String(prepared.firstKeptEntryId));
+	check("naming an entry the session record still has", session.messages.some((message) => message.id === prepared.firstKeptEntryId));
 
 	// 记录动词转私有（spec：模型端口与 context 包收敛）后，setup 直接走同一只端口的 record 半。
 	sessionManager.adoptView(session, sessionStore.recordCompaction(session.sessionFileAbsPath!, {
@@ -905,7 +911,7 @@ function exerciseCompaction(): void {
 		session.messages.length === 3,
 		String(session.messages.length),
 	);
-	check("and nothing left to compact again", prepareCompaction(session.messages, session.messageIds) === undefined);
+	check("and nothing left to compact again", prepareCompaction(session.messages) === undefined);
 }
 
 /** An assistant turn whose only content is one tool call, as the loop records it. */
@@ -1010,7 +1016,7 @@ async function exercisePruning(): Promise<void> {
 	);
 
 	// Which results a clear would empty: the three oldest, because the newest five are kept.
-	const clearable = clearableToolResultIds(store2.messages, store2.messageIds);
+	const clearable = clearableToolResultIds(store2.messages);
 	check(
 		"the three oldest read results are the ones to clear",
 		clearable.join() === resultEntryIds.slice(0, 3).join(),
@@ -1018,7 +1024,7 @@ async function exercisePruning(): Promise<void> {
 	);
 	check(
 		"a result no tool can produce again is never a candidate",
-		!clearable.includes(store2.messageIds[store2.messages.length - 2]!),
+		!clearable.includes(store2.messages.at(-2)?.id ?? ""),
 		clearable.join(),
 	);
 
@@ -1107,7 +1113,7 @@ async function exercisePruning(): Promise<void> {
 	const rereadText = text(reread.messages);
 	check("a reload reads the cleared view", rereadText.includes(clearedToolResultText("read")) && !rereadText.includes("body 0 "));
 	check("with the newest results still there", rereadText.includes("body 7") && rereadText.includes("REPORT: rewrote the parser"));
-	check("and nothing left for a clear to do", clearableToolResultIds(reread.messages, reread.messageIds).length === 0);
+	check("and nothing left for a clear to do", clearableToolResultIds(reread.messages).length === 0);
 	check(
 		"while the file itself keeps what the view dropped",
 		ledgerLines(fixture).some((line) => JSON.stringify(line).includes("body 0 ")),
@@ -1282,7 +1288,7 @@ function exerciseTrimToolCallArgs(): void {
 		timestamp: 4,
 	}).id;
 
-	const candidates = trimmableMessageIds(session.messages, session.messageIds);
+	const candidates = trimmableMessageIds(session.messages);
 	check("an answered write call is the candidate", candidates.join() === answeredWrite, candidates.join());
 	check("a call awaiting its result is not", !candidates.includes(openWrite), candidates.join());
 
@@ -1306,7 +1312,7 @@ function exerciseTrimToolCallArgs(): void {
 		"a reload reads the same trimmed view",
 		!JSON.stringify(fillSession(session.sessionFileAbsPath ?? "", sessionStore).messages.find((message) => JSON.stringify(message).includes("big-write"))).includes("line-250"),
 	);
-	check("and nothing is left for a second trim", trimmableMessageIds(view, session.messageIds).length === 0);
+	check("and nothing is left for a second trim", trimmableMessageIds(view).length === 0);
 }
 
 /**

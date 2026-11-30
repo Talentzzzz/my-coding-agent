@@ -61,8 +61,8 @@ function createSessionId(): string {
 /** 袋中未被任何消息行占用的短 id。候选 id 由 infra 对整份文件复核，撞车时以收据为准。 */
 function generateId(session: Session): string {
 	const known = new Set<string>();
-	for (const id of session.messageIds) {
-		if (id !== null) known.add(id);
+	for (const message of session.messages) {
+		if (message.id !== undefined) known.add(message.id);
 	}
 	for (let attempt = 0; attempt < 100; attempt++) {
 		const id = randomUUID().slice(0, 8);
@@ -204,7 +204,6 @@ export function inMemorySession(cwd: string = process.cwd()): Session {
 		fileCreated: false,
 		settings: { cwd: resolvePath(cwd), resumable: false },
 		messages: [],
-		messageIds: [],
 		stamps: [],
 		leafId: null,
 		usageRecords: [],
@@ -247,7 +246,6 @@ export function fillSession(absFilePath: string, agentRepository: AgentRepositor
 		fileCreated: true,
 		settings: sessionSettingOf(record),
 		messages: view.messages,
-		messageIds: view.messageIds,
 		...(view.checkpointRowId === undefined ? {} : { checkpointRowId: view.checkpointRowId }),
 		stamps: view.stamps,
 		leafId: view.leafId,
@@ -270,7 +268,6 @@ export function newSession(session: Session): string | undefined {
 		resumable: false,
 	};
 	session.messages = [];
-	session.messageIds = [];
 	session.stamps = [];
 	session.leafId = null;
 	delete session.checkpointRowId;
@@ -298,10 +295,12 @@ function recordMeta(session: Session, agentRepository: AgentRepository, change: 
 	}
 }
 
-/** 追加的消息推进袋：对齐数组 push、usage 事实入账、lastStamp 抬升、firstUserText 补写、leaf 推进。 */
+/** 追加的消息推进袋：push、usage 事实入账、lastStamp 抬升、firstUserText 补写、leaf 推进。 */
 function adoptAppend(session: Session, message: Message, sessionAppendResult: SessionAppendResult): void {
+	// 视图里每条消息都带着自己那一行的地址（`Message.id`），追加的那一刻补上——行 id 以收据为准
+	// （撞车时 infra 重发自己的）。
+	message.id = sessionAppendResult.id;
 	session.messages.push(message);
-	session.messageIds.push(sessionAppendResult.id);
 	session.stamps.push(sessionAppendResult.at);
 	if (typeof message.timestamp === "number" && message.timestamp > session.lastStamp) {
 		session.lastStamp = message.timestamp;
@@ -387,7 +386,6 @@ export class SessionManager {
 						}),
 			},
 			messages: [],
-			messageIds: [],
 			stamps: [],
 			leafId: null,
 			usageRecords: [],
@@ -551,15 +549,14 @@ export class SessionManager {
 	}
 
 	/**
-	 * 把一次重投影视图收进袋：messages / messageIds / stamps / leafId / usageRecords / firstUserText /
-	 * lastStamp 整体替换——无镜像、无漂移。视图由这一次调用拥有、用完即弃，袋拿走的正是它的形状。
+	 * 把一次重投影视图收进袋：messages / stamps / leafId / usageRecords / firstUserText / lastStamp
+	 * 整体替换——无镜像、无漂移。视图由这一次调用拥有、用完即弃，袋拿走的正是它的形状。
 	 *
 	 * 公开是给编排层的接缝：`ContextManager.prepare` 交回的视图由它收进袋（ADR-0037），上下文
 	 * 收缩的记录动词不再经过本类。
 	 */
 	adoptView(session: Session, sessionLedgerView: SessionLedgerView): void {
 		session.messages = sessionLedgerView.messages;
-		session.messageIds = sessionLedgerView.messageIds;
 		if (sessionLedgerView.checkpointRowId === undefined) delete session.checkpointRowId;
 		else session.checkpointRowId = sessionLedgerView.checkpointRowId;
 		session.stamps = sessionLedgerView.stamps;
@@ -608,7 +605,7 @@ export class SessionManager {
 		if (SessionManager.onDisk(session)) {
 			return this.agentRepository.load(session.sessionFileAbsPath, { id: entryId, descend: true }).view.leafId ?? entryId;
 		}
-		if (!session.messageIds.includes(entryId)) throw new Error(`Entry ${entryId} not found`);
+		if (!session.messages.some((message) => message.id === entryId)) throw new Error(`Entry ${entryId} not found`);
 		return entryId;
 	}
 
@@ -625,7 +622,7 @@ export class SessionManager {
 			this.adoptView(session, this.agentRepository.moveLeaf(session.sessionFileAbsPath, branchFromId, descend));
 			return session.leafId;
 		}
-		if (!session.messageIds.includes(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
+		if (!session.messages.some((message) => message.id === branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		session.leafId = branchFromId;
 		return branchFromId;
 	}

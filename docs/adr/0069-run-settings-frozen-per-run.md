@@ -53,7 +53,8 @@
 - 消息/账本、压缩阶梯（`compactFor`，消息每请求增长，必须每请求跑）、`context` hook 改写、
   system 消息组装。
 - 重试策略（`pumpAttempts` 里的 `retrySettings()` 每次现读，ADR-0028 的模型簇）与工具自己的配置
-  （`ToolManager` 每次调用现读 `settingsKey` 那一块，ADR-0011）——它们不是 `Settings` 的一部分。
+  （`ToolManager` 每次调用按工具名现读 `tools.json` 里那一块，ADR-0011、ADR-0028 的 11-29 修正）
+  ——它们不是 `Settings` 的一部分。
 - 审批闸门 `authorize()` 仍每次从盘开袋（见「后果」的既有不一致）。
 
 ## 参考

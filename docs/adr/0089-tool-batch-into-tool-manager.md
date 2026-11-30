@@ -28,6 +28,10 @@
 取代——三步变成「准备 → 判定（作废 / 停驻 / 全跑）」：准备失败即整批作废，有受闸调用即整批停驻，两条
 短路都不发生才执行，进入即全跑。住址、`ToolBatchContext`、`emit` 出口与恢复遍的配对续跑不变。
 
+**2026-11-29 注（[0091](0091-tool-progress-updates-retired.md)）**：决定 1 里的 `toolUpdateSinkOf`、
+决定 5 里的 `appendableTextOf`、决定 6 里的 `ToolUpdateSink` 三个名字随工具进度上报一起删除——工具执行
+不再有中途帧。批的三个入口、`ToolBatchContext`、`PreparedToolCall` 与其余私有步骤都不变。
+
 ## 背景
 
 [0072](0072-tool-chain-retired.md) 把 `ToolChain` 收回 `Agent` 私有方法之后，`agent.ts` 里留下一整段
@@ -75,7 +79,8 @@
   只有一处（声明面由引擎放进上下文，`prepareToolCall` 只照它查）；事件仍旧只有一个出口；活跃批与
   恢复遍共用同一套准备与执行步骤，不会各写一份。
 - **好的：** `agent.ts` 少了约 490 行，循环开头只剩「这一批的上下文」与两条分支；恢复遍的调用点与
-  起点写盘仍住在 `runFromStart`，[0079](0079-start-fenced-off-from-the-loop.md) 的分层没变。
+  起点写盘仍住在入口（2026-11-30 起是 `startRun` 里的一段直线，不再是 `runFromStart`，见
+  [0093](0093-start-inlined-into-the-entry.md)），[0079](0079-start-fenced-off-from-the-loop.md) 的分层没变。
 - **代价一：** `emit` 是一只随批旅行的回调值。0083 的「没有 sink 值在方法之间旅行」在 `Agent` 内部
   原样成立（`prepareRequest` / `runLoop` 仍直接调 `this.dispatchEvent`），但跨到工具服务必须有一只
   出口；它只捕获两个值，不携带任何可写状态。

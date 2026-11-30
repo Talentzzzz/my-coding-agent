@@ -4,9 +4,15 @@
 // `skill/manager.ts` 的整合同形（ADR-0042）。
 //
 // 与 skill 的分工一字不差：认哪些文件名、怎么折成 prompt 文本住 domain（本文件），逐目录 stat 与向上
-// 遍历、单文件大小上限是存储事实，住 infra 的 `ProjectInstructionsStore`（AgentRepository 的
-// `collect` 半，ADR-0036）。与 systemprompt 同级、互不 import（R2）：段落拼进 prompt 的那一次调用住
-// 编排层（`agent.ts` 的 `prepareRequest`），本包不认识 system prompt 的形状。
+// 遍历、单文件大小上限是存储事实，住 infra 的 `AgentFileStore.collect`（AgentRepository 的
+// `collect` 半，ADR-0036）。与 systemprompt 同级、互不 import（R2）：这一块装进哪条消息的那一次调用
+// 住编排层（`agent.ts` 的 `prepareContext` 与 `prepareRequest`），本包不认识 system prompt 的形状，
+// 也不认识 `Context`。
+//
+// 产物不是 system prompt 的一段（2026-11-30，ADR-0096）：项目指示随项目而变，塞进 system prompt 会
+// 让那份本该跨项目共享的前缀跟着每个工作目录各算一份；而它又不是用户说的话。两头都对不上，于是它走
+// `<system-reminder>` 外框、作为请求的第一条 user 消息到达模型——Claude Code 的 CLAUDE.md 是同一个
+// 形状，这条 wire 上「应用注入的上下文」的既有写法。
 //
 // 本包零触盘（R3）：收集经构造注入的端口，domain 不知道「真实的工作目录之外」还有什么。
 import { isAbsolute, relative } from "node:path";
@@ -16,7 +22,7 @@ import type { ProjectInstructionFile } from "../types.ts";
 /**
  * 项目指示（project instructions）的文件约定清单：各家的 agent 各认各的固定文件名，我们全认、一家
  * 一条，加一家就是加一行。清单是**文本政策**（认哪些路径、同一目录里的先后），触盘的逐目录查找仍是
- * infra 的事（`ProjectInstructionsStore` 从文件系统根向工作目录遍历，每个目录按这份清单取相对路径）。
+ * infra 的事（`AgentFileStore.collect` 从文件系统根向工作目录遍历，每个目录按这份清单取相对路径）。
  *
  * 只收「整份文件就是给 agent 的指示」这一类。`.cursor/rules/*.mdc`、
  * `.github/instructions/*.instructions.md`、`.agents/rules/*.md` 带 frontmatter 与 glob /
@@ -36,21 +42,29 @@ export const PROJECT_INSTRUCTION_FILES = [
 	".github/copilot-instructions.md",
 ] as const;
 
-/** 收集预算：项目指示再多，这第四段也不许把窗口吃掉（超了截断，由近及远留下）。 */
+/** 收集预算：项目指示再多，这一块也不许把窗口吃掉（超了截断，由近及远留下）。 */
 const MAX_TOTAL_CHARS = 32_000;
+
+/**
+ * 上下文块的外框。`<system-reminder>` 说的是「这一段是应用加的上下文，不是用户说的话」——没有这个
+ * 身份，模型会把它读成一条请求，然后去执行一份本该只当约束的说明书。system prompt 里有一段解释这
+ * 个标签是什么，两处是同一件事的两半。
+ */
+const REMINDER_OPEN = "<system-reminder>";
+const REMINDER_CLOSE = "</system-reminder>";
 
 /**
  * 项目指示的持有者（ADR-0038 的整合形态）：对外只有一个方法，服务一件事——
  *
- * **`instructionsForRun(abs)`**——这一次运行要用的项目指示段落：收集与折段一次拿全。编排层在**进入
- * 运行循环之前**调一次，与 `SkillManager.skillsForRun` 同一个时刻；折好的段落随循环里每次请求重建
- * 的 prompt 带上，一次运行之内固定。
+ * **`instructionsForRun(abs)`**——这一次运行要用的项目指示块：收集、折段与外框一次拿全。编排层在**进入
+ * 运行循环之前**调一次，与 `SkillManager.skillsForRun` 同一个时刻；折好的这一块随循环里每次请求前置
+ * 成第一条 user 消息（ADR-0096），一次运行之内固定。
  *
  * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。本类**没有静态动词**——包括只碰
  * 参数的折段（私有的 `section`）：要用它就得先有一只 `InstructionsManager`。
  */
 export class InstructionsManager {
-	/** domain 对存储的唯一端口（ADR-0036）：收集转发它的 `collect`（infra 的 `ProjectInstructionsStore` 实现）。 */
+	/** domain 对存储的唯一端口（ADR-0036）：收集转发它的 `collect`（infra 的 `AgentFileStore` 实现）。 */
 	private readonly repository: AgentRepository;
 
 	constructor(agentRepository: AgentRepository) {
@@ -58,11 +72,12 @@ export class InstructionsManager {
 	}
 
 	/**
-	 * 这一次运行要用的项目指示，折成一段 prompt 文本；一份都没有时 `undefined`——那一段连同标题都
-	 * 不出现。
+	 * 这一次运行要用的项目指示，折成一条 user 消息的正文（含 `<system-reminder>` 外框）；一份都没有时
+	 * `undefined`——那条消息根本不出现在请求里。
 	 *
-	 * 时机与 `skillsForRun` 相同：进入循环之前一次收完，段落由循环里的每个请求原样带上。项目指示是
-	 * 工作目录的事实、一次运行里不会变，所以不按请求重读——磁盘上的一次编辑在下一次运行生效。
+	 * 时机与 `skillsForRun` 相同：进入循环之前一次收完，编排层把它冻结在这一轮，循环里的每个请求都
+	 * 前置同一条消息。项目指示是工作目录的事实、一次运行里不会变，所以不按请求重读——磁盘上的一次
+	 * 编辑在下一次运行生效。
 	 *
 	 * 标签用相对工作目录的路径（`AGENTS.md`、`packages/web/AGENTS.md`、
 	 * `.github/copilot-instructions.md`），工作目录之外的文件退回绝对路径——模型看到的是「哪一层在
@@ -73,7 +88,13 @@ export class InstructionsManager {
 		return this.section(files, cwd);
 	}
 
-	/** 折段：从最近的文件往回走，超预算的截断、预算见底即停，最后翻回由远及近的顺序。 */
+	/**
+	 * 折段：从最近的文件往回走，超预算的截断、预算见底即停，最后翻回由远及近的顺序，再套上外框。
+	 *
+	 * 两句话在框内、不在 system prompt 里：一句说这是上下文（免得模型把它读成一条请求），一句说它是
+	 * 约束（与 system prompt 曾经写的那句同一句话）。标签是 `#` 一级、每份文件是 `###`——模型看到的
+	 * 是「这一层在说话」。
+	 */
 	private section(files: readonly ProjectInstructionFile[], cwd: string): string | undefined {
 		if (files.length === 0) return undefined;
 		let budget = MAX_TOTAL_CHARS;
@@ -85,7 +106,15 @@ export class InstructionsManager {
 			sections.push(`### ${label}\n${content}`);
 			if (budget <= 0) break;
 		}
-		return sections.reverse().join("\n\n");
+		return [
+			REMINDER_OPEN,
+			"As you answer the user's questions, you can use the following context:",
+			"# Project instructions",
+			"The user's project ships these instructions. Follow them.",
+			"",
+			sections.reverse().join("\n\n"),
+			REMINDER_CLOSE,
+		].join("\n");
 	}
 }
 

@@ -371,7 +371,7 @@ export class SessionController {
 	/**
 	 * 接受一条 prompt。
 	 *
-	 * 202 而不是 200，在运行起步后立即应答：`session.prompt()` 在*运行*结束时 resolve，那是几分钟之后，在这里 await 它会把请求吊住整整一轮，还让 status code 变成谎言。改为启动并观察这次运行，只有启动失败被上报——存在性 404 从本应答出去，其余写在会话自己的流上，因为到那时已经没有响应可以上报了。消息本身由入口在循环之前落盘（`runFromStart`，ADR-0066、ADR-0080），所以 202 承诺的是「已接受、运行已在飞」，不是「消息已在盘上」。
+	 * 202 而不是 200，在运行起步后立即应答：`session.prompt()` 在*运行*结束时 resolve，那是几分钟之后，在这里 await 它会把请求吊住整整一轮，还让 status code 变成谎言。改为启动并观察这次运行，只有启动失败被上报——存在性 404 从本应答出去，其余写在会话自己的流上，因为到那时已经没有响应可以上报了。消息本身由入口在循环之前落盘（`startRun`，ADR-0066、ADR-0080、ADR-0093），所以 202 承诺的是「已接受、运行已在飞」，不是「消息已在盘上」。
 	 *
 	 * `behavior` 决定运行中发来的 prompt 怎么办——`steer` 在运行中那一轮的下一个 drain 点注入，`followUp` 等这一轮结束。
 	 *
@@ -383,7 +383,7 @@ export class SessionController {
 		// `prompt()` 在第一个 await 之前把运行标记为 streaming（消息由入口在循环之前落盘，ADR-0080），
 		// 所以这条应答返回时运行已在飞，但不承诺消息已在盘上。
 		// 它的 promise 在运行结束时才 resolve——在飞的运行不能在这里等。但无所指的 id 在 prompt
-		// 起步的同步链里就被 open 拒绝（startPromptedRun → getSessionBySessionId），这个立即的失败
+		// 起步的同步链里就被 open 拒绝（`Agent.prompt` → `open`），这个立即的失败
 		// 要让本应答以 404 出去：拒绝的到达隔着一跳内部的 await，一个宏任务轮（setImmediate，让出
 		// 全部微任务）足以让它浮出。宏任务轮之后才到的存在性拒绝——与删除撞车时，拒绝可能晚于这一
 		// 拍才浮出——已没有应答可浮入，沿失败运行的同一通道上报（onRunFailure），不能存进

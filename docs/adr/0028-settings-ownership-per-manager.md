@@ -197,3 +197,17 @@ ADR 决定 5）。其余一切：删掉项目层（旧项目文件不迁移不�
 规则走：缺 `retry` 键时先从退场持有者的 `engine.json` 捡、再从旧 `settings.json` 捡，键已在则
 两份旧文件都被完全忽略、永不删除、永不写入。`RetrySettings` 类型留守 `types.ts`（运行期叶子），
 规范化器 `retryOr` 随簇住进 `model-manager.ts`。
+
+## 修正（2026-11-29）：`settingsKey` 退场，配置按工具名由属主现查
+
+原决定让工具声明「配置住在 `tools.json` 的哪个键下」（11-27 修正里的 `settingsKey: "bash"`，见
+上面归属表那条括注）。现在**工具只声明它要配置**——`Tool.needsConfig: true`；住哪儿归属主：
+`ToolManager` 的私有 `configOf(tool)` 按工具名从 `toolDefaults()` 里切出同名那一块，仍是
+`Tool.execute` 的第四个实参。名字即键，不再有第二张映射表。
+
+理由：**「配置存在文件的哪个键下」是读文件那一侧的知识**，工具只需要知道自己有可配置项；名字即
+键则是同一份排布的自然读法——`tools.json` 里工具自己那一块就叫这个工具的名字（今天只有 `bash`）。
+
+不变的部分：一次调用仍现读、现切、按第四实参递给工具实例；`bash` 的超时语义与 `smoke-tools` 的
+断言不变；`tools.json` 的形状不变。代价是这层约定没有编译期保证——声明了 `needsConfig` 却没有
+同名块的工具会静默拿到 `undefined`，按工具自己的默认值运行。

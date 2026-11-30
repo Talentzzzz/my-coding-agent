@@ -25,11 +25,12 @@ const USAGE: UsageTotals = {
 	contextWindow: 128_000,
 };
 
-/** 只携带这些消息的快照，形状与 `buildSessionContext` 产出的相同。 */
+/** 只携带这些消息的快照，形状与 `buildSessionContext` 产出的相同；行地址挂在消息自己身上。 */
 function snapshotWith(
 	messages: unknown[],
 	overrides: Partial<SessionSnapshot> = {},
 ): SessionSnapshot {
+	const identified = messages.map((message, index) => ({ ...(message as object), id: `entry-${index}` }));
 	return {
 		id: "smoke-replay",
 		cwd: "/tmp/smoke-replay",
@@ -37,8 +38,7 @@ function snapshotWith(
 		title: "重放",
 		model: "faux",
 		thinkingLevel: "off",
-		messages: messages as SessionSnapshot["messages"],
-		messageEntryIds: messages.map((_, index) => `entry-${index}`),
+		messages: identified as SessionSnapshot["messages"],
 		branchGraph: { main: [], branches: [] },
 		leafId: `entry-${messages.length - 1}`,
 		phase: "idle",

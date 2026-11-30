@@ -71,6 +71,10 @@ function answerNext(): void {
 const lastUserOf = (context: Context | undefined): Message | undefined =>
 	context?.messages.filter((message) => message.role === "user").at(-1);
 
+/** system 之后的第一条：项目指示那一条若在，就是它（ADR-0096）。 */
+const firstNonSystem = (context: Context | undefined): Message | undefined =>
+	context?.messages.find((message) => message.role !== "system");
+
 const blocksOf = (message: Message | undefined): (TextContent | ImageContent)[] => {
 	if (message === undefined || typeof message.content === "string") return [];
 	return message.content;
@@ -159,6 +163,35 @@ try {
 		sentSkill[0]?.type === "text" ? sentSkill[0].text.slice(0, 80) : "",
 	);
 	check("图片块留在原位", sentSkill[1]?.type === "image");
+
+	process.stdout.write("\n项目指示：作为 <system-reminder> 的 user 消息前置，不进 system prompt、不进账本\n");
+
+	// 上面几次请求时工作目录里还没有指示文件：system 之后的第一条就是真正的那条 prompt（ADR-0096 的
+	// 无指示路径）。
+	check("没有项目指示时请求不多一条消息", firstNonSystem(sentContextList[0])?.role === "user");
+
+	await writeFile(join(root, "AGENTS.md"), "# repo rules\n\nAlways run the tests before you report.\n", "utf8");
+	answerNext();
+	await agent.prompt(id, "check the footer");
+	const instructed = sentContextList.at(-1) as Context;
+	const reminder = firstNonSystem(instructed);
+	const reminderText = reminder !== undefined && typeof reminder.content === "string" ? reminder.content : "";
+	check("请求的第一条是 user 消息", reminder?.role === "user", reminder?.role);
+	check("它包在 <system-reminder> 里", reminderText.startsWith("<system-reminder>") && reminderText.endsWith("</system-reminder>"), reminderText.slice(0, 60));
+	check(
+		"指示文件的标签与正文都在里面",
+		reminderText.includes("### AGENTS.md") && reminderText.includes("Always run the tests before you report."),
+	);
+	const systemText = instructed.system !== undefined && typeof instructed.system.content === "string" ? instructed.system.content : "";
+	check("system prompt 里没有项目指示", !systemText.includes("Always run the tests before you report.") && !systemText.includes("### AGENTS.md"));
+	check(
+		"真正的那条 prompt 仍是最后一条 user 消息",
+		blocksOf(lastUserOf(instructed))[0]?.type === "text" && blocksOf(lastUserOf(instructed))[0]?.text === "check the footer",
+	);
+	check(
+		"账本里没有那一条（它只活在请求里）",
+		!agent.snapshot(id).messages.some((message) => typeof message.content === "string" && message.content.includes("Always run the tests before you report.")),
+	);
 
 	process.stdout.write("\nREST 解析：text / images 合成内容，坏形状是 400\n");
 

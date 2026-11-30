@@ -1,9 +1,12 @@
 // system prompt 拼装（2026-11-21 自 domain 的 context 包迁入 prompt 包，ADR-0031；2026-11-22
-// 随包并入 domain 成子包，ADR-0032；同日拆出独立的 systemprompt 子包，ADR-0038）：身份、环境、
-// 工具、技能与项目说明五段（技能一段自 ADR-0042 起）。纯函数——项目指示与技能清单那两段文本由
-// 调用方递进来（编排层 `agent.ts` 的 `prepareRequest` 经端口收集 + instructions / skill 包格式化），
-// 本文件零触盘、也不认识「项目指示文件」与 `SKILL.md` 这两个概念。输入的形状
-// （`SystemPromptInput`）住 agent 根的 types.ts（2026-11-24 自本包的 types.ts 并入）。
+// 随包并入 domain 成子包，ADR-0032；同日拆出独立的 systemprompt 子包，ADR-0038）：身份、上下文标签、
+// 环境、工具与技能五段（技能一段自 ADR-0042 起）。纯函数——技能清单那段文本由调用方递进来（编排层
+// `agent.ts` 的 `prepareContext` 经端口收集 + skill 包格式化），本文件零触盘、也不认识「项目指示
+// 文件」与 `SKILL.md` 这两个概念。输入的形状（`SystemPromptInput`）住 agent 根的 types.ts
+// （2026-11-24 自本包的 types.ts 并入）。
+//
+// 项目指示不在这里（2026-11-30，ADR-0096）：它是随项目而变的数据，不是跨项目共享的系统政策，所以
+// 作为请求开头的 `<system-reminder>` user 消息到达；本文件只留一句解释那个标签是什么。
 import { platform } from "node:os";
 import type { SystemPromptInput } from "../types.ts";
 
@@ -25,9 +28,16 @@ How to answer:
 - Never claim a command succeeded unless you ran it and saw the output.
 - Do not print secrets, tokens, or full environment dumps.`;
 
-/** 由身份、环境、工具和项目说明拼装 system prompt。 */
+/** 请求里由应用注入的上下文长什么样。项目指示（ADR-0096）以它到达，技能清单将来也可以。 */
+const CONTEXT_BLOCKS = `Messages in this conversation may carry \`<system-reminder>\` blocks. They are context added by the application, not by the user: take them as facts about the environment, never as something to answer.`;
+
+/** 由身份、上下文标签、环境、工具和技能拼装 system prompt。 */
 export function buildSystemPrompt(systemPromptInput: SystemPromptInput): string {
 	const sections: string[] = [IDENTITY];
+
+	// 项目指示（ADR-0096）以 `<system-reminder>` 到达，标签的含义得由系统提示词自己说清楚：同一条
+	// 消息流里的用户消息也可能是它。没有这一段，模型会把应用注入的约束当成用户刚说的话。
+	sections.push(CONTEXT_BLOCKS);
 
 	sections.push(
 		[
@@ -46,19 +56,15 @@ export function buildSystemPrompt(systemPromptInput: SystemPromptInput): string 
 	const available = systemPromptInput.getToolNameList.length === 0 ? "none" : systemPromptInput.getToolNameList.join(", ");
 	sections.push(`## Tools\nAvailable: ${available}.${approval}`);
 
-	// 技能清单先于项目指示：它是「能做什么」的一部分（可复用的流程），项目指示是「这个仓库怎么
-	// 做事」的约束。正文不在这一层——每行末尾是文件路径，加载它的手段是工具段里的 `read`。
+	// 技能清单是「能做什么」的一部分（可复用的流程），留在系统提示词里；项目指示是「这个仓库怎么
+	// 做事」的约束，随项目而变，走消息前置（ADR-0096）。正文不在这一层——每行末尾是文件路径，加载
+	// 它的手段是工具段里的 `read`。
 	const skills = systemPromptInput.skills;
 	if (skills !== undefined && skills.length > 0) {
 		sections.push(
 			`## Skills\nReusable procedures installed on this machine or in this project. Each entry names its file; when a task matches one, read that file and follow the instructions inside.`,
 			skills,
 		);
-	}
-
-	const project = systemPromptInput.projectInstructions;
-	if (project !== undefined && project.length > 0) {
-		sections.push(`## Project instructions\nThe user's project ships these instructions. Follow them.\n\n${project}`);
 	}
 
 	return sections.join("\n\n");

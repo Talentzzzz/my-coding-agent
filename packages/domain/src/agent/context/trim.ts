@@ -15,20 +15,16 @@ import { ARG_TRIM_THRESHOLD_CHARS, ARG_TRIM_TOOLS, type Message } from "../types
  * （infra 的投影）截短它指名的内容，与清空的做法相同。更早的记录指名过的消息从视图回来时已经是
  * 短的，所以不再是候选，第二遍无事可做。
  */
-export function trimmableMessageIds(
-	messages: readonly Message[],
-	messageIds: readonly (string | null)[],
-): string[] {
+export function trimmableMessageIds(messages: readonly Message[]): string[] {
 	const answered = new Set<string>();
 	for (const message of messages) {
 		if (message.role === "toolResult") answered.add(message.toolCallId);
 	}
 
 	const candidates: string[] = [];
-	for (let index = 0; index < messages.length; index++) {
-		const id = messageIds[index];
-		if (id === null || id === undefined) continue;
-		if (hasTrimmableArgs(messages[index]!, answered)) candidates.push(id);
+	for (const message of messages) {
+		if (message.id === undefined) continue;
+		if (hasTrimmableArgs(message, answered)) candidates.push(message.id);
 	}
 	return candidates;
 }

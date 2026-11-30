@@ -79,7 +79,6 @@ export {
 	type ToolExecutionMode,
 	type ToolResult,
 	type ToolResultMessage,
-	type ToolUpdateCallback,
 	type Usage,
 } from "./agent/types.ts";
 // 设置的形状与默认值已随原 `config.ts` 并入 `types.ts`（原独立文件，曾短暂住过 agent.ts），
@@ -126,8 +125,8 @@ export type { ProjectInstructionFile } from "./agent/types.ts";
 export { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./agent/instructions/index.ts";
 // skill 子包（ADR-0042）：磁盘约定（全局 `<agent home>/skills`、项目级 `.my-agent/skills`）、
 // skill 子包的公开面是一只无状态的 `SkillManager`：清单折叠与 `/名字` 点名的提取与展开都在它身上
-// （全是实例方法）；磁盘约定（目录位置与文件名）随它一并出包，infra 的 `SkillStore` 按约定拼路径。
-// `SKILL.md` 的解析与名字校验住 infra 的 `skill-file.ts`——它们的消费者只有存储实现，这里不开
+// （全是实例方法）；磁盘约定（目录位置与文件名）随它一并出包，infra 的 `AgentFileStore` 按约定拼路径。
+// `SKILL.md` 的解析与名字校验住 infra 的 `agent-repository.ts`——它们的消费者只有存储实现，这里不开
 // 静态例外。
 export { GLOBAL_SKILLS_DIR, PROJECT_SKILLS_DIR, SKILL_FILE_NAME, SkillManager } from "./agent/skill/index.ts";
 // 技能的唯一形状住 agent 根的 types.ts（2026-11-24 自 skill 子包迁入）：`Skill` 是一份 `SKILL.md` 的全部事实（端口的收集面，prompt
@@ -236,7 +235,7 @@ export {
 	selectModelRow,
 } from "./agent/agent.ts";
 // 路径语义自 paths.ts 迁入根 types.ts（§2.3）；`sessionPath` / `sessionRecordPath` /
-// `sessionJsonlPath` 迁 infra 的 session-store（文件对命名规则是存储布局知识），`sessionsDir` /
+// `sessionJsonlPath` 迁 infra 的 agent-repository.ts（文件对命名规则是存储布局知识），`sessionsDir` /
 // `setSessionsDir` 随端口注入消亡。
 // 会话的值类型与服务的出口（ADR-0035）：行词汇与施加半已下沉 infra，包对外的面只剩会话视图的
 // 消费者要的东西——袋、服务、发现的行族与派生标题。`fillSession` 保留为 load 的薄壳（smoke 与
@@ -308,5 +307,6 @@ export { defaultLauncher } from "./agent/tool/shell.ts";
 export { type Launcher } from "./agent/types.ts";
 
 // `prepareCompaction` 是决策半的演练缝（ADR-0037 自 session 包拆回 context；ADR-0035 起对袋的
-// `messages + messageIds` 作答），smoke 直接驱动它——同为「smoke 测试缝」，不再是子包公开面。
+// `messages` 作答，行地址骑在每条消息的 `id` 上），smoke 直接驱动它——同为「smoke 测试缝」，
+// 不再是子包公开面。
 export { prepareCompaction } from "./agent/context/compaction.ts";

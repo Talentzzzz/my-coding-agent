@@ -118,7 +118,6 @@ function snapshot(sessionId: string, sessionPhase: SessionPhase = "idle"): Sessi
 		model: "m/1",
 		thinkingLevel: "off",
 		messages: [],
-		messageEntryIds: [],
 		branchGraph: { main: [], branches: [] },
 		leafId: null,
 		phase: sessionPhase,

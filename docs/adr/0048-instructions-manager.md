@@ -5,6 +5,9 @@ tsc）
 部分取代：[0038](0038-prompt-split-systemprompt-instructions.md) 后果节「门面的语义」里的「项目指示仍按
 请求现读（磁盘上的一次编辑抵达下一个请求）」与 [0039](0039-request-prompt-inlined.md) 决定 2 的同一句
 ——收取时机改为**进入运行循环之前一次**。
+部分被取代：[0096](0096-project-instructions-arrive-as-a-context-message.md)（决定 1 里
+`instructionsForRun` 的产物形态——它仍是一次拿全「收取 + 折段」，但折出的这一块是请求开头那条
+`<system-reminder>` user 消息的正文，不是 prompt 的第四段；收取时机、预算、标签与 `collect` 端口不变）
 不取代：0038 的拆包、0039 的组合点纪律、[0036](0036-agent-repository-one-interface.md) 的 `collect`
 端口；[0042](0042-skills-subpackage.md) 拒绝「把技能缓存到会话上」的取舍也不受影响——两边都是**每次
 运行现读**，不是跨运行缓存。

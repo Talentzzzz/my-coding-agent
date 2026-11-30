@@ -134,6 +134,32 @@ function gatedApi(holds: number[]): { modelPort: ModelPort; release(index: numbe
 /** 每个打开的 session 的 id 与袋，保存在各检查持有的 agent 旁边。 */
 const opened = new WeakMap<Agent, { id: string; session: Session }>();
 
+/**
+ * 数一次运行折 prompt 时读了几次盘（ADR-0095）：项目指示与技能清单各是一条端口调用，`prepareContext`
+ * 一次运行最多各调一次。停在闸门上的「继续」一笔都不该读——那是这篇 ADR 唯一的可观察断言。
+ */
+class CountingStore extends AgentFileStore {
+	instructionReads = 0;
+	skillReads = 0;
+
+	override async collect(cwd: string) {
+		this.instructionReads += 1;
+		return super.collect(cwd);
+	}
+
+	override async collectSkills(cwd: string, designatedNames?: ReadonlySet<string>) {
+		this.skillReads += 1;
+		return super.collectSkills(cwd, designatedNames);
+	}
+}
+
+/** 每个打开的 agent 的计数端口，与 `opened` 同一时机登记。 */
+const countedStores = new WeakMap<Agent, CountingStore>();
+
+function readsOf(agent: Agent): CountingStore {
+	return countedStores.get(agent)!;
+}
+
 function bagOf(agent: Agent): Session {
 	return opened.get(agent)!.session;
 }
@@ -147,7 +173,7 @@ let homeSeq = 0;
 
 async function openSession(overrides: { approval?: Record<string, boolean>; modelPort?: ModelPort } = {}): Promise<Agent> {
 	const home = join(root, `agent-home-${homeSeq++}`);
-	const agentStore = new AgentFileStore({ home, storeDir: storeRoot });
+	const agentStore = new CountingStore({ home, storeDir: storeRoot });
 	const session = new SessionManager({ agentRepository: agentStore }).createSession(root);
 	const toolManager = createToolManager({ agentRepository: agentStore });
 	if (overrides.approval !== undefined) toolManager.applyToolDefaults({ approval: overrides.approval });
@@ -165,6 +191,7 @@ async function openSession(overrides: { approval?: Record<string, boolean>; mode
 		timestamp: 1,
 	});
 	opened.set(agent, { id: session.sessionId, session });
+	countedStores.set(agent, agentStore);
 	return agent;
 }
 
@@ -241,6 +268,12 @@ try {
 		check("the phase says the question is live", agent.snapshot(sidOf(agent)).phase === "awaiting_approval", agent.snapshot(sidOf(agent)).phase);
 		check("continue wrote no user message", userTexts(agent).length === userBefore, JSON.stringify(userTexts(agent)));
 		check("and the ledger grew only the approved call's result later", messagesOf(agent).length >= before.length);
+		// ADR-0095：停驻在闸门上的这次运行一个请求都不发，所以技能清单与项目指示一笔都不该读。
+		check(
+			"a continue that parks never folds the prompt",
+			readsOf(agent).skillReads === 0 && readsOf(agent).instructionReads === 0,
+			JSON.stringify({ skillReads: readsOf(agent).skillReads, instructionReads: readsOf(agent).instructionReads }),
+		);
 
 		const callId = agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "";
 		await agent.respondApproval(sidOf(agent), callId, true);
@@ -248,6 +281,12 @@ try {
 
 		check("the granted tool ran", toolResultTexts(agent).some((text) => text.includes("notes.txt")), JSON.stringify(toolResultTexts(agent)));
 		check("the model carried on", messagesOf(agent).some((message) => message.role === "assistant" && textOf(message) === "after the resume"));
+		// 这次运行走到请求了，所以折叠恰好发生一次——停驻的那次一次都没有。
+		check(
+			"a run that reaches a request folds the prompt exactly once",
+			readsOf(agent).skillReads === 1 && readsOf(agent).instructionReads === 1,
+			JSON.stringify({ skillReads: readsOf(agent).skillReads, instructionReads: readsOf(agent).instructionReads }),
+		);
 		check("the run finished clean", agent.snapshot(sidOf(agent)).phase === "idle" && agent.snapshot(sidOf(agent)).resumable === false, JSON.stringify({ phase: agent.snapshot(sidOf(agent)).phase, resumable: agent.snapshot(sidOf(agent)).resumable }));
 		check("and still no user message was added by continue", userTexts(agent).length === userBefore, JSON.stringify(userTexts(agent)));
 		await internalsOf(agent).close(sidOf(agent));

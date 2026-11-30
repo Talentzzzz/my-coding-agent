@@ -34,7 +34,6 @@ import type {
 	AssistantMessage,
 	ConfigPatch,
 	CreateSessionAgentOptions,
-	DanglingToolCall,
 	GlobalSettings,
 	SessionState,
 	Message,
@@ -45,7 +44,6 @@ import type {
 	OpenAgentOptions,
 	PendingApproval,
 	PromptBehavior,
-	QueuedPrompt,
 	QueueMode,
 	Settings,
 	SettingsPatch,
@@ -64,6 +62,7 @@ import type {
 	ToolCallAnswer,
 	ToolResultContent,
 	ToolResultMessage,
+	RunRecoveryOptions,
 	RunStart,
 	Usage,
 	UsageTotals,
@@ -180,9 +179,9 @@ interface SubscriptionSink {
  * 执行）与恢复遍随 ADR-0089 归 `ToolManager`：这里只把
  * 本批的声明面、cwd、审批映射、signal 与事件出口打包成 {@link ToolBatchContext} 递过去（见
  * {@link Agent.toolBatchOf}），判活与挂起位的置位仍在这里。三个
- * 运行入口都从 `startRun` 进去、由 `runFromStart` 兑现起点（恢复遍 + 写起点消息），只把会话状态与
- * 整只请求窗口（{@link Context}）递给 {@link Agent.runLoop}——清零、登记、每运行一次的准备与收尾都在
- * 入口完成，循环只消费（ADR-0069、ADR-0079、ADR-0080、ADR-0082）。
+ * 运行入口都从 `startRun` 进去：清零、登记、每运行一次的准备、**起点兑现**（恢复遍 + 写起点消息）与
+ * 收尾都在入口完成，入口只把会话状态与整只请求窗口（{@link Context}）递给 {@link Agent.runLoop}，
+ * 循环只消费（ADR-0069、ADR-0079、ADR-0080、ADR-0082、ADR-0093）。
  * 这里的其余一切都是会话自己的命令面——会话记录 读取、审批、配置挪动，以及命令作答所经的
  * fanout。
  *
@@ -211,15 +210,15 @@ export class Agent {
 	/**
 	 * skill 的持有者（ADR-0042）：对外两个实例动词——`getSkillNameList`（前端弹列表要的名字）与
 	 * `skillsForRun`（进循环前一次做完收集、清单段与 `/名字` 的点名展开）。没有静态动词，也不解析磁盘
-	 * 文本（`SKILL.md` 的折取住 infra 的 `skill-file.ts`）。
+	 * 文本（`SKILL.md` 的折取住 infra 的 `agent-repository.ts`）。
 	 *
 	 * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。
 	 */
 	private readonly skillManager: SkillManager;
 	/**
 	 * 项目指示的持有者（ADR-0038 的整合形态）：对外一个实例动词 `instructionsForRun`——进入循环之前
-	 * 一次收集项目指示并折成 prompt 的第四段。没有静态动词，也不触盘（收集转发端口，遍历与读文件住
-	 * infra）。
+	 * 一次收集项目指示并折成请求开头那条 user 消息的正文（ADR-0096）。没有静态动词，也不触盘（收集
+	 * 转发端口，遍历与读文件住 infra）。
 	 *
 	 * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。
 	 */
@@ -399,8 +398,8 @@ export class Agent {
 	/**
 	 * 追加一条消息条目并宣布它。
 	 *
-	 * 消息条目的每一处写入都经过这里——运行自己的那条消息在入口、循环之前写（`runFromStart`，
-	 * ADR-0080），排队消息在各自的取走点写（ADR-0002），assistant 与 toolResult 由 run 的 `message_end`
+	 * 消息条目的每一处写入都经过这里——运行自己的那条消息在入口、循环之前写（`startRun`，
+	 * ADR-0080、ADR-0093），排队消息在各自的取走点写（ADR-0002），assistant 与 toolResult 由 run 的 `message_end`
 	 * 事件写下（`dispatchEvent`，ADR-0083）——所以跟随 `entry_appended` 的 listener 看到的是完整的对话，
 	 * 而不只是引擎那一半。它也是写入边界：账本保留的 tool result 版本在这里一次性决定。
 	 */
@@ -1055,7 +1054,7 @@ export class Agent {
 	 * 服务端在第一条消息之前完全无状态：id、两个文件、模式指针、模型选择都在这一次调用里诞生。顺序
 	 * 是承重的——`requireDirectory` 先敲定落点 → 出生要带的选择就地校验（模式名、模型选择的完整性，
 	 * 都在铸造之前；失败发生在盘上与表里都还没有任何东西的时候）→ `createSession` 一次铸成完整的袋 →
-	 * 装配进表 → 把第一条消息交给运行（入口的 `runFromStart` 在循环之前追加它，此刻文件出生，快照
+	 * 装配进表 → 把第一条消息交给运行（入口的 `startRun` 在循环之前追加它，此刻文件出生，快照
 	 * 序列化带着 mode/selection，ADR-0066、ADR-0080）。每一步都在使用下一步产出之物，而落盘发生在
 	 * 进入循环之前：失败发生在它之前时，盘上什么都没有。
 	 *
@@ -1066,7 +1065,7 @@ export class Agent {
 	 * wire id 两半——出生不替调用方挑默认行，默认值归调用方（前端）决定；缺了就报错。模式在这里校验后
 	 * 随袋一起铸成快照。
 	 *
-	 * 这条消息只交给运行：出生写入由入口在循环之前做（`runFromStart`，ADR-0066、ADR-0080），不排在
+	 * 这条消息只交给运行：出生写入由入口在循环之前做（`startRun`，ADR-0066、ADR-0080、ADR-0093），不排在
 	 * 任何取走点上。输入写入或其余写盘抛错时把刚进表的状态删掉再 rethrow——失败的出生不向外递 id，
 	 * 表里也不留一只指向半个会话的袋。运行自身的失败走引擎自己的失败处理（合成错误消息），不在这里。
 	 */
@@ -1340,6 +1339,13 @@ export class Agent {
 	 * 记录的——被取走的消息是这场对话已经抵达的，所以文件在模型遇见它的位置、在它打断的那个答案
 	 * 之后获得它。运行从未取走的消息随运行被丢弃（fanout 的 `dropQueued`）：发送契约是 fire-and-forget，
 	 * 排队从未许诺落盘。
+	 *
+	 * 不在飞时，同一条消息就是一次运行的起点：会话记录读一次，起步的 prompt 交给入口在循环之前写进
+	 * 账本（{@link Agent.startRun}，ADR-0066、ADR-0080、ADR-0093），live 半也在这里出生——装配是它表内唯一
+	 * 的出生地（ADR-0013），之后每一轮都在它已拥有的那只袋上走。出生与注册在同一条同步链上：空 live
+	 * 半的装配是同步的，从这里到 runLoop 的注册之间没有 await，传输层的 202 契约（应答返回时运行已在
+	 * 飞）与宿主的寿命（命令的 hold 释放时运行已在飞，收割等它而不是拆它）都由它保证。202 不承诺消息
+	 * 已在盘上；完整的一次装配留给出生请求——createAndPrompt await 的是整个运行，没有这样的窗口。
 	 */
 	async prompt(
 		id: string,
@@ -1356,68 +1362,42 @@ export class Agent {
 		if (modelSelection !== undefined) this.applyModelSelection(id, modelSelection);
 
 		// 在飞的运行读表即可见——外界不创建，表上没有 live 半，或它上面没有运行，起点就由运行自己装配。
-		const sessionState = this.sessionStateMap.get(id);
-		if (sessionState !== undefined && sessionState.activeRun !== undefined) {
-			this.enqueuePrompt(sessionState, this.sessionManager.open(id), userContent, options.behavior);
+		// 在飞时不必为排队打开会话文件：排队的是内容，消息与它的戳要到取走点才成立（ADR-0092）。
+		const held = this.sessionStateMap.get(id);
+		if (held !== undefined && held.activeRun !== undefined) {
+			this.enqueuePrompt(held, id, userContent, options.behavior);
 			return;
 		}
 
-		await this.startPromptedRun(id, userContent, options.behavior);
+		// 停驻的 live 半 activeRun 为空，照常起步；没有活着的 live 半就按会话记录装配一份。
+		const session = this.sessionManager.open(id);
+		const sessionState = held ?? this.sessionStateOf(session);
+		if (held === undefined) this.sessionStateMap.set(id, sessionState);
+		await this.startRun(sessionState, session, { prompt: this.userMessageOf(session, userContent) });
 	}
 
 	/**
 	 * 把一条到不了运行起点的消息排上袋上的队列：`steer` 在当前轮次的下一个取走点注入，`followUp` 等
 	 * agent 本要停下的那一刻。发送契约是 fire-and-forget——排队从未许诺落盘，运行没取走的消息随
 	 * 运行一起丢（fanout 的 `dropQueued`）。
+	 *
+	 * 收的是内容而不是消息：消息连同它的时间戳在取走点才成立（ADR-0092），所以这条路径不必打开账本，
+	 * 也就没有一次重放要为它付账。发布因此只剩队列本身（`queue_update`）：快照的其余字段在入队时不
+	 * 可能变——`phase` 由在飞运行算、`pendingApprovals` 在运行在飞时恒空、`resumable` 同理——整份重
+	 * 投影只会发出与上一帧完全相同的内容。
 	 */
 	private enqueuePrompt(
 		sessionState: SessionState,
-		session: Session,
+		sessionId: string,
 		userContent: UserContent,
 		behavior: PromptBehavior | undefined,
 	): void {
-		const message = this.userMessageOf(session, userContent);
 		const queue = behavior ?? "followUp";
-		if (queue === "steer") sessionState.steeringQueue.enqueue(message);
+		if (queue === "steer") sessionState.steeringQueue.enqueue(userContent);
 		else {
-			sessionState.followUpQueue.enqueue(message);
-			this.emitQueueUpdate(session.sessionId, sessionState);
+			sessionState.followUpQueue.enqueue(userContent);
+			this.emitQueueUpdate(sessionId, sessionState);
 		}
-		this.publishState(sessionState, session);
-	}
-
-	/**
-	 * 把被提示的消息交给运行，由入口在循环之前写进 会话记录。
-	 *
-	 * live 半在这里出生：装配是它表内唯一的出生地，而它只属于运行的起点——会话记录 在这里读一次，把
-	 * prompt 交给入口的起点兑现（{@link Agent.runFromStart}），让运行的任何一轮都不必再读它
-	 * （ADR-0013）。这就是「一次运行一次重放」的全部——普通 prompt 花的读与 open 曾经花的相同，之后的
-	 * 每一轮都是在运行已拥有的那只袋上走。
-	 *
-	 * live 半在这里出生，且出生与注册在同一条同步链上：空 live 半的装配是同步的（队列模式从设置门现读），
-	 * 会话记录由 {@link Agent.getSessionBySessionId} 打开，从这里到 runLoop 的注册之间没有
-	 * await——传输层的 202 契约（应答返回时运行已在飞）与宿主的寿命（命令的 hold 释放时运行已在飞，
-	 * 收割等它而不是拆它）都由这条同步链保证；运行自己的那条消息在循环之前、入口里落盘
-	 * （ADR-0066、ADR-0080），202 不承诺它已在盘上。完整的一次装配留给出生请求：createAndPrompt await
-	 * 的是整个运行，没有这样的窗口。
-	 */
-	private async startPromptedRun(id: string, userContent: UserContent, behavior: PromptBehavior | undefined): Promise<void> {
-		const session = this.sessionManager.open(id);
-		const held = this.sessionStateMap.get(id);
-		const sessionState = held ?? this.sessionStateOf(session);
-		if (held === undefined) this.sessionStateMap.set(id, sessionState);
-		if (sessionState.activeRun !== undefined) {
-			// 停驻的 live 半 activeRun 为空，照常起步；只有真的在飞才改走排队。
-			if (sessionState.suspended) return this.startPromptedRunOn(sessionState, session, userContent);
-			this.enqueuePrompt(sessionState, session, userContent, behavior);
-			return;
-		}
-		return this.startPromptedRunOn(sessionState, session, userContent);
-	}
-
-	/** 被提示的运行的共同尾巴：把消息交给引擎，由它写进账本并跑起来。 */
-	private async startPromptedRunOn(sessionState: SessionState, session: Session, userContent: UserContent): Promise<void> {
-		await this.startRun(sessionState, session, { prompt: this.userMessageOf(session, userContent) });
 	}
 
 	/**
@@ -1426,6 +1406,9 @@ export class Agent {
 	 * `role` 恒为 user；`content` 原样——字符串按既有约定去掉首尾空白、折成单个文本块，blocks 内容
 	 * （文本与图片）不动。`timestamp` 由这里盖：它是编排层的不变量（{@link Agent.nextStamp}），
 	 * 调用方不该自己写。
+	 *
+	 * 两个调用点都是「消息即将落盘」的那一刻：运行起点的 prompt，与队列的取走点。入队处不再经过
+	 * 这里——排队中的东西既没有时刻也没有账本可读（ADR-0092）。
 	 */
 	private userMessageOf(session: Session, userContent: UserContent): Message {
 		return {
@@ -1472,9 +1455,11 @@ export class Agent {
 	 *
 	 * 注册与入口在同一条同步链上：从调用到 `sessionState.activeRun` 赋值之间没有 await，传输层的 202 契约
 	 * 与宿主的寿命都由它保证。设置组合、模型与工具面也在这条同步链上派生一次——模型放进 live 槽位
-	 * （循环与栈外快照从那里读，ADR-0071）；磁盘上的两段文本（技能清单、项目指示）与 system prompt
-	 * 在 `agent_start` 之后收一次，连同声明数组折成请求窗口（`Context`，ADR-0081），与会话状态一起
-	 * 经 `runFromStart` 交给 {@link Agent.runLoop}。运行期间再改全局设置，下一次运行才生效（ADR-0069）。
+	 * （循环与栈外快照从那里读，ADR-0071）。此后是起点的兑现，顺序由「谁需要什么」定：恢复遍只认
+	 * 账本尾部与这一轮的工具面，所以先跑它；请求窗口（技能清单、项目指示与 system prompt，`Context`，
+	 * ADR-0081）只有**请求**才需要，所以在恢复遍没有停驻之后才由 {@link Agent.prepareContext} 折一次；
+	 * 起点消息的写与回显在两者之后、循环之前，然后才把会话状态与窗口交给 {@link Agent.runLoop}
+	 * （ADR-0079、ADR-0080、ADR-0093、ADR-0095）。运行期间再改全局设置，下一次运行才生效（ADR-0069）。
 	 *
 	 * 错误处理与收尾也住这里：引擎的抛出在下面变成合成的失败消息（或原样穿给调用方），`finally`
 	 * 退掉模型、丢弃没人会取走的队列、发布结束状态，并在没有后继时把 live 半出表。它们与运行同生共死，
@@ -1509,7 +1494,6 @@ export class Agent {
 			this.sessionManager.sessionDefaults(),
 			this.toolManager.getToolNameList(),
 		);
-		const cwd = session.settings.cwd;
 		const model = createModel(settings.model.config, settings.model.thinkingLevel);
 		// live 半上的槽位是栈外快照读取运行模型的方式；运行期间不再变，`finally` 清空它。
 		sessionState.model = model;
@@ -1521,51 +1505,76 @@ export class Agent {
 		try {
 			await this.dispatchEvent(sessionState, session, { type: "agent_start" });
 
-			// 技能的填充在进入循环之前一次做完（不在循环的准备请求里）：点名与展开都只看打开这次
-			// 运行的 prompt，展开后的 prompt 就是进账本与上下文的那一条；清单段随整轮固定的
-			// system prompt 带上。
-			const skills = await this.skillManager.skillsForRun(cwd, start.prompt);
-			// 项目指示同理：那一族文件是工作目录的事实，进入循环之前读一次、折一次。一次运行之内
-			// 固定——磁盘上的编辑在下一次运行生效，与技能同一时刻。
-			const instructionsSection = await this.instructionsManager.instructionsForRun(cwd);
-			// prompt 在这里拼五段、整轮固定：审批集与工具集都来自入口读的那一份设置，运行期间再
-			// 挪它们，下一次运行才生效（ADR-0069）。
-			const basePrompt = buildSystemPrompt({
-				cwd,
-				getToolNameList: toolFace.names,
-				approvalTools: approvalToolsOf(settings.approval),
-				projectInstructions: instructionsSection,
-				skills: skills.section,
-			});
-			// 请求窗口在这里拼齐（ADR-0081）：账本投影的那只消息数组（**同一只**，不是副本）、折好的
-			// system prompt 与声明数组。循环只认这一只窗口——之后每一次落账都由 `adoptAppend` 原地
-			// 推进它，压缩由 `prepareRequest` 把窗口重新指向新视图。固定开销由循环开头照它量一次
-			// （ADR-0051）。
-			const context: Context = {
-				messages: session.messages,
-				system: createSystemMessage(basePrompt),
-				// 声明数组的副本：context 携带的是传输层声明用的实例，元素同一（ADR-0011），数组本身
-				// 每次请求新建。
-				tools: [...toolFace.declared],
-			};
 			// 选择记录：只对已有账本的会话归一化 wire id/level。出生会话的选择由 createSession 写成
 			// 快照，此刻还无法按 id 重放（文件在写入之前不存在）。
 			if (session.fileCreated) this.recordSelection(session, settings.model.config, settings.model.thinkingLevel);
 
-			await this.runFromStart(
-				start,
-				// 起点里的消息换成技能点名展开后的那条（`skillsForRun` 对 undefined 原样返回
-				// undefined，所以未命中时回落原消息是同一引用）；另外两个变体没有消息要写
-				// （ADR-0079）。
-				start.prompt === undefined ? undefined : (skills.prompt ?? start.prompt),
-				sessionState,
-				// 账本是这次运行的写目标（ADR-0084）：从这里作为实参交给引擎，而不是挂在会话状态上。
-				// 必须与入口打开的这同一只——按 id 重开一份副本写不到 leaf 与出生标记上，`persist: false`
-				// 的会话更没有文件可开（ADR-0076）。
-				session,
-				context,
-				signal,
-			);
+			// —— 起点的兑现（ADR-0079、ADR-0080、ADR-0093、ADR-0095）：先把账本尾部收干净，再折请求窗口，
+			// 最后写起点消息并进循环。恢复遍排在折叠之前：它要跑的是工具，只需要声明面与账本尾部，
+			// 不需要 system prompt、项目指示或技能清单——那三样是**请求**的材料。于是纯「继续」停在闸门上
+			// 时一次盘都不读，恢复遍执行工具时也不必先等那几笔读（ADR-0095）。
+			//
+			// 恢复遍的处置由这次运行的起点决定，所以这里就把它折成那一个变体：被提示的运行整批补上结果
+			// （ADR-0094）、带答案的恢复按 `toolCallId` 配对（grant 重跑、deny 合成它的理由）、「继续」
+			// 让调用走正常闸门（ADR-0070）。
+			const recovery: RunRecoveryOptions =
+				start.prompt !== undefined
+					? { prompted: true }
+					: start.resume === true
+						? { resume: true }
+						: { answers: start.answers };
+			// 账本是这次运行的写目标（ADR-0084）：就是入口打开的这一只，不按 id 重开——副本写不到 leaf
+			// 与出生标记上，`persist: false` 的会话更没有文件可开（ADR-0076）。
+			// 恢复遍扫账本尾部（`session.messages`，稍后折出的窗口里就是这一只数组，ADR-0081）；并发的
+			// 输入进的是队列，不是账本。
+			const dangling = danglingToolCallsOf(session.messages);
+			if (dangling.length > 0) {
+				// 恢复遍收这次运行的起点与一批的执行上下文：声明面、cwd、审批映射与事件出口都由这里打包
+				// 递进工具服务（ADR-0082、ADR-0083、ADR-0089），恢复机件本身不再认会话。
+				const recovered = await this.toolManager.recoverPendingToolCalls(
+					dangling,
+					recovery,
+					this.toolBatchOf(sessionState, session, toolFace.declared, signal),
+				);
+				// 恢复出的工具结果在 `dispatchEvent` 的 `message_end` 里写进账本，`adoptAppend` 那一下也
+				// 推进了账本投影；稍后折出的窗口读的就是这一只数组（ADR-0081），所以这里不收集它们——
+				// 没有人读运行的产出（ADR-0085）。
+				if (recovered.suspended === true) {
+					// 恢复遍只在纯「继续」且仍有受闸调用时整批停驻（ADR-0090 决定 3 / 4）：`RunStart`
+					// 保证这次运行没有任何 grant——带答案的恢复只走否决 / 半套答案整批关闭 / 整批执行
+					// 三条路，不会带着 `suspended` 回来——而半套答案也已按 E3 整批关闭，被提示的运行更
+					// 是整批补结果、一条都不停驻。所以这次运行以与上一次相同的方式结束，并为相同的理由
+					// 留住队列：挂起位留在会话状态上、`agent_end` 照发、队列留给恢复运行，出口与循环里的
+					// 挂起是同一个。
+					sessionState.suspended = true;
+					await this.dispatchEvent(sessionState, session, { type: "agent_end" });
+					return;
+				}
+			}
+
+			// —— 请求窗口（ADR-0081、ADR-0095）：到这里才折——恢复遍没有停驻，这次运行会走进循环发请求。
+			// 技能的点名与展开、项目指示、整轮固定的 system prompt 在这里收一次，交回的那条 prompt 就是
+			// 进账本与上下文的那一条。被提示的运行也要它——起点消息就是展开后的那条，所以折叠仍在写之前。
+			const prepared = await this.prepareContext(session, start.prompt, toolFace, settings);
+			const context = prepared.context;
+			// 起点消息换成技能点名展开后的那条（没有点名时是原引用）；带答案的恢复与「继续」一个字都
+			// 不写（ADR-0079、ADR-0080）。
+			const message = prepared.prompt;
+			if (message !== undefined) {
+				try {
+					this.appendMessageEntry(session, message);
+				} catch (error) {
+					// 第一条消息都没能落盘：这次运行没有任何账本可报告，合成一条 assistant 错误消息反而会把
+					// 失败的出生写成一条以 assistant 开头的会话（ADR-0066）。发布失败帧（若有人看着）后原样
+					// 穿出去，让调用方知道请求没被受理。
+					this.publishFailure(session.sessionId, messageOf(error));
+					throw new InputWriteError(error);
+				}
+				await this.dispatchEvent(sessionState, session, { type: "message_start", message });
+				await this.dispatchEvent(sessionState, session, { type: "message_end", message });
+			}
+
+			await this.runLoop(sessionState, session, context, prepared.instructions);
 		} catch (error) {
 			// 出生写入失败（InputWriteError），或一个还没出生、也没有账本的会话在别处失败：没有可
 			// 报告的运行——合成一条 assistant 错误消息反而会把这次失败的出生写成会话（ADR-0066）。
@@ -1620,76 +1629,51 @@ export class Agent {
 	}
 
 	/**
-	 * 运行的开头：把起点兑现成一份干净的账本与一次回显，再把循环本身交出去。
+	 * 一次运行的请求窗口：确定这次运行要发请求之后折一次，整轮固定（ADR-0069、ADR-0081、ADR-0095）。
 	 *
-	 * 恢复遍（ADR-0005 §5）住在这里、不在循环里（ADR-0079）：它回答的是「这次运行怎么开始」，
-	 * 与「一轮一轮怎么跑」是两件事。账本里没有工具结果回答的调用会让第一个请求非法，所以每次
-	 * 运行都在自己的第一轮之前关闭它找到的东西——三个起点变体的**恢复行为**在这里分道：带答案的
-	 * 恢复按 `toolCallId` 配对（grant 重跑、deny 合成它的理由），「继续」让调用走正常闸门，被提示的
-	 * 运行为它没等到的调用收尾（ADR-0070）。恢复遍扫的是**运行窗口**（`context.messages`，就是
-	 * 账本投影的那只数组，ADR-0081）；并发的输入进的是队列，不是账本。
+	 * 「确定」的意思是恢复遍已经跑完、没有停驻（{@link Agent.startRun}）：被停驻的运行一个请求都不发，
+	 * 所以它的技能、项目指示与 system prompt 一笔都不用读。三样准备在这里收拢，各自的「读一次」都只到
+	 * 这次运行为止：
 	 *
-	 * 挂起（本次运行据以恢复的 grant 没有真正过闸门）在任何请求与起点消息的写入之前结束这次运行：挂起位
-	 * 留在会话状态上、`agent_end` 照发、队列留给恢复运行——出口与循环里的挂起是同一个。
+	 * - **技能**：点名只看打开这次运行的 prompt，展开后的 prompt 随清单段一起交回——展开的那条
+	 *   就是进账本与上下文的那一条（{@link SkillManager.skillsForRun}）。
+	 * - **项目指示**：那一族文件是工作目录的事实，读一次、折成请求开头的那条 user 消息的正文
+	 *   （{@link InstructionsManager.instructionsForRun}），随窗口一起交给循环——它不进 system
+	 *   prompt，也不进账本（ADR-0096）。
+	 * - **system prompt**：由工具面与审批集拼成，两样都来自入口读的那一份设置；运行期间再挪
+	 *   它们，下一次运行才生效（ADR-0069）。
 	 *
-	 * 起点消息（`message` 实参）也在这里写（ADR-0080）：恢复遍之后、循环之前，`appendMessageEntry` 落盘、
-	 * 再 `message_start` / `message_end` 回显。写失败发布失败帧并抛既有的输入写入错误——它现在发生在任何
-	 * `turn_start` 之前，所以失败的出生不再留下一个没有 `turn_end` 的孤立 `turn_start`。被提示的运行才有
-	 * 这条消息；带答案的恢复与「继续」一个字都不写。
+	 * 窗口本身（`Context`）是账本投影的那只消息数组（**同一只**，不是副本，ADR-0081）、折好的
+	 * system prompt 与声明数组的副本（元素同一，ADR-0011）。循环只认这一只窗口——之后每一次落账
+	 * 都由 `adoptAppend` 原地推进它，压缩由 `prepareRequest` 把窗口重新指向新视图，固定开销由
+	 * 每次请求的填充照它量一次（ADR-0051）。
 	 *
-	 * 它不返回任何东西：运行的产出没有读者（ADR-0085），消息在落账那一刻就只归账本。
+	 * 返回的 `prompt` 是展开后的运行提示词，调用方不必再拿 `skillsForRun` 的中间结果：没有点名时
+	 * 它是原引用（`skillsForRun` 对 undefined 原样返回 undefined）。`instructions` 是那一条上下文
+	 * 消息的正文，没有项目指示时 `undefined`——它和窗口一样是这一次运行的冻结值，循环里每个请求
+	 * 都前置同一条。磁盘上的编辑在下一次运行生效，与设置同一时刻。
 	 */
-	private async runFromStart(
-		start: RunStart,
-		message: Message | undefined,
-		sessionState: SessionState,
+	private async prepareContext(
 		session: Session,
-		context: Context,
-		signal: AbortSignal,
-	): Promise<void> {
-		// 账本是入口递进来的写目标（ADR-0084）；这里只取它，不从会话状态上再找一次。
-		const { answers, resume } = start;
-		const runAnswers = answers ?? {};
-		// 「继续」没有答案：恢复遍对账本尾部的悬空调用走正常闸门，而不是合成拒绝（ADR-0070）。
-		const isResume = resume === true;
-		const dangling = danglingToolCallsOf(context.messages);
-		if (dangling.length > 0) {
-			// 恢复遍收这次恢复的纯数据与一批的执行上下文：声明面、cwd、审批映射与事件出口都由这里打包
-			// 递进工具服务（ADR-0082、ADR-0083、ADR-0089），恢复机件本身不再认会话。
-			const recovered = await this.toolManager.recoverPendingToolCalls(
-				dangling,
-				{ answers: runAnswers, resume: isResume },
-				this.toolBatchOf(sessionState, session, context.tools, signal),
-			);
-			// 恢复出的工具结果在 `dispatchEvent` 的 `message_end` 里写进账本，`adoptAppend` 那一下也
-			// 推进了窗口（两者是同一只数组，ADR-0081），所以这里不收集它们——没有人读运行的产出
-			// （ADR-0085）。
-			if (recovered.suspended === true) {
-				// 恢复遍只在纯「继续」且仍有受闸调用时整批停驻（ADR-0090 决定 3 / 4）：`RunStart`
-				// 保证这次运行没有任何 grant——带答案的恢复只走否决 / 半套答案整批关闭 / 整批执行
-				// 三条路，不会带着 `suspended` 回来——而半套答案也已按 E3 整批关闭。所以这次运行以
-				// 与上一次相同的方式结束，并为相同的理由留住队列。
-				sessionState.suspended = true;
-				await this.dispatchEvent(sessionState, session, { type: "agent_end" });
-				return;
-			}
-		}
-
-		if (message !== undefined) {
-			try {
-				this.appendMessageEntry(session, message);
-			} catch (error) {
-				// 第一条消息都没能落盘：这次运行没有任何账本可报告，合成一条 assistant 错误消息反而会把
-				// 失败的出生写成一条以 assistant 开头的会话（ADR-0066）。发布失败帧（若有人看着）后原样
-				// 穿出去，让调用方知道请求没被受理。
-				this.publishFailure(session.sessionId, messageOf(error));
-				throw new InputWriteError(error);
-			}
-			await this.dispatchEvent(sessionState, session, { type: "message_start", message: message });
-			await this.dispatchEvent(sessionState, session, { type: "message_end", message: message });
-		}
-
-		await this.runLoop(sessionState, session, context);
+		message: Message | undefined,
+		toolFace: ActiveTools,
+		settings: Settings,
+	): Promise<{ context: Context; prompt: Message | undefined; instructions: string | undefined }> {
+		const cwd = session.settings.cwd;
+		const skills = await this.skillManager.skillsForRun(cwd, message);
+		const instructions = await this.instructionsManager.instructionsForRun(cwd);
+		const basePrompt = buildSystemPrompt({
+			cwd,
+			getToolNameList: toolFace.names,
+			approvalTools: approvalToolsOf(settings.approval),
+			skills: skills.section,
+		});
+		const context: Context = {
+			messages: session.messages,
+			system: createSystemMessage(basePrompt),
+			tools: [...toolFace.declared],
+		};
+		return { context, prompt: skills.prompt ?? message, instructions };
 	}
 
 	/**
@@ -1697,22 +1681,27 @@ export class Agent {
 	 *
 	 * 这段身体曾是 `packages/loop` 跑的东西，后来是 `Agent` 以自己方法跑的东西（ADR-0007），又抽成
 	 * 对象再删掉（0012→0014→0022→0023），最终由 ADR-0016 并回本类——它是 `Agent` 的私有方法，读的
-	 * 是 `this`。生命周期与收尾住入口（{@link Agent.startRun}），起点由 {@link Agent.runFromStart}
-	 * 兑现（ADR-0079）；每运行一次的冻结值在循环开头就地派生（模型走 live 槽位、工具面从
-	 * `this` 与会话状态现取一次，ADR-0071；请求的固定开销在每次请求的填充里量），语义仍是 ADR-0069
-	 * 的「整轮冻结」：入参是会话状态、账本与整只请求窗口（ADR-0081、ADR-0082、ADR-0084），会话 id
-	 * 与 cwd 从递进来的账本上现读。每个事件
-	 * 经 `this.dispatchEvent`——它落盘并扇出——每轮的填充是 {@link Agent.prepareRequest}，两个取走点
-	 * 排空的都是本会话自己的队列。工具批本身归 `ToolManager`（ADR-0089）：循环只把本批的声明面、
-	 * cwd、审批映射与事件出口打包成一只上下文递过去，事件仍旧从这里出门。跨过栈的是 live 半自己的
-	 * 槽位，供中途读 delta 的快照用。
+	 * 是 `this`。生命周期、收尾与起点的兑现住入口（{@link Agent.startRun}）——恢复遍在那里跑完，
+	 * 起点消息在那里、循环之前写好并回显（ADR-0079、ADR-0080、ADR-0093）；每运行一次的冻结值在循环
+	 * 开头就地派生（模型走 live 槽位、工具面从 `this` 与会话状态现取一次，ADR-0071；请求的固定开销
+	 * 在每次请求的填充里量），语义仍是 ADR-0069 的「整轮冻结」：入参是会话状态、账本、整只请求窗口
+	 * （ADR-0081、ADR-0082、ADR-0084）与项目指示那一条上下文消息的正文（ADR-0096），会话 id 与 cwd
+	 * 从递进来的账本上现读。每个事件经 `this.dispatchEvent`——它落盘并扇出——每轮的填充是
+	 * {@link Agent.prepareRequest}，两个取走点排空的都是本会话自己的队列。工具批本身归 `ToolManager`
+	 * （ADR-0089）：循环只把本批的声明面、cwd、审批映射与事件出口打包成一只上下文递过去，事件仍旧从
+	 * 这里出门。跨过栈的是 live 半自己的槽位，供中途读 delta 的快照用。
 	 *
-	 * 循环不认识任何起点消息：起点消息由入口（{@link Agent.runFromStart}）在循环之前写进账本、也由
-	 * 入口回显（ADR-0080），所以循环只认识队列与请求——它在取走点回显的，是 `drainTranscribed` 在
-	 * 取走那一刻已经写好的消息。它不返回任何东西：运行的产出没有读者（ADR-0085），落账即入窗
-	 * （ADR-0081），循环之外的读者读的是账本与快照。
+	 * 循环不认识任何起点消息：起点消息由入口（{@link Agent.startRun}）在循环之前写进账本、也由
+	 * 入口回显（ADR-0080、ADR-0093），所以循环只认识队列与请求——它在取走点回显的，是
+	 * `drainTranscribed` 在取走那一刻已经写好的消息。它不返回任何东西：运行的产出没有读者
+	 * （ADR-0085），落账即入窗（ADR-0081），循环之外的读者读的是账本与快照。
 	 */
-	private async runLoop(sessionState: SessionState, session: Session, context: Context): Promise<void> {
+	private async runLoop(
+		sessionState: SessionState,
+		session: Session,
+		context: Context,
+		instructions: string | undefined,
+	): Promise<void> {
 		// —— 循环开头的就地派生：从 this 与会话状态上现取一次、整轮固定（ADR-0069 的冻结语义不变，
 		// 住址从入口移到这里）。模型与在飞运行是入口在登记运行的同一条同步链上放好的，缺一就是引擎
 		// 自己的 bug。账本是入口递进来的写目标（ADR-0084）；会话 id 与 cwd 都从它上面现读（ADR-0082）。
@@ -1757,7 +1746,7 @@ export class Agent {
 				// 按请求的填充链（ADR-0005 §2）：超窗则压缩、组装本次请求——窗口
 				// 就地被压缩结果替换，模型、工具面与 prompt 来自入口的冻结，不再每请求从磁盘现算
 				// （ADR-0069）。
-				const requestContext = await this.prepareRequest(context, sessionState, session, model, signal);
+				const requestContext = await this.prepareRequest(context, sessionState, session, model, signal, instructions);
 
 				// 请求构建期间运行可能被砍短——来自 `close()` 的 abort、来自窗口的 stop——而
 				// `prepareRequest` 有自己的 await（一次压缩摘要）。在那之后发出的
@@ -2025,11 +2014,14 @@ export class Agent {
 	/**
 	 * 从运行窗口到请求对象的按请求填充链：量非消息开销、决定压不压、压缩、组装。
 	 *
-	 * 顺序：先按窗口里的 system 与声明数组量一次非消息开销（两者整轮冻结，量在每次请求上），再与
-	 * 窗口的消息（就是账本投影的那只数组，ADR-0081）一起决定压不压缩（量的是整个请求，ADR-0051），
-	 * 压缩的结果写回窗口并已由阶梯落盘，然后组装成本轮发送的唯一请求对象。模型与窗口的另两样
-	 * （system prompt、声明数组）都是循环开头冻结的值——运行期间不再读磁盘——所以这里没有任何东西
-	 * 活得比请求久。
+	 * 顺序：先按窗口里的 system、声明数组与那条项目指示消息量一次非消息开销（三样都整轮冻结，量在
+	 * 每次请求上），再与窗口的消息（就是账本投影的那只数组，ADR-0081）一起决定压不压缩（量的是整个
+	 * 请求，ADR-0051），压缩的结果写回窗口并已由阶梯落盘，然后组装成本轮发送的唯一请求对象。模型与
+	 * 窗口的另两样（system prompt、声明数组）都是循环开头冻结的值——运行期间不再读磁盘——所以这里
+	 * 没有任何东西活得比请求久。
+	 *
+	 * 组装出的请求比窗口多一条消息：项目指示那一条（ADR-0096）。它只活在这一份请求里——账本、事件与
+	 * 快照都看不见它，压缩也无从删掉它，所以每个请求都重新前置、永远在窗口前面。
 	 */
 	private async prepareRequest(
 		context: Context,
@@ -2037,6 +2029,7 @@ export class Agent {
 		session: Session,
 		model: Model,
 		signal: AbortSignal | undefined,
+		instructions: string | undefined,
 	): Promise<Context> {
 		// 窗口与账本投影必须是同一只数组：落账那一步（`adoptAppend`）同时推进两者，压缩的同一步
 		// 再把两者一起指向新视图（ADR-0081）。分开就不再同源——这是引擎自己的 bug，不是可以带着
@@ -2044,11 +2037,12 @@ export class Agent {
 		if (context.messages !== session.messages) {
 			throw new Error("the run window is not the ledger projection");
 		}
-		// 请求里消息之外的固定开销在这一请求上量：system prompt 与工具声明整轮冻结，但量就在用它的
-		// 这一行之前，与压缩的触发线同源（ADR-0051）。冻结的只是值，不是量测的住址。
+		// 请求里消息之外的固定开销在这一请求上量：system prompt、工具声明与那条上下文消息整轮冻结，
+		// 但量就在用它的这一行之前，与压缩的触发线同源（ADR-0051）。冻结的只是值，不是量测的住址。
 		const overheadTokens = requestOverheadTokens(
 			context.system === undefined ? "" : getSystemMessageText(context.system),
 			context.tools,
+			instructions,
 		);
 		// 一趟决定请求携带什么、以及是否必须摘要：触发器、过期工具结果的清理、摘要读的都是同一袋
 		// 消息（ADR-0035），所以决策与请求不可能对 prompt 有多大各执一词。它量的是整个请求——消息
@@ -2068,8 +2062,13 @@ export class Agent {
 		// 开头的 system 消息是本次请求唯一的那条；其余 system 消息被丢弃——prompt 在本次请求上整体
 		// 重建，第二条会描述一个已经不存在状态。
 		const conversation = pairLateToolResults(messages.filter((message) => message.role !== "system"));
+		// 项目指示先于窗口的第一条消息（ADR-0096）：infra 的 wire 装配本来就把相邻的 user 消息折成
+		// 一条（`mergeAdjacentUserMessages`，tool-result 之后跟 steering 文本走的是同一条路），所以它在
+		// 模型那里读起来是「用户提问之前，应用先说了这个项目的规矩」。没有项目指示时请求逐字如旧。
+		const header: Message[] = system === undefined ? [] : [system];
+		if (instructions !== undefined) header.push(contextMessageOf(instructions));
 		return {
-			messages: system === undefined ? conversation : [system, ...conversation],
+			messages: [...header, ...conversation],
 			// 本次运行声明过的工具数组，元素是表自己的实例（ADR-0011）。引擎把声明放在请求上
 			// （`toToolDeclaration`）而不是从 会话记录 里读；整轮冻结，执行链对着同一个数组按名
 			// 解析，两者不可能漂移（ADR-0069）。
@@ -2291,17 +2290,23 @@ export class Agent {
 	// ---------------------------------------------------------------------------- 运行的事件半
 
 	/**
-	 * 排空一条队列，把每条消息在取走的那一刻写进 会话记录。
+	 * 排空一条队列，把每条内容在取走的那一刻变成消息、盖戳、写进 会话记录。
+	 *
+	 * 盖章在这里而不是在入队处：`nextStamp` 的下限是账本的 `lastStamp`，而账本只有取走点手里有
+	 * （ADR-0092）。逐条「造 → 写」而不是先全造后全写：一次 drain 可能取走多条（`mode: "all"`），
+	 * 而 `lastStamp` 只在写入时抬升，先全造会让它们领到同一个戳。
 	 *
 	 * 写搭在 drain 上、而不是搭在引擎的回显上：把消息从队列上拿下来，正是运行对它担起责任的时刻，
 	 * 所以账本在那里获得它，「既不在队列里也不在存储里」的缝隙永远不会打开。运行自己的那条 user 消息
-	 * 不在这里写：入口在循环之前写它（`runFromStart`，ADR-0080）；排队消息仍在各自的取走点写
+	 * 不在这里写：入口在循环之前写它（`startRun`，ADR-0080、ADR-0093）；排队消息仍在各自的取走点写
 	 * （ADR-0002）。回显从不落盘 user 消息，所以没有什么需要被标记为已写。
 	 */
 	private drainTranscribed(pendingMessageQueue: PendingMessageQueue, session: Session): Message[] {
-		const messages = pendingMessageQueue.drain();
-		for (const message of messages) {
+		const messages: Message[] = [];
+		for (const userContent of pendingMessageQueue.drain()) {
+			const message = this.userMessageOf(session, userContent);
 			this.appendMessageEntry(session, message);
+			messages.push(message);
 		}
 		return messages;
 	}
@@ -2837,7 +2842,7 @@ export class Agent {
 		if (agentEvent.type === "message_end" || agentEvent.type === "agent_end") sessionState.partial = undefined;
 		if (agentEvent.type === "message_end") {
 			// 回显从不落盘 user 消息：每一条到达引擎时都已经写好——运行自己的那条 user 消息由入口在
-			// 循环之前写（`runFromStart`，ADR-0080），排队消息仍在各自的取走点写（ADR-0002）。引擎通告
+			// 循环之前写（`startRun`，ADR-0080、ADR-0093），排队消息仍在各自的取走点写（ADR-0002）。引擎通告
 			// 的其余东西没有别的写者，在这里按现状写下——落到这里时内容已是定稿（写边界是最后一次改写）。
 			// 这也是「先通告、后入库」的分界：`message_start` 只发帧，`message_end` 才写账本。
 			if (agentEvent.message.role !== "user") {
@@ -2917,11 +2922,9 @@ function charsForBytes(text: string, maxBytes: number): number {
 
 // ---------------------------------------------------------------------------- 事件投影
 //
-// 「这个引擎事实值得发多大一帧」这条规则的两半：消息的字符与工具输出的字符。两个消费者都在本文件
-// 里（`dispatchEvent` 的热路径与它的工具 update sink），所以它们住在这里而不是单独一个文件——同一
-// 条规则的两半被拆到两个文件里，下一次改一条流的帧形状时另一条不会跟着动。纯函数：不持有状态、
-// 不碰存储、不发事件。唯一的状态——工具两次发布之间窗口显示的那个字符串（`shown`）——活在
-// `emitToolExecutionUpdate` 的闭包里，因为它只活一次调用的长度。
+// 「这个引擎事实值得发多大一帧」的规则：一条 `message_update` 只发新到达的字符。纯函数：不持有
+// 状态、不碰存储、不发事件。工具输出没有对应的半边——它在 `tool_execution_end` 上一次性到达
+// （ADR-0091）。
 
 /**
  * 引擎一条 `message_update` 值得的 delta，对不带字符的帧返回 `undefined`。
@@ -2990,16 +2993,20 @@ function tailAssistantOf(
  * 只扫链尾那条 assistant（{@link tailAssistantOf} 的不变量：链中间不可能有悬空）。调用悬空，
  * 是它的运行在结果落地之前就结束——一场崩溃，或结束重启的审批闸门有意让自己停下、调用无人回答；
  * 携带它的供应商请求非法，这正是每次运行都在第一个请求之前关闭它找到的东西的原因。
+ *
+ * 返回裸的调用块，不捎发出它的那条 assistant：唯一的消费者（恢复遍）只读调用本身，而「出自链尾
+ * 那条 assistant」已经是这次扫描的前提，再带一份只是给想象出来的读者预付（ADR-0083 决定 5 的
+ * 同一条判据——实参只带得动它真正读的东西）。
  */
-export function danglingToolCallsOf(messages: readonly Message[]): DanglingToolCall[] {
+export function danglingToolCallsOf(messages: readonly Message[]): ToolCall[] {
 	const tail = tailAssistantOf(messages);
 	if (tail === undefined) return [];
-	const danglingToolCallList: DanglingToolCall[] = [];
+	const toolCallList: ToolCall[] = [];
 	for (const block of tail.assistantMessage.content) {
 		if (block.type !== "toolCall" || tail.answered.has(block.id)) continue;
-		danglingToolCallList.push({ toolCall: block, assistantMessage: tail.assistantMessage });
+		toolCallList.push(block);
 	}
-	return danglingToolCallList;
+	return toolCallList;
 }
 
 /**
@@ -3137,8 +3144,8 @@ export function unconfiguredStream(model: Model): AssistantMessageEventStream {
  * 第一条消息的写入就是会话的出生：它失败时没有可报告的运行，引擎的失败处理不能合成一条 assistant
  * 错误消息——那反而会把这次失败的出生写成一条以 assistant 开头的会话，并把 id 交出去。所以这个错误
  * 原样穿出引擎，由 `createAndPrompt` 的调用方看见（它删掉表里的 live 半并 rethrow）；对已经出生的会话，
- * 它保持 `startPromptedRunOn` 时代的行为：发布失败帧后把错误交回调用方，而不是合成一条 assistant
- * 消息。排队消息的写入不包这个类型：那些只会发生在已经出生的会话上，失败仍走引擎自己的失败处理。
+ * 行为不变：发布失败帧后把错误交回调用方，而不是合成一条 assistant 消息。排队消息的写入不包这个
+ * 类型：那些只会发生在已经出生的会话上，失败仍走引擎自己的失败处理。
  */
 class InputWriteError extends Error {
 	constructor(cause: unknown) {
@@ -3236,15 +3243,28 @@ function pairLateToolResults(messages: readonly Message[]): Message[] {
 }
 
 /**
- * 一次请求里消息之外那部分的大小：system prompt 与工具声明。
+ * 把一段应用注入的上下文装成请求里的一条 user 消息（ADR-0096）。
  *
- * 压缩的触发线要和 provider 算同一笔账，而 `estimateTokens` 只看得见消息（ADR-0051）。声明先经
+ * 它只活在这一次请求里：不进账本、不发事件、不进快照——它就是「请求比窗口多出来的那一条」。外框
+ * （`<system-reminder>`）由 instructions 子包套好，这里只给它一个发言的身份；`timestamp` 与 system
+ * 消息一样取 0，因为它没有发生时刻——它不是谁在什么时候说的话。
+ */
+function contextMessageOf(text: string): Message {
+	return { role: "user", content: text, timestamp: 0 };
+}
+
+/**
+ * 一次请求里消息之外那部分的大小：system prompt、工具声明与项目指示那一条上下文消息。
+ *
+ * 压缩的触发线要和 provider 算同一笔账，而 `estimateTokens` 只看得见消息（ADR-0051）；项目指示那条
+ * 消息不在账本里，所以它必须在这里被量到，否则压缩会以为请求比实际小一整块。声明先经
  * `toToolDeclaration` 剥掉可执行字段，量的就是真正发出去的那个形状。调用点在 `prepareRequest`
  * 的填充链开头，每次请求量一次——冻结的是 prompt 与声明数组，不是这个数。
  */
-function requestOverheadTokens(prompt: string, tools: readonly Tool<any>[]): number {
+function requestOverheadTokens(prompt: string, tools: readonly Tool<any>[], contextBlock?: string): number {
 	const declarations = tools.map((tool) => toToolDeclaration(tool));
-	return estimateTextTokens(prompt) + estimateTextTokens(JSON.stringify(declarations));
+	const block = contextBlock === undefined ? 0 : estimateTextTokens(contextBlock);
+	return estimateTextTokens(prompt) + estimateTextTokens(JSON.stringify(declarations)) + block;
 }
 
 /**
@@ -3385,8 +3405,8 @@ export function resolveSettings(
 // 纯函数，这正是意义所在：不构建 `Agent`、不读文件系统、不触碰任何循环。活的 session 从自己循环
 // 正在做的事回答，而本进程*没有*在跑的 session 仅凭 session 文件回答。形状半（`UsageTotals` /
 // `PendingApproval` / `SessionSnapshot` / `SnapshotInput`）住根 types.ts 的编排节（ADR-0033 类型
-// 归拢），本节只有运行期值。快照直读袋（ADR-0035）：messages / messageIds / usageRecords 都是袋
-// 自己的对齐数组，条目级的解包（`entryUsage`）随视图下沉 infra。
+// 归拢），本节只有运行期值。快照直读袋（ADR-0035）：messages / usageRecords 都是袋自己的数组，
+// 消息自己带着行地址（`Message.id`），条目级的解包（`entryUsage`）随视图下沉 infra。
 //
 // `addUsage` / `EMPTY_USAGE` 出包门面：窗口客户端在 `turn_end` 上按同一个加法增量折 usage（经 case
 // 的 protocol 网关），它的数与服务端的总额对得上，正因为这是同一个函数。
@@ -3432,26 +3452,21 @@ export function sessionSnapshot(snapshotInput: SnapshotInput): SessionSnapshot {
 	const state = sessionManager.getState(session);
 	// 链尾截页（打开会话的 baseline 半）：`messages` 只保留最后 N 条，`history` 说明游标。
 	// hasMore 的两个判据都读袋的**全量**投影视图——截断发生即有更多；没截断而视图头是压缩检查点
-	// 投影出的消息（entry id 为 null），说明切口之前还有原始历史。视图头不是 null 时，它就是链头
-	// （投影视图 = 摘要消息(若有) + 切口后的全部消息），再往前没有东西。游标取页里最早的真实行
-	// id；整页只有摘要消息（切口之后还没有新消息）时回落到检查点行自己的 id——切口前的历史照常
+	// 投影出的消息（没有 `id`），说明切口之前还有原始历史。视图头带着 id 时，它就是链头
+	// （投影视图 = 摘要消息(若有) + 切口后的全部消息），再往前没有东西。游标取页里最早一条带 id 的
+	// 消息；整页只有摘要消息（切口之后还没有新消息）时回落到检查点行自己的 id——切口前的历史照常
 	// 可翻，null 只剩「没有切口也没有历史」一种。
 	const tailLimit = snapshotInput.historyTailLimit;
 	let messageList = session.messages;
-	let messageIdList = session.messageIds;
 	let history: SessionSnapshot["history"];
 	if (tailLimit !== undefined) {
 		const truncated = messageList.length > tailLimit;
-		const headIsFolded = messageIdList[0] === null && messageList.length > 0;
-		if (truncated) {
-			messageList = messageList.slice(-tailLimit);
-			messageIdList = messageIdList.slice(-tailLimit);
-		}
-		const firstNonNullIndex = messageIdList.findIndex((id) => id !== null);
+		const headIsFolded = messageList[0] !== undefined && messageList[0].id === undefined;
+		if (truncated) messageList = messageList.slice(-tailLimit);
+		const firstWithId = messageList.findIndex((message) => message.id !== undefined);
 		history = {
 			hasMore: truncated || headIsFolded,
-			oldestEntryId:
-				firstNonNullIndex === -1 ? (session.checkpointRowId ?? null) : messageIdList[firstNonNullIndex]!,
+			oldestEntryId: firstWithId === -1 ? (session.checkpointRowId ?? null) : messageList[firstWithId]!.id!,
 		};
 	}
 	return {
@@ -3463,8 +3478,6 @@ export function sessionSnapshot(snapshotInput: SnapshotInput): SessionSnapshot {
 		thinkingLevel: snapshotInput.model.thinkingLevel ?? "off",
 		...(snapshotInput.mode === undefined ? {} : { mode: snapshotInput.mode }),
 		messages: messageList,
-		// 消息背后的行 id 与 messages 逐位对齐（ADR-0035）：压缩摘要没有属于自己的消息条目，那些位读 null。
-		messageEntryIds: messageIdList,
 		...(history === undefined ? {} : { history }),
 		branchGraph: sessionManager.getBranchGraph(session),
 		leafId: session.leafId,
@@ -3640,10 +3653,11 @@ export function createSessionAgent(createSessionAgentOptions: CreateSessionAgent
 		modelPort: createSessionAgentOptions.modelPort,
 		// 压缩与填充的算法半是 context 包的服务（ADR-0037，2026-11-21 曾并入 session、ADR-0031）：
 		// 编排层持有一个无属性实例，每步的记录经同一个端口写 entry。
-		// prompt 装配在 prepareRequest 里就地串起 systemprompt + instructions 两个子包（ADR-0038；
-		// 中间文件随 ADR-0039 退场）；审批映射仍由编排层在调用前做（settings 知识归 agent 根）。
-		// 编排层自己持有端口（§4.3、ADR-0031），归档经写边界、项目指示在进入循环之前经
-		// `InstructionsManager` 现收。
+		// prompt 装配在 prepareContext 里就地串起 systemprompt + instructions 两个子包（ADR-0038；
+		// 中间文件随 ADR-0039 退场）；项目指示不再是 system prompt 的一段，它随窗口交给循环、由
+		// prepareRequest 前置成请求的第一条 user 消息（ADR-0096）。审批映射仍由编排层在调用前做
+		// （settings 知识归 agent 根）。编排层自己持有端口（§4.3、ADR-0031），归档经写边界、项目
+		// 指示在进入循环之前经 `InstructionsManager` 现收。
 		agentRepository: createSessionAgentOptions.agentRepository,
 	});
 	// 构造之后没有「再装默认值」的第二步：审批是引擎自己的显式一步（`ToolManager.toolCallIdsAwaitingApproval`，ADR-0087），

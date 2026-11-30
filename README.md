@@ -92,7 +92,7 @@ ELECTRON_MIRROR=https://registry.npmmirror.com/-/binary/electron/ node packages/
 
 `bash` 是一条 shell 命令可以跑多久：`defaultTimeoutMs` 在该调用自己没有指定 `timeout_ms` 时生效，`maxTimeoutMs` 是任何调用的**上限**——要求更久的命令会被压到它，而这个压顶会在工具结果里说明。构建跑得久的项目，就把上限调高。
 
-UI 里做出的变更回到各自簇的文件。每个持有者是**无属性服务**、每次读取都现读自己的文件（构造收注入的存储端口——domain 只认自己声明的唯一接口 `AgentRepository`，`infra` 的 `AgentFileStore` 一只组合实现满足全部存储域，[ADR-0036](docs/adr/0036-agent-repository-one-interface.md)）——所以一次变更对每个会话的下一次读取即生效，而会话自己什么都不持有。会话此刻的有效配置（活跃工具集、有效审批、完整模型行）是 `resolveSettings` 把这些文件与该会话快照上的选择**每次现算**出来的组合，从不驻留（[ADR-0019](docs/adr/0019-settings-two-layers.md)）。
+UI 里做出的变更回到各自簇的文件。每个持有者是**无属性服务**、每次读取都现读自己的文件（构造收注入的存储端口——domain 只认自己声明的唯一接口 `AgentRepository`，`infra` 的 `AgentFileStore` 一个类直接实现全部存储域，[ADR-0036](docs/adr/0036-agent-repository-one-interface.md)）——所以一次变更对每个会话的下一次读取即生效，而会话自己什么都不持有。会话此刻的有效配置（活跃工具集、有效审批、完整模型行）是 `resolveSettings` 把这些文件与该会话快照上的选择**每次现算**出来的组合，从不驻留（[ADR-0019](docs/adr/0019-settings-two-layers.md)）。
 
 ## 模型
 
@@ -169,7 +169,7 @@ node scripts/smoke-approval.ts # 经 API 与 wire 的审批往返、宽限、中
 node scripts/smoke-approval-endpoint.ts # 审批端点契约：409、答案表与恢复运行，不需要密钥
 node scripts/smoke-approval-queue.ts # 停在审批上的运行横跨的队列：恢复 run 在取走点排干、遗弃清扫丢弃；不需要密钥
 node scripts/smoke-approval-recovery.ts # 恢复机器：grant 续跑、deny 合成、孤儿收尾、恢复中 abort，不需要密钥
-node scripts/smoke-resume.ts   # 「继续」入口：冷闸门 resume→再挂起→grant、非闸门悬空、abort 后 resume、自然收尾 409 / 未知 404 / REST 202；不需要密钥
+node scripts/smoke-resume.ts   # 「继续」入口：冷闸门 resume→再挂起→grant、非闸门悬空、abort 后 resume、自然收尾 409 / 未知 404 / REST 202、停驻的「继续」一笔盘都不读（ADR-0095）；不需要密钥
 npm run smoke:boot             # 进程内服务器启动、落地会话、以及关闭；自带封闭的 agent home，不读机器上的用户配置
 node scripts/smoke-desktop-close.ts # 外壳退出顺序：先关服务器再走，含预算与二次退出；不需要密钥
 node scripts/smoke-desktop-observability.ts # 外壳的失败面：子进程与渲染进程死亡、未捕获异常、启动超时；不需要密钥

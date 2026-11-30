@@ -8,7 +8,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentFileStore, anthropicMessages, type SimpleStreamOptions } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
+import { anthropicMessages, type SimpleStreamOptions } from "@my-agent/infra/llm";
 import {
 	coerceModelConfig,
 	isUnconfigured,

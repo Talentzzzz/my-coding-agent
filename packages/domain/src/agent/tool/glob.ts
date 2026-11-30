@@ -37,8 +37,8 @@ export function createGlobTool(): Tool<typeof parameters> {
 			"Find files by glob pattern. Returns paths sorted by modification time, newest first. Use it to locate files before reading them.",
 		parameters,
 		executionMode: "parallel",
-		async execute(_toolCallId, params, cwd, _config, signal, onUpdate) {
-			return runGlob(cwd, params, { signal, onUpdate });
+		async execute(_toolCallId, params, cwd, _config, signal) {
+			return runGlob(cwd, params, { signal });
 		},
 	};
 }
@@ -46,7 +46,7 @@ export function createGlobTool(): Tool<typeof parameters> {
 export async function runGlob(
 	cwd: string,
 	globParams: GlobParams,
-	hooks: { signal?: AbortSignal; onUpdate?: (partial: ReturnType<typeof textResult>) => void } = {},
+	hooks: { signal?: AbortSignal } = {},
 ): Promise<ReturnType<typeof textResult>> {
 	throwIfAborted(hooks.signal);
 	const absRoot = globParams.path == null ? cwd : resolveToolPath(cwd, globParams.path);
@@ -77,6 +77,5 @@ export async function runGlob(
 	const header = `${withStats.length} file${withStats.length === 1 ? "" : "s"} matching ${globParams.pattern} in ${relRoot}`;
 	const body = items.map((item) => `${item.relPath} (${item.size} B)`).join("\n");
 	const suffix = dropped > 0 ? `\n[... ${dropped} more matches not shown; narrow the pattern ...]` : "";
-	hooks.onUpdate?.(textResult(`${withStats.length} matches`));
 	return textResult(body.length > 0 ? `${header}\n${body}${suffix}` : `${header}: none`, { count: withStats.length });
 }

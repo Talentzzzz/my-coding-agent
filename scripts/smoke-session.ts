@@ -33,7 +33,8 @@ import {
 	type Context,
 	type ToolResultMessage,
 } from "@my-agent/domain";
-import { AgentFileStore, type SimpleStreamOptions } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
+import type { SimpleStreamOptions } from "@my-agent/infra/llm";
 import { approvalsOf, internalsOf } from "./agent-internals.ts";
 
 // 单端口构造（ADR-0036）：一只 AgentFileStore 满足全部六份存储声明，账本操作与设置种入同住一

@@ -105,10 +105,7 @@ export function shouldCompact(messages: readonly Message[], threshold: number, o
  * 之后的一切——以消息形式存活，因为那才是下一次请求真正关于的内容。遍历从最新的压缩之后开始，
  * 它的摘要已经代表之前的一切。
  */
-export function prepareCompaction(
-	messages: readonly Message[],
-	messageIds: readonly (string | null)[],
-): CompactionPreparation | undefined {
+export function prepareCompaction(messages: readonly Message[]): CompactionPreparation | undefined {
 	const last = messages[messages.length - 1];
 	// 压缩已经是 context 里最新的东西；它之后没有可以折入的。
 	if (last !== undefined && compactionSummaryOf(last) !== undefined) return undefined;
@@ -117,7 +114,7 @@ export function prepareCompaction(
 	const previousSummary = boundaryStart === 1 ? compactionSummaryOf(messages[0]!) : undefined;
 
 	const cutIndex = findCutPoint(messages, boundaryStart);
-	const firstKeptId = cutIndex === undefined ? undefined : messageIds[cutIndex];
+	const firstKeptId = cutIndex === undefined ? undefined : messages[cutIndex]?.id;
 	if (!firstKeptId) return undefined;
 
 	const messagesToSummarize = messages.slice(boundaryStart, cutIndex).filter((message) => message.role !== "system");
@@ -161,12 +158,11 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
  */
 export async function compact(
 	messages: readonly Message[],
-	messageIds: readonly (string | null)[],
 	model: Model,
 	signal: AbortSignal | undefined,
 	modelPort: ModelPort,
 ): Promise<CompactionResult | undefined> {
-	const preparation = prepareCompaction(messages, messageIds);
+	const preparation = prepareCompaction(messages);
 	if (!preparation) return undefined;
 
 	// 端口收模型纯记录：一次请求的配置就是模型本身（`createModel` 的纪律，ADR-0071）——编排层

@@ -18,7 +18,6 @@ export type ReadParams = Static<typeof parameters>;
 
 interface ReadHooks {
 	signal?: AbortSignal;
-	onUpdate?: (toolResult: ToolResult<unknown>) => void;
 }
 
 /**
@@ -34,8 +33,8 @@ export function createReadTool(): Tool<typeof parameters> {
 			"Read a file and return its contents with line numbers. Use offset and limit for large files. Image files (PNG, JPEG, GIF, WebP) are returned as images.",
 		parameters,
 		executionMode: "parallel",
-		execute(_toolCallId, params, cwd, _config, signal, onUpdate) {
-			return runRead(cwd, params, { signal, onUpdate });
+		execute(_toolCallId, params, cwd, _config, signal) {
+			return runRead(cwd, params, { signal });
 		},
 	};
 }
@@ -58,7 +57,7 @@ export async function runRead(
 	const bytes = await readFile(absPath);
 	throwIfAborted(readHooks.signal);
 	const mimeType = sniffImageMimeType(bytes);
-	if (mimeType) return imageResult(cwd, readParams.path, absPath, bytes, mimeType, readHooks);
+	if (mimeType) return imageResult(cwd, readParams.path, absPath, bytes, mimeType);
 	const raw = bytes.toString("utf8");
 	if (looksBinary(raw)) throw new Error(`Binary file, not shown: ${readParams.path}`);
 
@@ -74,7 +73,6 @@ export async function runRead(
 	const limit = readParams.limit ?? MAX_LINES;
 	const slice = lines.slice(offset - 1, offset - 1 + limit);
 	const width = String(offset + slice.length - 1).length;
-	readHooks.onUpdate?.(textResult(`${slice.length} of ${lines.length} lines`));
 
 	const body = slice.map((line, index) => `${String(offset + index).padStart(width, " ")}\u2192${line}`).join("\n");
 	const shown = offset - 1 + slice.length;
@@ -93,9 +91,7 @@ function imageResult(
 	absPath: string,
 	bytes: Buffer,
 	mimeType: string,
-	readHooks: ReadHooks,
 ): ToolResult<unknown> {
-	readHooks.onUpdate?.(textResult(`image ${mimeType}, ${formatBytes(bytes.length)}`));
 	return {
 		content: [
 			{ type: "text", text: `Read image file [${mimeType}], ${formatBytes(bytes.length)}.` },

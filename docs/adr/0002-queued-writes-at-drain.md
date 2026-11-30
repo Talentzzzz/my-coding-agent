@@ -8,6 +8,9 @@
 （循环之前、入口的 `runFromStart`）；**排队消息的落盘点（取走即写）不受影响**，本篇的「取走点」现在
 只指排队消息。
 
+注记（2026-11-30）：那个写者不再是一个独立方法——`runFromStart` 并入入口 `startRun`（[0093](0093-start-inlined-into-the-entry.md)）；
+落点（循环之前）与「取走即写」的分工不变。
+
 ## 为什么会有这份 ADR
 
 会话的 store（JSONL）是**唯一**真相：发给供应商的请求从它建（`prepareRequest` → `buildContextEntries`），重连/重载/宿主复活后的窗口从它重建（baseline 的 `messages`），恢复的进程也从它读。

@@ -12,8 +12,8 @@
 阶梯与记录动词由同一包的 `ContextManager` 执行（ADR-0037；record 动词自 ADR-0052 起转私有），
 编排层只解析设置值递入与事件出口——`Summarize` 摘要回调接缝已随 ADR-0052 退场；
 system prompt 拼装就地串起 `systemprompt` + `instructions` 两个子包（ADR-0038、ADR-0039）；
-项目指示那一段由 `InstructionsManager.instructionsForRun(abs)` 在进入循环之前折好、随每个请求带上
-（ADR-0048）。存储经自己声明的端口触达。
+项目指示那一块由 `InstructionsManager.instructionsForRun(abs)` 在进入循环之前折好、由 `prepareRequest`
+前置成每个请求的第一条 user 消息（ADR-0048、ADR-0096）。存储经自己声明的端口触达。
 _Avoid_: orchestrator、编排器
 
 **context（上下文策略）**：
@@ -34,19 +34,20 @@ _Avoid_: 压缩管理器、session 包的压缩半、prompt builder
 参数、零持有；折叠的编排（摘要回调、事件）仍是 `Agent` 的私有方法（ADR-0016）。
 _Avoid_: 压缩管理器、ContextManager（那是阶梯与记录的**服务**名，不是算法半）
 
-**运行入参（`runLoop` 的三个实参）**：
-循环只收三样：`SessionState`（这个会话在进程里的那一半）、这次运行的账本（写目标，入口从它已经打开的那一只
-递进来，ADR-0084）与**整只请求窗口**（`Context`：`messages` + `system` + `tools`，入口在循环之前拼好，
-ADR-0082）。没有包装记录，也没有单独的会话 id / cwd 槽——那两个值从账本上现读。`messages` 就是账本投影的
-那只数组本身——落账即入窗，压缩由 `prepareRequest` 把窗口指向新视图（ADR-0081）；起点消息由入口在
-`runFromStart` 写与回显，循环不认识任何起点（`RunStart` 的三变体在入口就被兑现，ADR-0079、ADR-0080）。全部
+**运行入参（`runLoop` 的四个实参）**：
+循环只收四样：`SessionState`（这个会话在进程里的那一半）、这次运行的账本（写目标，入口从它已经打开的那一只
+递进来，ADR-0084）、**整只请求窗口**（`Context`：`messages` + `system` + `tools`，入口在循环之前拼好，
+ADR-0082）与项目指示那一块（`string | undefined`，入口在循环之前折好；它既不在账本也不在窗口里，派生不
+出来，ADR-0096）。没有包装记录，也没有单独的会话 id / cwd 槽——那两个值从账本上现读。`messages` 就是账本投影的
+那只数组本身——落账即入窗，压缩由 `prepareRequest` 把窗口指向新视图（ADR-0081）；起点消息由入口
+`startRun` 写与回显，循环不认识任何起点（`RunStart` 的三变体在入口就被兑现，ADR-0079、ADR-0080、ADR-0093）。全部
 是纯数据：没有方法、没有回调。同一条规则往下走一层：循环自己调用的流读取也只收会话状态、账本与
 这次调用的值，事件由它自己调 `this.dispatchEvent`——没有 sink 值在方法之间旅行（ADR-0083）。工具批
 与恢复遍已迁往工具服务（ADR-0089）：循环只把本批的声明面、cwd、审批映射、signal 与事件出口打包成
 一只 `ToolBatchContext` 递过去，`emit` 闭包仍落回 `this.dispatchEvent`，所以账本与扇出没有第二处。
-运行要用的服务是 `Agent` 自己；清零、登记、收尾与 prompt 折叠在运行入口（`startRun`），恢复遍的
-调用点与起点的写和回显在 `runFromStart`（与它同一层），其余派生由循环开头从 `this` 与会话状态上
-现取一次、整轮冻结（ADR-0069 语义不变）。
+运行要用的服务是 `Agent` 自己；清零、登记、收尾、prompt 折叠、恢复遍的调用点与起点的写和回显都在运行
+入口 `startRun`（ADR-0093），顺序是恢复遍 → prompt 折叠 → 起点消息——只有**请求**才需要的材料最后折
+（ADR-0095）；其余派生由循环开头从 `this` 与会话状态上现取一次、整轮冻结（ADR-0069 语义不变）。
 _Avoid_: RunInput、LoopOptions、参数袋、loopOptions、把派生产物当参数递、把句柄或回调塞进入参、把窗口说成
 「重放出来的副本」
 
@@ -65,7 +66,7 @@ _Avoid_: AgentState、Live、拿 SessionState 指盘上那份（盘上那份叫 
 一次运行开跑时重放一次盘得到的会话记录，整条运行只带这一只；落选择的写经 `Agent.recordSelection`
 进行——需要另开全新袋时由编排层在自己的会话表上开，没有第二条开袋路径（ADR-0013）。它是运行的
 **写目标**，所以不能按 id 重开一只副本（`persist: false` 的会话更没有文件可开）：它从运行入口作为实参进
-引擎（`runLoop` / `runFromStart` 的 `session` 槽，ADR-0084），不挂在会话状态上、也不按 id 重开（ADR-0082）。
+引擎（`runLoop` / `startRun` 的 `session` 实参，ADR-0084），不挂在会话状态上、也不按 id 重开（ADR-0082）。
 _Avoid_: 会话缓存、session 副本、运行句柄、会话状态上的账本
 
 ### 分层与存储
@@ -73,7 +74,7 @@ _Avoid_: 会话缓存、session 副本、运行句柄、会话状态上的账本
 **端口（repository）**：
 domain 对存储只认**自己声明**的唯一接口 `AgentRepository`（住 `packages/domain/src/agent/agent-repository.ts`
 一份——曾按消费方各住子包一份 `xxx-repository.ts`，ADR-0034 起归一、ADR-0036 起六个具名接口并成一个；
-infra 的组合类 `AgentFileStore` 装五个存储域实现、组合根单字段注入）；
+infra 的 `AgentFileStore` 一个类直接实现全部方法、组合根单字段注入）；
 端口面 = 触盘动词，hold 契约写在 `AgentRepository` 的接口文档里（ADR-0030、ADR-0031）。
 「唯一」指存储域：模型那一侧另有兄弟端口 `ModelPort`（见下），端口归一按外界分两份（ADR-0052）。
 _Avoid_: ports 包、storage layer、子包自带的仓储文件、SessionRepository 等旧端口名

@@ -30,6 +30,10 @@
 「事件的唯一出口仍是 `dispatchEvent`」与「没有第二份落盘/扇出」这两条不变；变的只是「工具批机件是
 `Agent` 私有方法」这一句——它不再是本类的方法，因此需要一只显式的出口值跨服务边界。
 
+注记（2026-11-29，[0091](0091-tool-progress-updates-retired.md)）：上面两条注记里的 update sink 已不再
+存在——工具执行中途没有要转发的东西，`executePreparedToolCall` 只剩一次 `Tool.execute` 与一个 `catch`。
+「出口只有 `this.dispatchEvent`」与「没有第二份落盘/扇出」仍然成立，且现在少了一条要跨边界转发的事件。
+
 ## 背景
 
 0082 落地之后，事件出口还剩五处不直接：`runFromStart` 一处、`runLoop` 两处（`streamAssistantResponse`

@@ -270,7 +270,7 @@ function holdGate(): {
 interface TreeSession {
 	leafId: string | null;
 	phase: SessionPhase;
-	messageEntryIds: (string | null)[];
+	messages: { id?: string }[];
 	branchGraph: { main: { entryId: string; preview: string }[]; branches: { attachTo: string; nodes: { entryId: string; preview: string }[] }[] };
 }
 
@@ -684,7 +684,7 @@ async function main(): Promise<void> {
 	if (!(await settleRun(treeId))) fail("the run never settled, so the branch could not be checked");
 
 	const before = await openSnapshot(treeId);
-	const entry = before?.messageEntryIds.find((id): id is string => typeof id === "string");
+	const entry = before?.messages.find((message) => typeof message.id === "string")?.id;
 	if (before === undefined) {
 		fail("the session to branch at has no baseline");
 	} else if (entry === undefined) {

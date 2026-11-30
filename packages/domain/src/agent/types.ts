@@ -34,7 +34,7 @@ import type { RetrySettings } from "./model-wire.ts";
 import type { ModelManager } from "./model/model-manager.ts";
 import type { PendingMessageQueue } from "./queues.ts";
 import type { SessionManager } from "./session/session-manager.ts";
-import type { BashSettings, ModeSettings, ToolDefaults, ToolManager } from "./tool/manager.ts";
+import type { BashSettings, ModeSettings, ToolManager } from "./tool/manager.ts";
 import type { Static, TSchema } from "typebox";
 
 // session 子包引用在飞的模型类型（`SessionState.model`、快照的已解析模型）：`model-wire.ts` 已进 check-layering
@@ -155,6 +155,8 @@ export type JsonRepresentation<T> = IsAny<T> extends true
  */
 export interface SystemMessage {
 	role: "system";
+	/** system prompt 从不落账，所以总是缺席——字段只为四种消息共用一个访问形状。 */
+	id?: string;
 	/** prompt 文本。 */
 	content: string | TextContent[];
 	timestamp: number; // Unix 时间戳，毫秒
@@ -171,12 +173,19 @@ export type UserContent = string | (TextContent | ImageContent)[];
 
 export interface UserMessage {
 	role: "user";
+	/**
+	 * 这一条在账本里的行 id：分支、fork、截短、清空都按它指名。还没落账时缺席；压缩行投影出的
+	 * 摘要消息也没有自己的消息行，同样缺席（那一条行的地址是会话视图的 `checkpointRowId`）。
+	 */
+	id?: string;
 	content: UserContent;
 	timestamp: number; // Unix 时间戳，毫秒
 }
 
 export interface AssistantMessage {
 	role: "assistant";
+	/** 账本行的地址；还没落账时为缺席（见 {@link UserMessage.id}）。 */
+	id?: string;
 	content: (TextContent | ThinkingContent | ToolCall)[];
 	api: Api;
 	model: string;
@@ -221,6 +230,8 @@ export interface NestedToolCalls {
 export type ToolResultMessage<TDetails = JsonValue> = IsJsonCompatible<TDetails> extends true
 	? {
 			role: "toolResult";
+			/** 账本行的地址；还没落账时为缺席（见 {@link UserMessage.id}）。 */
+			id?: string;
 			toolCallId: string;
 			toolName: string;
 			content: (TextContent | ImageContent)[];
@@ -414,13 +425,10 @@ export interface Tool<TParameters extends TSchema = TSchema, TDetails = unknown,
 	/** 供 UI 展示的人类可读标签。 */
 	label: string;
 	/**
-	 * 本工具自己的配置住在工具簇设置视图（`ToolDefaults`）的哪一块；没有配置的工具不声明。
-	 *
-	 * 属主 `ToolManager` 在每次调用时现读设置、按这个键切出已校验的那一块，作为 `execute` 的
-	 * 第四个实参递进来——工具既不持有设置、也不缓存它，所以设置文件的改动（面板或手编）下一次
-	 * 调用就生效。
+	 * 本工具要一份自己的配置（`execute` 的第四个实参）。工具名就是设置块的名字，属主
+	 * {@link ToolManager} 每次调用现读、现切；没有可配置项的工具不声明，于是它连设置文件都不会被读。
 	 */
-	settingsKey?: keyof ToolDefaults;
+	needsConfig?: boolean;
 	/**
 	 * 成功 result 中 `structuredContent` 的 JSON Schema。声明了它的工具应当始终设置
 	 * `structuredContent`。
@@ -432,9 +440,9 @@ export interface Tool<TParameters extends TSchema = TSchema, TDetails = unknown,
 	 *
 	 * 工具不绑定目录：`cwd` 是这次运行所在的会话事实（相对路径解析的基准、命令启动的地方，没有
 	 * 围栏），随调用到达而不是被实例闭包，所以一个实例服务所有会话和所有目录（ADR-0011）。
-	 * `cwd` 与 `config` 都刻意必填：后者是本工具自己的配置（由属主按 {@link settingsKey} 现读
-	 * 现切）。忘了传 `cwd` 的调用方会无声地落到进程自己的工作目录；忘了传 `config` 则等于悄悄用
-	 * 一个不受设置控制的默认值。每个调用点都说明自己属于哪次运行、用哪份配置。
+	 * `cwd` 与 `config` 都刻意必填：后者是本工具自己的配置（由属主在工具声明了 {@link needsConfig}
+	 * 时现读、现切）。忘了传 `cwd` 的调用方会无声地落到进程自己的工作目录；忘了传 `config` 则等于
+	 * 悄悄用一个不受设置控制的默认值。每个调用点都说明自己属于哪次运行、用哪份配置。
 	 */
 	execute: (
 		toolCallId: string,
@@ -442,7 +450,6 @@ export interface Tool<TParameters extends TSchema = TSchema, TDetails = unknown,
 		cwd: string,
 		config: TConfig,
 		signal?: AbortSignal,
-		toolUpdateCallback?: ToolUpdateCallback<TDetails>,
 	) => Promise<ToolResult<TDetails>>;
 	/** 持久意图已存在但结果未知的动作的重放策略。 */
 	replay?: "never" | "safe";
@@ -478,13 +485,6 @@ export interface ToolResult<T = JsonValue | undefined> {
 	 */
 	isError?: boolean;
 }
-
-/**
- * 工具用来流式发送部分执行更新的回调。
- *
- * 回调的作用域是当前的 `execute()` 调用。工具 promise 落定之后的调用被忽略。
- */
-export type ToolUpdateCallback<T = unknown> = (toolResult: ToolResult<T>) => void;
 
 /**
  * 一次调用校验的结果：通过了没有，没通过的话给模型的那条错误结果是什么。
@@ -658,18 +658,19 @@ export function uuidv7(timestampMs?: number): string {
 // 不再分家。
 
 /**
- * 一次 `load` 交给 domain 的全部事实（ADR-0035）：活跃链投影后的消息、与它对齐的行 id 与落账戳、
+ * 一次 `load` 交给 domain 的全部事实（ADR-0035）：活跃链投影后的消息、与它对齐的落账戳、
  * 叶子位置、整份文件的 usage 事实、标题回落与时间戳下限。domain 的袋就是这个形状——记录动词返回
- * 同一份视图，袋的对齐数组整体替换，无镜像、无漂移。
+ * 同一份视图，袋的数组整体替换，无镜像、无漂移。
+ *
+ * 行地址骑在消息自己身上（`Message.id`）：压缩检查点投影出的摘要消息没有消息行，所以它的 `id`
+ * 缺席；那一条行的地址由 {@link SessionLedgerView.checkpointRowId} 单独持有。
  */
 export interface SessionLedgerView {
 	/** 活跃链投影后的消息：压缩切口、截短与清空都已应用，就是发给模型的那份。 */
 	readonly messages: Message[];
-	/** 与 `messages` 对齐的行 id；压缩检查点投影出的消息为 null。 */
-	readonly messageIds: (string | null)[];
 	/**
-	 * 活跃链上最新压缩检查点行的 id；视图里没有切口时缺席。检查点的摘要消息占一个 null 位，这个
-	 * 字段是那个 null 位背后真实行的地址——历史分页的游标兜底（见 `Session.checkpointRowId`）。
+	 * 活跃链上最新压缩检查点行的 id；视图里没有切口时缺席。摘要消息自己没有 `id`，这个字段是它
+	 * 背后的真实行地址——历史分页的游标兜底（见 `Session.checkpointRowId`）。
 	 */
 	readonly checkpointRowId?: string;
 	/** 与 `messages` 对齐的行落账时间（ms），缓存过期判定用。 */
@@ -708,22 +709,25 @@ export interface ToolCallAnswer {
 }
 
 /**
- * 一次运行如何恢复上一次运行留下的未答工具调用。
+ * 一次运行如何处置上一次运行留下的未答工具调用。
  *
  * 每次运行在第一个请求之前扫描上下文里的悬空调用（没有工具结果消息回答的 `toolCall` 块），因为
- * 携带悬空调用的供应商请求是非法的。每个调用的去向是固定的：{@link RunRecoveryOptions.answers}
- * 里的答案用它自己关闭调用——grant 重跑该调用、deny 合成其结果——而没有答案点名的调用用合成的
- * 错误结果关闭，让运行的第一个请求对供应商合法。
+ * 携带悬空调用的供应商请求是非法的。三个变体与 {@link RunStart} 一一对应，各有一个去向：
+ *
+ * - **被提示**（{@link RunRecoveryOptions.prompted}）：用户敲了一条新消息，那次没跑完的调用不为它
+ *   重跑——整批用「没等到结果」的合成错误结果补上，模型在新消息之后看到调用已关闭（ADR-0094）。
+ * - **带答案**（{@link RunRecoveryOptions.answers}）：答案点名的调用用它自己关闭（grant 重跑、
+ *   deny 合成理由），半套答案整批按「未答」关闭，好让第一个请求对供应商合法。
+ * - **「继续」**（{@link RunRecoveryOptions.resume}）：不写任何消息，悬空调用按正常闸门重新执行
+ *   （ADR-0070）；受闸的再次挂起，非受闸的自动放行。
+ *
+ * 三样是备选、不是可同时设置的字段：调用方按本次运行的起点造**一个**变体，所以「这次运行为什么
+ * 开始」不需要在工具服务里被重新推断。
  */
-export interface RunRecoveryOptions {
-	/** 审批流记录的答案，按 tool call id 为键。 */
-	answers?: Record<string, ToolCallAnswer>;
-	/**
-	 * 这次运行是「继续」而不是一次带答案的恢复：账本尾部的悬空调用不再合成拒绝，而是按正常
-	 * 闸门重新执行（ADR-0070）。没有答案的调用之所以能跑，正是这个标志授权的。
-	 */
-	resume?: boolean;
-}
+export type RunRecoveryOptions =
+	| { prompted: true; answers?: undefined; resume?: undefined }
+	| { prompted?: undefined; answers: Record<string, ToolCallAnswer>; resume?: undefined }
+	| { prompted?: undefined; answers?: undefined; resume: true };
 
 /**
  * 一次运行为 UI 更新发出的事件。
@@ -742,26 +746,9 @@ export type AgentEvent =
 	// 只在流式期间为 assistant 消息发出
 	| { type: "message_update"; message: Message; assistantMessageEvent: AssistantMessageEvent }
 	| { type: "message_end"; message: Message }
+	// 工具卡片的两次事件：开跑时带调用与参数，收尾时带最终 result。工具执行中途不报进度——
+	// 卡片在 `end` 那一刻才第一次拿到输出（ADR-0091）。
 	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any }
-	// 运行中报进度：`partialResult` 是完整快照，`textDelta` 是它相对上一帧的增量（二选一）
-	| {
-			type: "tool_execution_update";
-			toolCallId: string;
-			toolName: string;
-			args: any;
-			/** 完整结果的快照。第一次、以及文本不是单纯往后长的时候带它。 */
-			partialResult?: any;
-			/**
-			 * 只带新到达的字符，追加在窗口上一次显示的那段文本之后。
-			 *
-			 * 与 `message_update` 的 delta 同一个理由：`bash` 每 150ms 报一次「此刻的全部输出」，
-			 * 原样转发会让一次长输出的线上字节随输出长度平方增长（256KB 上限、十几帧就是数倍），
-			 * 窗口还得每帧整卡重排。两侧在纯文本 content 上逐字相同——这里由
-			 * `appendableTextOf` 判定，它不能差分时回答 undefined，帧就退回完整快照；
-			 * `tool_execution_end` 永远带全量 result，任何失配都在那一帧收口。
-			 */
-			textDelta?: string;
-	  }
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError: boolean };
 
 // ============================================================================
@@ -775,15 +762,15 @@ export type AgentEvent =
 /**
  * 一条已被接受但尚未取走的用户消息，以 wire 携带的样子（自 queues.ts 收编）。
  *
- * 队列只活在运行会话的进程里，没有任何持久形态，所以这个轻量视图——按发送原样的文本，和它领到的
- * 时间戳——就是窗口能被告知的全部。它搭快照、`status` 帧与 `queue_update` 事件走，那是队列变更
- * 抵达客户端的三条路。
+ * 队列只活在运行会话的进程里，没有任何持久形态，所以这个轻量视图——按发送原样的文本——就是窗口能
+ * 被告知的全部。它搭快照、`status` 帧与 `queue_update` 事件走，那是队列变更抵达客户端的三条路。
+ *
+ * 没有时间戳：排队中的东西还不是一条消息，它的时刻要等取走点盖章（ADR-0092），而那之前窗口能画的
+ * 也只有文本——一行点个名，不复述它。
  */
 export interface QueuedPrompt {
 	/** 消息文本，按发送者写下的原样。 */
 	text: string;
-	/** 消息打戳的时间，epoch 毫秒。 */
-	timestamp: number;
 }
 
 /** agent 流式期间发送的消息对运行做什么（自 queues.ts 收编）。 */
@@ -824,11 +811,11 @@ export interface ActiveRun {
  * 「它有文件回答不了的东西」（驻留判据、删除否决、`isRunning` 都读这一条）。空闲且没有排队消息时它
  * 随运行的结束路径出表。
  *
- * 两个队列装的是 run 中途接收、还没被 run 取走的消息——取走的消息在取走点落盘，所以没消费的只存在
- * 这里。`activeRun` 是在飞的 run；`partial` 是它正在写的 assistant 消息，run 中途接上的窗口需要
- * 这些字符；`model` 是 run 的流式来源，run 中途的快照要从 run 回答而不是重新查一遍——run 在飞时
- * 用这里，空闲时从会话记录现查。`retrying` / `retryAttempt` 是重试策略对外的一面（`settle` 在运行槽
- * 清空之后仍读它）；`suspended` 标记 run 停在审批闸门处。
+ * 两个队列装的是 run 中途接收、还没被 run 取走的内容（`UserContent`，还不是消息）——取走的内容在
+ * 取走点变成消息、落盘，所以没消费的只存在这里。`activeRun` 是在飞的 run；`partial` 是它正在写的
+ * assistant 消息，run 中途接上的窗口需要这些字符；`model` 是 run 的流式来源，run 中途的快照要从 run
+ * 回答而不是重新查一遍——run 在飞时用这里，空闲时从会话记录现查。`retrying` / `retryAttempt` 是重试
+ * 策略对外的一面（`settle` 在运行槽清空之后仍读它）；`suspended` 标记 run 停在审批闸门处。
  *
  * 进程重启刻意丢弃全部：排队的消息丢了，订阅者重新挂，session 文件不会丢——这正是丢弃可承受的原因。
  */
@@ -1051,13 +1038,14 @@ export interface GlobalSubscription {
 /**
  * 一次运行的起点：打开它的那条消息，或恢复用来关闭悬空调用的答案（自 agent.ts 收编）。
  *
- * 三者是备选、不是可同时设置的字段：被提示的运行除了崩溃留下的之外没有可恢复的，带答案的恢复
- * 运行没有新消息，而「继续」两者都没有——它的第一个动作是对上一次运行留下的尾部继续跑，尾部有
- * 悬空调用就按正常闸门执行，没有就从当前上下文再发一次请求（ADR-0070）。
+ * 三者是备选、不是可同时设置的字段：被提示的运行带来一条新消息，账本尾部的悬空调用不为它重跑——
+ * 整批补上「没等到结果」的结果（ADR-0094）；带答案的恢复带来一批答案、没有新消息；「继续」两者都
+ * 没有——它的第一个动作是对上一次运行留下的尾部继续跑，尾部有悬空调用就按正常闸门执行，没有就从
+ * 当前上下文再发一次请求（ADR-0070）。
  *
- * 它是**入口**的类型，不进引擎（ADR-0079）：`startRun` 只取其中的 prompt（技能点名展开之后），
- * {@link Agent.runFromStart} 的恢复遍取 answers / resume，两个都是 `Agent` 的私有方法。三个变体都由
- * `startRun` 与 `runFromStart` 消费，循环完全不认识起点——它只认识队列与请求（ADR-0080）。
+ * 它是**入口**的类型，不进引擎（ADR-0079）：`startRun` 取其中的 prompt（技能点名展开之后）写进
+ * 账本，也在循环之前把三个变体折成 {@link RunRecoveryOptions} 交给恢复遍——起点整个由它消费，循环
+ * 完全不认识起点，它只认识队列与请求（ADR-0080、ADR-0093）。
  */
 export type RunStart =
 	| { prompt: Message; answers?: undefined; resume?: undefined }
@@ -1071,12 +1059,6 @@ export interface ActiveTools {
 	/** 同一派生按名字查表的声明数组：元素是表自己的实例（ADR-0011）。 */
 	declared: readonly Tool<any>[];
 }
-
-/** 会话记录 仍在等的一个工具调用：调用块，与发出它的那条消息（自 agent.ts 收编）。 */
-export type DanglingToolCall = {
-	toolCall: ToolCall;
-	assistantMessage: AssistantMessage;
-};
 
 /**
  * 一个编排层所协调的服务，由调用方先行构建（自 agent.ts 收编）。
@@ -1279,14 +1261,11 @@ export interface SessionSnapshot {
 	thinkingLevel: string;
 	/** 会话所在的模式名，窗口直接显示的座位；undefined 即内置「默认」（跟随全局默认，或指针悬空）。 */
 	mode?: string;
-	messages: Message[];
 	/**
-	 * `messages` 里每条消息背后的 entry id，顺序一致。
-	 *
-	 * 没有亲眼看着消息写下的会话记录仍需要指名 fork 从哪条 entry 开始，所以会话从自己的 session
-	 * manager 填这一栏。压缩摘要没有属于自己的消息条目。
+	 * 活跃链的消息，每条带着自己那一行的 `id`：窗口按它给 fork / 分支画落点。压缩摘要消息没有
+	 * 自己的行，`id` 缺席。
 	 */
-	messageEntryIds: (string | null)[];
+	messages: Message[];
 	/**
 	 * 本会话日志的分支图：主 list 是活跃链上的 user 消息，`branches` 是离开它的每条路，每条自带
 	 * 挂载点。
@@ -1367,7 +1346,7 @@ export interface SnapshotInput {
 	 */
 	partial?: Message;
 	/**
-	 * 递入时快照按链尾截页：`messages` / `messageEntryIds` 只保留最后 N 条，快照携带
+	 * 递入时快照按链尾截页：`messages` 只保留最后 N 条，快照携带
 	 * {@link SessionSnapshot.history} 说明游标。缺席即全量交付——REST 读取与 fork/branch 应答走的
 	 * 就是这条；订阅交付的 baseline 半递入 {@link SESSION_BASELINE_TAIL_LIMIT}。
 	 */
@@ -1386,13 +1365,11 @@ export const SESSION_BASELINE_TAIL_LIMIT = 50;
  * 会话历史的一页：**原始链**上的消息，未施加任何投影——压缩切口之前、被清空的 tool result 都按
  * 文件里写下的原样（会话历史浏览的语义，不是发给模型的语义）。
  *
- * `messageList` 与 `entryIdList` 逐位对齐，按链序旧→新；`entryIdList` 的每一项都是真实行 id——
- * 原始历史里每条消息都有自己的行，没有投影才有的 null 位。`hasMore` 说明链上朝链根方向还有没有
- * 更多消息。
+ * 按链序旧→新；每条消息带着自己那一行的 `id`（原始历史里每条消息都有行，所以每个 `id` 都在）。
+ * `hasMore` 说明链上朝链根方向还有没有更多消息。
  */
 export interface SessionHistory {
 	messageList: Message[];
-	entryIdList: string[];
 	hasMore: boolean;
 }
 
@@ -1826,10 +1803,10 @@ export interface SessionAppendResult {
  * 这些字段是两个文件重放进去的内容。身份是袋自己的——id、创建时间戳、两个文件路径——
  * `settings` 字段持有 `.json` 快照的当前选择，在内存里重新组合：盘上文件保持扁平，load 路径
  * 和 `stateOf`（session-manager.ts）是仅有的翻译点。消息半是账本的活跃链投影（ADR-0035）：
- * `messages` 是发给模型的那份，`messageIds` / `stamps` 与它逐位对齐（检查点投影出的消息 id 为
- * null），`leafId` 是对话此刻所在的位置，`usageRecords` 按文件序收整份文件的开销事实。分支与
- * 压缩施加半都不在袋上——`branch` 与记录动词经端口改文件、用返回的视图整体替换这些数组；
- * 不落盘的会话（`persist: false`）由 domain 自己维护同一些字段。
+ * `messages` 是发给模型的那份、每条带着自己那一行的 `id`，`stamps` 与它逐位对齐，`leafId` 是
+ * 对话此刻所在的位置，`usageRecords` 按文件序收整份文件的开销事实。分支与压缩施加半都不在袋
+ * 上——`branch` 与记录动词经端口改文件、用返回的视图整体替换这些数组；不落盘的会话
+ * （`persist: false`）由 domain 自己维护同一些字段。
  */
 export interface Session {
 	sessionId: string;
@@ -1855,11 +1832,11 @@ export interface Session {
 	 * session 自己的选择——`.json` 快照的设置半，从盘上快照的扁平字段（`SessionRecord`，上文）在
 	 * 内存里重新组合；load 路径和 `stateOf`（session-manager.ts）是盘↔内存仅有的两个翻译点。
 	 * thinking level 住在 `model` 里面而不是旁边：session 的 level 和它的行是输入框一起发送的
-		 * 一个选择，所以内存把它们作为一个对象持有。每个选择字段在选定之前缺席，与盘上字段一致；
-		 * `resumable` 是唯一的例外——是推导出的事实而不是选择，始终存在。
-		 * （原是独立的 `SessionSettings` 接口，2026-11-21 内联——它本质上只在说 `Session`。）
-		 */
-		settings: {
+	 * 一个选择，所以内存把它们作为一个对象持有。每个选择字段在选定之前缺席，与盘上字段一致；
+	 * `resumable` 是唯一的例外——是推导出的事实而不是选择，始终存在。
+	 * （原是独立的 `SessionSettings` 接口，2026-11-21 内联——它本质上只在说 `Session`。）
+	 */
+	settings: {
 		/** session 打开时所在的工作目录，绝对路径。 */
 		cwd: string;
 		/** 会话自己的名字，由人起的；缺席即「去派生」。 */
@@ -1885,14 +1862,12 @@ export interface Session {
 	};
 	/** 活跃链投影后的消息：发给模型的那份，压缩切口/截短/清空都已应用（ADR-0035）。 */
 	messages: Message[];
-	/** 与 `messages` 对齐的行 id；压缩检查点投影出的消息为 null。 */
-	messageIds: (string | null)[];
 	/**
 	 * 活跃链上最新压缩检查点行的 id；视图里没有切口时缺席。
 	 *
-	 * 检查点投影出的摘要消息在 `messageIds` 里占一个 null 位——那个 null 不是「没有行」，而是「行
-	 * 不是消息」。这个字段把该行的真实地址保留下来，作为历史分页的游标兜底：视图里只有摘要消息
-	 * （切口之后还没有新消息）时，页里没有别的真实行 id 可作 `before`，翻页沿它继续往链根走。
+	 * 摘要消息自己没有 `id`——它不是一条消息行。这个字段把那条行的真实地址保留下来，作为历史分页
+	 * 的游标兜底：视图里只有摘要消息（切口之后还没有新消息）时，页里没有别的真实行 id 可作
+	 * `before`，翻页沿它继续往链根走。
 	 */
 	checkpointRowId?: string;
 	/** 与 `messages` 对齐的行落账时间（ms），缓存过期判定用。 */
@@ -1916,7 +1891,7 @@ export interface Session {
 // 模型预付一份它多半不会用的上下文。唯一的例外是 `content`：用户在消息里用 `/名字` 点名的技能，
 // 正文随收集带上、在请求上替换掉 `/名字` 那一段——点名即装载，不带第二次读取。
 //
-// **作用域也不是字段。** 全局还是项目级，是收集方的遍历顺序（infra 的 `SkillStore` 按由近及远、
+// **作用域也不是字段。** 全局还是项目级，是收集方的遍历顺序（infra 的 `AgentFileStore` 按由近及远、
 // 全局最后的顺序扫，同名近者赢），不是模型该看到的事实——它从哪一层生效，是去重与覆盖的机制，
 // 藏在路径本身里（清单行末尾的路径已经说明一切）。
 //
@@ -1949,9 +1924,8 @@ export interface Skill {
 // ----------------------------------------------------------------------------
 
 /**
- * system prompt 拼装收显式参数时经过的输入。项目指示是一段**已经折好的文本**
- * （`InstructionsManager.instructionsForRun` 的产物）——去磁盘上认哪些文件、叫什么名字，是
- * instructions 包与 infra 的事，本包只负责把那段文本放进第四段。
+ * system prompt 拼装收显式参数时经过的输入。项目指示**不在这里**（ADR-0096）：它是随项目而变的
+ * 数据，作为请求开头的 `<system-reminder>` user 消息到达，系统提示词只留一句解释那个标签是什么。
  */
 export interface SystemPromptInput {
 	/** 相对路径解析的基准目录，命令启动的目录。不是边界。 */
@@ -1959,13 +1933,11 @@ export interface SystemPromptInput {
 	getToolNameList: readonly string[];
 	/** 运行前需要用户审批的工具。 */
 	approvalTools: readonly string[];
-	/** 已格式化的项目指示段落；没有就是 undefined，那一整段连同标题都不出现。 */
-	projectInstructions?: string;
 	/**
 	 * 已格式化的技能清单（ADR-0042）；没有就是 undefined，那一整段连同标题都不出现。
 	 *
-	 * 与项目指示同形：清单是 `SkillManager.skillsForRun` 折好的一段文本，技能叫什么、住哪里是 skill
-	 * 子包与 infra 的事。编排层只在加载它的工具可调用时才递这一段——清单 + 加载手段是同一件事的两半。
+	 * 清单是 `SkillManager.skillsForRun` 折好的一段文本，技能叫什么、住哪里是 skill 子包与 infra
+	 * 的事。编排层只在加载它的工具可调用时才递这一段——清单 + 加载手段是同一件事的两半。
 	 */
 	skills?: string;
 }
@@ -2056,12 +2028,11 @@ export interface FileDiff {
 }
 
 /**
- * 工具传入一个接受 partial `ToolResult` 的回调。{@link Tool} 把 `onUpdate` 类型化为
- * `ToolUpdateCallback<TDetails>`，所以工具文件里的包装把它收窄成这个形状。
+ * `bash` 执行实现的外部接缝：直接驱动 `runBash` 的调用方（测试、冒烟）只递这次运行的 abort
+ * signal。工具实例不持有它，所以它是实参而不是字段。
  */
 export interface BashHooks {
 	signal?: AbortSignal;
-	onUpdate?: (toolResult: ToolResult<unknown>) => void;
 }
 
 /**

@@ -89,7 +89,7 @@ export class ContextManager {
 		const contextOutcome: ContextOutcome = { messages: view.messages };
 
 		// 1. 截短：最便宜的一步，不发请求、不等时钟。
-		const trimmable = trimmableMessageIds(view.messages, view.messageIds);
+		const trimmable = trimmableMessageIds(view.messages);
 		if (trimmable.length > 0) {
 			const tokensBefore = estimateTokens(view.messages);
 			view = this.recordTrimmedArgs(view, contextRequest.absJsonl, trimmable, tokensBefore);
@@ -101,7 +101,7 @@ export class ContextManager {
 
 		// 2. 清空：只在供应商大概已丢弃缓存时值得失效它。
 		if (isCacheProbablyExpired(view.messages, view.stamps, contextRequest.now)) {
-			const clearable = clearableToolResultIds(view.messages, view.messageIds);
+			const clearable = clearableToolResultIds(view.messages);
 			if (clearable.length > 0) {
 				const tokensBefore = estimateTokens(view.messages);
 				view = this.recordClearedResults(view, contextRequest.absJsonl, clearable, tokensBefore);
@@ -116,7 +116,7 @@ export class ContextManager {
 		// 值旅行），补全走构造收进的模型端口。
 		let result: CompactionResult | undefined;
 		try {
-			result = await compact(view.messages, view.messageIds, contextRequest.model, contextRequest.signal, this.modelPort);
+			result = await compact(view.messages, contextRequest.model, contextRequest.signal, this.modelPort);
 		} catch (error) {
 			// abort 不是压缩失败：运行正在结束。其余的值得大声说出来，因为下一个请求可能就是溢出的
 			// 那一个。
@@ -179,8 +179,8 @@ export class ContextManager {
 			return this.agentRepository.recordTrimmedArgs(absJsonl, { ids: trimmedEntryIds, tokensBefore });
 		}
 		const ids = new Set(trimmedEntryIds);
-		const messages = sessionLedgerView.messages.map((message, index) =>
-			ids.has(sessionLedgerView.messageIds[index] ?? "") ? trimMessageArgs(message) : message,
+		const messages = sessionLedgerView.messages.map((message) =>
+			message.id !== undefined && ids.has(message.id) ? trimMessageArgs(message) : message,
 		);
 		return { ...sessionLedgerView, messages, leafId: uuidv7() };
 	}
@@ -201,8 +201,8 @@ export class ContextManager {
 			return this.agentRepository.recordClearedResults(absJsonl, { ids: clearedEntryIds, tokensBefore });
 		}
 		const ids = new Set(clearedEntryIds);
-		const messages = sessionLedgerView.messages.map((message, index) =>
-			ids.has(sessionLedgerView.messageIds[index] ?? "") ? clearMessageResult(message) : message,
+		const messages = sessionLedgerView.messages.map((message) =>
+			message.id !== undefined && ids.has(message.id) ? clearMessageResult(message) : message,
 		);
 		return { ...sessionLedgerView, messages, leafId: uuidv7() };
 	}
@@ -227,7 +227,9 @@ export class ContextManager {
 				...(compactionResult.usage === undefined ? {} : { usage: compactionResult.usage }),
 			});
 		}
-		const cutIndex = sessionLedgerView.messageIds.indexOf(compactionResult.firstKeptEntryId);
+		const cutIndex = sessionLedgerView.messages.findIndex(
+			(message) => message.id === compactionResult.firstKeptEntryId,
+		);
 		const keepFrom = cutIndex < 0 ? sessionLedgerView.messages.length : cutIndex;
 		const at = Date.now();
 		const messageList: Message[] = [
@@ -242,7 +244,6 @@ export class ContextManager {
 		return {
 			...sessionLedgerView,
 			messages: messageList,
-			messageIds: [null, ...sessionLedgerView.messageIds.slice(keepFrom)],
 			stamps: [at, ...sessionLedgerView.stamps.slice(keepFrom)],
 			leafId: uuidv7(),
 			usageRecords: compactionResult.usage === undefined ? sessionLedgerView.usageRecords : [...sessionLedgerView.usageRecords, compactionResult.usage],

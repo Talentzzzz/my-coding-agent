@@ -30,8 +30,8 @@ export function createGrepTool(): Tool<typeof parameters> {
 			"Search file contents with a regular expression. Returns file, line number, and matching lines. Narrow with include or a starting path.",
 		parameters,
 		executionMode: "parallel",
-		async execute(_toolCallId, params, cwd, _config, signal, onUpdate) {
-			return runGrep(cwd, params, { signal, onUpdate });
+		async execute(_toolCallId, params, cwd, _config, signal) {
+			return runGrep(cwd, params, { signal });
 		},
 	};
 }
@@ -39,7 +39,7 @@ export function createGrepTool(): Tool<typeof parameters> {
 export async function runGrep(
 	cwd: string,
 	grepParams: GrepParams,
-	hooks: { signal?: AbortSignal; onUpdate?: (toolResult: ToolResult<unknown>) => void } = {},
+	hooks: { signal?: AbortSignal } = {},
 ): Promise<ToolResult<unknown>> {
 	throwIfAborted(hooks.signal);
 	const absRoot = grepParams.path == null ? cwd : resolveToolPath(cwd, grepParams.path);
@@ -84,7 +84,6 @@ export async function runGrep(
 			if (hits.length < MAX_MATCHES) {
 				hits.push(`${displayToolPath(cwd, absPath)}:${index + 1}: ${line.trim().slice(0, MAX_LINE_LENGTH)}`);
 			}
-			hooks.onUpdate?.(textResult(`${matchCount} matches`));
 		}
 	}
 

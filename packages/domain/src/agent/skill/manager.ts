@@ -2,10 +2,10 @@
 // prompt 清单的折叠与 `/名字` 点名的提取与展开收在对象上——要用这些方法就得先有一只 Manager。
 //
 // 与 instructions 的子包分工同形——认哪些目录与文件名、怎么折成 prompt 文本住 domain，真正触盘的
-// 收集是 infra 的 `SkillStore`（端口的 `collectSkills` 唯一动词）。`SKILL.md` 的解析与名字校验
-// 不在这里：它们的唯一消费者是存储实现，住 infra 的 `skill-file.ts`（ADR-0042）——本包只消费
+// 收集是 infra 的 `AgentFileStore.collectSkills`（端口的 `collectSkills` 唯一动词）。`SKILL.md` 的解析与名字校验
+// 不在这里：它们的唯一消费者是存储实现，住 infra 的 `agent-repository.ts`（ADR-0042）——本包只消费
 // 折好的 `Skill`，从不解析磁盘文本。与 systemprompt 同级、互不 import（R2）：清单拼进 prompt 与
-// 点名展开的那两次调用住编排层（`agent.ts` 的 `prepareRequest`），本包不认识 system prompt 的形状。
+// 点名展开的那两次调用住编排层（`agent.ts` 的 `prepareContext`），本包不认识 system prompt 的形状。
 import { isAbsolute, relative } from "node:path";
 import type { AgentRepository } from "../agent-repository.ts";
 import type { Message } from "../types.ts";
@@ -32,15 +32,15 @@ const MAX_LISTED_DESCRIPTION_CHARS = 240;
  * - **`getSkillNameList(abs)`**——这个目录下可用的全部技能名，给前端「输入 `/` 弹出技能列表」用。
  * - **`skillsForRun(abs, prompt)`**——这一次运行要用的技能材料：收集（点名从运行的 prompt 摘出）
  *   → 产出 Skills 清单段（填 systemMessage）→ 把 prompt 里的 `/名字` 展开成技能的全部。循环里的
- *   准备请求不再碰技能——展开后的 prompt 进账本与上下文，清单段由编排层随每次请求重建时带上。
+ *   准备请求不再碰技能——展开后的 prompt 进账本与上下文，清单段随整轮固定的 system prompt 带上。
  *
  * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。本类**没有静态动词**——包括
  * 只碰参数的 `skillList` / `expandPrompt` / `designatedNamesOf`：要用它们就得先有一只 `SkillManager`。
- * 存储侧要的解析与名字校验住 infra 的 `skill-file.ts`（它们的消费者只有存储实现），不在这里开
+ * 存储侧要的解析与名字校验住 infra 的 `agent-repository.ts`（它们的消费者只有存储实现），不在这里开
  * 静态例外。
  */
 export class SkillManager {
-	/** domain 对存储的唯一端口（ADR-0036）：收集转发它的 `collectSkills`（infra 的 `SkillStore` 实现）。 */
+	/** domain 对存储的唯一端口（ADR-0036）：收集转发它的 `collectSkills`（infra 的 `AgentFileStore` 实现）。 */
 	private readonly repository: AgentRepository;
 
 	constructor(agentRepository: AgentRepository) {
@@ -175,7 +175,7 @@ function leadingUserText(prompt: Message | undefined): string | undefined {
 }
 
 /** `/名字` 的点名 token：技能名的合法字符集，紧跟在斜杠后、到空白为止。字符集与 infra 的
- * `skill-file.ts` 的合法名字同形（domain 不能反向 import infra）——改一侧要同时改另一侧。 */
+ * `agent-repository.ts` 的合法名字同形（domain 不能反向 import infra）——改一侧要同时改另一侧。 */
 const SKILL_INVOCATION = /^\/([A-Za-z0-9][A-Za-z0-9._-]*)/;
 
 /**

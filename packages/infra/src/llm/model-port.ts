@@ -5,9 +5,9 @@
 // 子集，原样转发——引擎路径今天设 `apiKey` / `signal`，摘要路径另设 `maxTokens` 与
 // `cacheRetention: "none"`，其余字段的缺省由机械自行补全（`buildBaseOptions`）。
 //
-// infra → domain 的 import 是 R1 允许方向（网络归 infra，同 fs）；端口的消费者不动，app 组合根
-// 的缺省 `createModelPort()` 从这里来——组合根构造后注入，谁想发就注入，这是唯一可查的接线点。
-import { anthropicMessages } from "./llm/api/anthropic-messages.ts";
+// 2026-11-29 起 createModelPort 住在 llm/ 子包内（infra 的公开面只剩 agent-repository.ts 与
+// `./llm` 两个入口）：机械与它的接线不再分居两个目录。
+import { anthropicMessages } from "./api/anthropic-messages.ts";
 import type { ModelPort } from "@my-agent/domain";
 
 /**

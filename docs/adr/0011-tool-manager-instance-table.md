@@ -86,6 +86,11 @@
    `executeToolCalls` / `failToolCalls` / `recoverPendingToolCalls` 与它们共用的私有步骤。表仍然只装
    结构；批的每一步收一只 `ToolBatchContext`（声明面、cwd、审批映射、signal、`emit`），审批映射与
    事件出口由引擎递入，所以本类仍不认会话——「一张实例表」的形态与单写者判据不变。）**
+
+   **（2026-11-29 注：`execute` 这个纯转发器随之退场——它只剩 `executePreparedToolCall` 一个调用方，于是
+   查表、现切配置、调 `Tool.execute` 并接住抛出都并进了那一步。公开面因此少一个方法，
+   「生产代码唯一 `Tool.execute` 调用点」不变；本文件与 0016 / 0028 / 0072 里 `ToolManager.execute` 的
+   引用读作 `executePreparedToolCall`。）**
 5. **`Context.tools` 仍是必填的声明载体**。它的元素是**表里的实例引用**，按本轮名单取子集，数组每请求
    新建；`toToolDeclaration` 削薄、`streamAssistantResponse` 发送、压缩摘要那次 `tools: []` 都不改道
    ——传输层读的仍是声明，引擎执行的仍是实例，只是两者现在指向同一张表。

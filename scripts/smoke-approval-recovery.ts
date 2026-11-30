@@ -4,9 +4,9 @@
 //   1. grant 即恢复：应答启动一次 run，其恢复趟让点名的调用直接重跑（grant 即授权，不再过门，
 //      ADR-0072），run 在同一个回合循环里继续；
 //   2. denial 即关闭：悬着的调用得到应答理由指名的结果，模型对它作答；
-//   3. 孤儿关闭与自动放行：受闸而没有答案的悬空调用——崩溃留下的形状——在下一次 run 的入口
-//      （prompt 或 resume）按整批以合成的错误结果关闭；不受闸的悬空兄弟不再算孤儿，恢复遍直接
-//      放行它们（ADR-0090：停驻时它们也没跑，所以它们不可能有答案）；
+//   3. 孤儿关闭与自动放行：被提示的运行在下一次 run 的入口把账本尾部的悬空调用整批**补上结果**
+//      ——一条都不重跑（ADR-0094），受闸与否不影响这条判据；「继续」则让非受闸的悬空兄弟自动放行、
+//      受闸的再次挂起（ADR-0090）；半套答案的批按「未答」关闭；
 //   4. 恢复期间的 abort：run 像任何 run 一样停下，被恢复的调用保留自己的结果，没有任何 denial
 //      骑在 abort 上——abort 的拒绝不走审批链；
 //   5. 信箱也是恢复 run 的：被 steer 进恢复 run 的消息在取用点被排干并应答，与从 prompt 开始的
@@ -273,6 +273,64 @@ process.stdout.write("\ndangling gated calls no answer names are closed before t
 	await internalsOf(agent).close(sidOf(agent));
 }
 
+// ---------------------------------------------------------------------------------------------------
+// 3b. 被提示的运行：账本尾部那条悬空调用被**补上结果**，工具不被重跑（ADR-0094）。
+//
+// 中断与崩溃留下的是同一形状：一条 assistant 的调用身后没有结果。区别在于下一条消息——用户按了
+// 停止、又敲了一条新指令时，那次没跑完的调用不该抢在新指令之前悄悄重跑；「继续」才重跑（ADR-0070）。
+// 所以这条路的判据不是「受闸与否」，而是「这次运行是被提示的」。
+// ---------------------------------------------------------------------------------------------------
+
+process.stdout.write("\na prompted run closes the dangling call instead of running it again\n");
+
+{
+	/** fixture 的代码被进入了几次——「被关闭」读作「没有重跑」。 */
+	let ranDangling = 0;
+	const danglingTool: Tool = {
+		name: "dangling_fixture",
+		label: "dangling_fixture",
+		description: "counts its own executions",
+		parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as never,
+		execute: async () => {
+			ranDangling += 1;
+			return { content: [{ type: "text", text: "ran" }], details: {} };
+		},
+	};
+	const fixtureHome = join(root, "agent-home-dangling");
+	const toolManager = createToolManager({ agentRepository: new AgentFileStore({ home: fixtureHome, storeDir: storeRoot }) });
+	toolManager.register(danglingTool);
+	// 不受闸：拦住旧行为的那道筛子（「非受闸的悬空调用自动放行」，ADR-0090）正是本条要收窄的那条。
+	const agent = await openSession({ toolManager });
+	internalsOf(agent).sessionManager.appendMessage(
+		bagOf(agent),
+		fakeAssistantMessage(fakeToolCall("dangling_fixture", { path: "a.txt" }, { id: "call_dangling" })),
+	);
+	check("the dangling call is derived from the ledger", agent.snapshot(sidOf(agent)).resumable === true);
+
+	const rolesSeen: string[] = [];
+	fake.setResponses([
+		(context) => {
+			rolesSeen.push(...requestRoles(context));
+			return fakeAssistantMessage("carried on");
+		},
+	]);
+	await agent.prompt(sidOf(agent), "never mind, do this instead", promptOptions);
+	await internalsOf(agent).settle(sidOf(agent));
+
+	check("the tool was never run again", ranDangling === 0, String(ranDangling));
+	check(
+		"its result says the run ended before it landed",
+		toolResultTexts(agent).filter((text) => text.includes("was left unanswered")).length === 1,
+		JSON.stringify(toolResultTexts(agent)),
+	);
+	check(
+		"and the first request is provider-legal: the result beside its call, the new prompt last",
+		JSON.stringify(rolesSeen) === JSON.stringify(["system", "user", "assistant", "toolResult", "user"]),
+		JSON.stringify(rolesSeen),
+	);
+	await internalsOf(agent).close(sidOf(agent));
+}
+
 // 恢复机器自己的面：每个 run 第一次请求之前都会调用它（ADR-0089 起归 `ToolManager`），这里经
 // agent-internals 的探针直接驱动——不经过编排层、也不开一次 run。
 process.stdout.write("\nthe recovery pass on its own: orphans closed, continues re-gated, grants run\n");
@@ -350,10 +408,11 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 	const gateFixture = (gated: boolean, siblingGated = gated): void =>
 		toolManager.applyToolDefaults({ approval: { read_fixture: gated, sibling_fixture: siblingGated } });
 
-	// 受闸孤儿：没有答案、也不是「继续」——崩溃留下的形状。恢复遍把整批按「未答」关闭，一条都不
-	// 执行。非受闸的兄弟不再是孤儿（新规则），所以这里先把它也闸上，让"清扫"这个词有对象。
+	// 受闸孤儿：被提示的运行（没有答案、也没有「继续」的授权）遇到崩溃留下的形状。恢复遍把整批按
+	// 「未答」关闭，一条都不执行。非受闸的兄弟不是孤儿（ADR-0090 的自动放行），但这里要的是「清扫」
+	// 这个词有一个对象，所以先把它也闸上。
 	gateFixture(true);
-	const on = await recover(recoverState, bagOf(agent), danglingToolCallsOf([dangling]), undefined, tools, undefined);
+	const on = await recover(recoverState, bagOf(agent), danglingToolCallsOf([dangling]), { prompted: true }, tools, undefined);
 	check(
 		"an unanswered gated orphan is closed with the sweep's sentence",
 		on.messages.length === 1 &&
@@ -362,6 +421,19 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 		JSON.stringify(on.messages.map((message) => `${message.role}:${textOf(message)}`)),
 	);
 	check("and the fixture's own code never saw it", ranFixture === 0, String(ranFixture));
+
+	// 同一条路在**不受闸**的批上：被提示的运行照样整批补结果，一条都不执行（ADR-0094）。这道筛子是
+	// 「这次运行是被提示的」，不是「调用受不受闸」——被砍断的调用不该抢在新消息之前悄悄重跑。
+	gateFixture(false);
+	const swept = await recover(recoverState, bagOf(agent), danglingToolCallsOf([dangling]), { prompted: true }, tools, undefined);
+	check(
+		"a prompted run closes a non-gated dangling call instead of running it",
+		swept.messages.length === 1 &&
+			swept.messages[0]?.isError === true &&
+			textOf(swept.messages[0]).includes("was left unanswered") &&
+			ranFixture === 0,
+		JSON.stringify({ messages: swept.messages.map((message) => textOf(message)), ran: ranFixture }),
+	);
 
 	// 纯「继续」没有答案：悬空调用重新过审批（ADR-0070），受闸就整批再次挂起——一个结果都不写，
 	// run 在自己的请求之前结束，与活批次被挂起时一模一样。同批的非受闸兄弟也一行不动：挂起是整批
@@ -463,15 +535,15 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 		`read=${ranFixture} sibling=${ranSibling}`,
 	);
 
-	// 非受闸的悬空调用自动放行（ADR-0090）：停驻时兄弟也没跑，所以它们不可能有答案；恢复遍不能
-	// 把它们当孤儿，而是与受闸的 grant 一样整批执行。answer 表只装用户真的答过的，所以 grant 记账
-	// 没有被这一次隐式伪造。
+	// 非受闸的悬空调用在「继续」里自动放行（ADR-0090）：停驻时兄弟也没跑，所以它们不可能有答案；
+	// 「继续」不是一次清扫，它们与受闸的 grant 一样整批执行。answer 表只装用户真的答过的，所以 grant
+	// 记账没有被这一次隐式伪造。
 	gateFixture(false, false);
 	const released = await recover(
 		recoverState,
 		bagOf(agent),
 		danglingToolCallsOf([siblingDangling]),
-		undefined,
+		{ resume: true },
 		tools,
 		undefined,
 	);

@@ -17,6 +17,9 @@
 账本是参数、会话状态按 id 现取」全部成立；[0079](0079-start-fenced-off-from-the-loop.md) 的恢复遍、挂起
 出口、三变体与「起点是入口的事」同样不变。
 
+注记（2026-11-30）：决定 2 的**住址**半由 [0093](0093-start-inlined-into-the-entry.md) 改掉——起点消息的
+写者现在是入口 `startRun` 里的一段直线，不再是 `runFromStart`；写盘位置（循环之前）与顺序不变。
+
 注记（2026-11-29）：本篇决定 1 的**槽形状**与决定 3 的「`messages` 每轮由 `prepareRequest` 从账本重放」
 由 [0081](0081-context-is-the-run-window.md) 取代——`context` 回到整只 `Context`（消息数组就是账本投影的
 那只、落账即入窗），账本也从 `runLoop` 的实参挪到会话状态上。**本篇的起点写盘与顺序契约（入口在循环之前

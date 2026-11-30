@@ -20,8 +20,10 @@
   `skill` / `tool`。对存储与模型只认自己声明的端口。
 - `packages/trigger`——传输面：`node:http`、REST 命令 + 一条常驻 WebSocket mux、静态文件。订阅表与
   交付顺序在 `Agent` 身上，`MuxController` 四个动词，`MuxServer` 以连接集合判活。
-- `packages/infra`——端口实现：会话文件对、home JSON、tool-results 归档、项目指示、技能；组合类
-  `AgentFileStore` 满足唯一的 `AgentRepository`；`createModelPort()` 与 `llm/` 网络机械。
+- `packages/infra`——端口实现：`index.ts` 是包入口，`agent-repository.ts` 里一个 `AgentFileStore`
+  类直接实现唯一的 `AgentRepository`（会话文件对、home JSON、tool-results 归档、项目指示、技能、
+  目录校验），导出类型住 `types.ts`；模型侧是 `llm/`（网络机械和 `createModelPort()`，从
+  `@my-agent/infra/llm` 取）。
 - `packages/app`——组合根：把 agent home 翻译成 infra 实现、注入 domain、装配编排层与 trigger；
   `start(options)` 是唯一程序化入口（没有 CLI）。
 - `packages/desktop` / `packages/web`——Electron 外壳 / Vite + TypeScript 窗口客户端。
@@ -34,7 +36,7 @@
 - **port**——domain 自己声明的接口：存储的 `AgentRepository`（唯一）与模型的兄弟端口 `ModelPort`；实现住 infra。
 - **engine**——`Agent.runLoop`：恢复遍 + 双循环 + 每请求填充；它是 `Agent` 的私有方法，没有回调面。
 - **context**——上下文策略：请求前的压缩/截短/清空阶梯 + 写边界的超大结果归档；住 `agent/context/`。
-- **project instructions**——工作目录里的 AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules / copilot 指示文件，进循环前收一次、折成 prompt 第四段。
+- **project instructions**——工作目录里的 AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules / copilot 指示文件，进循环前收一次、折成请求开头的 `<system-reminder>` user 消息（不进 system prompt，ADR-0096）。
 - **skill**——一份 `SKILL.md`（frontmatter + 正文），全局与项目级两级；prompt 只放清单与路径，正文用 `read` 取。
 - **tool**——`Tool` 的声明与执行两半同型；`ToolManager` 一张实例表，生产代码唯一 `Tool.execute` 调用点。
 - **session**——会话就是 `.json` 快照 + 同 stem 的 `.jsonl` 日志；进程里没有副本，随第一条消息出生。
@@ -47,8 +49,8 @@
 - **mux**——`MuxController`（四个动词）+ `WebSocketConnection`（订阅的 owner）+ `MuxServer`（以连接集合判活）。
 - **frames**——会话语义到帧的纯函数；"已经看到哪儿"归编排层的私有订阅记录。
 - **connection**——`WebSocketConnection`：协议机械 + 有界写侧（4 MiB / 10 秒，超限 1013 关连接）。
-- **hold**——会话文件对的文件级闸，住 infra 的 `session-store.ts`；碰撞以 `UnknownSessionError` 拒绝，domain 只见拒绝。
-- **approval**——引擎自己的显式一步（`ToolManager.toolCallIdsAwaitingApproval`，`executeToolCalls` 的第二段调一次）：一批调用准备完之后它回答「哪些要问人」；恢复遍不再经它，而是按同一张映射判受闸、并据答案 / 否决 / 停驻收尾。一批是一个决定：任一步短路则整批不跑；拒绝任意一条等于放弃整批（[ADR-0090](docs/adr/0090-atomic-tool-batch.md)）。准备失败 → 整批作废（逐个写错误结果、不弹卡片）；任一受闸 → 整批停驻（一个结果都不写、全部调用留作悬空，卡片只报受闸的那些）；整批答案一次到达，恢复遍按 `toolCallId` 续跑。审批只属于活进程。
+- **hold**——会话文件对的文件级闸，住 infra 的 `agent-repository.ts`；碰撞以 `UnknownSessionError` 拒绝，domain 只见拒绝。
+- **approval**——引擎自己的显式一步（`ToolManager.toolCallIdsAwaitingApproval`，`executeToolCalls` 的第二段调一次）：一批调用准备完之后它回答「哪些要问人」；恢复遍不再经它，而是按同一张映射判受闸、并据答案 / 否决 / 停驻收尾。一批是一个决定：任一步短路则整批不跑；拒绝任意一条等于放弃整批（[ADR-0090](docs/adr/0090-atomic-tool-batch.md)）。准备失败 → 整批作废（逐个写错误结果、不弹卡片）；任一受闸 → 整批停驻（一个结果都不写、全部调用留作悬空，卡片只报受闸的那些）；整批答案一次到达，恢复遍按 `toolCallId` 续跑；被提示的运行不为没等到的调用重跑，整批补上「没等到结果」（[ADR-0094](docs/adr/0094-prompted-run-closes-dangling-calls.md)）。审批只属于活进程。
 - **resume**——`POST /api/sessions/{id}/resume`：不写 user 消息、直接用账本重放跑；悬空调用重新过审批。
 - **tool set / mode**——会话只存模式指针；模式 = 工具集 + 每工具审批映射的命名预设，内置默认模式不存储。
 - **fork**——另写一对会话文件，复制当前值；fork 出来的会话没有出身字段。

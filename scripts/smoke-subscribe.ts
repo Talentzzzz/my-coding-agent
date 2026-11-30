@@ -455,8 +455,12 @@ try {
 	view.open(branchId);
 	await until(() => view.frames(branchId).some((frame) => "item" in frame && frame.item.type === "baseline"));
 	const branchSnapshot = await rig.agent.snapshotOf(branchId);
-	const branchEntryId = branchSnapshot.messageEntryIds.find((id): id is string => typeof id === "string");
-	check("前置：会话里有一个 entry 可以挪到", branchEntryId !== undefined, JSON.stringify(branchSnapshot.messageEntryIds));
+	const branchEntryId = branchSnapshot.messages.find((message) => typeof message.id === "string")?.id;
+	check(
+		"前置：会话里有一个 entry 可以挪到",
+		branchEntryId !== undefined,
+		JSON.stringify(branchSnapshot.messages.map((message) => message.id)),
+	);
 	const branchBaselinesBefore = view.frames(branchId).filter((frame) => "item" in frame && frame.item.type === "baseline").length;
 	const newLeaf = rig.agent.branchTo(branchId, branchEntryId as string, false);
 	check(

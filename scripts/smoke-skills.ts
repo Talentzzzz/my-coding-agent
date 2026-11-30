@@ -1,5 +1,5 @@
-// Skills smoke：在一个临时 agent home 与临时工作目录上驱动技能的两半——`SkillStore` 的收集
-// （全局 / 项目级、同名近者赢、向上遍历）与 `SKILL.md` 的解析（infra 的 `skill-file.ts`），加上
+// Skills smoke：在一个临时 agent home 与临时工作目录上驱动技能的两半——`AgentFileStore` 的收集
+// （全局 / 项目级、同名近者赢、向上遍历）与 `SKILL.md` 的解析（infra 的 `agent-repository.ts`），加上
 // system prompt 清单的格式化（清单带文件路径，模型用 `read` 按它取正文）。不需要服务器与供应商
 // 密钥，机器自己的 home 永不触碰。
 // 运行：node scripts/smoke-skills.ts
@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { type AgentRepository, type Message, SkillManager, type Skill } from "@my-agent/domain";
-import { isValidSkillName, parseSkillFile, SkillStore } from "@my-agent/infra";
+import { AgentFileStore, isValidSkillName, parseSkillFile } from "@my-agent/infra";
 
 let failures = 0;
 
@@ -59,7 +59,7 @@ try {
 
 	// --------------------------------- 2. 收集：全局与项目级、同名近者赢、向上遍历
 
-	process.stdout.write("\nSkillStore：全局、项目级与同名优先级\n");
+	process.stdout.write("\nAgentFileStore.collectSkills：全局、项目级与同名优先级\n");
 
 	writeSkill(join(home, "skills"), "global-only", "---\nname: global-only\ndescription: From the machine\n---\nGlobal body.\n");
 	writeSkill(join(home, "skills"), "shared", "---\nname: shared\ndescription: Global copy\n---\nGlobal shared body.\n");
@@ -70,7 +70,7 @@ try {
 	writeSkill(join(workDir, ".my-agent", "skills"), "bad", "---\nname: ../escape\n---\nBody.\n");
 	writeSkill(join(workDir, ".my-agent", "skills"), "empty", "---\nname: empty\n---\n");
 
-	const store = new SkillStore({ home });
+	const store = new AgentFileStore({ home, storeDir: join(home, "sessions") });
 	const skills = await store.collectSkills(workDir);
 	const names = skills.map((skill) => skill.name);
 	check(
@@ -106,7 +106,7 @@ try {
 
 	process.stdout.write("\nSkillManager.skillsForRun：清单段与点名展开\n");
 
-	// 用真 SkillStore 当端口的桩：skillsForRun 的收集转发它，清单与展开在 Manager 里。
+	// 用真 AgentFileStore 当端口的桩：skillsForRun 的收集转发它，清单与展开在 Manager 里。
 	const repository = {
 		collectSkills: (abs: string, names?: ReadonlySet<string>) => store.collectSkills(abs, names),
 	} as unknown as AgentRepository;
@@ -185,7 +185,7 @@ try {
 	const bareWorkDir = join(root, "bare-work");
 	mkdirSync(bareHome, { recursive: true });
 	mkdirSync(bareWorkDir, { recursive: true });
-	const bareStore = new SkillStore({ home: bareHome });
+	const bareStore = new AgentFileStore({ home: bareHome, storeDir: join(bareHome, "sessions") });
 	check("缺失的技能根回答空表", (await bareStore.collectSkills(bareWorkDir)).length === 0);
 	check(
 		"没有技能时不产生清单段落",

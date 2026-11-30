@@ -1,5 +1,5 @@
-// 工具结果的投影：没有工具跑过时的那条结果、定稿结果到账本消息的投影，以及 update 帧可安全
-// 差分出的文本。引擎与工具服务合成都用它，所以失败只有一种形状（ADR-0089 随批执行一起搬来）。
+// 工具结果的投影：没有工具跑过时的那条结果，以及定稿结果到账本消息的投影。引擎与工具服务合成
+// 都用它，所以失败只有一种形状（ADR-0089 随批执行一起搬来）。
 import type { JsonValue, ToolCall, ToolResult, ToolResultMessage } from "../types.ts";
 
 /**
@@ -18,28 +18,6 @@ export function createErrorToolResult(message: string): ToolResult<unknown> {
 /** 一次失败的文案：错误对象有 message 就用它，别的一律字符串化。 */
 export function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * 一条 `tool_execution_update` 里能安全差分出去的文本，不能差分时返回 `undefined`。
- *
- * 纯文本 content 上这里的拼接与窗口的 `contentToText` 逐字相同（空块按空串算），所以调用方可以
- * 只发后缀、让窗口追加在它已有的输出后面。掺进推理、图片或工具调用块之后就不再是了——窗口那边
- * 会插标记（`[思考]`、`[图片]`）——那些帧的回答必须是「不知道」，退回完整快照。
- *
- * 与 `messageDeltaOf` 是同一条契约的两半：能增量就别重发，判断不了就全量。
- */
-export function appendableTextOf(content: unknown): string | undefined {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return undefined;
-	let text = "";
-	for (const block of content) {
-		if (typeof block !== "object" || block === null) return undefined;
-		const typed = block as { type?: unknown; text?: unknown };
-		if (typed.type !== "text") return undefined;
-		text += String(typed.text ?? "");
-	}
-	return text;
 }
 
 /**

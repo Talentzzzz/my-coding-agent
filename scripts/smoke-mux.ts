@@ -53,8 +53,7 @@ interface ReadSession {
 	id: string;
 	leafId: string | null;
 	phase: SessionPhase;
-	messages: unknown[];
-	messageEntryIds: (string | null)[];
+	messages: { id?: string }[];
 	branchGraph: { main: unknown[]; branches: unknown[] };
 }
 
@@ -330,7 +329,7 @@ try {
 	check("it settled", await settleRun(rig.agent, laneId));
 
 	const before = await readSession(rig.agent, laneId);
-	const branchEntry = before?.messageEntryIds.find((id): id is string => typeof id === "string");
+	const branchEntry = before?.messages.find((message) => typeof message.id === "string")?.id;
 	check("the session has a message entry to branch at", branchEntry !== undefined);
 	if (branchEntry !== undefined && before !== undefined) {
 		const baselinesAt = baselinesOn(wireClient, laneId);

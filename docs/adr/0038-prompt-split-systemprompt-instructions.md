@@ -10,7 +10,10 @@
 [0048](0048-instructions-manager.md)（决定 1 里 instructions 子包的文件划分与决定 3 的「清单住
 `instructions/conventions.ts`」——两个纯函数文件并入 `manager.ts` 的一只 `InstructionsManager`，
 清单常量与那五条政策原样保留；后果节「门面的语义」里的「项目指示仍按请求现读」改为进入循环之前
-一次）
+一次）、
+[0096](0096-project-instructions-arrive-as-a-context-message.md)（决定 1 的「四段拼装」里的项目说明
+一段与决定 3 的「折好的文本交给 `systemprompt` 拼」——项目指示自此走 `<system-reminder>` 的 user
+消息，system prompt 只剩身份、上下文标签、环境、工具与技能；两个子包、清单、预算与标签规则不变）
 
 ## 背景
 

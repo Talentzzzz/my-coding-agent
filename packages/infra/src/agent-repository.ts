@@ -1,24 +1,42 @@
-// 会话文件对的存储实现（分层重构 spec §4.4；ADR-0035 起是账本的实现家）：SessionRepository 端口的
-// 全部方法 + hold 闸 + removeGate 测试缝 + migrateLegacyStore + 文件对路径规则，全家住这一个文件
-// ——按存储域划分，不按端口。
+// @my-agent/infra 的存储实现（2026-11-29 起只有这一份实现与 llm/ 网络机械两块）：domain 唯一端口
+// `AgentRepository`（ADR-0036）的全部方法直接写在下方这一个类上——会话文件对、home JSON 文件族、
+// tool-results 归档、项目指示收集、技能收集与出生落点的目录校验。曾经按存储域分成的五个类
+// （session-store / home-json / tool-results / project-instructions / skill-store）与组合类
+// AgentFileStore 已合并：这里没有转发层，方法体就是实现。
 //
-// 行、树与投影在这里（ADR-0035）：六种 entry 行的词汇住 session-rows.ts（本目录私有），活跃链投影
-// （压缩切口、截短、清空、摘要标签）、树导航（分支图、tip）与诞生写入都是本文件的私有实现——端口把
-// 「会话视图 + 记录动词」递出去，domain 一概不认识行。为发布路径上的
-// 高频读（load / branchGraph），实现持一张按文件键控、mtime+size 校验的已解析行索引——内部簿记，
-// 不外传（先例：它自己的 hold 表）；写路径的追加原地增量更新它。
+// 端口面的形状（ADR-0035）：domain 在边界上只见「会话视图 + 记录动词」，六种 entry JSON、树与投影是
+// 本文件的私有实现。读一面 `load` 收会话视图，写一面是记录动词（`appendMessage` / `recordXxx` /
+// `moveLeaf` / `forkLedger`），除追加快据外一律返回重投影后的视图——施加半只有一个家。
 //
-// hold 闸自 SessionManager 迁入（spec §7 步 5；ADR-0023 修订）：「此刻谁在改变这个会话文件对」的
-// 签到表是存储实现自己的簿记——domain 连闸的存在都不知道，只见端口方法各自原子的承诺与
-// `UnknownSessionError` 的拒绝。manager 的进闸出闸变成了端口方法的原子性；每个触碰文件对的方法
-// 对该文件对原子，闸、closing、复活守卫是实现内部细节。
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { readdir, rm } from "node:fs/promises";
+// hold 契约三条（ADR-0023 修订）：每个触碰文件对的方法对该文件对原子；撞闸、复活守卫失败、load 打
+// 不开、remove 未知 id 一律读作「没有这个会话」（`UnknownSessionError` 归 domain 声明）；load 是一
+// 次可能删除文件的读取——打不开的配对先 prune 再抛。
+//
+// 文件对布局契约：店是**扁平**目录，id 就是地址——`<storeDir>/<id>.jsonl` 装*说过什么*，
+// `<storeDir>/<id>.json` 装*是什么*（诞生的提交标记，最后写）。
+import { randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	renameSync,
+	rmdirSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 // 实现消费 domain 声明的端口与词汇（infra → domain 是允许的边）：错误种类、格式版本、路径语义，
-// 以及施加半要用的共享政策与文案（标签对、截短界、清空通知、标题截短）。
+// 以及施加半要用的共享政策与文案（标签对、截短界、清空通知、标题截短），还有项目指示与技能的位置
+// 约定（ADR-0038、ADR-0042）。
 import {
 	ARG_KEEP_CHARS,
 	ARG_TRIM_MARKER,
@@ -29,49 +47,99 @@ import {
 	COMPACTION_SUMMARY_SUFFIX,
 	compactionSummaryOf,
 	clearedToolResultText,
+	GLOBAL_SKILLS_DIR,
+	PROJECT_INSTRUCTION_FILES,
+	PROJECT_SKILLS_DIR,
+	SKILL_FILE_NAME,
+	shortenTitle,
+	CURRENT_SESSION_VERSION,
+	resolvePath,
+	type AgentRepository,
 	type BranchGraph,
 	type BranchList,
 	type BranchNode,
 	type Message,
+	type ProjectInstructionFile,
 	type SessionAppendResult,
 	type SessionHistory,
 	type SessionLedgerView,
 	type SessionRecord,
+	type Skill,
 	type Usage,
 	UnknownSessionError,
-	CURRENT_SESSION_VERSION,
-	resolvePath,
-	shortenTitle,
 } from "@my-agent/domain";
-// 构造 options 的声明半住 ./types.ts：接口集中一份，公开面从那里转发。
-import type { SessionFileStoreOptions } from "./types.ts";
-import {
-	isClearToolResultRow,
-	isCompactionRow,
-	isLeafRow,
-	isMessageRow,
-	isTrimToolCallArgRow,
-	isUsageRow,
-	parseJsonlLine,
-	type ClearToolResultRow,
-	type CompactionRow,
-	type LeafRow,
-	type MessageRow,
-	type SessionRow,
-	type TrimToolCallArgRow,
-	type UsageRow,
-	freshRowId,
-} from "./session-rows.ts";
+// 类型之家（2026-11-29 自本文件拆出）：构造 options 与账本的行词汇都住 ./types.ts，实现这里只
+// 使用它们；包门面经 ./index.ts 转发公开的那一份。
+import type {
+	AgentFileStoreOptions,
+	ClearToolResultJson,
+	CompactionJson,
+	LeafJson,
+	MessageJson,
+	JsonIndex,
+	SessionFilePair,
+	SessionJson,
+	SubtreeDescription,
+	TrimToolCallArgJson,
+	UsageJson,
+} from "./types.ts";
 
 // ============================================================================
-// 文件对路径规则（自 session/paths.ts 迁入，spec §2.3：文件对命名规则是存储布局知识）
+// 会话账本的 JSON 词汇谓词（形状住 ./types.ts；ADR-0035 起是 infra 的私有实现）
+// ============================================================================
+
+function isMessageJson(sessionJson: SessionJson): sessionJson is MessageJson {
+	return sessionJson.type === "message";
+}
+
+function isCompactionJson(sessionJson: SessionJson): sessionJson is CompactionJson {
+	return sessionJson.type === "compaction";
+}
+
+function isClearToolResultJson(sessionJson: SessionJson): sessionJson is ClearToolResultJson {
+	return sessionJson.type === "clear_tool_result";
+}
+
+function isTrimToolCallArgJson(sessionJson: SessionJson): sessionJson is TrimToolCallArgJson {
+	return sessionJson.type === "trim_tool_call_arg";
+}
+
+function isLeafJson(sessionJson: SessionJson): sessionJson is LeafJson {
+	return sessionJson.type === "leaf";
+}
+
+function isUsageJson(sessionJson: SessionJson): sessionJson is UsageJson {
+	return sessionJson.type === "usage";
+}
+
+/** 解析一行 JSONL，失败返回 null：一行读不了不能让 session 其余部分也读不了。 */
+function parseJsonlLine(line: string): SessionJson | null {
+	if (!line.trim()) return null;
+	try {
+		return JSON.parse(line) as SessionJson;
+	} catch {
+		return null;
+	}
+}
+
+/** 未被任何行占用的短 id。`knownIds` 是按 id 查行的索引（Map 或 Set——只问 `has`）。 */
+function freshJsonId(knownIds: { has(id: string): boolean }): string {
+	for (let attempt = 0; attempt < 100; attempt++) {
+		const id = randomUUID().slice(0, 8);
+		if (!knownIds.has(id)) return id;
+	}
+	return randomUUID();
+}
+
+// ============================================================================
+// 文件对路径规则（spec §2.3：文件对命名规则是存储布局知识）
 // ============================================================================
 
 /**
  * 一个 session id 所指的 `.jsonl` 条目流。
  *
  * id→路径规则唯一的安放处：store 里其他所有地方都问这里，不自己拼名字。`storeDir` 是它的 store，
- * **必填**——文件对布局契约的声明半在 domain 的 SessionRepository（诞生命名拼同一条规则），实现
+ * **必填**——文件对布局契约的声明半在 domain 的 `AgentRepository`（诞生命名拼同一条规则），实现
  * 两侧同源。
  */
 export function sessionPath(sessionId: string, storeDir: string): string {
@@ -84,7 +152,7 @@ export function sessionRecordPath(absJsonlPath: string): string {
 }
 
 /** `.json` 在 `absJsonPath` 的 session 的 `.jsonl` 流路径——配对的另一半。 */
-export function sessionJsonlPath(absJsonPath: string): string {
+function sessionJsonlPath(absJsonPath: string): string {
 	return absJsonPath.replace(/\.json$/, ".jsonl");
 }
 
@@ -101,10 +169,10 @@ function absPathKey(absPath: string): string {
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
 
 /** 整体读取一个 session 的条目流并解析成行。`absFilePath` 已由调用方解析。 */
-function parseJsonlFile(absFilePath: string): SessionRow[] {
+function parseJsonlFile(absFilePath: string): SessionJson[] {
 	if (!existsSync(absFilePath)) return [];
 
-	const sessionRowList: SessionRow[] = [];
+	const sessionJsonList: SessionJson[] = [];
 	let pending = "";
 	const fd = openSync(absFilePath, "r");
 	try {
@@ -119,8 +187,8 @@ function parseJsonlFile(absFilePath: string): SessionRow[] {
 			let lineStart = 0;
 			let newlineIndex = pending.indexOf("\n", lineStart);
 			while (newlineIndex !== -1) {
-				const row = parseJsonlLine(pending.slice(lineStart, newlineIndex));
-				if (row) sessionRowList.push(row);
+				const json = parseJsonlLine(pending.slice(lineStart, newlineIndex));
+				if (json) sessionJsonList.push(json);
 				lineStart = newlineIndex + 1;
 				newlineIndex = pending.indexOf("\n", lineStart);
 			}
@@ -128,15 +196,15 @@ function parseJsonlFile(absFilePath: string): SessionRow[] {
 		}
 
 		pending += decoder.end();
-		const finalRow = parseJsonlLine(pending);
-		if (finalRow) sessionRowList.push(finalRow);
+		const finalJson = parseJsonlLine(pending);
+		if (finalJson) sessionJsonList.push(finalJson);
 	} finally {
 		closeSync(fd);
 	}
 
 	// 没有结尾换行的最后一行会被下一次追加接上去。
 	if (pending) appendFileSync(absFilePath, "\n");
-	return sessionRowList;
+	return sessionJsonList;
 }
 
 /**
@@ -191,12 +259,6 @@ function pruneSessionFiles(absJsonPath: string, absJsonlPath: string): void {
 	}
 }
 
-/** 一个 stem 的两个文件，按 store 扫描所见。 */
-interface SessionFilePair {
-	absJson?: string;
-	absJsonl?: string;
-}
-
 /**
  * 按 stem 配对一个 store 的文件，并移除本构建打不开的一切。
  *
@@ -243,7 +305,7 @@ function settleSessionFiles(absDir: string): { absJsonl: string; record: Session
 }
 
 // ============================================================================
-// 旧布局迁移（migrateLegacyStore 随迁，spec §4.4）
+// 旧布局迁移（spec §4.4 随迁）
 // ============================================================================
 
 /**
@@ -315,13 +377,13 @@ function migrateLegacyDirectory(storeDir: string, absDir: string): boolean {
 }
 
 // ============================================================================
-// removeGate 测试缝（随迁并保持模块级导出，spec §4.4 / ADR-0023 修订）
+// removeGate 测试缝（ADR-0023 修订）
 // ============================================================================
 
 /**
  * 仅测试的接缝：挂在 remove 的两步 rm 之间，让冒烟测试能把删除钉在中间态上——闸内的写被拒、闸
  * 放行后盘上无残留，这些只有一次可控的删除才能观察得到。生产代码永远不设置它。模块级导出
- * （消费者 smoke-sessions 与 smoke-api 重指 `@my-agent/infra`），不给组合根的构造面添测试参数。
+ * （消费者 smoke-sessions 与 smoke-api 重指本包），不给组合根的构造面添测试参数。
  */
 let removeGate: (() => Promise<void>) | undefined;
 
@@ -331,54 +393,42 @@ export function setRemoveGate(gate: (() => Promise<void>) | undefined): void {
 }
 
 // ============================================================================
-// 已解析行索引（ADR-0035 的读缓存）：按文件键控、mtime+size 校验、写路径原地增量更新。
+// 账本的重放与索引（不缓存）：每次操作从盘上现读现析，一次算好树与叶子。
 // ============================================================================
 
-/** 一份账本的已解析行，连同树与叶子一次算好的索引。 */
-interface RowIndex {
-	rows: SessionRow[];
-	byId: Map<string, SessionRow>;
-	/** 每一行已有的孩子数（一切行种类都算）：追加收据的 `branched` 由此 O(1) 作答。 */
-	childCounts: Map<string, number>;
-	/** 记录与追加共同落位的叶子：leaf 行按它指名的位置解析，其余每种行靠被追加这件事就是位置。 */
-	leafId: string | null;
-	mtimeMs: number;
-	size: number;
-}
-
 /** 按 id 索引行。 */
-function indexById(rows: SessionRow[]): Map<string, SessionRow> {
-	const index = new Map<string, SessionRow>();
-	for (const row of rows) index.set(row.id, row);
+function indexById(jsons: SessionJson[]): Map<string, SessionJson> {
+	const index = new Map<string, SessionJson>();
+	for (const json of jsons) index.set(json.id, json);
 	return index;
 }
 
 /**
- * 文件顺序重放出的叶子位置，与写路径的增量更新用同一条规则：leaf 记录指名对话去了哪；其他每个
- * 种类靠被追加这件事*就是*对话去了哪。文件顺序是最后一句话，所以任何种类的更晚行推翻更早记录所说
- * 的话。记录的 null 是一个自己的位置——「第一条之前」——只有文件不持有的目标（只有手改文件能做到
- * 这一点）才回落到记录自己的树位置，与 `chainOf` 给未知 id 的回答是同一族。
+ * 文件顺序重放出的叶子位置：leaf 记录指名对话去了哪；其他每个种类靠被追加这件事*就是*对话去了哪。
+ * 文件顺序是最后一句话，所以任何种类的更晚行推翻更早记录所说的话。记录的 null 是一个自己的位置
+ * ——「第一条之前」——只有文件不持有的目标（只有手改文件能做到这一点）才回落到记录自己的树位置，
+ * 与 `chainOf` 给未知 id 的回答是同一族。
  */
-function recordedLeaf(rows: SessionRow[], byId: Map<string, SessionRow>): string | null {
+function recordedLeaf(jsons: SessionJson[], byId: Map<string, SessionJson>): string | null {
 	let leafId: string | null = null;
-	for (const row of rows) {
-		if (isLeafRow(row)) {
-			leafId = row.leafId === null || byId.has(row.leafId) ? row.leafId : (row.parentId ?? null);
+	for (const json of jsons) {
+		if (isLeafJson(json)) {
+			leafId = json.leafId === null || byId.has(json.leafId) ? json.leafId : (json.parentId ?? null);
 		} else {
-			leafId = row.id;
+			leafId = json.id;
 		}
 	}
 	return leafId;
 }
 
-function buildRowIndex(rows: SessionRow[], mtimeMs: number, size: number): RowIndex {
-	const byId = indexById(rows);
+function buildJsonIndex(jsons: SessionJson[]): JsonIndex {
+	const byId = indexById(jsons);
 	const childCounts = new Map<string, number>();
-	for (const row of rows) {
-		if (row.parentId === null) continue;
-		childCounts.set(row.parentId, (childCounts.get(row.parentId) ?? 0) + 1);
+	for (const json of jsons) {
+		if (json.parentId === null) continue;
+		childCounts.set(json.parentId, (childCounts.get(json.parentId) ?? 0) + 1);
 	}
-	return { rows, byId, childCounts, leafId: recordedLeaf(rows, byId), mtimeMs, size };
+	return { jsons, byId, childCounts, leafId: recordedLeaf(jsons, byId) };
 }
 
 // ============================================================================
@@ -391,49 +441,49 @@ function buildRowIndex(rows: SessionRow[], mtimeMs: number, size: number): RowIn
  * `leafId` 为 null 表示「第一条之前」并得到空链。没有行持有的 id 与缺失的 id 落到同一个回落值
  * （最后一条行）——这让调用方可以不指名行就遍历整份日志。
  */
-function chainOf(rows: SessionRow[], byId: Map<string, SessionRow>, leafId?: string | null): SessionRow[] {
+function chainOf(jsons: SessionJson[], byId: Map<string, SessionJson>, leafId?: string | null): SessionJson[] {
 	if (leafId === null) return [];
-	let leaf: SessionRow | undefined;
+	let leaf: SessionJson | undefined;
 	if (leafId) leaf = byId.get(leafId);
-	leaf ??= rows[rows.length - 1];
+	leaf ??= jsons[jsons.length - 1];
 	if (!leaf) return [];
 
-	const sessionRowList: SessionRow[] = [];
-	let current: SessionRow | undefined = leaf;
+	const sessionJsonList: SessionJson[] = [];
+	let current: SessionJson | undefined = leaf;
 	while (current) {
-		sessionRowList.push(current);
+		sessionJsonList.push(current);
 		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
-	sessionRowList.reverse();
-	return sessionRowList;
+	sessionJsonList.reverse();
+	return sessionJsonList;
 }
 
 /** 本链上每条 `clear_tool_result` 记录清空的行 id。从链读，不从视图读。 */
-function clearedRowIds(chain: SessionRow[]): Set<string> {
+function clearedJsonIds(chain: SessionJson[]): Set<string> {
 	const cleared = new Set<string>();
-	for (const row of chain) {
-		if (!isClearToolResultRow(row)) continue;
-		for (const id of row.clearedEntryIds) cleared.add(id);
+	for (const json of chain) {
+		if (!isClearToolResultJson(json)) continue;
+		for (const id of json.clearedEntryIds) cleared.add(id);
 	}
 	return cleared;
 }
 
 /** 本链上每条 `trim_tool_call_arg` 记录指名的行 id。从链读，不从视图读。 */
-function trimmedRowIds(chain: SessionRow[]): Set<string> {
+function trimmedJsonIds(chain: SessionJson[]): Set<string> {
 	const trimmed = new Set<string>();
-	for (const row of chain) {
-		if (!isTrimToolCallArgRow(row)) continue;
-		for (const id of row.trimmedEntryIds) trimmed.add(id);
+	for (const json of chain) {
+		if (!isTrimToolCallArgJson(json)) continue;
+		for (const id of json.trimmedEntryIds) trimmed.add(id);
 	}
 	return trimmed;
 }
 
 /** 同一行但记录的 tool call 参数被截短，或行原样返回。 */
-function trimRow(sessionRow: SessionRow): SessionRow {
-	if (!isMessageRow(sessionRow) || sessionRow.message.role !== "assistant") return sessionRow;
+function trimJson(sessionJson: SessionJson): SessionJson {
+	if (!isMessageJson(sessionJson) || sessionJson.message.role !== "assistant") return sessionJson;
 
 	let changed = false;
-	const content = sessionRow.message.content.map((block) => {
+	const content = sessionJson.message.content.map((block) => {
 		if (block.type !== "toolCall" || !ARG_TRIM_TOOLS.has(block.name)) return block;
 		const args = block.arguments;
 		if (typeof args !== "object" || args === null || Array.isArray(args)) return block;
@@ -455,15 +505,15 @@ function trimRow(sessionRow: SessionRow): SessionRow {
 		return { ...block, arguments: trimmed as typeof block.arguments };
 	});
 
-	return changed ? { ...sessionRow, message: { ...sessionRow.message, content } } : sessionRow;
+	return changed ? { ...sessionJson, message: { ...sessionJson.message, content } } : sessionJson;
 }
 
 /** 同一行但 result 正文被替换。图片和其他 block 一起被替换：它们同样是可重取的。 */
-function clearRow(sessionRow: SessionRow): SessionRow {
-	if (!isMessageRow(sessionRow) || sessionRow.message.role !== "toolResult") return sessionRow;
+function clearJson(sessionJson: SessionJson): SessionJson {
+	if (!isMessageJson(sessionJson) || sessionJson.message.role !== "toolResult") return sessionJson;
 	return {
-		...sessionRow,
-		message: { ...sessionRow.message, content: [{ type: "text", text: clearedToolResultText(sessionRow.message.toolName) }] },
+		...sessionJson,
+		message: { ...sessionJson.message, content: [{ type: "text", text: clearedToolResultText(sessionJson.message.toolName) }] },
 	};
 }
 
@@ -475,37 +525,37 @@ function clearRow(sessionRow: SessionRow): SessionRow {
  * 更早压缩也一并保留；贡献摘要的是最新的那个。截短与清空的收集遍历**整条链**（切口之前的记录同样
  * 施加于切口之后保留的行）。
  */
-function contextRowsFrom(chain: SessionRow[]): SessionRow[] {
-	let compaction: CompactionRow | null = null;
-	for (const row of chain) {
-		if (isCompactionRow(row)) compaction = row;
+function contextJsonsFrom(chain: SessionJson[]): SessionJson[] {
+	let compaction: CompactionJson | null = null;
+	for (const json of chain) {
+		if (isCompactionJson(json)) compaction = json;
 	}
 	if (!compaction) return chain;
 
-	const compactionIndex = chain.findIndex((row) => row.id === compaction!.id);
+	const compactionIndex = chain.findIndex((json) => json.id === compaction!.id);
 	if (compactionIndex < 0) return chain;
 
-	const sessionRowList: SessionRow[] = [compaction];
+	const sessionJsonList: SessionJson[] = [compaction];
 	let foundFirstKept = false;
 	for (let index = 0; index < compactionIndex; index++) {
-		const row = chain[index]!;
-		if (row.id === compaction.firstKeptEntryId) foundFirstKept = true;
+		const json = chain[index]!;
+		if (json.id === compaction.firstKeptEntryId) foundFirstKept = true;
 		if (foundFirstKept) {
-			sessionRowList.push(row);
+			sessionJsonList.push(json);
 		}
 	}
-	sessionRowList.push(...chain.slice(compactionIndex + 1));
-	return sessionRowList;
+	sessionJsonList.push(...chain.slice(compactionIndex + 1));
+	return sessionJsonList;
 }
 
 /** 作用于一条链的三个视图决定，顺序为压缩、截短、清空。 */
-function projectedRows(chain: SessionRow[]): SessionRow[] {
-	const trimmed = trimmedRowIds(chain);
-	const cleared = clearedRowIds(chain);
-	if (trimmed.size === 0 && cleared.size === 0) return contextRowsFrom(chain);
-	return contextRowsFrom(chain).map((row) => {
-		let applied = trimmed.has(row.id) ? trimRow(row) : row;
-		if (cleared.has(row.id)) applied = clearRow(applied);
+function projectedJsons(chain: SessionJson[]): SessionJson[] {
+	const trimmed = trimmedJsonIds(chain);
+	const cleared = clearedJsonIds(chain);
+	if (trimmed.size === 0 && cleared.size === 0) return contextJsonsFrom(chain);
+	return contextJsonsFrom(chain).map((json) => {
+		let applied = trimmed.has(json.id) ? trimJson(json) : json;
+		if (cleared.has(json.id)) applied = clearJson(applied);
 		return applied;
 	});
 }
@@ -518,50 +568,59 @@ function projectedRows(chain: SessionRow[]): SessionRow[] {
  * 状态而非对话，不贡献任何东西。system prompt 不在其中：它每次请求都从设置和活的工具集重建，所以
  * 没有行需要携带它。
  */
-function rowToMessages(sessionRow: SessionRow): Message[] {
-	if (isMessageRow(sessionRow)) {
-		const message = sessionRow.message;
+function jsonToMessages(sessionJson: SessionJson): Message[] {
+	if (isMessageJson(sessionJson)) {
+		const message = sessionJson.message;
+		// 消息自己带行地址（`Message.id`）：行 id 是行的事，视图把它挂上去，消费方就不必再维护
+		// 一份与 messages 逐位对齐的平行数组。
 		// session 文件解析时不做校验，所以手改过的或更旧的文件可能装着 content 为 null 或缺失的
 		// 消息。在这里修复它，而不是把 provider 读不了的形状递出去。
-		if (message.role === "system" && message.content == null) return [{ ...message, content: "" }];
+		if (message.role === "system" && message.content == null) return [{ ...message, content: "", id: sessionJson.id }];
 		if (
 			(message.role === "user" || message.role === "assistant" || message.role === "toolResult") &&
 			message.content == null
 		) {
-			return [{ ...message, content: [] }];
+			return [{ ...message, content: [], id: sessionJson.id }];
 		}
-		return [message];
+		return [{ ...message, id: sessionJson.id }];
 	}
-	if (isCompactionRow(sessionRow)) {
+	if (isCompactionJson(sessionJson)) {
 		const message: Message = {
 			role: "user",
 			content: [
 				{
 					type: "text",
-					text: `${COMPACTION_SUMMARY_PREFIX}${sessionRow.summary}${COMPACTION_SUMMARY_SUFFIX}`,
+					text: `${COMPACTION_SUMMARY_PREFIX}${sessionJson.summary}${COMPACTION_SUMMARY_SUFFIX}`,
 				},
 			],
-			timestamp: new Date(sessionRow.timestamp).getTime(),
+			timestamp: new Date(sessionJson.timestamp).getTime(),
 		};
 		return [message];
 	}
 	return [];
 }
 
+/**
+ * 写盘前摘掉视图给消息挂的行地址。
+ *
+ * `id` 是投影的产物（`jsonToMessages`），行的正文自己不该再持有一份——否则同一个 id 会在文件里
+ * 出现两遍，而它们没有理由保持一致。没有 `id` 的消息原样返回，不付一次拷贝。
+ */
+function withoutEntryId(message: Message): Message {
+	if (message.id === undefined) return message;
+	const { id: _ignored, ...messageBody } = message;
+	return messageBody as Message;
+}
+
 /** 一行携带的 usage，无论由哪种行持有。 */
-function rowUsage(sessionRow: SessionRow): Usage | undefined {
-	if (isMessageRow(sessionRow)) {
-		const message = sessionRow.message;
+function jsonUsage(sessionJson: SessionJson): Usage | undefined {
+	if (isMessageJson(sessionJson)) {
+		const message = sessionJson.message;
 		if (message.role !== "assistant") return undefined;
 		return (message as { usage?: Usage }).usage;
 	}
-	if (isCompactionRow(sessionRow) || isUsageRow(sessionRow)) return sessionRow.usage;
+	if (isCompactionJson(sessionJson) || isUsageJson(sessionJson)) return sessionJson.usage;
 	return undefined;
-}
-
-/** 消息是否带内容字段（带 role 的对象 + content 在场）：文案与活动时间的读取都以此为门。 */
-function isMessageWithContent(message: Message): boolean {
-	return typeof (message as { role?: unknown }).role === "string" && "content" in message;
 }
 
 function extractTextContent(message: Message): string {
@@ -577,39 +636,37 @@ function extractTextContent(message: Message): string {
 }
 
 /**
- * 把一份账本投影成会话视图：活跃链上的消息、对齐的行 id 与落账戳、整份文件的 usage 事实、标题
- * 回落与时间戳下限。`load` 与每条记录动词的返回都经过这里——施加半只有一个家。
+ * 把一份账本投影成会话视图：活跃链上的消息（每条带着自己那一行的 `id`）、对齐的落账戳、
+ * 整份文件的 usage 事实、标题回落与时间戳下限。`load` 与每条记录动词的返回都经过这里——施加半
+ * 只有一个家。
  */
-function projectView(rows: SessionRow[], leafId: string | null): SessionLedgerView {
-	const byId = indexById(rows);
-	const chain = chainOf(rows, byId, leafId);
+function projectView(jsons: SessionJson[], leafId: string | null): SessionLedgerView {
+	const byId = indexById(jsons);
+	const chain = chainOf(jsons, byId, leafId);
 
 	const messageList: Message[] = [];
-	const messageIds: (string | null)[] = [];
 	const stamps: number[] = [];
-	for (const row of projectedRows(chain)) {
-		for (const message of rowToMessages(row)) {
+	for (const json of projectedJsons(chain)) {
+		for (const message of jsonToMessages(json)) {
 			messageList.push(message);
-			messageIds.push(isMessageRow(row) ? row.id : null);
-			stamps.push(Date.parse(row.timestamp));
+			stamps.push(Date.parse(json.timestamp));
 		}
 	}
 
-	// 检查点行的真实地址：视图里最新切口投影出的摘要消息在 messageIds 占一个 null 位，这个 id 是
-	// 那个 null 背后的行——历史分页在页里没有任何真实消息行 id 时拿它当 `before`（切口前的历史
-	// 照常可达）。没有切口时缺席。
-	let checkpointRowId: string | undefined;
-	for (const row of chain) {
-		if (isCompactionRow(row)) checkpointRowId = row.id;
+	// 检查点行的真实地址：摘要消息自己没有 `id`（它不是消息行），这个 id 是它背后的行——历史分页
+	// 在页里没有任何带 id 的消息时拿它当 `before`（切口前的历史照常可达）。没有切口时缺席。
+	let checkpointJsonId: string | undefined;
+	for (const json of chain) {
+		if (isCompactionJson(json)) checkpointJsonId = json.id;
 	}
 
 	let lastStamp = 0;
 	const usageList: Usage[] = [];
-	for (const row of rows) {
-		const usage = rowUsage(row);
+	for (const json of jsons) {
+		const usage = jsonUsage(json);
 		if (usage) usageList.push(usage);
-		if (isMessageRow(row) && typeof row.message.timestamp === "number" && row.message.timestamp > lastStamp) {
-			lastStamp = row.message.timestamp;
+		if (isMessageJson(json) && typeof json.message.timestamp === "number" && json.message.timestamp > lastStamp) {
+			lastStamp = json.message.timestamp;
 		}
 	}
 
@@ -627,10 +684,9 @@ function projectView(rows: SessionRow[], leafId: string | null): SessionLedgerVi
 
 	return {
 		messages: messageList,
-		messageIds,
 		stamps,
 		leafId,
-		...(checkpointRowId === undefined ? {} : { checkpointRowId }),
+		...(checkpointJsonId === undefined ? {} : { checkpointRowId: checkpointJsonId }),
 		usageRecords: usageList,
 		...(firstUserText === undefined ? {} : { firstUserText }),
 		lastStamp,
@@ -643,34 +699,26 @@ function shortenTitleFallback(text: string): boolean {
 }
 
 // ============================================================================
-// 树导航（自 session/session-manager.ts 平移，ADR-0035：树是账本的形状，导航是它的机械）
+// 树导航（ADR-0035：树是账本的形状，导航是它的机械）
 // ============================================================================
 
 /** 每行的孩子，按文件顺序，一遍扫完日志建好。 */
-function childrenIndex(rows: SessionRow[]): Map<string, SessionRow[]> {
-	const index = new Map<string, SessionRow[]>();
-	for (const row of rows) {
-		if (row.parentId === null) continue;
-		const siblings = index.get(row.parentId);
-		if (siblings === undefined) index.set(row.parentId, [row]);
-		else siblings.push(row);
+function childrenIndex(jsons: SessionJson[]): Map<string, SessionJson[]> {
+	const index = new Map<string, SessionJson[]>();
+	for (const json of jsons) {
+		if (json.parentId === null) continue;
+		const siblings = index.get(json.parentId);
+		if (siblings === undefined) index.set(json.parentId, [json]);
+		else siblings.push(json);
 	}
 	return index;
 }
 
-/** 一行之下的子树的总和，供分支图与 tip 用。 */
-interface SubtreeDescription {
-	/** 行下方最新的 tip，没有后续时就是行本身。 */
-	tip: string;
-	/** 可达一条消息行时为 true，这是孩子算作真实延续的条件。 */
-	message: boolean;
-}
-
 /** 一个孩子的总和：`entryId` 之下的子树在哪里结束、是否可达消息。按行记忆化。 */
 function subtreeDescription(
-	byId: Map<string, SessionRow>,
+	byId: Map<string, SessionJson>,
 	entryId: string,
-	children: Map<string, SessionRow[]>,
+	children: Map<string, SessionJson[]>,
 	memo: Map<string, SubtreeDescription>,
 ): SubtreeDescription {
 	const cached = memo.get(entryId);
@@ -678,21 +726,21 @@ function subtreeDescription(
 	// 下降前先放入种子：这是被手改成环的文件绕回来时找到的东西，于是遍历在此结束而不是空转。
 	memo.set(entryId, { tip: entryId, message: false });
 
-	const row = byId.get(entryId);
+	const json = byId.get(entryId);
 	const descents = (children.get(entryId) ?? []).map((child) =>
 		subtreeDescription(byId, child.id, children, memo),
 	);
 	const described: SubtreeDescription = {
 		// 最新的孩子是最后写入的，而文件按写入顺序排列。
 		tip: descents.length === 0 ? entryId : descents[descents.length - 1]!.tip,
-		message: (row !== undefined && isMessageRow(row)) || descents.some((descent) => descent.message),
+		message: (json !== undefined && isMessageJson(json)) || descents.some((descent) => descent.message),
 	};
 	memo.set(entryId, described);
 	return described;
 }
 
 /** `entryId` 所根的子树的最深 tip：那条工作线会从哪里恢复。 */
-function subtreeTip(byId: Map<string, SessionRow>, children: Map<string, SessionRow[]>, entryId: string): string {
+function subtreeTip(byId: Map<string, SessionJson>, children: Map<string, SessionJson[]>, entryId: string): string {
 	return subtreeDescription(byId, entryId, children, new Map()).tip;
 }
 
@@ -723,16 +771,16 @@ function previewOfMessage(message: Message): string {
  * 选中节点时叶子落到这里，下一条消息便接在本回合之后；节点是岔口或下面再没有行时缺席，
  * 叶子落在节点自己身上。
  */
-function branchGraphOf(rows: SessionRow[], leafId: string | null): BranchGraph {
-	const byId = indexById(rows);
-	const chain = chainOf(rows, byId, leafId);
-	const onChain = new Set(chain.map((row) => row.id));
-	const children = childrenIndex(rows);
+function branchGraphOf(jsons: SessionJson[], leafId: string | null): BranchGraph {
+	const byId = indexById(jsons);
+	const chain = chainOf(jsons, byId, leafId);
+	const onChain = new Set(chain.map((json) => json.id));
+	const children = childrenIndex(jsons);
 	const memo = new Map<string, SubtreeDescription>();
 
 	/** 这行之下的孩子里可达消息的那些：唯一的延续直接走下去，多于一个即分叉。 */
-	const reachingChildren = (sessionRow: SessionRow): SessionRow[] =>
-		(children.get(sessionRow.id) ?? []).filter(
+	const reachingChildren = (sessionJson: SessionJson): SessionJson[] =>
+		(children.get(sessionJson.id) ?? []).filter(
 			(child) => subtreeDescription(byId, child.id, children, memo).message,
 		);
 
@@ -746,19 +794,19 @@ function branchGraphOf(rows: SessionRow[], leafId: string | null): BranchGraph {
 	let lastUserAt = -1;
 	let lastUserNode: BranchNode | undefined;
 	for (let i = 0; i < chain.length; i += 1) {
-		const row = chain[i]!;
-		if (isMessageRow(row) && row.message.role === "user") {
-			const branchNode: BranchNode = { entryId: row.id, preview: previewOfMessage(row.message) };
+		const json = chain[i]!;
+		if (isMessageJson(json) && json.message.role === "user") {
+			const branchNode: BranchNode = { entryId: json.id, preview: previewOfMessage(json.message) };
 			// 结算上一个节点的落点：紧邻（中间没有行）时缺席，叶子落在问题自己身上。
 			if (lastUserNode !== undefined && i - 1 > lastUserAt) lastUserNode.tail = chain[i - 1]!.id;
 			branchNodeList.push(branchNode);
-			lastUser = row.id;
+			lastUser = json.id;
 			lastUserAt = i;
 			lastUserNode = branchNode;
 		}
 		// 链上的分叉：被走的孩子就是主 list 自己的延续，其余的各起一条路。挂载点在第一个问题
 		// 之前（对话以 assistant 开场的分叉）没有节点可挂，同样被丢弃。
-		const kids = reachingChildren(row);
+		const kids = reachingChildren(json);
 		if (kids.length > 1 && lastUser !== undefined) {
 			for (const kid of kids) {
 				if (!onChain.has(kid.id)) emitPath(kid, lastUser);
@@ -772,15 +820,15 @@ function branchGraphOf(rows: SessionRow[], leafId: string | null): BranchGraph {
 	return { main: branchNodeList, branches: branchListList };
 
 	/** 沿一条链外的路收集 user 节点：唯一的延续走下去，分叉处把孩子们另起成路。 */
-	function emitPath(sessionRow: SessionRow, attachTo: string): void {
+	function emitPath(sessionJson: SessionJson, attachTo: string): void {
 		const branchNodeList: BranchNode[] = [];
 		let attach = attachTo;
 		const seen = new Set<string>();
-		let current: SessionRow | undefined = sessionRow;
-		let lastVisited: SessionRow | undefined;
+		let current: SessionJson | undefined = sessionJson;
+		let lastVisited: SessionJson | undefined;
 		while (current !== undefined && !seen.has(current.id)) {
 			seen.add(current.id);
-			if (isMessageRow(current) && current.message.role === "user") {
+			if (isMessageJson(current) && current.message.role === "user") {
 				const branchNode: BranchNode = { entryId: current.id, preview: previewOfMessage(current.message) };
 				// 上一个节点的落点：走到本节点之前的那一行——紧邻则缺席。
 				const previous = branchNodeList.at(-1);
@@ -814,33 +862,164 @@ function branchGraphOf(rows: SessionRow[], leafId: string | null): BranchGraph {
 }
 
 // ============================================================================
+// 技能文本半（ADR-0042）：`SKILL.md` 的 frontmatter 折取与名字校验
+// ============================================================================
+
+/** 兜底描述的字符上限：没有 `description` 时取正文第一行，长句不留一整段。 */
+const MAX_FALLBACK_DESCRIPTION_CHARS = 400;
+
+/**
+ * 名字是不是一个可以当目录用的 skill 名。
+ *
+ * 名字来自 frontmatter，是手写文件里的一行：不带路径分隔符、不带 `..`，否则一个 `name` 就能把
+ * 加载指向另一个目录。前缀的字母数字约束让名字同时是一个安全的目录名（不能以 `.` 开头）。
+ */
+export function isValidSkillName(name: string): boolean {
+	return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes("..");
+}
+
+/**
+ * 解析一份 `SKILL.md`。
+ *
+ * `absPath` 是这份 `SKILL.md` 的绝对路径，由收集方传入——解析只折文本，不触盘、不认目录，
+ * 路径是读文件那一刻就知道的事实，进参数、原样放进返回值。
+ *
+ * `name` 必须由 frontmatter 声明——没写 `name` 的文件不是技能，返回 `undefined`（收集方静默跳过）。
+ * 正文为空的文件同样返回 `undefined`：空技能不是技能，进了清单也只是一个点了没反应的名字。
+ *
+ * 正文随返回值以 `content` 带回——这次读取本来就有它。带不带进最终记录是收集方按点名决定的事
+ * （只有被 `/名字` 点名的技能保留 `content`，其余当场剥掉）。
+ */
+export function parseSkillFile(text: string, absPath: string): Skill | undefined {
+	const { fields, body } = splitFrontmatter(text);
+	const content = body.trim();
+	if (content.length === 0) return undefined;
+	const name = firstLine(fields.get("name"));
+	if (name === undefined) return undefined;
+	const description = firstLine(fields.get("description")) ?? summaryOf(content);
+	return { name, description, absPath, content };
+}
+
+/** frontmatter 里的键 → 值（已去掉引号），正文是它之后的一切。 */
+function splitFrontmatter(text: string): { fields: Map<string, string>; body: string } {
+	const normalized = text.replace(/^\uFEFF/, "");
+	const lines = normalized.split(/\r?\n/);
+	// 第一行不是分隔线就不是 frontmatter：整份文件都是正文（也是合法的技能写法）。
+	if (lines[0]?.trim() !== "---") return { fields: new Map(), body: normalized };
+	const end = lines.findIndex((line, index) => index > 0 && (line.trim() === "---" || line.trim() === "..."));
+	// 未闭合的 frontmatter 按正文对待：不猜作者的意思，也不把一个坏文件折成空技能。
+	if (end === -1) return { fields: new Map(), body: normalized };
+	return { fields: parseFields(lines.slice(1, end)), body: lines.slice(end + 1).join("\n") };
+}
+
+/** `key: value` 的行。不认识的行忽略。 */
+function parseFields(lines: readonly string[]): Map<string, string> {
+	const fields = new Map<string, string>();
+	for (const line of lines) {
+		if (line.trim().length === 0 || line.trimStart().startsWith("#")) continue;
+		const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+		if (match === null) continue;
+		const rest = match[2]!.trim();
+		// YAML 的块标量开头（`|` / `>`）：不支持多行，整个键忽略——宁让描述退回正文兜底，不留一个 `>`。
+		if (rest.startsWith("|") || rest.startsWith(">")) continue;
+		fields.set(match[1]!.toLowerCase(), unquote(rest));
+	}
+	return fields;
+}
+
+/** 单行值两侧成对的引号去掉（YAML 里为了保住冒号、井号才写引号）。 */
+function unquote(value: string): string {
+	const first = value[0];
+	if ((first === '"' || first === "'") && value.length >= 2 && value.endsWith(first)) return value.slice(1, -1);
+	return value;
+}
+
+/** 一个值的第一行（这里只是 trim 与去空）。 */
+function firstLine(value: string | undefined): string | undefined {
+	const line = value?.trim();
+	return line === undefined || line.length === 0 ? undefined : line;
+}
+
+/**
+ * 没有 `description` 时的兜底：正文第一行有内容的文字，去掉标题的井号，超过上限截断。
+ *
+ * 清单是模型挑技能的唯一线索，所以宁可给一行正文，也不给一个只有名字、看不出做什么的条目。
+ */
+function summaryOf(body: string): string {
+	const line = body
+		.split("\n")
+		.map((candidate) => candidate.trim().replace(/^#+\s*/, ""))
+		.find((candidate) => candidate.length > 0);
+	if (line === undefined) return "";
+	return line.length > MAX_FALLBACK_DESCRIPTION_CHARS
+		? `${line.slice(0, MAX_FALLBACK_DESCRIPTION_CHARS - 1).trimEnd()}…`
+		: line;
+}
+
+// ============================================================================
+// 目录遍历与大小上限（项目指示与技能共用的存储政策）
+// ============================================================================
+
+/** 单份项目指示文件的大小上限：指示是指示，不是数据集。超了静默跳过。 */
+const MAX_PROJECT_INSTRUCTION_BYTES = 64 * 1024;
+
+/** 单份 `SKILL.md` 的大小上限：技能是指示，不是数据集。超了静默跳过。 */
+const MAX_SKILL_FILE_BYTES = 64 * 1024;
+
+/** 从文件系统根到 `start` 的各目录，含两端。项目指示按这个顺序拼接（根先、最近的后）。 */
+function ancestorsRootFirst(startInput: string): string[] {
+	const directories: string[] = [];
+	let absCurrent = resolve(startInput);
+	for (;;) {
+		directories.push(absCurrent);
+		const absParent = dirname(absCurrent);
+		if (absParent === absCurrent) break;
+		absCurrent = absParent;
+	}
+	return directories.reverse();
+}
+
+/** 一个技能根下的目录名，按字母序：同一个工作目录两次收集得到同一份顺序。缺失/读不了的根回答空表。 */
+async function skillDirectories(root: string): Promise<string[]> {
+	const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+	return entries
+		.filter((entry) => entry.isDirectory())
+		.map((entry) => entry.name)
+		.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// ============================================================================
 // 存储实现
 // ============================================================================
 
 /**
- * 会话文件对全家：AgentRepository（ADR-0036）的会话文件对那一半——全部方法，加上 hold 闸、
- * 已解析行索引与旧布局迁移。
+ * `AgentRepository` 的唯一实现：会话文件对、home JSON 文件族、tool-results 归档、项目指示收集、
+ * 技能收集与出生落点的目录校验，全部是这一个类上的方法。
  *
- * 构造收 store 目录（组合根从 settingsHome 翻译而来，spec §5.1），目录按需创建——第一次诞生写入
- * 时（appendMessage 的诞生半），构造时不建，生产 home 布局零变化。
+ * 构造收 agent home 与会话 store 目录（组合根从设置 home 翻译而来，spec §5.1）；会话目录按需创建
+ * ——第一次诞生写入时（appendMessage 的诞生半），构造时不建，生产 home 布局零变化。
  */
-export class SessionFileStore {
+export class AgentFileStore implements AgentRepository {
 	/** 会话文件对所在的扁平 store 目录——布局契约的声明半（AgentRepository.storeDir）。 */
 	readonly storeDir: string;
+
+	/** home JSON 文件族所在的 agent home（`sessions.json` / `models.json` / `tools.json` 的父目录）。 */
+	private readonly home: string;
+
+	/** 全局技能的根 `<home>/skills`：上级给的是 home，这个路径只拼一次（ADR-0042）。 */
+	private readonly globalSkillsDir: string;
 
 	/** 旧布局的惰性迁移只做一次：迁移过的 store 不再触碰遗留目录。 */
 	private migrated = false;
 
-	/**
-	 * 已解析行索引，按文件键控：`load` 整读一次、写路径原地增量更新一行，`branchGraph` /
-	 * `moveLeaf` / 记录动词的投影都从这里走，不再重复解析整份流。mtime+size 双校验——外面的手
-	 * 改（大小或时间变了）触发整读重建。这张表是易失簿记：重启即空、不落盘、随时可从磁盘重建
-	 * （ADR-0027 的「现算不存储」对它同样成立——它是读缓存的形状，不是第二份真相）。
-	 */
-	private readonly rowIndex = new Map<string, RowIndex>();
-
-	constructor(sessionFileStoreOptions: SessionFileStoreOptions) {
-		this.storeDir = sessionFileStoreOptions.storeDir;
+	constructor(agentFileStoreOptions: AgentFileStoreOptions) {
+		this.storeDir = agentFileStoreOptions.storeDir;
+		this.home = agentFileStoreOptions.home;
+		this.globalSkillsDir = join(agentFileStoreOptions.home, GLOBAL_SKILLS_DIR);
 	}
 
 	/** 旧布局迁移的惰性触发点：locate 与 getSessionPairList——两个否则会错过遗留配对的读取。 */
@@ -864,10 +1043,10 @@ export class SessionFileStore {
 	 * （readSnapshot / branchGraph）从不进闸；load 是冷路径唯一的入口，做 I/O 且可能
 	 * prune，所以进闸。
 	 *
-	 * 这张表是易失簿记——重启即空、不落盘、不可重建也不需重建（ADR-0023 修订：它自 SessionManager
-	 * 迁入，成为存储实现自己的簿记）。它同时也是**存储原语缺失税**：文件系统没有「存在才写」的原子
-	 * 原语（实证：`.scratch/fs-race-test/test.mjs`），「两个写入方不同时碰一对文件」只能靠一张进程内
-	 * 的计数表补出来。换成事务型存储的那天——方法变事务、调用方一字不动——这张表该跟着消失。
+	 * 这张表是易失簿记——重启即空、不落盘、不可重建也不需重建（ADR-0023 修订）。它同时也是
+	 * **存储原语缺失税**：文件系统没有「存在才写」的原子原语（实证：`.scratch/fs-race-test/test.mjs`），
+	 * 「两个写入方不同时碰一对文件」只能靠一张进程内的计数表补出来。换成事务型存储的那天——方法变
+	 * 事务、调用方一字不动——这张表该跟着消失。
 	 */
 	private readonly holds = new Map<string, { holds: number; closing?: Promise<void> }>();
 
@@ -913,51 +1092,22 @@ export class SessionFileStore {
 		}
 	}
 
-	// ---------------------------------------------------------------- 行索引的读写
+	// ---------------------------------------------------------------- 账本重放
 
-	/** 一份账本的已解析行索引：缓存命中（mtime+size 都没变）直接回答，否则整读重建。 */
-	private rowIndexOf(absJsonl: string): RowIndex {
-		const key = absPathKey(absJsonl);
-		const cached = this.rowIndex.get(key);
-		const stats = statSync(absJsonl);
-		if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached;
-		const index = buildRowIndex(parseJsonlFile(absJsonl), stats.mtimeMs, stats.size);
-		this.rowIndex.set(key, index);
-		return index;
-	}
-
-	/** 整读一份账本并种下索引（load 的读半）：没有结尾换行的最后一行会被下一次追加接上去。 */
-	private rowsFromDisk(absJsonl: string): SessionRow[] {
-		const index = this.rowIndexOf(absJsonl);
-		return index.rows;
-	}
-
-	/** 写路径的原地增量：一行落账后把索引推进一步，再补一次 stat 让 mtime+size 回到当前。 */
-	private pushRow(absJsonl: string, sessionRow: SessionRow): void {
-		const index = this.rowIndex.get(absPathKey(absJsonl));
-		if (index === undefined) return;
-		index.rows.push(sessionRow);
-		index.byId.set(sessionRow.id, sessionRow);
-		if (sessionRow.parentId !== null) {
-			index.childCounts.set(sessionRow.parentId, (index.childCounts.get(sessionRow.parentId) ?? 0) + 1);
-		}
-		index.leafId = isLeafRow(sessionRow)
-			? (sessionRow.leafId === null || index.byId.has(sessionRow.leafId) ? sessionRow.leafId : (sessionRow.parentId ?? null))
-			: sessionRow.id;
-		const stats = statSync(absJsonl);
-		index.mtimeMs = stats.mtimeMs;
-		index.size = stats.size;
+	/** 整读一份账本并建它的索引：每次调用都从盘上现读现析，读到的就是当前文件。 */
+	private readJsonIndex(absJsonl: string): JsonIndex {
+		return buildJsonIndex(parseJsonlFile(absJsonl));
 	}
 
 	/**
 	 * 诞生写入：两文件 `wx`、快照最后写（提交标记）——`appendMessage` 的诞生半与 `forkLedger` 的写
-	 * 目标半共用。目录不存在时创建；流写失败不留半对。写完种下行索引，让同一进程的下一次读免于重析。
+	 * 目标半共用。目录不存在时创建；流写失败不留半对。
 	 */
-	private createPairFiles(absJsonl: string, rows: readonly SessionRow[], sessionRecord: SessionRecord): void {
+	private createPairFiles(absJsonl: string, jsons: readonly SessionJson[], sessionRecord: SessionRecord): void {
 		mkdirSync(dirname(absJsonl), { recursive: true });
 		const fd = openSync(absJsonl, "wx");
 		try {
-			for (const row of rows) writeFileSync(fd, `${JSON.stringify(row)}\n`);
+			for (const json of jsons) writeFileSync(fd, `${JSON.stringify(json)}\n`);
 		} catch (error) {
 			// 没能落盘的流什么也不留下；下一次有闸门的写入从同一份内存日志重试诞生。
 			closeSync(fd);
@@ -973,11 +1123,9 @@ export class SessionFileStore {
 			closeSync(metaFd);
 		}
 		renameSync(absTemp, sessionRecordPath(absJsonl));
-		const stats = statSync(absJsonl);
-		this.rowIndex.set(absPathKey(absJsonl), buildRowIndex([...rows], stats.mtimeMs, stats.size));
 	}
 
-	// ---------------------------------------------------------------- 端口方法
+	// ---------------------------------------------------------------- 会话文件对（端口）
 
 	locate(id: string): string | undefined {
 		this.ensureStoreMigrated();
@@ -1004,7 +1152,7 @@ export class SessionFileStore {
 		const absJson = sessionRecordPath(absJsonl);
 		const id = basename(absJsonl, ".jsonl");
 		let sessionRecord: SessionRecord;
-		let sessionRowList: SessionRow[];
+		let sessionJsonList: SessionJson[];
 		try {
 			const held = this.holdingFileKey(absPathKey(absJsonl), id, () => {
 				if (!existsSync(absJsonl)) {
@@ -1012,24 +1160,24 @@ export class SessionFileStore {
 					if (existsSync(absJson)) pruneSessionFiles(absJson, absJsonl);
 					throw new UnknownSessionError(id);
 				}
-				let sessionRecord: SessionRecord;
+				let openedRecord: SessionRecord;
 				try {
-					sessionRecord = readStateFile(absJson);
+					openedRecord = readStateFile(absJson);
 				} catch {
 					pruneSessionFiles(absJson, absJsonl);
 					throw new UnknownSessionError(id);
 				}
-				const parsed = this.rowsFromDisk(absJsonl);
+				const parsed = parseJsonlFile(absJsonl);
 				if (parsed.length === 0) {
 					// 快照存在时条目流在法律上不能是空的：诞生是两边一起写的，空流就是半途夭折的配对。
 					// 和其他情况一样清掉。
 					pruneSessionFiles(absJson, absJsonl);
 					throw new UnknownSessionError(id);
 				}
-				return { record: sessionRecord, rows: parsed };
+				return { record: openedRecord, jsons: parsed };
 			});
 			sessionRecord = held.record;
-			sessionRowList = held.rows;
+			sessionJsonList = held.jsons;
 		} catch (error) {
 			// 撞闸（进闸时的 closing 在场）已经是正确的种类；其余的打开失败——契约 #2——也读作
 			// 「没有这个会话」。
@@ -1038,17 +1186,17 @@ export class SessionFileStore {
 		}
 		// `at` 的解析在 UnknownSessionError 的包裹之外：目标未知的 `Entry <id> not found` 与
 		// 「没有这个会话」是两种失败，调用方（getBranchTip 的问法）区分它们。
-		const leafId = this.resolveLoadLeaf(sessionRowList, at);
-		return { record: sessionRecord, view: projectView(sessionRowList, leafId) };
+		const leafId = this.resolveLoadLeaf(sessionJsonList, at);
+		return { record: sessionRecord, view: projectView(sessionJsonList, leafId) };
 	}
 
 	/** `at` 到叶子位置的解析：缺席即文件记录的位置；指名即该行（descend 时走到子树的 tip）。 */
-	private resolveLoadLeaf(rows: SessionRow[], at?: { id: string | null; descend?: boolean }): string | null {
-		if (at === undefined) return recordedLeaf(rows, indexById(rows));
+	private resolveLoadLeaf(jsons: SessionJson[], at?: { id: string | null; descend?: boolean }): string | null {
+		if (at === undefined) return recordedLeaf(jsons, indexById(jsons));
 		if (at.id === null) return null;
-		const byId = indexById(rows);
+		const byId = indexById(jsons);
 		if (!byId.has(at.id)) throw new Error(`Entry ${at.id} not found`);
-		return at.descend === true ? subtreeTip(byId, childrenIndex(rows), at.id) : at.id;
+		return at.descend === true ? subtreeTip(byId, childrenIndex(jsons), at.id) : at.id;
 	}
 
 	readSnapshot(absPath: string): SessionRecord {
@@ -1096,7 +1244,6 @@ export class SessionFileStore {
 			await closing;
 		} finally {
 			this.holds.delete(fileKey);
-			this.rowIndex.delete(fileKey);
 		}
 	}
 
@@ -1119,6 +1266,8 @@ export class SessionFileStore {
 		const resolved = resolvePath(absJsonl);
 		const absJson = sessionRecordPath(resolved);
 		const id = basename(resolved, ".jsonl");
+		// 视图挂在消息上的行地址只属于视图：盘上的地址是行自己的 `id`，正文不再重复一份。
+		const storedMessage = withoutEntryId(message);
 		// 诞生闸（ADR-0035 决定 6）：配对缺席且调用方记得自己尚未诞生时建对——先写行后写快照，
 		// 提交标记最后写。半途夭折的诞生留下未配对的半边，由 store 扫描清除而不是保留。
 		if (!existsSync(absJson)) {
@@ -1131,25 +1280,24 @@ export class SessionFileStore {
 				return { id: request.id, branched: false, at: Date.now(), created: false };
 			}
 			const timestamp = new Date().toISOString();
-			const messageRow: MessageRow = { type: "message", id: request.id, parentId: null, timestamp, message };
+			const messageJson: MessageJson = { type: "message", id: request.id, parentId: null, timestamp, message: storedMessage };
 			this.holdingFileKey(absPathKey(resolved), id, () => {
-				this.createPairFiles(resolved, [messageRow], request.record);
+				this.createPairFiles(resolved, [messageJson], request.record);
 			});
-			return { id: messageRow.id, branched: false, at: Date.parse(timestamp), created: true };
+			return { id: messageJson.id, branched: false, at: Date.parse(timestamp), created: true };
 		}
 		// 复活守卫先于闸（与今天同一顺序）：已诞生的会话的追加一律以提交标记在场为前提。
 		this.reviveGuard(resolved);
 		return this.holdingFileKey(absPathKey(resolved), id, (): SessionAppendResult => {
-			const index = this.rowIndexOf(resolved);
+			const index = this.readJsonIndex(resolved);
 			const parentId = index.leafId;
 			// 分支裁决在追加之前：原始孩子数（leaf 记录也算）说清这次追加是不是一条新的备选。
 			const branched = parentId !== null && (index.childCounts.get(parentId) ?? 0) > 0;
-			const rowId = index.byId.has(request.id) ? freshRowId(index.byId) : request.id;
+			const jsonId = index.byId.has(request.id) ? freshJsonId(index.byId) : request.id;
 			const timestamp = new Date().toISOString();
-			const messageRow: MessageRow = { type: "message", id: rowId, parentId, timestamp, message };
-			appendFileSync(resolved, `${JSON.stringify(messageRow)}\n`);
-			this.pushRow(resolved, messageRow);
-			return { id: messageRow.id, branched, at: Date.parse(timestamp), created: false };
+			const messageJson: MessageJson = { type: "message", id: jsonId, parentId, timestamp, message: storedMessage };
+			appendFileSync(resolved, `${JSON.stringify(messageJson)}\n`);
+			return { id: messageJson.id, branched, at: Date.parse(timestamp), created: false };
 		});
 	}
 
@@ -1160,74 +1308,74 @@ export class SessionFileStore {
 		const resolved = resolvePath(absJsonl);
 		this.reviveGuard(resolved);
 		return this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
-			const index = this.rowIndexOf(resolved);
-			const rowId = freshRowId(index.byId);
-			const compactionRow: CompactionRow = {
+			const index = this.readJsonIndex(resolved);
+			const jsonId = freshJsonId(index.byId);
+			const compactionJson: CompactionJson = {
 				type: "compaction",
-				id: rowId,
+				id: jsonId,
 				parentId: index.leafId,
 				timestamp: new Date().toISOString(),
 				summary: record.summary,
 				// firstKeptId 为 null 表示这次压缩不保留任何更早的行，检查点就是剩下的全部历史，
 				// 条目指向自己。
-				firstKeptEntryId: record.firstKeptId ?? rowId,
+				firstKeptEntryId: record.firstKeptId ?? jsonId,
 				tokensBefore: record.tokensBefore,
 				...(record.usage === undefined ? {} : { usage: record.usage }),
 			};
-			appendFileSync(resolved, `${JSON.stringify(compactionRow)}\n`);
-			this.pushRow(resolved, compactionRow);
-			return projectView(index.rows, compactionRow.id);
+			appendFileSync(resolved, `${JSON.stringify(compactionJson)}\n`);
+			index.jsons.push(compactionJson);
+			return projectView(index.jsons, compactionJson.id);
 		});
 	}
 
 	recordTrimmedArgs(absJsonl: string, record: { ids: readonly string[]; tokensBefore: number }): SessionLedgerView {
-		return this.recordStateRow(absJsonl, (rowId, parentId, timestamp) => ({
+		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
 			type: "trim_tool_call_arg",
-			id: rowId,
+			id: jsonId,
 			parentId,
 			timestamp,
 			trimmedEntryIds: [...record.ids],
 			tokensBefore: record.tokensBefore,
-		} satisfies TrimToolCallArgRow));
+		} satisfies TrimToolCallArgJson));
 	}
 
 	recordClearedResults(absJsonl: string, record: { ids: readonly string[]; tokensBefore: number }): SessionLedgerView {
-		return this.recordStateRow(absJsonl, (rowId, parentId, timestamp) => ({
+		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
 			type: "clear_tool_result",
-			id: rowId,
+			id: jsonId,
 			parentId,
 			timestamp,
 			clearedEntryIds: [...record.ids],
 			tokensBefore: record.tokensBefore,
-		} satisfies ClearToolResultRow));
+		} satisfies ClearToolResultJson));
 	}
 
 	recordUsage(absJsonl: string, record: { operation: string; model: string; usage: Usage }): SessionLedgerView {
-		return this.recordStateRow(absJsonl, (rowId, parentId, timestamp) => ({
+		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
 			type: "usage",
-			id: rowId,
+			id: jsonId,
 			parentId,
 			timestamp,
 			operation: record.operation,
 			model: record.model,
 			usage: record.usage,
-		} satisfies UsageRow));
+		} satisfies UsageJson));
 	}
 
-	/** 状态行的共同写法：生成 id、挂在当前叶子之下、追加、增量推进索引、返回重投影视图。 */
-	private recordStateRow(
+	/** 状态行的共同写法：生成 id、挂在当前叶子之下、追加、把新行补进这份重放、返回重投影视图。 */
+	private recordStateJson(
 		absJsonl: string,
-		build: (rowId: string, parentId: string | null, timestamp: string) => SessionRow,
+		build: (jsonId: string, parentId: string | null, timestamp: string) => SessionJson,
 	): SessionLedgerView {
 		const resolved = resolvePath(absJsonl);
 		this.reviveGuard(resolved);
 		return this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
-			const index = this.rowIndexOf(resolved);
-			const rowId = freshRowId(index.byId);
-			const row = build(rowId, index.leafId, new Date().toISOString());
-			appendFileSync(resolved, `${JSON.stringify(row)}\n`);
-			this.pushRow(resolved, row);
-			return projectView(index.rows, row.id);
+			const index = this.readJsonIndex(resolved);
+			const jsonId = freshJsonId(index.byId);
+			const json = build(jsonId, index.leafId, new Date().toISOString());
+			appendFileSync(resolved, `${JSON.stringify(json)}\n`);
+			index.jsons.push(json);
+			return projectView(index.jsons, json.id);
 		});
 	}
 
@@ -1235,53 +1383,52 @@ export class SessionFileStore {
 		const resolved = resolvePath(absJsonl);
 		this.reviveGuard(resolved);
 		return this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
-			const index = this.rowIndexOf(resolved);
+			const index = this.readJsonIndex(resolved);
 			let target: string | null;
 			if (id === null) {
 				target = null;
 			} else {
 				if (!index.byId.has(id)) throw new Error(`Entry ${id} not found`);
-				target = descend === true ? subtreeTip(index.byId, childrenIndex(index.rows), id) : id;
+				target = descend === true ? subtreeTip(index.byId, childrenIndex(index.jsons), id) : id;
 			}
 			// 已在位置不写：一串 no-op 移动不花任何文件，与 state setter 对自己的写入施加的守卫相同。
-			if (target === index.leafId) return projectView(index.rows, index.leafId);
-			const leafRow: LeafRow = {
+			if (target === index.leafId) return projectView(index.jsons, index.leafId);
+			const leafJson: LeafJson = {
 				type: "leaf",
-				id: freshRowId(index.byId),
+				id: freshJsonId(index.byId),
 				parentId: index.leafId,
 				timestamp: new Date().toISOString(),
 				leafId: target,
 			};
-			appendFileSync(resolved, `${JSON.stringify(leafRow)}\n`);
-			this.pushRow(resolved, leafRow);
-			return projectView(index.rows, target);
+			appendFileSync(resolved, `${JSON.stringify(leafJson)}\n`);
+			index.jsons.push(leafJson);
+			return projectView(index.jsons, target);
 		});
 	}
 
 	branchGraph(absJsonl: string): BranchGraph {
 		const resolved = resolvePath(absJsonl);
-		// 热读不进闸（与 readSnapshot 同一裁定）：索引的 mtime+size 校验回答「文件动没动」。
-		const index = this.rowIndexOf(resolved);
-		return branchGraphOf(index.rows, index.leafId);
+		// 热读不进闸（与 readSnapshot 同一裁定）：不缓存，每次从盘上现读现析。
+		const index = this.readJsonIndex(resolved);
+		return branchGraphOf(index.jsons, index.leafId);
 	}
 
 	loadHistoryPage(absJsonl: string, options: { before: string; limit: number }): SessionHistory {
 		const resolved = resolvePath(absJsonl);
-		// 热读不进闸（与 branchGraph 同一裁定）：索引的 mtime+size 校验回答「文件动没动」。
-		const index = this.rowIndexOf(resolved);
+		// 热读不进闸（与 branchGraph 同一裁定）：不缓存，每次从盘上现读现析。
+		const index = this.readJsonIndex(resolved);
 		if (!index.byId.has(options.before)) {
 			throw new Error(`Entry ${options.before} not found`);
 		}
 		// 游标所在行的祖先链（根→before，含两端）。这是**原始链**读法：行按文件里写下的原样交付，
 		// 投影（切口、清空、截短）在这里一步也不发生——会话历史浏览说的是写过的，不是发过的。
-		const chain = chainOf(index.rows, index.byId, options.before);
+		const chain = chainOf(index.jsons, index.byId, options.before);
 		// 链的最后一行是 before 自己；页取它之前的消息行里最靠近 before 的 limit 条。
-		const messageRowList = chain.slice(0, -1).filter(isMessageRow);
-		const start = Math.max(0, messageRowList.length - options.limit);
-		const pageRowList = messageRowList.slice(start);
+		const messageJsonList = chain.slice(0, -1).filter(isMessageJson);
+		const start = Math.max(0, messageJsonList.length - options.limit);
+		const pageJsonList = messageJsonList.slice(start);
 		return {
-			messageList: pageRowList.map((row) => row.message),
-			entryIdList: pageRowList.map((row) => row.id),
+			messageList: pageJsonList.map((json) => ({ ...json.message, id: json.id })),
 			hasMore: start > 0,
 		};
 	}
@@ -1293,12 +1440,12 @@ export class SessionFileStore {
 		// 错误拒绝，空源与未知 id 由这里拼出指名了源的那两句话。
 		const absSource = absSourceJsonl.endsWith(".json") ? sessionJsonlPath(absSourceJsonl) : absSourceJsonl;
 		const sourceMeta = readStateFile(sessionRecordPath(absSource));
-		const sourceRows = parseJsonlFile(absSource);
-		if (sourceRows.length === 0) {
+		const sourceJsons = parseJsonlFile(absSource);
+		if (sourceJsons.length === 0) {
 			throw new Error(`Cannot fork: source session file is empty or invalid: ${absSourceJsonl}`);
 		}
 
-		const branch = atId === null ? sourceRows : chainOf(sourceRows, indexById(sourceRows), atId);
+		const branch = atId === null ? sourceJsons : chainOf(sourceJsons, indexById(sourceJsons), atId);
 		if (atId !== null && branch.length === 0) {
 			throw new Error(`Session ${sourceMeta.id} has no entry ${atId}`);
 		}
@@ -1312,5 +1459,133 @@ export class SessionFileStore {
 
 	mtimeOf(absJsonl: string): number {
 		return statSync(resolvePath(absJsonl)).mtimeMs;
+	}
+
+	// ---------------------------------------------------------------- home JSON 文件族
+
+	read(file: string): Record<string, unknown> | undefined {
+		const absPath = join(this.home, file);
+		let text: string;
+		try {
+			text = readFileSync(absPath, "utf8");
+		} catch (error) {
+			// 文件缺失是正常的首次运行。其余任何情况——权限、挡在路上的目录——都是真实的失败，不得以
+			// 「未配置设置」的形态抵达调用方。
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+			throw error;
+		}
+
+		// trim 顺带去掉 UTF-8 BOM——Windows 编辑器会写它，而 `JSON.parse` 拒绝它。空文件是一个空层。
+		const trimmed = text.trim();
+		if (trimmed === "") return {};
+
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch (error) {
+			throw new Error(`${absPath} is not valid JSON: ${(error as Error).message}`);
+		}
+		if (!isRecord(parsed)) throw new Error(`${absPath} must hold a JSON object`);
+		return parsed;
+	}
+
+	write(file: string, layer: Record<string, unknown>): void {
+		const absPath = join(this.home, file);
+		// 原子落盘：写同目录的 temp 文件再 rename 盖上去（temp 名带 pid，防多进程撞名）——读者要么
+		// 看到旧文件要么看到新文件，绝不会看到写到一半的。目录不存在时创建它。
+		mkdirSync(dirname(absPath), { recursive: true });
+		const absTemp = `${absPath}.${process.pid}.tmp`;
+		const fd = openSync(absTemp, "wx");
+		try {
+			writeFileSync(fd, `${JSON.stringify(layer, null, "\t")}\n`);
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(absTemp, absPath);
+	}
+
+	// ---------------------------------------------------------------- tool-results 归档（只写）
+
+	writeIfAbsent(absPath: string, text: string): boolean {
+		// 归档挨着 result 所谈论的文件（工作目录之下的 `.my-agent/tool-results/<session id>/`），
+		// 路径推导留在 domain 的 context 包；这里只管「不存在才写 + mkdir，失败 false 回落硬截断」。
+		try {
+			if (!existsSync(absPath)) {
+				mkdirSync(dirname(absPath), { recursive: true });
+				writeFileSync(absPath, text, "utf8");
+			}
+		} catch {
+			return false;
+		}
+		return true;
+	}
+
+	// ---------------------------------------------------------------- 项目指示收集
+
+	async collect(cwd: string): Promise<ProjectInstructionFile[]> {
+		const projectInstructionFileList: ProjectInstructionFile[] = [];
+		// 认哪些名字由 domain 的 `PROJECT_INSTRUCTION_FILES` 决定；遍历是根先、最近的后——拼装
+		// prompt 时后到的条目盖过先前的。单文件过大或读不出来时静默跳过。
+		for (const absDirectory of ancestorsRootFirst(cwd)) {
+			for (const relativePath of PROJECT_INSTRUCTION_FILES) {
+				const absPath = join(absDirectory, relativePath);
+				const info = await stat(absPath).catch(() => undefined);
+				if (!info?.isFile() || info.size > MAX_PROJECT_INSTRUCTION_BYTES) continue;
+				const content = await readFile(absPath, "utf8").catch(() => undefined);
+				if (content === undefined || content.trim().length === 0) continue;
+				projectInstructionFileList.push({ absPath, content: content.trim() });
+			}
+		}
+		return projectInstructionFileList;
+	}
+
+	// ---------------------------------------------------------------- 技能收集（ADR-0042）
+
+	async collectSkills(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]> {
+		// 根按优先级排：每一层祖先的项目级在前（近的在前），全局最后。作用域只是这个顺序，不进记录。
+		const roots: string[] = [];
+		for (const directory of ancestorsRootFirst(cwd).reverse()) {
+			roots.push(join(directory, PROJECT_SKILLS_DIR));
+		}
+		roots.push(this.globalSkillsDir);
+
+		const seen = new Set<string>();
+		const skillList: Skill[] = [];
+		for (const root of roots) {
+			for (const name of await skillDirectories(root)) {
+				const absPath = join(root, name, SKILL_FILE_NAME);
+				const skill = await this.readSkill(absPath, designatedNames);
+				if (skill === undefined || !isValidSkillName(skill.name) || seen.has(skill.name)) continue;
+				seen.add(skill.name);
+				skillList.push(skill);
+			}
+		}
+		return skillList;
+	}
+
+	/** 读一份 `SKILL.md` 并解析；文件不存在、超上限、读不出、正文为空或没写 `name` 都回答 undefined（静默跳过）。 */
+	private async readSkill(absPath: string, designatedNames?: ReadonlySet<string>): Promise<Skill | undefined> {
+		const info = await stat(absPath).catch(() => undefined);
+		if (!info?.isFile() || info.size > MAX_SKILL_FILE_BYTES) return undefined;
+		const text = await readFile(absPath, "utf8").catch(() => undefined);
+		if (text === undefined) return undefined;
+		const skill = parseSkillFile(text, absPath);
+		if (skill === undefined) return undefined;
+		// 点名的技能带正文（解析同一次读取带回），没点名的当场剥掉：记录里只留被点名技能的正文。
+		if (designatedNames === undefined || !designatedNames.has(skill.name)) delete skill.content;
+		return skill;
+	}
+
+	// ---------------------------------------------------------------- 出生落点的目录校验（ADR-0065、ADR-0068）
+
+	async directoryStatus(absPath: string): Promise<"directory" | "missing" | "not-a-directory"> {
+		// `stat` 的任何失败都折进 `missing`（权限、悬空链接之类读不出的路径与真的不存在同一个答案）
+		// ——判定方只需要知道「目录不在」这一个事实。
+		try {
+			const stats = await stat(absPath);
+			return stats.isDirectory() ? "directory" : "not-a-directory";
+		} catch {
+			return "missing";
+		}
 	}
 }

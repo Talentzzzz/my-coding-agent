@@ -14,6 +14,9 @@ smoke-session / sessions / subscribe / approval-queue / approval-recovery 绿。
 「交棒之前、入口的 `runFromStart`」；「先写后回显」、`InputWriteError`、202 的措辞与「失败不把出生写成
 会话」全部不变；本篇「第一条 user 消息在第一次 drain 时让文件出现」的说法改为「在进入循环之前」。
 
+注记（2026-11-30）：那个写者不再是独立方法——`runFromStart` 并入入口 `startRun`（[0093](0093-start-inlined-into-the-entry.md)）；
+位置（交棒之前）与上面两条不变。
+
 ## 背景
 
 ADR-0002 把「运行中接受的 prompt」从「接受即落盘」改到「取走点落盘」，但给启动运行的那条 prompt 留了

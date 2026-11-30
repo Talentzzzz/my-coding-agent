@@ -1,5 +1,6 @@
 import { createSessionAgent } from "@my-agent/domain";
-import { AgentFileStore, createModelPort } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
+import { createModelPort } from "@my-agent/infra/llm";
 import {
 	createServer,
 	createRoutes,

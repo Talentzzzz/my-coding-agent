@@ -54,18 +54,13 @@ export function isCacheProbablyExpired(messages: readonly Message[], stamps: rea
  * 答案是行 id 而不是重写后的会话记录，因为清空是被记录的，不是在这里应用的：调用方写记录，施加半
  * （infra 的投影）清空它指名的内容，恢复的进程由此读到同一个视图，不必重新决定任何事。
  */
-export function clearableToolResultIds(
-	messages: readonly Message[],
-	messageIds: readonly (string | null)[],
-): string[] {
+export function clearableToolResultIds(messages: readonly Message[]): string[] {
 	const candidates: string[] = [];
-	for (let index = 0; index < messages.length; index++) {
-		const message = messages[index]!;
+	for (const message of messages) {
 		if (refetchableToolName(message) === undefined) continue;
-		const id = messageIds[index];
-		if (id === null || id === undefined) continue;
+		if (message.id === undefined) continue;
 		if (isCleared(message)) continue;
-		candidates.push(id);
+		candidates.push(message.id);
 	}
 	return candidates.slice(0, Math.max(0, candidates.length - KEPT_TOOL_RESULTS));
 }

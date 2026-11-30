@@ -12,6 +12,7 @@
 			"@my-agent/app": ["./packages/app/src/index.ts"],
 			"@my-agent/trigger": ["./packages/trigger/src/index.ts"],
 			"@my-agent/infra": ["./packages/infra/src/index.ts"],
+			"@my-agent/infra/llm": ["./packages/infra/src/llm/index.ts"],
 			"@my-agent/domain": ["./packages/domain/src/index.ts"],
 			"@my-agent/domain/tool": ["./packages/domain/src/agent/tool/index.ts"]
 		}

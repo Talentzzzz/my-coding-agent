@@ -1147,6 +1147,9 @@ try {
 	await until(() => badArgsRig.agent.snapshot(badArgsRig.sessionId).phase === "idle", 10_000);
 
 	// 不是一次快照：这一轮里通道上的**每一帧**都不得报出待审批，整轮结束后也没有留下问题。
+	// 先等这一轮的收尾状态帧（phase 回到 idle）：快照说 idle 只代表服务端写完了，帧到客户端还有一个
+	// 排空的距离；把「读得太早」当成「一帧都没有」，这条断言就会在更快的运行上随机失败。
+	await wire.waitFor(badArgsRig.sessionId, (message) => message.type === "status" && message.phase === "idle", 5_000);
 	const laneStatusList = statusesOf(wire, badArgsRig.sessionId);
 	check(
 		"no approval question ever appeared on the lane",

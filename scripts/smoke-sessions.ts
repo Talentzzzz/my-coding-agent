@@ -96,8 +96,13 @@ function call(method: string, url: string, body?: unknown): Promise<{ status: nu
 }
 
 /** Entry ids in file order, for comparing a fork against the branch it copied. */
-function ids(entries: readonly (string | null)[]): string {
+function ids(entries: readonly (string | null | undefined)[]): string {
 	return entries.map((entry) => entry ?? "").join(",");
+}
+
+/** The entry ids riding on a session's messages, in branch order. */
+function entryIdsOf(session: Session): (string | undefined)[] {
+	return session.messages.map((message) => message.id);
 }
 
 /** The messages of a session's current branch, which is what a provider would be sent. */
@@ -163,7 +168,7 @@ function bagOf(agent: Agent, id: string): Session {
 function birthEntryId(session: Session): string {
 	const index = session.messages.findIndex((message) => message.role === "user");
 	if (index < 0) throw new Error("no user entry in the ledger");
-	return session.messageIds[index] ?? "";
+	return session.messages[index]?.id ?? "";
 }
 
 /** Poll until `ready` holds, and report whether it did, so no test guesses at a reap's timing. */
@@ -294,7 +299,9 @@ try {
 	const parentBag = bagOf(agent, parentId);
 	// The branch the fork copied, as the bag answers it: the prefix through the fork point (ADR-0035
 	// 之后树导航住 infra，分支的前缀由对齐的消息行 id 作答)。
-	const branchPrefix = parentBag.messageIds.slice(0, parentBag.messageIds.indexOf(entryOne) + 1);
+	const branchPrefix = parentBag.messages
+		.slice(0, parentBag.messages.findIndex((message) => message.id === entryOne) + 1)
+		.map((message) => message.id);
 	check("the fork is a new session id", forkedId !== parentId, `${forkedId} vs ${parentId}`);
 	check(
 		"it holds the prefix through that message",
@@ -303,13 +310,13 @@ try {
 	);
 	check(
 		"with the same entry ids",
-		ids(forkedFile.messageIds) === ids(branchPrefix),
-		`${ids(forkedFile.messageIds)} vs ${ids(branchPrefix)}`,
+		ids(entryIdsOf(forkedFile)) === ids(branchPrefix),
+		`${ids(entryIdsOf(forkedFile))} vs ${ids(branchPrefix)}`,
 	);
 	check(
 		"and the message entry ids line up",
-		JSON.stringify(forkedFile.messageIds) === JSON.stringify([entryOne]),
-		JSON.stringify(forkedFile.messageIds),
+		JSON.stringify(entryIdsOf(forkedFile)) === JSON.stringify([entryOne]),
+		JSON.stringify(entryIdsOf(forkedFile)),
 	);
 	check("its leaf is that entry's id", forkedFile.leafId === entryOne, String(forkedFile.leafId));
 	check(
@@ -320,7 +327,7 @@ try {
 
 	process.stdout.write("forking without an entry copies the whole log\n");
 	const whole = fillSession(store.forkFrom(parentFile, null).sessionFileAbsPath, settingsDefaults);
-	check("every entry came with it", ids(whole.messageIds) === ids(parentBag.messageIds));
+	check("every entry came with it", ids(entryIdsOf(whole)) === ids(entryIdsOf(parentBag)));
 	check("and the session matches", messagesOf(whole).length === messagesOf(bagOf(agent, parentId)).length);
 	check("its leaf is the source's leaf", whole.leafId === bagOf(agent, parentId).leafId);
 
@@ -616,7 +623,6 @@ try {
 		// Everything the session file can answer must be identical; only what a loop answers may differ.
 	const fromLog = [
 		"messages",
-		"messageEntryIds",
 		"branchGraph",
 		"leafId",
 			"title",

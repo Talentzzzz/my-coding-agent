@@ -65,7 +65,6 @@ function resultMessage(callId: string, toolName: string, text: string, at: numbe
 function checkViewAligned(label: string, session: Session, sessionLedgerView: SessionLedgerView): void {
 	const mismatches: string[] = [];
 	if (JSON.stringify(session.messages) !== JSON.stringify(sessionLedgerView.messages)) mismatches.push("messages");
-	if (JSON.stringify(session.messageIds) !== JSON.stringify(sessionLedgerView.messageIds)) mismatches.push("messageIds");
 	if (JSON.stringify(session.stamps) !== JSON.stringify(sessionLedgerView.stamps)) mismatches.push("stamps");
 	if (session.leafId !== sessionLedgerView.leafId) mismatches.push("leafId");
 	if (JSON.stringify(session.usageRecords) !== JSON.stringify(sessionLedgerView.usageRecords)) mismatches.push("usageRecords");
@@ -112,7 +111,7 @@ try {
 		checkViewAligned("截短之后，重放与袋逐字段一致", session, view);
 		check("截短已施加于视图（正文成了通知）", JSON.stringify(view.messages).includes("... [truncated] ..."));
 	}
-	sessionManager.adoptView(session, sessionStore.recordClearedResults(session.sessionFileAbsPath!, { ids: [session.messageIds[3] ?? ""], tokensBefore: 90 }));
+	sessionManager.adoptView(session, sessionStore.recordClearedResults(session.sessionFileAbsPath!, { ids: [session.messages[3]?.id ?? ""], tokensBefore: 90 }));
 	{
 		const view = sessionStore.load(session.sessionFileAbsPath!).view;
 		checkViewAligned("清空之后，重放与袋逐字段一致", session, view);
@@ -120,20 +119,20 @@ try {
 	}
 	sessionManager.adoptView(session, sessionStore.recordCompaction(session.sessionFileAbsPath!, {
 		summary: "两轮问答的摘要",
-		firstKeptId: session.messageIds[4] ?? "",
+		firstKeptId: session.messages[4]?.id ?? "",
 		tokensBefore: 80,
 	}));
 	{
 		const view = sessionStore.load(session.sessionFileAbsPath!).view;
 		checkViewAligned("压缩之后，重放与袋逐字段一致", session, view);
 		check("切口已施加于视图（检查点领跑，第一问折进摘要）", view.messages.length === 2 && JSON.stringify(view.messages[0]).includes("两轮问答的摘要"));
-		check("检查点投影的消息行 id 为 null", view.messageIds[0] === null);
+		check("检查点投影的摘要消息没有自己的行 id", view.messages[0]?.id === undefined);
 	}
 
-	// 叶子移动：移叶是「记录 + 视图」，袋跟着返回的视图走。目标取视图里第一个非 null 的行 id
-	//（检查点投影出的消息没有自己的行）。
+	// 叶子移动：移叶是「记录 + 视图」，袋跟着返回的视图走。目标取视图里第一个带行 id 的消息
+	//（检查点投影出的摘要消息没有自己的行）。
 	sessionManager.appendMessage(session, userMessage("分支上的第三问", 6));
-	const rewindTarget = session.messageIds.find((id) => id !== null) ?? "";
+	const rewindTarget = session.messages.find((message) => message.id !== undefined)?.id ?? "";
 	const branchedLeaf = sessionManager.branch(session, rewindTarget, true);
 	{
 		const view = sessionStore.load(session.sessionFileAbsPath!).view;
@@ -195,7 +194,7 @@ try {
 			"切口已施加（检查点领跑，第一问折进摘要，进行中的问题保留）",
 			session.messages.length === 2 &&
 				JSON.stringify(session.messages[0]).includes("canned 摘要正文") &&
-				session.messageIds[0] === null &&
+				session.messages[0]?.id === undefined &&
 				session.messages[1]?.role === "user",
 			JSON.stringify(session.messages.map((message) => message.role)),
 		);
@@ -256,11 +255,12 @@ try {
 	sessionStore.forkLedger(forkParent.sessionFileAbsPath!, forkTarget, f1, forkState);
 	{
 		const forked = fillSession(forkTarget, sessionStore);
-		check("fork 的视图是源在 fork 点上的前缀", forked.messages.length === 1 && forked.messageIds.join() === f1);
+		check("fork 的视图是源在 fork 点上的前缀", forked.messages.length === 1 && forked.messages[0]?.id === f1);
 		checkViewAligned("fork 的袋与它的重放一致", forked, sessionStore.load(forkTarget).view);
 		// 未知 fork 点沿老回落：指名不到的 id 读作「从最后一行走」，复制整份日志——报错文案只为
-		// 空源保留（配对在法律上不可能有空流，这是对损坏文件的防御）。
-		const againTarget = `${forkTarget}.again`;
+		// 空源保留（配对在法律上不可能有空流，这是对损坏文件的防御）。目标必须是正常的 `.jsonl`
+		// 地址：文件对按 stem 配对，`<stem>.jsonl` 与 `<stem>.json` 才是一对。
+		const againTarget = join(storeRoot, `${"f".repeat(8)}-fork-target-again.jsonl`);
 		sessionStore.forkLedger(forkParent.sessionFileAbsPath!, againTarget, "no-such-row", forkState);
 		const whole = fillSession(againTarget, sessionStore);
 		check("未知 fork 点沿老回落复制整份日志", whole.messages.length === forkParent.messages.length);

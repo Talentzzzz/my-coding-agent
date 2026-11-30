@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import type { Tool, ToolResult, ToolUpdateCallback } from "../types.ts";
+import type { Tool, ToolResult } from "../types.ts";
 import { Type, type Static } from "typebox";
 import { DEFAULT_BASH_SETTINGS, type BashSettings } from "../types.ts";
 import { defaultLauncher } from "./shell.ts";
@@ -9,7 +9,6 @@ import type { BashHooks } from "../types.ts";
 import { textResult, throwIfAborted } from "../types.ts";
 
 const MAX_CAPTURE_BYTES = 256 * 1024;
-const UPDATE_INTERVAL_MS = 150;
 
 const parameters = Type.Object({
 	command: Type.String({ description: "Shell command to run, starting in the working directory" }),
@@ -28,27 +27,28 @@ const parameters = Type.Object({
 export type BashParams = Static<typeof parameters>;
 
 /**
- * `bash` 在工作目录里运行一条命令并流式输出。
+ * `bash` 在工作目录里运行一条命令，跑完把合并后的输出交回（ADR-0091：执行中途不上报进度）。
  *
  * 从那里启动（而不是 server 进程自己的工作目录）让 `git status`、`npm test` 之类始终指向用户正在
  * 谈论的项目。没有任何东西限制命令：用 `cd` 走出目录的命令是用户要求的命令，工具对此没有第二
  * 意见。
  *
  * 目录随 `run`、超时随本次调用的配置（`config`）而来，两者都不随实例：一个 `bash` 服务所有
- * session 和所有目录，配置由 `ToolManager` 按 `settingsKey` 每次现读现切，所以设置面板与手编的
- * 改动无需任何重建就能到达下一次调用。不带配置的调用——直接驱动工具的测试——按默认值运行。
+ * session 和所有目录，配置由 `ToolManager` 按工具名每次现读现切（本工具只声明 `needsConfig`），
+ * 所以设置面板与手编的改动无需任何重建就能到达下一次调用。不带配置的调用——直接驱动工具的测试
+ * ——按默认值运行。
  */
 export function createBashTool(): Tool<typeof parameters, unknown, BashSettings> {
 	return {
 		name: "bash",
-		settingsKey: "bash",
+		needsConfig: true,
 		label: "Bash",
 		description:
 			"Run a shell command from the working directory and return its combined output. Use for tests, builds, git, and package managers.",
 		parameters,
 		executionMode: "sequential",
-		async execute(_toolCallId, params, cwd, config, signal, onUpdate) {
-			return runBash(cwd, params, { signal, onUpdate }, config);
+		async execute(_toolCallId, params, cwd, config, signal) {
+			return runBash(cwd, params, { signal }, config);
 		},
 	};
 }
@@ -73,23 +73,14 @@ export async function runBash(
 
 		let output = "";
 		let captured = 0;
-		let lastUpdate = 0;
 		let settled = false;
 		let timedOut = false;
 
-		const publish = (): void => {
-			bashHooks.onUpdate?.(textResult(output.length > 0 ? output : "(no output yet)"));
-		};
 		const collect = (chunk: Buffer): void => {
 			if (captured >= MAX_CAPTURE_BYTES) return;
 			const text = chunk.toString("utf8");
 			captured += text.length;
 			output += text;
-			const now = Date.now();
-			if (now - lastUpdate >= UPDATE_INTERVAL_MS) {
-				lastUpdate = now;
-				publish();
-			}
 		};
 
 		child.stdout?.on("data", collect);
@@ -143,7 +134,5 @@ export async function runBash(
 				}),
 			);
 		});
-
-		publish();
 	});
 }

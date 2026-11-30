@@ -279,23 +279,6 @@ function applySessionEvent(viewState: ViewState, agentSessionEvent: AgentSession
 				running: true,
 				waiting: false,
 			}) };
-		case "tool_execution_update": {
-			// 输出也走增量：服务端在文本单纯往后长的时候只发新到达的字符（见 `textDelta`），卡片
-			// 把它接在已有的输出后面；没有 `textDelta` 的帧是完整快照，照旧整段替换。
-			const output =
-				agentSessionEvent.textDelta === undefined
-					? contentToText(agentSessionEvent.partialResult)
-					: toolOutputOf(viewState.items, agentSessionEvent.toolCallId) + agentSessionEvent.textDelta;
-			return { ...viewState, items: upsertTool(viewState.items, agentSessionEvent.toolCallId, {
-				toolCallId: agentSessionEvent.toolCallId,
-				toolName: agentSessionEvent.toolName,
-				args: agentSessionEvent.args,
-				output,
-				isError: false,
-				running: true,
-				waiting: false,
-			}) };
-		}
 		case "tool_execution_end":
 			// 循环的结束事件指名调用及其结果，但没有发起调用时的参数，所以参数留在开始事件放置它们
 			// 的地方：卡片继续指名它运行了什么。
@@ -406,8 +389,8 @@ function applySessionEvent(viewState: ViewState, agentSessionEvent: AgentSession
  */
 export function prependHistoryPage(viewState: ViewState, sessionHistory: SessionHistory): ViewState {
 	let pageItemList: Item[] = [];
-	for (let index = 0; index < sessionHistory.messageList.length; index += 1) {
-		pageItemList = replayMessage(pageItemList, sessionHistory.messageList[index]!, sessionHistory.entryIdList[index]!);
+	for (const message of sessionHistory.messageList) {
+		pageItemList = replayMessage(pageItemList, message);
 	}
 	if (!viewState.streaming) pageItemList = settleCards(pageItemList);
 	return {
@@ -415,7 +398,7 @@ export function prependHistoryPage(viewState: ViewState, sessionHistory: Session
 		items: [...pageItemList, ...viewState.items],
 		history: {
 			hasMore: sessionHistory.hasMore,
-			oldestEntryId: sessionHistory.entryIdList[0] ?? null,
+			oldestEntryId: sessionHistory.messageList[0]?.id ?? null,
 		},
 		historyLoading: undefined,
 	};
@@ -445,9 +428,9 @@ function dropStreamingAssistant(items: Item[]): Item[] {
 
 function itemsFromSnapshot(sessionSnapshot: SessionSnapshot): Item[] {
 	let itemList: Item[] = [];
-	sessionSnapshot.messages.forEach((message, index) => {
-		itemList = replayMessage(itemList, message, sessionSnapshot.messageEntryIds?.[index] ?? undefined);
-	});
+	for (const message of sessionSnapshot.messages) {
+		itemList = replayMessage(itemList, message);
+	}
 	// 进行中的会话会以它此刻正在写的消息作答，存储还没有它；冷读取从不携带。画出它是让一个在运行
 	// 中途接入的窗口，能显示后续 delta 将要续写的那句话的开头。
 	if (sessionSnapshot.partial !== undefined) {
@@ -479,8 +462,10 @@ function itemsFromSnapshot(sessionSnapshot: SessionSnapshot): Item[] {
  * `toolResult` 消息。那个配对就是全部的修复：只重建消息的重放会在重开时丢掉整个工具过程，而不
  * 只是结果。
  */
-function replayMessage(items: Item[], message: unknown, entryId: string | null | undefined): Item[] {
-	items = upsertMessage(items, message, true, entryId);
+function replayMessage(items: Item[], message: unknown): Item[] {
+	// 消息自己带着账本行的地址（`Message.id`）；摘要消息没有，于是它没有 fork 席位。
+	const entryId = (message as { id?: unknown }).id;
+	items = upsertMessage(items, message, true, typeof entryId === "string" ? entryId : undefined);
 	const record = message as { role?: unknown; content?: unknown };
 	if (record.role === "toolResult") return replayResult(items, message);
 	if (!Array.isArray(record.content)) return items;
@@ -825,23 +810,6 @@ function upsertTool(items: Item[], toolCallId: string, patch: Partial<ToolCard> 
 		return updated;
 	}
 	return [...items, { kind: "tools", id: `tools:${toolCallId}`, cards: [toolCard] }];
-}
-
-/**
- * 一个工具卡片此刻展示的输出；卡片还没出现时为空串。
- *
- * 只给带 `textDelta` 的帧用：那一帧只携带要追加的字符，而接在谁后面必须问状态本身。从尾部开始
- * 找——执行中的卡片就在最后那一组里，和 {@link indexOfMessage} 一个道理。卡片不在（窗口在调用
- * 开始之后才接入）就是空串，于是只画出后缀，而 `tool_execution_end` 的全量结果随后覆盖它。
- */
-function toolOutputOf(items: Item[], toolCallId: string): string {
-	for (let index = items.length - 1; index >= 0; index -= 1) {
-		const item = items[index]!;
-		if (item.kind !== "tools") continue;
-		const card = item.cards.find((candidate) => candidate.toolCallId === toolCallId);
-		if (card !== undefined) return card.output;
-	}
-	return "";
 }
 
 /** 一份报告可能携带的行种类；其他任何东西都不是这个客户端理解的报告。 */
