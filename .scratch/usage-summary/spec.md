@@ -1,7 +1,7 @@
 # 用量汇总：视图只带几个数，不保留明细数组
 
-Status: ready
-日期：2026-11-30
+Status: done
+日期：2026-11-30（六张票全部 resolved：01 核心 / 02 窗口 / 03 夹具 / 04 文档 / 05 全量验收 / 06 code-review 修复）
 范围：domain / infra / web 的 usage 形状与消费点；不改 `.jsonl` 行格式。
 
 ## 一句话

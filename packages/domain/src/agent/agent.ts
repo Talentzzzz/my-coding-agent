@@ -69,7 +69,14 @@ import type {
 	UsageTotals,
 	UserContent,
 } from "./types.ts";
-import { DEFAULT_MODE_NAME, SESSION_BASELINE_TAIL_LIMIT, describeToolCall, requestMessagesOf } from "./types.ts";
+import {
+	addUsageSummary,
+	DEFAULT_MODE_NAME,
+	describeToolCall,
+	EMPTY_USAGE_SUMMARY,
+	requestMessagesOf,
+	SESSION_BASELINE_TAIL_LIMIT,
+} from "./types.ts";
 import type { RetrySettings } from "./model-wire.ts";
 import { ContextManager } from "./context/manager.ts";
 import { estimateTextTokens } from "./context/tokens.ts";
@@ -3375,31 +3382,24 @@ export function resolveSettings(
 // 纯函数，这正是意义所在：不构建 `Agent`、不读文件系统、不触碰任何循环。活的 session 从自己循环
 // 正在做的事回答，而本进程*没有*在跑的 session 仅凭 session 文件回答。形状半（`UsageTotals` /
 // `PendingApproval` / `SessionSnapshot` / `SnapshotInput`）住根 types.ts 的编排节（ADR-0033 类型
-// 归拢），本节只有运行期值。快照直读袋（ADR-0035）：messages / usageRecords 都是袋自己的数组，
-// 消息自己带着行地址（`Message.id`），条目级的解包（`entryUsage`）随视图下沉 infra。
+// 归拢），本节只有运行期值。快照直读袋（ADR-0035）：messages / usage 都是袋自己的，messages 里每条
+// 消息自己带着行地址（`Message.id`），条目级的解包（`entryUsage`）随视图下沉 infra。用量汇总由
+// infra 在重放时折好（ADR-0098），本节只把 `contextTokens` / `contextWindow` 补上去。
 //
 // `addUsage` / `EMPTY_USAGE` 出包门面：窗口客户端在 `turn_end` 上按同一个加法增量折 usage（经 case
 // 的 protocol 网关），它的数与服务端的总额对得上，正因为这是同一个函数。
 
 export const EMPTY_USAGE: UsageTotals = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	cost: 0,
+	...EMPTY_USAGE_SUMMARY,
 	contextTokens: 0,
 	contextWindow: 0,
 };
 
-/** 把一条 assistant 消息的 usage 并进会话总计。 */
+/** 把一条 assistant 消息的 usage 并进会话总计：汇总半沿用 `addUsageSummary`，再补上下文两个值。 */
 export function addUsage(usageTotals: UsageTotals, usage: Usage, contextWindow: number): UsageTotals {
 	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
 	return {
-		input: usageTotals.input + usage.input,
-		output: usageTotals.output + usage.output,
-		cacheRead: usageTotals.cacheRead + usage.cacheRead,
-		cacheWrite: usageTotals.cacheWrite + usage.cacheWrite,
-		cost: usageTotals.cost + usage.cost.total,
+		...addUsageSummary(usageTotals, usage),
 		contextTokens: promptTokens + usage.output,
 		contextWindow,
 	};
@@ -3462,20 +3462,17 @@ export function sessionSnapshot(snapshotInput: SnapshotInput): SessionSnapshot {
 }
 
 /**
- * 整个会话记录的 usage 合计，按文件顺序。
+ * 整个会话记录的用量合计，按文件顺序。
  *
- * 求和遍历整份文件的 usage 事实（袋的 `usageRecords`：assistant 消息、压缩的摘要调用与无归属的
- * usage 行三处来源），而不是活跃分支的消息，这是对「总数意味着什么」的决定：在叶子早已离开
- * 的那趟树上烧掉的 token 同样是花掉的，压缩的摘要调用的 token 也是——记在它的行上，但没有 assistant
- * 消息携带它。唯一保持分支相对的字段是 `contextTokens`，因为它根本不是求和：它是窗口此刻多满，这是
- * 叶子所在分支的属性，与别的无关。
+ * 汇总半（`uncachedInput` / `cacheRead` / `output` / `totalTokens` / `cacheHitRate`）由 infra 在重放
+ * 时从整份文件折好（袋的 `usage`：assistant 消息、压缩的摘要调用与无归属的 usage 行三处来源），
+ * 这里只补上下文两个值。这是对「总数意味着什么」的决定：在叶子早已离开的那趟树上烧掉的 token
+ * 同样是花掉的，压缩的摘要调用的 token 也是——记在它的行上，但没有 assistant 消息携带它。唯一保持
+ * 分支相对的字段是 `contextTokens`，因为它根本不是求和：它是窗口此刻多满，这是叶子所在分支的属性，
+ * 与别的无关。
  */
 export function sessionUsage(session: Session, contextWindow: number): UsageTotals {
-	let usageTotals: UsageTotals = { ...EMPTY_USAGE, contextWindow };
-	for (const usage of session.usageRecords) {
-		usageTotals = addUsage(usageTotals, usage, contextWindow);
-	}
-	return { ...usageTotals, contextTokens: branchContextTokens(session.messages) };
+	return { ...session.usage, contextTokens: branchContextTokens(session.messages), contextWindow };
 }
 
 /** 分支最后一条携带 usage 的 assistant 消息报告的 context 占用。 */

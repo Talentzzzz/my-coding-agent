@@ -9,6 +9,7 @@
 // （ADR-0016）。类壳保留、无实例状态（ADR-0006）：构造只收两端口——存储端口与模型端口（spec：模型
 // 端口，与 SessionManager 的构造纪律同形），方法收 `(视图, 请求自己的参数)`，拿到的只是局部变量。
 import {
+	addUsageSummary,
 	ARG_KEEP_CHARS,
 	ARG_TRIM_MARKER,
 	ARG_TRIM_THRESHOLD_CHARS,
@@ -254,7 +255,10 @@ export class ContextManager {
 			messages: messageList,
 			stamps: [at, ...sessionLedgerView.stamps.slice(keepFrom)],
 			leafId: uuidv7(),
-			usageRecords: compactionResult.usage === undefined ? sessionLedgerView.usageRecords : [...sessionLedgerView.usageRecords, compactionResult.usage],
+			usage:
+				compactionResult.usage === undefined
+					? sessionLedgerView.usage
+					: addUsageSummary(sessionLedgerView.usage, compactionResult.usage),
 			firstUserText,
 		};
 	}

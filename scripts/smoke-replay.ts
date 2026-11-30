@@ -6,7 +6,7 @@
 // 运行：node scripts/smoke-replay.ts
 import { initialState, reduce } from "../packages/web/src/state.ts";
 import type { Item, ViewState } from "../packages/web/src/types.ts";
-import type { ServerMessage, SessionSnapshot, UsageTotals } from "@my-agent/domain";
+import { EMPTY_USAGE, type ServerMessage, type SessionSnapshot, type UsageTotals } from "@my-agent/domain";
 
 let failures = 0;
 
@@ -15,15 +15,7 @@ function check(label: string, condition: boolean, detail = ""): void {
 	if (!condition) failures += 1;
 }
 
-const USAGE: UsageTotals = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	cost: 0,
-	contextTokens: 0,
-	contextWindow: 128_000,
-};
+const USAGE: UsageTotals = { ...EMPTY_USAGE, contextWindow: 128_000 };
 
 /** 只携带这些消息的快照，形状与 `buildSessionContext` 产出的相同；行地址挂在消息自己身上。 */
 function snapshotWith(

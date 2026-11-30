@@ -99,6 +99,44 @@ export interface Usage {
 
 export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted";
 
+/**
+ * 一份账本（整份文件、文件序）的用量汇总，重放时算好（ADR-0098）。
+ *
+ * 五个值闭合：`totalTokens` 恰好等于三个分量之和，命中率的分母也是完整的 prompt（未缓存输入 + 缓存
+ * 读取）。`cacheWrite` 折进 `uncachedInput`，不再单独出现；`cost` 不进汇总——模型行没有价格，它恒为
+ * 0，且没有读者。消息级 {@link Usage} 上的 `cost` / `cacheWrite` 原样保留，那是 provider 的事实。
+ */
+export interface UsageSummary {
+	/** 总用量：uncachedInput + cacheRead + output。 */
+	totalTokens: number;
+	/** cacheRead / (uncachedInput + cacheRead)；没有 prompt token 时缺席（0–1，不是百分数）。 */
+	cacheHitRate?: number;
+	/** 未命中缓存的输入：provider 的 input_tokens + cache_creation_input_tokens。 */
+	uncachedInput: number;
+	/** 从供应商缓存读回的输入。 */
+	cacheRead: number;
+	/** 生成的输出。 */
+	output: number;
+}
+
+/** 空汇总：还没花过任何 token。共享常量，初始化一律用 `{ ...EMPTY_USAGE_SUMMARY }`，不共本体。 */
+export const EMPTY_USAGE_SUMMARY: UsageSummary = { totalTokens: 0, uncachedInput: 0, cacheRead: 0, output: 0 };
+
+/** 把一条消息级 usage 折进汇总；口径见 {@link UsageSummary}。 */
+export function addUsageSummary(usageSummary: UsageSummary, usage: Usage): UsageSummary {
+	const uncachedInput = usageSummary.uncachedInput + usage.input + usage.cacheWrite;
+	const cacheRead = usageSummary.cacheRead + usage.cacheRead;
+	const output = usageSummary.output + usage.output;
+	const promptTokens = uncachedInput + cacheRead;
+	return {
+		uncachedInput,
+		cacheRead,
+		output,
+		totalTokens: promptTokens + output,
+		...(promptTokens === 0 ? {} : { cacheHitRate: cacheRead / promptTokens }),
+	};
+}
+
 export type JsonValue = null | boolean | number | string | readonly JsonValue[] | JsonObject;
 export type JsonObject = { [key: string]: JsonValue };
 
@@ -750,8 +788,8 @@ export interface SessionLedgerView {
 	readonly stamps: number[];
 	/** 对话此刻所在的位置：一个行 id，null 即「第一条之前」。 */
 	readonly leafId: string | null;
-	/** 整份文件、文件序的 usage 事实：assistant 消息、压缩记录与 usage 行三处来源。 */
-	readonly usageRecords: Usage[];
+	/** 整份文件、文件序的用量汇总：assistant 消息、压缩记录与 usage 行三处来源，重放时由 infra 折好。 */
+	readonly usage: UsageSummary;
 	/** 活跃链第一条「`shortenTitle` 后非空」的 user 消息原文；没有则为 undefined。标题回落。 */
 	readonly firstUserText?: string;
 	/** 整份文件最大的消息时间戳（ms）：`nextStamp` 的下限，防同一毫秒的 echo 撞戳。 */
@@ -1283,13 +1321,14 @@ export interface CreateSessionAgentOptions {
 	toolManager?: ToolManager;
 }
 
-export interface UsageTotals {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
-	/** 最近一次请求的 prompt 的 token 数，供上下文表使用。 */
+/**
+ * 快照上的用量：账本汇总 + 上下文表要的两个值（ADR-0098）。
+ *
+ * 汇总半由 infra 在重放时折好（口径见 {@link UsageSummary}）；domain 只补 `contextTokens` /
+ * `contextWindow`——前者是活跃分支最后一次请求的占用，不是累计值。
+ */
+export interface UsageTotals extends UsageSummary {
+	/** 活跃分支最后一次请求的上下文占用（不是累计值）。 */
 	contextTokens: number;
 	contextWindow: number;
 }
@@ -1374,6 +1413,10 @@ export interface SessionSnapshot {
 	queued: QueuedPrompt[];
 	/** 在飞的重试是第几次（1 起算），没有待处理的重试时为 0。 */
 	retryAttempt: number;
+	/**
+	 * 账本此刻的用量总计：形状是 {@link UsageTotals}（infra 折好的 {@link UsageSummary} 加
+	 * `contextTokens` / `contextWindow` 两个上文值）。
+	 */
 	usage: UsageTotals;
 	pendingApprovals: PendingApproval[];
 	/**
@@ -1938,7 +1981,7 @@ export interface SessionAppendResult {
  * `settings` 字段持有 `.json` 快照的当前选择，在内存里重新组合：盘上文件保持扁平，load 路径
  * 和 `stateOf`（session-manager.ts）是仅有的翻译点。消息半是账本的活跃链投影（ADR-0035）：
  * `messages` 是发给模型的那份、每条带着自己那一行的 `id`，`stamps` 与它逐位对齐，`leafId` 是
- * 对话此刻所在的位置，`usageRecords` 按文件序收整份文件的开销事实。分支与压缩施加半都不在袋
+ * 对话此刻所在的位置，`usage` 是整份文件、文件序的用量汇总（重放时由 infra 折好）。分支与压缩施加半都不在袋
  * 上——`branch` 与记录动词经端口改文件、用返回的视图整体替换这些数组；不落盘的会话
  * （`persist: false`）由 domain 自己维护同一些字段。
  */
@@ -2008,8 +2051,8 @@ export interface Session {
 	stamps: number[];
 	/** 对话此刻所在的位置：一个行 id，null 即「第一条之前」。 */
 	leafId: string | null;
-	/** 整份文件、文件序的 usage 事实（assistant 消息 + 压缩记录 + usage 行三处来源）。 */
-	usageRecords: Usage[];
+	/** 整份文件、文件序的用量汇总（assistant 消息 + 压缩记录 + usage 行三处来源，重放时折好）。 */
+	usage: UsageSummary;
 	/** 活跃链第一条「`shortenTitle` 后非空」的 user 消息原文；没有则为 undefined。标题回落。 */
 	firstUserText?: string;
 	/** 整份文件最大的消息时间戳（ms）：`nextStamp` 的下限，防同一毫秒的 echo 撞戳。 */

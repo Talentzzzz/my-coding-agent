@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	EMPTY_USAGE,
 	type Agent,
 	type SessionRow,
 	type Session,
@@ -304,7 +305,7 @@ try {
 	check("and the continue marker stayed", renamed?.resumable === true, JSON.stringify(renamed));
 
 	process.stdout.write("the envelope types describe a multiplexed connection\n");
-	const serverMessage: ServerMessage = { type: "status", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 2, contextWindow: 100 }, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], resumable: false };
+	const serverMessage: ServerMessage = { type: "status", usage: { ...EMPTY_USAGE, contextWindow: 100 }, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], resumable: false };
 	const onAStream: ServerFrame = { streamId: "session-a", item: serverMessage };
 	const connectionItem: ConnectionItem = { type: "heartbeat", everyMs: 5_000 };
 	const onTheConnection: ServerFrame = { streamId: null, item: connectionItem };
