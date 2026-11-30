@@ -13,6 +13,8 @@ import type { StatusState } from "../types.ts";
  * token 计数不是关于服务端的声明，它是本窗口最后一次看到这个会话做的事，清掉它是为了不显示
  * 过时的东西而丢掉一个真实的事实。死通道是另一个事实，由侧栏的连接指示器单独报告，那里不需要
  * 窗口忘掉它所知道的。
+ *
+ * 数字由 infra 在重放时折进 `UsageTotals`（ADR-0098）；这里只格式化，不求和。
  */
 export class StatusBar {
 	readonly element: HTMLElement;
@@ -40,17 +42,16 @@ export class StatusBar {
 		this.element.dataset.state = "up";
 
 		const usage = statusState.usage;
-		const total = totalTokens(usage);
-		this.total.textContent = total > 0 ? `total ${formatTokens(total)}` : "total —";
+		this.total.textContent = usage.totalTokens > 0 ? `total ${formatTokens(usage.totalTokens)}` : "total —";
 		this.total.title =
-			total > 0
-				? `${formatTokens(usage.input)} fresh input, ${formatTokens(usage.cacheRead)} read from cache, ` +
-					`${formatTokens(usage.cacheWrite)} written, ${formatTokens(usage.output)} output`
+			usage.totalTokens > 0
+				? `${formatTokens(usage.uncachedInput)} uncached input, ` +
+					`${formatTokens(usage.cacheRead)} read from cache, ${formatTokens(usage.output)} output`
 				: "no request has been made yet";
 
-		const hit = cacheHitRate(usage);
+		const hit = usage.cacheHitRate;
 		// 这个席位读的是**会话的总计**，不是单次请求。按请求的读数会随每个回合的形状来回摆 ——
-		// 每个携带大块新内容（工具结果、文件读取）的请求按定义几乎全是新鲜 token，所以数字摆动，
+		// 每个携带大块新内容（工具结果、文件读取）的请求按定义几乎全是未缓存 token，所以数字摆动，
 		// 而对话其实被缓存得很好 —— 看着这一行的人想知道的是这段对话的缓存是否正常工作，这正是
 		// 终身比率回答的问题。按请求的数字留在总计席位的 tooltip 里，账单在那里。
 		this.cache.textContent = hit === undefined ? "cache —" : `cache ${Math.round(hit * 100)}%`;
@@ -59,7 +60,7 @@ export class StatusBar {
 				? "no request has been made yet"
 				: `${Math.round(hit * 100)}% of the session's ${formatTokens(promptTokens(usage))} prompt tokens ` +
 					`came from the provider's cache — ${formatTokens(usage.cacheRead)} read, ` +
-					`${formatTokens(usage.input)} fresh, ${formatTokens(usage.cacheWrite)} written`;
+					`${formatTokens(usage.uncachedInput)} uncached`;
 
 		const percent = usage.contextWindow > 0 ? Math.min(100, (usage.contextTokens / usage.contextWindow) * 100) : 0;
 		this.context.textContent =
@@ -74,29 +75,13 @@ export class StatusBar {
 }
 
 /**
- * 会话进进出出花掉的每个 token。
+ * 会话提示的 token 总数：缓存命中率的分母。
  *
- * 提示只计一次，无论 provider 怎么计费：从缓存读出的 token 和新的一样花在了请求上，不计它会让
- * 总计与账单对不上。
+ * 汇总不单存这个和（`totalTokens` 还含输出），所以在这里由它唯一的一处算法拼出：未缓存输入加
+ * 缓存读取。命中率本身是汇总里折好的 0–1 原始比值。
  */
-function totalTokens(usageTotals: UsageTotals): number {
-	return usageTotals.input + usageTotals.cacheRead + usageTotals.cacheWrite + usageTotals.output;
-}
-
-/**
- * 会话的提示里 provider 不必重读的占比。
- *
- * 对会话的每个请求求和，且对整个提示而不是只对新鲜 token："96% 缓存"应该意味着请求几乎免费，
- * 而一个可能超过 100% 的比率说不出这一点。
- */
-function cacheHitRate(usageTotals: UsageTotals): number | undefined {
-	const prompt = usageTotals.input + usageTotals.cacheRead + usageTotals.cacheWrite;
-	return prompt > 0 ? usageTotals.cacheRead / prompt : undefined;
-}
-
-/** 会话的提示，按 provider 计费的方式计数。 */
 function promptTokens(usageTotals: UsageTotals): number {
-	return usageTotals.input + usageTotals.cacheRead + usageTotals.cacheWrite;
+	return usageTotals.uncachedInput + usageTotals.cacheRead;
 }
 
 function formatTokens(count: number): string {
