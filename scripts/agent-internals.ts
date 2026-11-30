@@ -6,6 +6,7 @@
 // 耦合点：测试缝只有一个地方需要跟着改。
 import type {
 	Agent,
+	RequestPrefix,
 	SessionState,
 	Message,
 	ModelSelection,
@@ -37,7 +38,7 @@ interface AgentInternals {
 		session: Session,
 		now: number,
 		signal?: AbortSignal,
-		skeleton?: { header: Message[]; tools: Tool<any>[] },
+		prefix?: RequestPrefix,
 	): Promise<Message[]>;
 	/** 本进程的工具表（ADR-0011）：恢复遍随 ADR-0089 迁到它身上，冒烟直接驱动那里。 */
 	toolManager: ToolManager;
@@ -87,16 +88,16 @@ export function approvalsOf(agent: Agent, id: string): Record<string, boolean> {
  *
  * 生产的填充链在循环内部跑同样三步；演练阶梯的 smoke 需要按自己指定的时刻驱动它。
  *
- * `skeleton` 是这一请求的骨架（system 与工具声明）：摘要请求原样复用它（票 01）。不传时两条都为空
- * ——那条路不装配请求，与 `overheadTokens: 0` 同一纪律；canned 冒烟递一只合成骨架，从而真的断言
- * 「system / 工具 / 消息原样复用」。
+ * `prefix` 是这一请求的骨架（`RequestPrefix`：system / 项目指示与工具实例）：摘要请求原样复用它
+ * （ADR-0100）。不传时两条都为空——那条路不装配请求，与 `overheadTokens: 0` 同一纪律；canned 冒烟
+ * 递一只合成骨架，从而真的断言「system / 工具 / 消息原样复用」。
  */
 export function maybeCompact(
 	agent: Agent,
 	id: string,
 	now: number,
 	signal?: AbortSignal,
-	skeleton?: { header: Message[]; tools: Tool<any>[] },
+	prefix?: RequestPrefix,
 ): Promise<Message[]> {
 	const internals = internalsOf(agent);
 	const session = internals.sessionManager.open(id);
@@ -105,6 +106,6 @@ export function maybeCompact(
 		session,
 		now,
 		signal,
-		skeleton,
+		prefix,
 	);
 }

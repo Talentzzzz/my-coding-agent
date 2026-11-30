@@ -1,4 +1,4 @@
-// 检查点的组成半（票 02）：把模型写的摘要与三块保留项拼成检查点正文，以及跨压缩续传的解析。
+// 检查点的组成半（ADR-0100）：把模型写的摘要与三块保留项拼成检查点正文，以及跨压缩续传的解析。
 //
 // 纯函数：不读盘、不认识模型窗口、不认识会话——调用方把本次要折叠的消息与预算递进来（decisions
 // §3），选中的来源只有账本视图（decisions §4）。信封（`COMPACTION_SUMMARY_PREFIX` / `SUFFIX`）
@@ -8,12 +8,8 @@
 // 一条已知局限（有意接受，不引入转义）：正文原样写进标签之间，所以一段正文里若出现字面的
 // `</user-message>`、`</skill>` 或 `</file>`，解析会提前收尾、后续条目读不出来。转义会把模型读到的
 // 正文改掉，而这里保的是原文；真遇到这种内容，损失只落在续传的选取上，拼装本身不受影响。
-import { compactionSummaryOf, contentText, type Message } from "../types.ts";
-import { compactionThresholdFor, estimateTextTokens } from "./compaction.ts";
-
-/** 四块合计预算的下限与上限（token，decisions §3）。 */
-const CHECKPOINT_BUDGET_FLOOR_TOKENS = 2_000;
-const CHECKPOINT_BUDGET_CEILING_TOKENS = 20_000;
+import { compactionSummaryOf, contentText, type CarriedBlocks, type CheckpointInput, type LoadedSkill, type Message, type ReadFile } from "../types.ts";
+import { estimateTextTokens } from "./tokens.ts";
 
 /** 三块的份额：用户原话 40%、已加载技能 35%、最近读过的文件 25%。 */
 const USER_MESSAGES_SHARE = 0.4;
@@ -31,69 +27,36 @@ const MAX_READ_TOKENS = 4_000;
 /** 降级条目正文位置的那一行说明，逐字取自 decisions §1。 */
 const TRUNCATED_ENTRY_TEXT = "too large to keep in the checkpoint; read the file again if you need it";
 
-/** 技能靠路径约定识别：以 `SKILL.md` 结尾（含 `\` 分隔符），名字取父目录名（decisions §4）。 */
-const SKILL_FILE_SUFFIX = "SKILL.md";
+/**
+ * `write` / `edit` 条目正文位置的那一行说明。
+ *
+ * 这两个工具的结果是「头部 + diff」，不是文件当前正文（lead-findings 第 1 条）；正文只从 `read` 的
+ * 结果取。写下来的是「改过、需要时重读」，与「太大没留」是两种可见的降级。
+ */
+const CHANGED_ENTRY_TEXT = "changed in this session; read it again if you need its current content";
 
 /** 选取只认这三个工具：`grep` / `glob` 不指向单个文件，`bash` 不可解析（decisions §4）。 */
 const CHECKPOINT_TOOL_NAMES: ReadonlySet<string> = new Set(["read", "write", "edit"]);
-
-/** 一份检查点的输入：模型正文、本次要折叠的消息、上一份检查点正文与预算。 */
-export interface CheckpointInput {
-	/** 模型写出的摘要正文。 */
-	summary: string;
-	/** 被摘要段（`messagesToSummarize`），选取只从这里扫。 */
-	messages: readonly Message[];
-	/** 上一份检查点的正文（`compactionSummaryOf(messages[0])`），没有就是 undefined。 */
-	previous?: string;
-	/** 四块合计的 token 预算；`0` 即退回今天的行为——只留模型摘要正文。 */
-	budgetTokens: number;
-}
-
-/** 一条已加载的技能；`body` 缺席即已降级为 name + path（`truncated="true"`）。 */
-export interface LoadedSkill {
-	name: string;
-	path: string;
-	body?: string;
-}
-
-/** 一个最近读过的文件；`body` 缺席即已降级为路径 + 一行说明。 */
-export interface ReadFile {
-	path: string;
-	body?: string;
-}
-
-/** 续传块：下一次压缩从上一份检查点正文里抠出来的技能与文件。 */
-export interface CheckpointBlocks {
-	skills: readonly LoadedSkill[];
-	reads: readonly ReadFile[];
-}
-
-/**
- * 一个模型窗口上四块合计的预算：触发线的十分之一，夹在 2k 与 20k 之间（decisions §3）。
- *
- * 预算里包含模型写的摘要正文——它不截（截了就是撒谎），所以摘要越长，留给三块降级的余地越小。
- */
-export function checkpointBudgetFor(contextWindow: number): number {
-	const tenth = Math.floor(compactionThresholdFor(contextWindow) * 0.1);
-	return Math.min(CHECKPOINT_BUDGET_CEILING_TOKENS, Math.max(CHECKPOINT_BUDGET_FLOOR_TOKENS, tenth));
-}
 
 /**
  * 拼出检查点正文：模型摘要 + 用户原话 + 已加载技能 + 最近读过的文件。
  *
  * `budgetTokens` 为 0、或三块全空时，返回的就只是模型写的摘要正文（今天的行为）。否则摘要在前，
  * 三块按顺序跟在后面；每块各有份额、每条各有上限，超量按 decisions §3 的顺序降级而不丢条目。
- * `previous` 里的续传条目与新扫到的合并：同键取新、新键追加。
+ * `previous` 里的续传条目与新扫到的合并：同键取新、新键追加；用户原话按逐字文本去重，续传的
+ * （更旧）排在新扫到的前面。
  */
 export function buildCheckpoint(input: CheckpointInput): string {
 	const { summary, messages, previous, budgetTokens } = input;
 	if (budgetTokens <= 0) return summary;
 
-	const carried: CheckpointBlocks = previous === undefined ? { skills: [], reads: [] } : checkpointBlocksOf(previous);
+	const carried: CarriedBlocks =
+		previous === undefined ? { users: [], skills: [], reads: [] } : checkpointBlocksOf(previous);
 	const scanned = scanExchanges(messages);
-	const skillList = mergeByKey(carried.skills, scanned.skills, (skill) => skill.path);
-	const readList = mergeByKey(carried.reads, scanned.reads, (read) => read.path);
-	const userTextList = scanUserMessages(messages);
+	const skillList = mergeByKey(carried.skills, scanned.skills, (skill) => pathKeyOf(skill.path));
+	const readList = mergeByKey(carried.reads, scanned.reads, (read) => pathKeyOf(read.path));
+	// 用户原话跨压缩续传（ADR-0100）：上一份检查点里的更旧，排在新扫到的前面；逐字相同的只留第一份。
+	const userTextList = dedupeTexts([...carried.users, ...scanUserMessages(messages)]);
 
 	// 单条上限先施加：超过它的条目从一开始就只留 name/path 或路径 + 说明。
 	const skillEntries: LoadedSkill[] = skillList.map((skill) => ({
@@ -154,11 +117,13 @@ export function buildCheckpoint(input: CheckpointInput): string {
 /**
  * 从一份检查点正文里抠出续传块；旧格式（没有这些标签）返回空。
  *
- * 只认 `<loaded-skills>` 与 `<recent-reads>`：用户原话每轮重新从账本扫，摘要由模型重写，两者都不
- * 需要跨压缩携带。正文里出现字面的闭合标签会提前收尾（见文件头的局限说明）。
+ * 三块都续传：用户原话、技能与文件。上一份检查点里的用户原话就是「最早的要求与中途的约束」，绝大
+ * 多数已经不在本次要折叠的消息里；摘要由模型重写，不需要跨压缩携带。正文里出现字面的闭合标签会
+ * 提前收尾（见文件头的局限说明）。
  */
-export function checkpointBlocksOf(body: string): CheckpointBlocks {
+export function checkpointBlocksOf(body: string): CarriedBlocks {
 	return {
+		users: parseUserMessages(blockContentOf(body, "user-messages")),
 		skills: parseSkills(blockContentOf(body, "loaded-skills")),
 		reads: parseReads(blockContentOf(body, "recent-reads")),
 	};
@@ -193,6 +158,23 @@ function parsedBodyOf(attributes: string, inner: string): { body?: string } {
 	return body.length === 0 ? {} : { body };
 }
 
+/** 降级条目的两种形状：改过（`changed="true"`）与太大没留（`truncated="true"`）。 */
+function parsedDegradationOf(attributes: string, inner: string): { body?: string; changed?: boolean } {
+	if (/\bchanged="true"/.test(attributes)) return { changed: true };
+	return parsedBodyOf(attributes, inner);
+}
+
+/** `<user-message>` 条目；`<user-message omitted="N"/>` 是丢弃计数，不贡献文本。 */
+function parseUserMessages(block: string): string[] {
+	const texts: string[] = [];
+	// 先去自闭合的计数标记：留着它，下面按闭合标签配对的正则会从它开始吞掉下一条。
+	const withoutOmitted = block.replace(/<user-message\s[^>]*\/>/g, "");
+	for (const match of withoutOmitted.matchAll(/<user-message(?:\s[^>]*)?>([\s\S]*?)<\/user-message>/g)) {
+		texts.push(innerText(match[1] ?? ""));
+	}
+	return texts;
+}
+
 function parseSkills(block: string): LoadedSkill[] {
 	const skills: LoadedSkill[] = [];
 	for (const match of block.matchAll(/<skill\s([^>]*)>([\s\S]*?)<\/skill>/g)) {
@@ -200,7 +182,7 @@ function parseSkills(block: string): LoadedSkill[] {
 		const name = attributeOf(attributes, "name");
 		const path = attributeOf(attributes, "path");
 		if (name === undefined || path === undefined) continue;
-		skills.push({ name, path, ...parsedBodyOf(attributes, match[2] ?? "") });
+		skills.push({ name, path, ...parsedDegradationOf(attributes, match[2] ?? "") });
 	}
 	return skills;
 }
@@ -211,7 +193,7 @@ function parseReads(block: string): ReadFile[] {
 		const attributes = match[1] ?? "";
 		const path = attributeOf(attributes, "path");
 		if (path === undefined) continue;
-		reads.push({ path, ...parsedBodyOf(attributes, match[2] ?? "") });
+		reads.push({ path, ...parsedDegradationOf(attributes, match[2] ?? "") });
 	}
 	return reads;
 }
@@ -219,8 +201,10 @@ function parseReads(block: string): ReadFile[] {
 /** 一次工具调用与它的结果：路径在参数里，正文在按 `toolCallId` 关联到的结果里（decisions §4）。 */
 interface ToolExchange {
 	path: string;
-	/** 结果缺席或正文被清空时缺席——这一条只留路径。 */
+	/** 结果缺席、正文被清空、或来自 `write` / `edit` 时缺席——这一条只留路径。 */
 	body?: string;
+	/** 来自 `write` / `edit`：结果不是文件正文，渲染成「改过、需要时重读」。 */
+	changed?: boolean;
 }
 
 function scanExchanges(messages: readonly Message[]): { skills: LoadedSkill[]; reads: ReadFile[] } {
@@ -234,7 +218,8 @@ function scanExchanges(messages: readonly Message[]): { skills: LoadedSkill[]; r
 				if (!CHECKPOINT_TOOL_NAMES.has(block.name)) continue;
 				const path = block.arguments["path"];
 				if (typeof path !== "string" || path.length === 0) continue;
-				const exchange: ToolExchange = { path };
+				// 只有 `read` 的结果是文件正文；`write` / `edit` 的结果是「头部 + diff」（lead-findings 第 1 条）。
+				const exchange: ToolExchange = block.name === "read" ? { path } : { path, changed: true };
 				exchangeByCallId.set(block.id, exchange);
 				exchangeList.push(exchange);
 			}
@@ -243,6 +228,7 @@ function scanExchanges(messages: readonly Message[]): { skills: LoadedSkill[]; r
 		if (message.role !== "toolResult") continue;
 		const exchange = exchangeByCallId.get(message.toolCallId);
 		if (exchange === undefined) continue;
+		if (exchange.changed === true) continue;
 		const text = contentText(message.content);
 		if (text.length > 0) exchange.body = text;
 	}
@@ -250,16 +236,30 @@ function scanExchanges(messages: readonly Message[]): { skills: LoadedSkill[]; r
 	const skills: LoadedSkill[] = [];
 	const reads: ReadFile[] = [];
 	for (const exchange of exchangeList) {
-		if (exchange.path.endsWith(SKILL_FILE_SUFFIX)) {
-			skills.push({ name: skillNameOf(exchange.path), path: exchange.path, body: exchange.body });
+		const degradation = exchange.changed === true ? { changed: true } : { body: exchange.body };
+		if (isSkillPath(exchange.path)) {
+			skills.push({ name: skillNameOf(exchange.path), path: exchange.path, ...degradation });
 		} else {
-			reads.push({ path: exchange.path, body: exchange.body });
+			reads.push({ path: exchange.path, ...degradation });
 		}
 	}
 	return {
-		skills: dedupeNewest(skills, (skill) => skill.path),
-		reads: dedupeNewest(reads, (read) => read.path),
+		skills: dedupeNewest(skills, (skill) => pathKeyOf(skill.path)),
+		reads: dedupeNewest(reads, (read) => pathKeyOf(read.path)),
 	};
+}
+
+/**
+ * 技能靠路径约定识别：归一后的路径恰好是 `SKILL.md` 或以 `/SKILL.md` 结尾（decisions §4）。
+ *
+ * 不按裸后缀判：`MY_SKILL.md` / `NOTSKILL.md` 只是普通文件，归到 `<loaded-skills>` 会顶着伪造的名字
+ * 混进「技能是指令」那一块。归一先用 {@link pathKeyOf}，所以 `.\skills\deploy\SKILL.md` 与
+ * `skills/deploy/SKILL.md` 判成同一条。裸 `SKILL.md` 也算技能，名字按 {@link skillNameOf} 回落成
+ * 路径本身（与今天一致）。
+ */
+function isSkillPath(path: string): boolean {
+	const key = pathKeyOf(path);
+	return key === "SKILL.md" || key.endsWith("/SKILL.md");
 }
 
 /** 技能名字 = `SKILL.md` 的父目录名；路径没有父目录时退回路径本身。 */
@@ -297,6 +297,29 @@ function mergeByKey<T>(previous: readonly T[], fresh: readonly T[], keyOf: (entr
 	return merged;
 }
 
+/**
+ * 去重键的字符串归一：`\` → `/`、去掉开头的 `./`、合并连续 `/`。
+ *
+ * 只做字符串归一，不解析路径：context 包没有 cwd，所以相对路径与绝对路径不会被统一（`src/a.ts` 与
+ * `/repo/src/a.ts` 仍是两个键）。这条边界有意如此——认得 cwd 就需要一个它没有的上下文，而跨压缩
+ * 续传的收益不值得为它开一个端口。技能与文件共用这把键。
+ */
+function pathKeyOf(path: string): string {
+	return path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/");
+}
+
+/** 按逐字文本去重、保留先出现的那一条（上一份检查点的更旧，排在前面）。 */
+function dedupeTexts(texts: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const kept: string[] = [];
+	for (const text of texts) {
+		if (seen.has(text)) continue;
+		seen.add(text);
+		kept.push(text);
+	}
+	return kept;
+}
+
 /** `role === "user"` 且不是检查点，按时间序；正文为空（只有图片）的消息不贡献任何文本。 */
 function scanUserMessages(messages: readonly Message[]): string[] {
 	const texts: string[] = [];
@@ -321,16 +344,23 @@ function assembleCheckpoint(summary: string, blocks: readonly string[]): string 
 	return [`<compaction-summary>\n${summary}\n</compaction-summary>`, ...keptBlocks].join("\n\n");
 }
 
-/** 一条降级条目正文位置的唯一内容。 */
-function entryText(body: string | undefined): string {
-	return body ?? TRUNCATED_ENTRY_TEXT;
+/** 一条降级条目正文位置的唯一内容：改过（需要时重读）或太大没留。 */
+function entryTextOf(entry: { body?: string; changed?: boolean }): string {
+	if (entry.changed === true) return CHANGED_ENTRY_TEXT;
+	return entry.body ?? TRUNCATED_ENTRY_TEXT;
+}
+
+/** 降级条目的属性：`changed="true"` 与 `truncated="true"` 是两种不同的原因。 */
+function degradationAttributeOf(entry: { body?: string; changed?: boolean }): string {
+	if (entry.changed === true) return ' changed="true"';
+	return entry.body === undefined ? ' truncated="true"' : "";
 }
 
 function renderLoadedSkills(skills: readonly LoadedSkill[]): string {
 	if (skills.length === 0) return "";
 	const entries = skills.map((skill) => {
-		const truncated = skill.body === undefined ? ' truncated="true"' : "";
-		return `<skill name="${skill.name}" path="${skill.path}"${truncated}>\n${entryText(skill.body)}\n</skill>`;
+		const degradation = degradationAttributeOf(skill);
+		return `<skill name="${skill.name}" path="${skill.path}"${degradation}>\n${entryTextOf(skill)}\n</skill>`;
 	});
 	return `<loaded-skills>\n${entries.join("\n")}\n</loaded-skills>`;
 }
@@ -338,8 +368,8 @@ function renderLoadedSkills(skills: readonly LoadedSkill[]): string {
 function renderRecentReads(reads: readonly ReadFile[]): string {
 	if (reads.length === 0) return "";
 	const entries = reads.map((read) => {
-		const truncated = read.body === undefined ? ' truncated="true"' : "";
-		return `<file path="${read.path}"${truncated}>\n${entryText(read.body)}\n</file>`;
+		const degradation = degradationAttributeOf(read);
+		return `<file path="${read.path}"${degradation}>\n${entryTextOf(read)}\n</file>`;
 	});
 	return `<recent-reads>\n${entries.join("\n")}\n</recent-reads>`;
 }

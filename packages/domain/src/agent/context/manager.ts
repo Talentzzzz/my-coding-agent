@@ -30,7 +30,8 @@ import {
 import type { AgentRepository } from "../agent-repository.ts";
 import type { ModelPort } from "../model-port.ts";
 import { clearableToolResultIds, isCacheProbablyExpired } from "./clear.ts";
-import { compact, compactionThresholdFor, estimateTokens, shouldCompact, type CompactionResult } from "./compaction.ts";
+import { compact, compactionThresholdFor, shouldCompact, type CompactionResult } from "./compaction.ts";
+import { estimateTokens } from "./tokens.ts";
 import { SPILL_KEEP_CHARS, oversizedText, spillPathFor, spillView } from "./spill.ts";
 import { trimmableMessageIds } from "./trim.ts";
 
@@ -113,14 +114,13 @@ export class ContextManager {
 		}
 
 		// 3. 折叠：与那一轮相同的模型，带着摘要指令——模型值与取消点随请求递进来（ADR-0050 反转后
-		// 值旅行），补全走构造收进的模型端口。骨架（system 与工具声明）也随请求递进来：摘要请求原样
-		// 复用它，前缀与普通请求逐字节相同（票 01）。
+		// 值旅行），补全走构造收进的模型端口。骨架（system 与工具实例）也随请求递进来：摘要请求原样
+		// 复用它，前缀与普通请求逐字节相同（ADR-0100）。
 		let result: CompactionResult | undefined;
 		try {
 			result = await compact(
+				contextRequest.prefix,
 				view.messages,
-				contextRequest.header,
-				contextRequest.tools,
 				contextRequest.model,
 				contextRequest.signal,
 				this.modelPort,

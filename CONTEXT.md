@@ -20,24 +20,27 @@ _Avoid_: orchestrator、编排器
 **context（上下文策略）**：
 回答「这一次请求（或这一条结果）装多少上下文」。住 domain 的 `context/` 子包（ADR-0037，曾于
 ADR-0031 并入 session）：请求前的阶梯（触发计算、截短、清空、折叠）由决策半
-（`compaction.ts` / `trim.ts` / `clear.ts`）与服务 `ContextManager`
+（`compaction.ts` / `tokens.ts` / `trim.ts` / `clear.ts`）、检查点四块的拼装与续传解析
+（`checkpoint.ts`）与服务 `ContextManager`
 （阶梯顺序；`recordTrimmedArgs` / `recordClearedResults` / `recordCompaction` 已转类私有，
-落盘经 `AgentRepository` 写 entry、不落盘会话就地施加）组成；模型值与取消点随 `ContextRequest`
+落盘经 `AgentRepository` 写 entry、不落盘会话就地施加）组成；`tokens.ts` 是 token 估算与图片占位的
+纯测量叶子（ADR-0100）；模型值与取消点随 `ContextRequest`
 以值旅行（ADR-0050 的「只收值」精神、经 ADR-0052 的字面反转），摘要请求走构造收进的
 `ModelPort` 的 `request`、自己 `await stream.result()` 收干（ADR-0053：端口流式返回，缓存策略用
-运行默认——省略即 `"short"`，与引擎请求一致）；摘要请求 = 本请求的骨架（`ContextRequest` 的
-`header` 与 `tools`）加末尾一条指令，检查点分四块（摘要 / 用户原话 / 已加载技能 / 最近读过的文件，
-ADR-0100）；写边界的超大结果归档也归这只服务
+运行默认——省略即 `"short"`，与引擎请求一致）；摘要请求 = 本请求的骨架（`RequestPrefix` 的
+`messages` 与 `tools`）加末尾一条指令，检查点分四块（摘要 / 用户原话 / 已加载技能 / 最近读过的文件，
+用户原话跨多次压缩续传，ADR-0100）；写边界的超大结果归档也归这只服务
 （`spillIfOversized`，ADR-0049；`spill.ts` 只剩门槛、路径与折视图的纯机械）——时机不同
 （结果落账前一次 vs 每次请求前），问题相同。公开面恰好是两个作用对应的符号（ADR-0052 的收敛）。
 _Avoid_: 压缩管理器、session 包的压缩半、prompt builder
 
 **压缩的算法半（compaction）**：
 触发计算、候选选择、token 估算与摘要产出，住 domain 的 context 包（`compaction.ts` /
-`checkpoint.ts`）。函数收显式参数、零持有；折叠的编排（摘要回调、事件）仍是 `Agent` 的私有方法
-（ADR-0016）。压缩请求复用本请求的骨架与工具声明、只在末尾多一条摘要指令；检查点分四块
+`checkpoint.ts`，纯测量在叶子的 `tokens.ts`）。函数收显式参数、零持有；折叠的编排（摘要回调、
+事件）仍是 `Agent` 的私有方法（ADR-0016）。压缩请求复用本请求的骨架与工具实例、只在末尾多一条
+摘要指令；检查点分四块
 （摘要 / 用户原话 / 已加载技能 / 最近读过的文件），各有预算与总量上限，保留项的选取只从**账本视图**
-扫（不读盘），跨压缩续传由代码按标签合并（ADR-0100）。
+扫（不读盘），跨压缩续传由代码按标签合并——用户原话也在其中（ADR-0100）。
 _Avoid_: 压缩管理器、ContextManager（那是阶梯与记录的**服务**名，不是算法半）
 
 **运行入参（`runLoop` 的四个实参）**：
@@ -129,7 +132,7 @@ _Avoid_: boot、CLI
 **请求窗口的冻结半**：
 请求容器里整轮不变的那一半——`system` 与 `tools`，入口拼一次、运行期间不动。它不是一个独立的入参：
 入参里的窗口就是整只 `Context`（ADR-0081、ADR-0082），冻结的只是这两样；`messages` 随运行增长、压缩时被
-替换。它同时是**压缩请求必须逐字节复用的前缀**：摘要请求原样带着同一份 `system` 与工具声明，只在末尾
+替换。它同时是**压缩请求必须逐字节复用的前缀**：摘要请求原样带着同一份 `system` 与工具实例，只在末尾
 多一条指令（ADR-0100）。
 _Avoid_: 把它叫成「上下文」或「上下文策略」、拿它当容器——这条针对的是概念；入参里那个字段名
 `context` 是另一件事（ADR-0080 保留的命名，不违反本条）

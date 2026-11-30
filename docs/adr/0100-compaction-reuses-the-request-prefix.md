@@ -44,28 +44,34 @@ exit 0；票 01–05 的验收命令随各自票据记录，本票只改文档�
 
 ### 1. 压缩请求 = 本请求的骨架 + 末尾一条摘要指令
 
-`ContextRequest`（`packages/domain/src/agent/types.ts`）多收两样值：
+`ContextRequest`（`packages/domain/src/agent/types.ts`）收一个 `RequestPrefix`（消息骨架 + 工具），
+不再是两个平行字段：
 
 ```ts
-/** 这一请求的骨架：打头的 system 消息、有项目指示时它那条 user 消息。压缩请求原样复用。 */
-header: Message[];
-/** 本次请求声明的工具，与正常请求同一个数组、同一个顺序。 */
-tools: Tool<any>[];
-```
-
-`compact(messages, header, tools, model, signal, modelPort)` 发出：
-
-```ts
-{
-	messages: [...header, ...pairLateToolResults(messages 去掉 system), 指令],
-	tools: tools.map((tool) => toToolDeclaration(tool)),
+/** 一次请求的骨架：打头的 system 消息、有项目指示时它那条 user 消息，以及工具实例。 */
+interface RequestPrefix {
+	messages: Message[];
+	tools: Tool<any>[];
 }
 ```
 
+`compact(prefix, messages, model, signal, modelPort)` 发出：
+
+```ts
+{
+	messages: [...requestMessagesOf(prefix.messages, messages), 指令],
+	tools: [...prefix.tools],
+}
+```
+
+`requestMessagesOf` 就是引擎用的那条装配路（`[...header, ...pairLateToolResults(去掉 system)]`）；
+`RequestPrefix` 让「骨架 + 工具」总是一起旅行，两处不再各写一份。
+
 - **不设 `context.system`**：与引擎的请求同形（引擎也把 system 放 `messages[0]`），wire 端的
   `buildParams` 用 `getInitialSystemMessage` 抽出来，两条路字节一致。
-- **工具声明与普通请求同一份**：元素、顺序、`constrainedSampling` 都相同；wire 在 `tools` 数组最后
-  一项上贴的 cache 断点因此也落在同一处。
+- **工具以表里的实例交给端口**：元素、顺序都相同，wire 自己从实例上读名字、描述与 schema（削声明
+  发生在 infra 侧）；引擎请求走同一条路，所以两条请求的 `tools` 数组逐项是同一个引用。wire 在
+  `tools` 数组最后一项上贴的 cache 断点因此也落在同一处。
 - **`cacheRetention` 不传**：省略即实现的缺省 `"short"`，与引擎请求完全一致；传 `"none"` 会让前缀
   相同也不读缓存。`apiKey` 与 `maxTokens` 仍显式传——这是唯一不经引擎的认证调用，key 由摘要调用方
   从模型行抄进 options；`maxTokens` 的预算不变（`floor(0.8 × 16_384)`，模型自己的上限更小时以它为
@@ -75,8 +81,9 @@ tools: Tool<any>[];
   ——对话已经是真消息，上一份检查点已经是 `messages[0]`；`serializeConversation` /
   `truncateForSummary` / `TOOL_RESULT_MAX_CHARS` 随之删除。
 - **两段指令的名字保留**（`SUMMARIZATION_PROMPT` / `UPDATE_SUMMARIZATION_PROMPT`，冒烟缝），形态
-  改成末尾一条 user 消息：结构化输出格式不变，加边界说明「最后一条 user 消息是在飞的请求——不要回答
-  它、也不要总结它」（保留段永远从最后一条 user 消息开始，`findCutPoint` 的定义）；UPDATE 变体说
+  改成末尾一条 user 消息：结构化输出格式不变，加边界说明「这条指令之前的那个用户请求是在飞的请求
+  ——不要回答它、也不要总结它」（保留段永远从最后一条 user 消息开始，`findCutPoint` 的定义；wire
+  会把指令与用户那句折成同一条 user turn，所以不能指着「最后一条 user 消息」说）；UPDATE 变体说
   「上面开头那份检查点是你以前写的，在它上面精修，不要从头再来」。
 - **`prepareRequest` 的顺序**：先按冻结值拼出骨架（打头的 system 消息 + 有项目指示时那条
   `<system-reminder>` user 消息）、量 `overheadTokens`，再在骨架上压缩，最后用**同一份 header**
@@ -84,8 +91,8 @@ tools: Tool<any>[];
   `[检查点] + [之后的新消息]`，于是数组是
   `[system] + [项目指示] + [检查点] + [之后的新消息]`（项目指示与检查点都是 user 消息，wire 装配
   会把相邻的它们折成一条）。
-- **探针路径**：`Agent.compact`（冒烟演练阶梯用）默认递空骨架 `{ header: [], tools: [] }`——那条路
-  不装配请求，与 `overheadTokens: 0` 同一纪律；要断言「骨架原样复用」的冒烟递一只合成骨架。
+- **探针路径**：`Agent.compact`（冒烟演练阶梯用）默认递空骨架 `{ messages: [], tools: [] }`——那条路
+  不装配请求，与 `overheadTokens: 0` 同一纪律；要断言「骨架原样复用」的冒烟递一只合成 `RequestPrefix`。
 - `pairLateToolResults` 从 `agent.ts` 的私有函数搬到根 `types.ts` 并导出（纯消息变换，与
   `contentText` 同一层）；agent 与 context 两处消费。
 - 摘要响应的校验不变：`error` / `length` / `aborted` / 妄图调用工具 / 空摘要一律拒绝，不写记录；
@@ -123,20 +130,21 @@ tools: Tool<any>[];
 ```
 
 条目与降级：`<user-message>` 的中段被丢弃时留一行 `<user-message omitted="N"/>`；技能与文件条目
-降级时带 `truncated="true"`，正文位置是一行说明
-`too large to keep in the checkpoint; read the file again if you need it`。某一块为空时整块连同标签
-一起省略；三块全空（或 `budgetTokens === 0`）时 `summary` 就只是模型正文（今天的样子），
+降级时带 `truncated="true"`（太大没留）或 `changed="true"`（`write` / `edit` 改过、没有当前正文），
+正文位置分别是一行说明：`too large to keep in the checkpoint; read the file again if you need it`
+与 `changed in this session; read it again if you need its current content`。某一块为空时整块连同
+标签一起省略；三块全空（或 `budgetTokens === 0`）时 `summary` 就只是模型正文（今天的样子），
 `<compaction-summary>` 也不出现。旧检查点没有这些标签 → 读作「没有块」，什么都不合并（天然兼容）。
 
 四块的来源、上限与降级（token 数都用 `estimateTextTokens` 量，四个字符一个 token，与触发线同一把
 尺子）：
 
-| 块 | 来源（只扫**被摘要段**） | 条目上限 | 单条上限 | 份额 | 超量时 |
+| 块 | 来源（只扫**被摘要段** + 上一份检查点的续传） | 条目上限 | 单条上限 | 份额 | 超量时 |
 |---|---|---|---|---|---|
 | `<compaction-summary>` | 模型写出的摘要正文 | — | 不截 | — | 不截（截了就是撒谎） |
-| `<user-messages>` | `role === "user"` 且 `compactionSummaryOf(message) === undefined`，`contentText` 取原文，按时间序 | 40 条 | — | 40% | 保头尾、丢中段（至少留 2 条），留 `omitted="N"` |
-| `<loaded-skills>` | `read` / `write` / `edit` 的 `arguments.path` 以 `SKILL.md` 结尾；名字取父目录名（`\` 与 `/` 都算分隔符） | — | 5_000 token | 35% | 单条超限 → name + path（`truncated="true"`）；整块超量从最旧的开始降级，**不删条目** |
-| `<recent-reads>` | 同三个工具的其他文件路径；按路径去重、取最近一次 | 5 条（按新近度保留最新 5 条） | 4_000 token | 25% | 单条超限 → 路径 + 一行说明；整块超量从最旧的开始降级为路径 |
+| `<user-messages>` | `role === "user"` 且 `compactionSummaryOf(message) === undefined`，`contentText` 取原文，按时间序；上一份检查点里的同名块排在新扫到的前面 | 40 条 | — | 40% | 保头尾、丢中段（至少留 2 条），留 `omitted="N"` |
+| `<loaded-skills>` | `read` / `write` / `edit` 的 `arguments.path` 在**归一后**（`\` → `/`、去掉开头 `./`、合并连续 `/`）恰好是 `SKILL.md` 或以 `/SKILL.md` 结尾；名字取父目录名（裸 `SKILL.md` 回落成路径本身）。正文**只从 `read` 的结果取** | — | 5_000 token | 35% | 单条超限 → name + path（`truncated="true"`）；`write` / `edit` → name + path + 「改过、需要时重读」（`changed="true"`）；整块超量从最旧的开始降级，**不删条目** |
+| `<recent-reads>` | 同三个工具的其他文件路径；按路径字符串归一去重、取最近一次。正文同样只从 `read` 取 | 5 条（按新近度保留最新 5 条） | 4_000 token | 25% | 单条超限 → 路径 + 一行说明（`truncated="true"`）；`write` / `edit` → 路径 + `changed="true"` + 一行说明；整块超量从最旧的开始降级为路径 |
 
 - 选取只扫**被摘要段**（`messagesToSummarize`）＋上一份检查点的续传块；保留段原样还在上下文里，重复
   抄一遍等于把刚腾出的空间吃回去。
@@ -144,19 +152,28 @@ tools: Tool<any>[];
   `id → { name, path }`（`arguments.path`，字符串才算），再按 `toolResult.toolCallId` 关联结果正文；
   只认 `read` / `write` / `edit`（`grep` / `glob` 不指向单个文件，`bash` 不可解析）。工具结果缺席或
   正文被清空时，这一条仍按调用留下路径条目（`truncated="true"` + 一行说明）。
+- **`write` / `edit` 的结果不是文件正文**，是「头部 + diff」：把它们塞进 `<file>` 的 body 会被读成
+  文件内容。所以 body 只从 `read` 的结果取；`write` / `edit` 只留路径，并用 `changed="true"` 与
+  一行 `changed in this session; read it again if you need its current content` 区分「改过、需要时
+  重读」与「太大没留」。同键取新意味着读后又被编辑的路径只剩后者。
 - 技能靠路径约定识别，不为此在 context 包引入 skill 依赖；`.my-agent/skills/deploy/SKILL.md` 的名字
-  是 `deploy`。技能与最近读按路径去重：同一份 `SKILL.md` 读两次只留最近一次。
+  是 `deploy`。技能与最近读按路径**字符串归一**去重（`\` → `/`、去掉开头的 `./`、合并连续 `/`）：
+  同一份 `SKILL.md` 读两次只留最近一次。跨盘/相对绝对不统一——context 包没有 cwd，这条边界有意
+  保留。
 - 所有条目按时间序输出（旧 → 新），所以「从最旧的开始降级」是列表头。
 
-**四块合计预算**，由 `checkpointBudgetFor(model.contextWindow)` 给出：
+**四块合计预算**，由 `checkpointBudgetFor(contextWindow)` 给出（住 `compaction.ts`，因为它读触发线）：
 
 ```ts
-Math.min(20_000, Math.max(2_000, Math.floor(compactionThresholdFor(contextWindow) * 0.1)))
+const threshold = compactionThresholdFor(contextWindow);
+const floor = Math.min(2_000, Math.floor(threshold / 4));
+Math.max(floor, Math.min(20_000, Math.floor(threshold * 0.1)))
 ```
 
 `compactionThresholdFor` 仍是 `window − 33_000`（窗口拿不出 33k 时取它的一半），所以预算随触发线
-缩放：200k 窗口上约 16_700，1M 窗口顶到 20_000，小窗口落到底 2_000。模型摘要正文**计入**总量、
-且永不截断——摘要越长，留给三块降级的余地越小。
+缩放：200k 窗口上 16_700，1M 窗口顶到 20_000，32_768 窗口落回 2_000 地板，4_096 窗口则只有 512
+（触发线 2_048 的四分之一）——小窗口的地板必须一起缩，否则检查点几乎必然过不了「没变小就不写」。
+模型摘要正文**计入**总量、且永不截断——摘要越长，留给三块降级的余地越小。
 
 分块份额先各自施加（技能与文件降到自己的份额内），剩余仍超总量时按固定顺序收紧：**`<recent-reads>`
 的正文 → `<loaded-skills>` 的正文 → `<user-messages>` 的中段**；每一步都重新渲染、重新估算。前两步
@@ -171,13 +188,19 @@ entry 都不写、视图原样。失败文本带两个数字（检查点加保�
 
 ### 3. 跨压缩续传由代码完成，不靠提示词
 
-下一次压缩时，`checkpointBlocksOf(previous)` 从上一份检查点正文里按标签抠出 `<loaded-skills>` 与
-`<recent-reads>` 的条目，与新扫到的按同一个键（技能的 `path`、文件的 `path`）合并：**同键取新、新键
-追加**（同键条目移到列表尾，新键追加到列表尾），再重新截断。`<user-messages>` 每轮重新从账本扫，
-`<compaction-summary>` 由模型重写——两者都不需要跨压缩携带。
+下一次压缩时，`checkpointBlocksOf(previous)` 从上一份检查点正文里按标签抠出 **`<user-messages>`、
+`<loaded-skills>` 与 `<recent-reads>` 的条目**，与新扫到的合并：
+
+- 用户原话按**逐字文本**去重、保留先出现的那一条；续传的（更旧）排在新扫到的前面，所以第一份检查点
+  里最初的要求与中途的约束不会在第二次压缩时被折叠成摘要散文。`<user-message omitted="N"/>` 计数标记
+  跳过，不贡献文本。
+- 技能与文件按路径的字符串归一（`path`）合并：**同键取新、新键追加**（同键条目移到列表尾，新键追加
+  到列表尾），再重新截断。
+- `<compaction-summary>` 由模型重写，不需要跨压缩携带。
 
 UPDATE 指令里那句「PRESERVE all existing information」保留，但只是补充：真正的续传不依赖模型的
-服从。旧检查点没有这些标签时 `checkpointBlocksOf` 返回空，什么都不合并——旧会话因此天然兼容。
+服从。旧检查点没有这些标签时 `checkpointBlocksOf` 返回空（`{ users: [], skills: [], reads: [] }`），
+什么都不合并——旧会话因此天然兼容。
 
 ### 4. 项目指示只读当前工作目录一层
 
@@ -194,10 +217,10 @@ UPDATE 指令里那句「PRESERVE all existing information」保留，但只是�
 
 ### 5. 点名技能不再展开正文，改为「先 read」强指令
 
-`skillsForRun(cwd, prompt)` 返回 `{ section, designated }`：`section` 仍是清单段（名字 + 一句话
-描述 + 相对工作目录的路径），`designated` 是**已安装**技能名的有序数组（保留书写顺序、重复只留第一
-次；未安装的 token 只留在用户原话里，不进这句强指令——否则模型会去读一个不存在的路径）。运行 prompt
-**一个字节都不改写**。
+`skillsForRun(cwd, prompt)` 返回 `{ section, designatedNames }`：`section` 仍是清单段（名字 + 一句话
+描述 + 相对工作目录的路径），`designatedNames` 是**已安装**技能名的有序数组（保留书写顺序、重复只留
+第一次；未安装的 token 只留在用户原话里，不进这句强指令——否则模型会去读一个不存在的路径）。运行
+prompt **一个字节都不改写**。
 
 `SystemPromptInput` 增 `designatedSkills?: readonly string[]`；system prompt 的 Skills 段在清单之后、
 只在点名非空时追加一句英文强指令：点名了哪些技能、读清单里各自的 `path`、先读再动手、别凭名字猜。
@@ -220,8 +243,8 @@ session 标题、web 卡片，以及根门面给冒烟的导出）一个都不�
 
 - **压缩请求与普通请求共享前缀**：system 文本、工具声明、缓存保留策略、消息逐条相同，只在尾部多一条
   指令。prompt cache 的先验因此命中；代价只是末尾指令那几个 token，而不是整段历史按全价重发。
-- **压缩后模型看到的东西变了**：除了摘要，还能看到用户原话（逐字）、已加载技能正文、最近读过的文件
-  （上限内带正文，超了只带路径）。「最贵的那几样」不再压一次忘一次。
+- **压缩后模型看到的东西变了**：除了摘要，还能看到用户原话（逐字，跨多次压缩也带着）、已加载技能
+  正文、最近读过的文件（上限内带正文，超了或改过只带路径）。「最贵的那几样」不再压一次忘一次。
 - **检查点有硬上限**：四块合计不超过触发线的十分之一（2k–20k token），摘要正文计入其中；再加一道
   「没变小就不写」的闸门，压缩不会「压完还要重来」。
 - **重复计费被挡住**：项目指示与技能清单每请求重来，**不写进检查点**；写进去等于每次请求重复计费。

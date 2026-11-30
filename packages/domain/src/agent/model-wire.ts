@@ -392,7 +392,7 @@ export function normalizeThinkingLevel(level: string | undefined): ThinkingLevel
  * `ModelPort.request` 的窄选项族。
  *
  * 字段就是编排层与摘要今天真正会设的那几个：引擎路径设 `apiKey` / `signal`；摘要路径另设
- * `maxTokens` 与 `cacheRetention: "none"`（后者自端口的固定契约降为摘要调用方的实参）。pi-ai 的
+ * `maxTokens`；`cacheRetention` 两边都不传——省略即实现的缺省。pi-ai 的
  * 全量 `ProviderRequestOptions` 家族不再顶在端口签名上——其余字段的缺省由实现自行补全。
  */
 export interface ModelPortRequestOptions {
@@ -402,6 +402,6 @@ export interface ModelPortRequestOptions {
 	signal?: AbortSignal;
 	/** 本次请求允许的最大输出 token 数；缺席时实现用模型行的上限。 */
 	maxTokens?: number;
-	/** prompt cache 保留偏好；缺席即实现的缺省（"short"）。摘要显式传 "none"。 */
+	/** prompt cache 保留偏好；省略即实现的缺省（"short"）。 */
 	cacheRetention?: CacheRetention;
 }

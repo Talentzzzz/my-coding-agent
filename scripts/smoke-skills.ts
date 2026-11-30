@@ -41,7 +41,7 @@ try {
 	check("frontmatter 的 name 与 description 生效", parsed?.name === "deploy" && parsed?.description === "Deploy the service, carefully", JSON.stringify(parsed));
 	check(
 		"解析结果是目录事实（路径进返回值，正文不进记录）",
-		JSON.stringify(Object.keys(parsed ?? {}).sort()) === '["absPath","description","name"]'
+		JSON.stringify(Object.keys(parsed ?? {}).sort()) === "[\"absPath\",\"description\",\"name\"]"
 			&& parsed?.absPath === join(root, "deploy", "SKILL.md"),
 		JSON.stringify(parsed),
 	);
@@ -81,7 +81,7 @@ try {
 	check("同名只留最近的那一份", shared?.description === "Nearest copy", JSON.stringify(shared));
 	check("坏名字与空正文都没进清单", !skills.some((skill) => skill.name === "bad" || skill.name === "empty"), JSON.stringify(skills));
 	const loaded = skills.find((skill) => skill.name === "local");
-	check("收集结果只有目录事实", JSON.stringify(Object.keys(loaded ?? {}).sort()) === '["absPath","description","name"]', JSON.stringify(loaded));
+	check("收集结果只有目录事实", JSON.stringify(Object.keys(loaded ?? {}).sort()) === "[\"absPath\",\"description\",\"name\"]", JSON.stringify(loaded));
 
 	// 点名不再影响收集：端口没有点名参数，记录里也没有正文通路——正文由模型的 `read` 按清单路径取。
 	const again = await store.collectSkills(workDir);
@@ -129,7 +129,7 @@ try {
 		section.includes("  description: Last alphabetically") && section.includes(`  path: ${zebraPath}`),
 		JSON.stringify(section),
 	);
-	check("没有 prompt 时没有点名", prepared.designated.length === 0, JSON.stringify(prepared.designated));
+	check("没有 prompt 时没有点名", prepared.designatedNames.length === 0, JSON.stringify(prepared.designatedNames));
 	check("空技能清单不产生段落", (await new SkillManager(stubOf([])).skillsForRun(workDir, undefined)).section === undefined);
 
 	// 跨盘算不出相对路径时退回绝对路径（read 也收绝对路径）。
@@ -149,9 +149,9 @@ try {
 	const promptBefore = JSON.stringify(prompt);
 	const designatedRun = await deployManager.skillsForRun(workDir, prompt);
 	check(
-		"点名时 designated 含名字",
-		JSON.stringify(designatedRun.designated) === JSON.stringify(["deploy"]),
-		JSON.stringify(designatedRun.designated),
+		"点名时 designatedNames 含名字",
+		JSON.stringify(designatedRun.designatedNames) === JSON.stringify(["deploy"]),
+		JSON.stringify(designatedRun.designatedNames),
 	);
 	check("点名后运行 prompt 逐字节不改", JSON.stringify(prompt) === promptBefore, JSON.stringify(prompt));
 	check(
@@ -162,27 +162,27 @@ try {
 	const twoNames = await new SkillManager(
 		stubOf([deploySkill, { name: "audit", description: "", absPath: join(home, "skills", "audit", "SKILL.md") }]),
 	).skillsForRun(workDir, { role: "user", content: "/deploy /audit 一起做", timestamp: 0 });
-	check("点名按出现顺序作答", JSON.stringify(twoNames.designated) === JSON.stringify(["deploy", "audit"]), JSON.stringify(twoNames.designated));
-	// 未安装的名字不进 designated：强指令要能落到清单里的某一行，否则模型会去读一个不存在的路径。
+	check("点名按出现顺序作答", JSON.stringify(twoNames.designatedNames) === JSON.stringify(["deploy", "audit"]), JSON.stringify(twoNames.designatedNames));
+	// 未安装的名字不进 designatedNames：强指令要能落到清单里的某一行，否则模型会去读一个不存在的路径。
 	const unknownPrompt: Message = { role: "user", content: "/deploy /nope 一起做", timestamp: 0 };
 	const unknownPromptBefore = JSON.stringify(unknownPrompt);
 	const unknown = await deployManager.skillsForRun(workDir, unknownPrompt);
 	check(
-		"只收已安装的技能名，未安装的 token 留原话、不进 designated",
-		JSON.stringify(unknown.designated) === JSON.stringify(["deploy"]) && JSON.stringify(unknownPrompt) === unknownPromptBefore,
-		JSON.stringify(unknown.designated),
+		"只收已安装的技能名，未安装的 token 留原话、不进 designatedNames",
+		JSON.stringify(unknown.designatedNames) === JSON.stringify(["deploy"]) && JSON.stringify(unknownPrompt) === unknownPromptBefore,
+		JSON.stringify(unknown.designatedNames),
 	);
 	check(
 		"重复点名只留第一次",
-		JSON.stringify((await deployManager.skillsForRun(workDir, { role: "user", content: "/deploy /deploy 再来", timestamp: 0 })).designated)
+		JSON.stringify((await deployManager.skillsForRun(workDir, { role: "user", content: "/deploy /deploy 再来", timestamp: 0 })).designatedNames)
 			=== JSON.stringify(["deploy"]),
 	);
 	const plainPrompt: Message = { role: "user", content: "没有点名，原样返回", timestamp: 0 };
 	const untouched = await deployManager.skillsForRun(workDir, plainPrompt);
 	check(
-		"没有点名时 designated 为空、prompt 照旧",
-		untouched.designated.length === 0 && untouched.section === designatedRun.section && JSON.stringify(plainPrompt) === JSON.stringify({ role: "user", content: "没有点名，原样返回", timestamp: 0 }),
-		JSON.stringify(untouched.designated),
+		"没有点名时 designatedNames 为空、prompt 照旧",
+		untouched.designatedNames.length === 0 && untouched.section === designatedRun.section && JSON.stringify(plainPrompt) === JSON.stringify({ role: "user", content: "没有点名，原样返回", timestamp: 0 }),
+		JSON.stringify(untouched.designatedNames),
 	);
 
 	// getSkillNameList：前端「输入 / 弹出技能列表」要的名字清单，不带正文（真 store 的全部技能）。

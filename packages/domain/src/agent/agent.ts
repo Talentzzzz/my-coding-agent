@@ -45,6 +45,7 @@ import type {
 	PendingApproval,
 	PromptBehavior,
 	QueueMode,
+	RequestPrefix,
 	Settings,
 	SettingsPatch,
 	SessionHistory,
@@ -68,10 +69,10 @@ import type {
 	UsageTotals,
 	UserContent,
 } from "./types.ts";
-import { DEFAULT_MODE_NAME, SESSION_BASELINE_TAIL_LIMIT, describeToolCall, pairLateToolResults } from "./types.ts";
+import { DEFAULT_MODE_NAME, SESSION_BASELINE_TAIL_LIMIT, describeToolCall, requestMessagesOf } from "./types.ts";
 import type { RetrySettings } from "./model-wire.ts";
 import { ContextManager } from "./context/manager.ts";
-import { estimateTextTokens } from "./context/compaction.ts";
+import { estimateTextTokens } from "./context/tokens.ts";
 import { InvalidDirectoryError, UnknownSessionError, type AgentRepository } from "./agent-repository.ts";
 
 // 写边界的字节上限不值得一个文件，与 `truncate` 的复用一起住本文件的「写边界」一节（文件尾）。
@@ -1668,7 +1669,7 @@ export class Agent {
 			getToolNameList: toolFace.names,
 			approvalTools: approvalToolsOf(settings.approval),
 			skills: skills.section,
-			designatedSkills: skills.designated,
+			designatedSkills: skills.designatedNames,
 		});
 		const context: Context = {
 			messages: session.messages,
@@ -1817,9 +1818,9 @@ export class Agent {
 	 * 从模型流式读取一条 assistant 响应，进 会话记录、出事件。
 	 *
 	 * 请求经构造收进的模型端口发出（ADR-0053：模型不再自带传输，编排层把「开 outer 流 + 泵重试」
-	 * 的编排半递给 {@link Agent.requestAssistantStream}）。工具作为参数、而不是作为消息抵达请求，所以
-	 * 这次请求提供的集合在这里声明：`toToolDeclaration` 保留名字、描述与 schema，丢掉其余。system
-	 * prompt 留在调用方放它的地方——开头的 system 消息——请求不带显式 `system` 时传输从那里读。
+	 * 的编排半递给 {@link Agent.requestAssistantStream}）。工具作为参数、而不是作为消息抵达请求：请求
+	 * 携带的是工具表里的实例，wire 自己读名字、描述与 schema（ADR-0100）。system prompt 留在调用方
+	 * 放它的地方——开头的 system 消息——请求不带显式 `system` 时传输从那里读。
 	 *
 	 * 每个消息边界与每段 delta 都直接经 `this.dispatchEvent` 发出（ADR-0083：没有 sink 值在方法之间
 	 * 旅行）；`requestContext` 只是这次请求的形状，落账与扇出都和它无关。
@@ -1833,7 +1834,9 @@ export class Agent {
 	): Promise<AssistantMessage> {
 		const requestContext: Context = {
 			messages: context.messages,
-			tools: context.tools.map((tool) => toToolDeclaration(tool)),
+			// 工具以表里的实例交给端口（ADR-0011）：wire 只读声明字段、从不在它们上面调用任何东西，
+			// 削声明是 infra 侧的事。压缩请求带的是同一个数组，两条路的前缀因此逐字节相同（ADR-0100）。
+			tools: context.tools,
 		};
 
 		const assistantMessageEventStream = this.requestAssistantStream(
@@ -2039,7 +2042,7 @@ export class Agent {
 		if (context.messages !== session.messages) {
 			throw new Error("the run window is not the ledger projection");
 		}
-		// 请求的骨架先拼出来（票 01）：system 消息与项目指示。值整轮冻结，但量就在用它的这一行
+		// 请求的骨架先拼出来（ADR-0100）：system 消息与项目指示。值整轮冻结，但量就在用它的这一行
 		// 之前，与压缩的触发线同源（ADR-0051）。压缩也要它——摘要请求原样复用这份骨架，所以骨架必须
 		// 先于压缩存在；压缩之后组装的请求用的是同一份。
 		const systemMessage = context.system;
@@ -2060,7 +2063,7 @@ export class Agent {
 		// 一趟决定请求携带什么、以及是否必须摘要：触发器、过期工具结果的清理、摘要读的都是同一袋
 		// 消息（ADR-0035），所以决策与请求不可能对 prompt 有多大各执一词。它量的是整个请求——消息
 		// 加上上面那两处非消息文本（ADR-0051）。骨架与工具声明一起递进去：摘要请求就是这只请求，
-		// 只在末尾多一条指令（票 01）。
+		// 只在末尾多一条指令（ADR-0100）。
 		const messages = await this.compactFor(
 			sessionState,
 			session,
@@ -2068,8 +2071,7 @@ export class Agent {
 			signal,
 			model,
 			overheadTokens,
-			header,
-			context.tools,
+			{ messages: header, tools: context.tools },
 		);
 		// 压缩可能换掉投影的那只数组（记录动词经端口重投影、`adoptView` 收下新视图），窗口跟着指向
 		// 它——下一轮与下一次请求都读同一只（ADR-0081）。
@@ -2078,15 +2080,13 @@ export class Agent {
 			throw new Error("compaction left the run window off the ledger projection");
 		}
 		// 请求携带的工具结果按重放侧读取（袋的视图已应用账本自己的记录），所以没有按请求对它们的
-		// 另一次遍历：账本里的工具结果已经是喂给模型的那个版本。
-		// 开头的 system 消息是本次请求唯一的那条；其余 system 消息被丢弃——prompt 在本次请求上整体
-		// 重建，第二条会描述一个已经不存在状态。
-		const conversation = pairLateToolResults(messages.filter((message) => message.role !== "system"));
+		// 另一次遍历：账本里的工具结果已经是喂给模型的那个版本。骨架与账本的同一条装配路也服务摘要
+		// 请求（ADR-0100），两处不可能漂移。
 		return {
-			messages: [...header, ...conversation],
-			// 本次运行声明过的工具数组，元素是表自己的实例（ADR-0011）。引擎把声明放在请求上
-			// （`toToolDeclaration`）而不是从 会话记录 里读；整轮冻结，执行链对着同一个数组按名
-			// 解析，两者不可能漂移（ADR-0069）。
+			messages: requestMessagesOf(header, messages),
+			// 本次运行声明过的工具数组，元素是表自己的实例（ADR-0011）。wire 从实例上读声明字段，所以
+			// 声明不需要在这里另造一份；整轮冻结，执行链对着同一个数组按名解析，两者不可能漂移
+			// （ADR-0069）。
 			tools: [...context.tools],
 		};
 	}
@@ -2243,19 +2243,16 @@ export class Agent {
 		signal: AbortSignal | undefined,
 		model: Model,
 		overheadTokens: number,
-		header: Message[],
-		tools: Tool<any>[],
+		prefix: RequestPrefix,
 	): Promise<Message[]> {
 		const outcome = await this.contextManager.prepare({
 			// 袋与端口交出的会话视图同形（ADR-0035）；prepare 只读它、用新对象作答。
 			view: session,
 			// 还没诞生的会话没有 entry 可写，由 context 自己施加（与 SessionManager.onDisk 同一判据）。
 			absJsonl: this.sessionManager.ledgerPathOf(session),
-			// 这一请求的骨架：打头的 system 消息与（有项目指示时）它那条 user 消息。摘要请求原样
-			// 复用它，前缀才与普通请求逐字节相同（票 01）。
-			header,
-			// 本次请求声明的工具，与普通请求同一个数组、同一个顺序。
-			tools,
+			// 这一请求的骨架：打头的 system 消息、项目指示那条 user 消息与工具实例。摘要请求原样
+			// 复用它，前缀才与普通请求逐字节相同（ADR-0100）。
+			prefix,
 			// 触发线看整个请求，所以非消息那两处由调用方量好递进来——本方法只搬得动消息。
 			overheadTokens,
 			now,
@@ -2285,15 +2282,15 @@ export class Agent {
 	 *
 	 * 非消息部分按 0 计：这条路不装配请求（没有 prompt、没有这一轮的声明数组），它演练的是阶梯
 	 * 本身；真实运行的触发线还会加上那两处（{@link Agent.prepareRequest}，ADR-0051）。骨架也一样：
-	 * 不传时 `header` 与 `tools` 都为空——摘要请求于是没有 system、没有工具声明，与「这条路不装配
-	 * 请求」同一纪律；冒烟要断言「骨架原样复用」时递一只合成骨架进来。
+	 * 不传时 `messages` 与 `tools` 都为空——摘要请求于是没有 system、没有工具，与「这条路不装配
+	 * 请求」同一纪律；冒烟要断言「骨架原样复用」时递一只合成 `RequestPrefix` 进来。
 	 */
 	private async compact(
 		sessionState: SessionState,
 		session: Session,
 		now: number,
 		signal?: AbortSignal,
-		skeleton: { header: Message[]; tools: Tool<any>[] } = { header: [], tools: [] },
+		prefix: RequestPrefix = { messages: [], tools: [] },
 	): Promise<Message[]> {
 		const resolved = resolveSettings(
 			session,
@@ -2309,8 +2306,7 @@ export class Agent {
 			signal,
 			createModel(resolved.model.config, resolved.model.thinkingLevel),
 			0,
-			skeleton.header,
-			skeleton.tools,
+			prefix,
 		);
 	}
 
