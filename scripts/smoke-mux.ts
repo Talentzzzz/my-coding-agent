@@ -397,7 +397,7 @@ try {
 		"and the run stamped the row again",
 		allRows.some((row) => typeof row.modifyTime === "number" && row.modifyTime > (modifiedBefore ?? 0)),
 		// 增量帧各自只带事件自带的字段（ADR-0027）：modified 随消息落地的增量到达，不在最后一帧。
-		`before=${modifiedBefore} stamps=${JSON.stringify(allRows.map((row) => row.modifyTime))}`,
+		`before=${modifiedBefore} modifyTimes=${JSON.stringify(allRows.map((row) => row.modifyTime))}`,
 	);
 
 	// ---------------------------------------------------------------------------------------------

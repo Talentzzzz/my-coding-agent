@@ -655,16 +655,19 @@ function extractTextContent(message: Message): string {
 }
 
 /**
- * 把一份账本投影成会话视图：活跃链上的消息（每条带着自己那一行的 `id`）、对齐的落账戳、
- * 整份文件的用量汇总、标题回落与时间戳下限。`load` 与每条记录动词的返回都经过这里——施加半
- * 只有一个家。
+ * 把一份账本投影成会话视图：活跃链上的消息（每条带着自己那一行的 `id`）、整份文件的用量汇总、
+ * 标题回落与时间戳下限。`load` 与每条记录动词的返回都经过这里——施加半只有一个家。
+ *
+ * 时间是逐行读的，且只有这一处二分：**消息行原样交出消息体，时间就是消息自己的 `timestamp`**；
+ * 压缩摘要与懒加载指示这些状态行没有消息体可依，**取那一行自己的 `timestamp`**（见
+ * `jsonToMessages`）。这是全仓唯一保留「读行时间」的地方；消息的写侧则由 `appendMessage` 原样
+ * 采用消息体的时间，盘上一行只有一个时间。
  */
 function projectView(jsons: SessionJson[], leafId: string | null): SessionLedgerView {
 	const byId = indexById(jsons);
 	const chain = chainOf(jsons, byId, leafId);
 
 	const messageList: Message[] = [];
-	const stamps: number[] = [];
 	// 「哪些懒加载指示已经加载过」是推导量（ADR-0101）：它从**施加过投影**的同一批行折出来，链序、
 	// 压缩切口之后。于是分支切走时它自然变短，压缩折掉之后它同样变短，fork 随日志继承，resume 重放
 	// 即恢复——不为它新增任何持久字段。
@@ -673,7 +676,6 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 		if (isInstructionJson(json)) loadedInstructions.push(json.absPath);
 		for (const message of jsonToMessages(json)) {
 			messageList.push(message);
-			stamps.push(Date.parse(json.timestamp));
 		}
 	}
 
@@ -709,7 +711,6 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 
 	return {
 		messages: messageList,
-		stamps,
 		leafId,
 		...(checkpointJsonId === undefined ? {} : { checkpointRowId: checkpointJsonId }),
 		usage: usageSummary,
@@ -1311,7 +1312,7 @@ export class AgentFileStore implements AgentRepository {
 			if (message.role !== "user" && message.role !== "assistant") {
 				// 不可达边缘（引擎的回显顺序保证 assistant 先于 toolResult，而 assistant 会诞生）：
 				// 诞生被角色拒绝的追加不落盘，收据如实报告——调用方的袋照常推进，文件不动。
-				return { id: request.id, branched: false, at: Date.now(), created: false };
+				return { id: request.id, branched: false, created: false };
 			}
 			// 消息行的行时间取消息体自己的时间：写盘不盖第二个时刻（端口契约的那条二分）。
 			const timestamp = new Date(message.timestamp).toISOString();
@@ -1319,7 +1320,7 @@ export class AgentFileStore implements AgentRepository {
 			this.holdingFileKey(absPathKey(resolved), id, () => {
 				this.createPairFiles(resolved, [messageJson], request.record);
 			});
-			return { id: messageJson.id, branched: false, at: Date.parse(timestamp), created: true };
+			return { id: messageJson.id, branched: false, created: true };
 		}
 		// 复活守卫先于闸（与今天同一顺序）：已诞生的会话的追加一律以提交标记在场为前提。
 		this.reviveGuard(resolved);
@@ -1332,7 +1333,7 @@ export class AgentFileStore implements AgentRepository {
 			const timestamp = new Date(message.timestamp).toISOString();
 			const messageJson: MessageJson = { type: "message", id: jsonId, parentId, timestamp, message: storedMessage };
 			appendFileSync(resolved, `${JSON.stringify(messageJson)}\n`);
-			return { id: messageJson.id, branched, at: Date.parse(timestamp), created: false };
+			return { id: messageJson.id, branched, created: false };
 		});
 	}
 

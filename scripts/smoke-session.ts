@@ -2738,7 +2738,7 @@ async function exerciseLeafDurability(): Promise<void> {
 	);
 
 	// The next append is a child of the recorded position, which is what turns it into a fork.
-	sessionManager.appendMessage(reopened, { role: "user", content: [{ type: "text", text: "carried on" }] } as Message);
+	sessionManager.appendMessage(reopened, { role: "user", content: [{ type: "text", text: "carried on" }], timestamp: Date.now() } as Message);
 	const graph = sessionManager.getBranchGraph(reopened);
 	check(
 		"the next append continued from the moved leaf",

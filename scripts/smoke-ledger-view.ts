@@ -66,7 +66,6 @@ function resultMessage(callId: string, toolName: string, text: string, at: numbe
 function checkViewAligned(label: string, session: Session, sessionLedgerView: SessionLedgerView): void {
 	const mismatches: string[] = [];
 	if (JSON.stringify(session.messages) !== JSON.stringify(sessionLedgerView.messages)) mismatches.push("messages");
-	if (JSON.stringify(session.stamps) !== JSON.stringify(sessionLedgerView.stamps)) mismatches.push("stamps");
 	if (session.leafId !== sessionLedgerView.leafId) mismatches.push("leafId");
 	if (JSON.stringify(session.usage) !== JSON.stringify(sessionLedgerView.usage)) mismatches.push("usage");
 	if (session.firstUserText !== sessionLedgerView.firstUserText) mismatches.push("firstUserText");
@@ -75,6 +74,14 @@ function checkViewAligned(label: string, session: Session, sessionLedgerView: Se
 		mismatches.push("loadedInstructions");
 	}
 	check(label, mismatches.length === 0, mismatches.join(","));
+}
+
+/** 盘上的行，文件序。断言读它们而不是读袋，才证明得了「盘上写下了什么」。 */
+async function rowsOf(absJsonl: string): Promise<Array<{ type: string; id: string; timestamp: string; absPath?: string; message?: Message }>> {
+	return (await readFile(absJsonl, "utf8"))
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => JSON.parse(line) as { type: string; id: string; timestamp: string; absPath?: string; message?: Message });
 }
 
 /**
@@ -88,11 +95,7 @@ async function checkRowTimeFollowsMessage(
 	message: Message,
 	receipt: SessionAppendResult,
 ): Promise<void> {
-	const row = (await readFile(absJsonl, "utf8"))
-		.split("\n")
-		.filter((line) => line.length > 0)
-		.map((line) => JSON.parse(line) as { type: string; id: string; timestamp?: string })
-		.find((json) => json.type === "message" && json.id === receipt.id);
+	const row = (await rowsOf(absJsonl)).find((json) => json.type === "message" && json.id === receipt.id);
 	const expected = new Date(message.timestamp).toISOString();
 	check(label, row?.timestamp === expected, `行 ${row?.timestamp} vs 消息 ${expected}`);
 }
@@ -132,8 +135,27 @@ try {
 
 	{
 		const reopened = sessionManager.open(session.sessionId);
-		checkViewAligned("append 之后，重放与袋逐字段一致", reopened, sessionStore.load(reopened.sessionFileAbsPath!).view);
+		const replayedView = sessionStore.load(reopened.sessionFileAbsPath!).view;
+		checkViewAligned("append 之后，重放与袋逐字段一致", reopened, replayedView);
 		checkStateAligned("append 之后，快照与袋的设置半一致", reopened, sessionStore.readSnapshot(reopened.sessionFileAbsPath!));
+		// 接缝 1 的重放断言（spec Testing Decisions）：消息时间逐条等于追加时给的值。夹具的 1..5 是
+		// 只差一毫秒的相邻值——0 或毫秒丢失会立刻显形。
+		check(
+			"open(id) 重放逐条拿回追加时给的消息时间（含只差一毫秒的相邻值）",
+			JSON.stringify(reopened.messages.map((message) => message.timestamp)) === JSON.stringify([1, 2, 3, 4, 5]),
+			JSON.stringify(reopened.messages.map((message) => message.timestamp)),
+		);
+		// 票 03 的删形状断言：端口视图只剩消息半那几项，追加收据只剩 { id, branched, created }。
+		check(
+			"重放视图只有消息半的那几个字段",
+			Object.keys(replayedView).sort().join(",") === "firstUserText,lastStamp,leafId,loadedInstructions,messages,usage",
+			Object.keys(replayedView).join(","),
+		);
+		check(
+			"追加收据是 { id, branched, created }",
+			Object.keys(first).sort().join(",") === "branched,created,id",
+			Object.keys(first).join(","),
+		);
 	}
 
 	// 记录动词的返回视图就是重放：截短 → 清空 → 检查点，每步都对齐一次。
@@ -161,6 +183,13 @@ try {
 		checkViewAligned("压缩之后，重放与袋逐字段一致", session, view);
 		check("切口已施加于视图（检查点领跑，第一问折进摘要）", view.messages.length === 2 && JSON.stringify(view.messages[0]).includes("两轮问答的摘要"));
 		check("检查点投影的摘要消息没有自己的行 id", view.messages[0]?.id === undefined);
+		// 状态行没有消息体可依，投影时读它自己那一行的时间（spec「投影」）。
+		const summaryRow = (await rowsOf(session.sessionFileAbsPath!)).filter((row) => row.type === "compaction").at(-1);
+		check(
+			"压缩摘要消息的时间就是它那一行的时间",
+			view.messages[0] !== undefined && summaryRow !== undefined && view.messages[0].timestamp === Date.parse(summaryRow.timestamp),
+			`${view.messages[0]?.timestamp} vs 行 ${summaryRow?.timestamp}`,
+		);
 	}
 
 	// 叶子移动：移叶是「记录 + 视图」，袋跟着返回的视图走。目标取视图里第一个带行 id 的消息
@@ -280,6 +309,37 @@ try {
 		check("侧栏行直接用快照标题与文件时间", row !== undefined && row.title === "q1" && typeof row.modifyTime === "number" && row.modifyTime > 0, JSON.stringify(row));
 	}
 
+	process.stdout.write("旧文件：行时间与消息时间不一致时读消息的时间\n");
+	{
+		// 旧版本给行和消息各盖一个时刻，两者可以分叉（spec「旧文件」）。手写一行这样的文件：读法只认
+		// 消息体自己的时间——不迁移、不重写、不存在「看情况」的兼容分支（故事 19）。
+		const oldSession = sessionManager.createSession(root);
+		sessionManager.appendMessage(oldSession, userMessage("旧文件里的问题", 1_000));
+		const oldRow = JSON.parse((await readFile(oldSession.sessionFileAbsPath!, "utf8")).trim()) as {
+			type: string;
+			id: string;
+			parentId: string | null;
+			timestamp: string;
+			message: Message;
+		};
+		oldRow.timestamp = new Date(2_000).toISOString();
+		const oldBytes = `${JSON.stringify(oldRow)}\n`;
+		await writeFile(oldSession.sessionFileAbsPath!, oldBytes, "utf8");
+
+		const oldView = sessionStore.load(oldSession.sessionFileAbsPath!).view;
+		check(
+			"旧文件里行时间 ≠ 消息时间时，读法是消息的时间",
+			oldView.messages.length === 1 &&
+				oldView.messages[0]?.timestamp === 1_000 &&
+				oldView.messages[0]?.timestamp !== Date.parse(oldRow.timestamp),
+			`${oldView.messages[0]?.timestamp} vs 行 ${oldRow.timestamp}`,
+		);
+		check(
+			"打开旧文件不改写它（不迁移、不重写、不升版本）",
+			(await readFile(oldSession.sessionFileAbsPath!, "utf8")) === oldBytes,
+		);
+	}
+
 	process.stdout.write("fork 复制的行就是源的前缀\n");
 	const forkParent = sessionManager.createSession(root);
 	const f1 = sessionManager.appendMessage(forkParent, userMessage("fork 前缀", 1)).id;
@@ -292,6 +352,12 @@ try {
 		const forked = fillSession(forkTarget, sessionStore);
 		check("fork 的视图是源在 fork 点上的前缀", forked.messages.length === 1 && forked.messages[0]?.id === f1);
 		checkViewAligned("fork 的袋与它的重放一致", forked, sessionStore.load(forkTarget).view);
+		// fork 复制行也复制消息自己的时间：transcript 看起来就是被复制的那一段（spec 故事 10）。
+		check(
+			"fork 逐条继承原会话的消息时间",
+			JSON.stringify(forked.messages.map((message) => message.timestamp)) === JSON.stringify([1]),
+			JSON.stringify(forked.messages.map((message) => message.timestamp)),
+		);
 		// 未知 fork 点沿老回落：指名不到的 id 读作「从最后一行走」，复制整份日志——报错文案只为
 		// 空源保留（配对在法律上不可能有空流，这是对损坏文件的防御）。目标必须是正常的 `.jsonl`
 		// 地址：文件对按 stem 配对，`<stem>.jsonl` 与 `<stem>.json` 才是一对。
@@ -299,6 +365,11 @@ try {
 		sessionStore.forkLedger(forkParent.sessionFileAbsPath!, againTarget, "no-such-row", forkState);
 		const whole = fillSession(againTarget, sessionStore);
 		check("未知 fork 点沿老回落复制整份日志", whole.messages.length === forkParent.messages.length);
+		check(
+			"整份日志的 fork 也逐条继承消息时间",
+			JSON.stringify(whole.messages.map((message) => message.timestamp)) === JSON.stringify([1, 2]),
+			JSON.stringify(whole.messages.map((message) => message.timestamp)),
+		);
 	}
 	{
 		// 空源的报错文案：手写一个配对齐全但流为空的文件（扫描会清掉它，fork 直接读流）。
@@ -402,6 +473,13 @@ try {
 			JSON.stringify(nestedMessage),
 		);
 		check("懒加载谓词认得这条消息", nestedMessage !== undefined && nestedInstructionOf(nestedMessage));
+		// 懒加载指示是状态行，没有消息体可依：投影读它自己那一行的时间（spec「投影」）。
+		const instructionRow = (await rowsOf(bag.sessionFileAbsPath!)).filter((row) => row.type === "instruction").at(-1);
+		check(
+			"懒加载指示消息的时间就是它那一行的时间",
+			nestedMessage !== undefined && instructionRow !== undefined && nestedMessage.timestamp === Date.parse(instructionRow.timestamp),
+			`${nestedMessage?.timestamp} vs 行 ${instructionRow?.timestamp}`,
+		);
 		check(
 			"视图的 loadedInstructions 含该文件",
 			nestedView.loadedInstructions.length === 1 && nestedView.loadedInstructions[0] === absInstruction,
@@ -416,7 +494,6 @@ try {
 		check(
 			"记录动词返回的视图就是重放",
 			JSON.stringify(nestedView.messages) === JSON.stringify(reloaded.messages) &&
-				JSON.stringify(nestedView.stamps) === JSON.stringify(reloaded.stamps) &&
 				nestedView.leafId === reloaded.leafId &&
 				JSON.stringify(nestedView.loadedInstructions) === JSON.stringify(reloaded.loadedInstructions),
 		);
