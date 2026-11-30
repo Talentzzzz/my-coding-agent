@@ -209,7 +209,7 @@ export class Agent {
 	private readonly toolManager: ToolManager;
 	/**
 	 * skill 的持有者（ADR-0042）：对外两个实例动词——`getSkillNameList`（前端弹列表要的名字）与
-	 * `skillsForRun`（进循环前一次做完收集、清单段与 `/名字` 的点名展开）。没有静态动词，也不解析磁盘
+	 * `skillsForRun`（进循环前一次做完收集、清单段与点名名字）。没有静态动词，也不解析磁盘
 	 * 文本（`SKILL.md` 的折取住 infra 的 `agent-repository.ts`）。
 	 *
 	 * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。
@@ -1553,12 +1553,12 @@ export class Agent {
 			}
 
 			// —— 请求窗口（ADR-0081、ADR-0095）：到这里才折——恢复遍没有停驻，这次运行会走进循环发请求。
-			// 技能的点名与展开、项目指示、整轮固定的 system prompt 在这里收一次，交回的那条 prompt 就是
-			// 进账本与上下文的那一条。被提示的运行也要它——起点消息就是展开后的那条，所以折叠仍在写之前。
+			// 技能收集、项目指示、整轮固定的 system prompt 在这里收一次。运行消息原样进账本与上下文：
+			// 点名只写进 system prompt 的强指令，不改用户说的话。被提示的运行也要它，所以折叠仍在写之前。
 			const prepared = await this.prepareContext(session, start.prompt, toolFace, settings);
 			const context = prepared.context;
-			// 起点消息换成技能点名展开后的那条（没有点名时是原引用）；带答案的恢复与「继续」一个字都
-			// 不写（ADR-0079、ADR-0080）。
+			// 起点消息就是入口递进来的那条（点名不再改写它）；带答案的恢复与「继续」一个字都不写
+			// （ADR-0079、ADR-0080）。
 			const message = prepared.prompt;
 			if (message !== undefined) {
 				try {
@@ -1635,8 +1635,9 @@ export class Agent {
 	 * 所以它的技能、项目指示与 system prompt 一笔都不用读。三样准备在这里收拢，各自的「读一次」都只到
 	 * 这次运行为止：
 	 *
-	 * - **技能**：点名只看打开这次运行的 prompt，展开后的 prompt 随清单段一起交回——展开的那条
-	 *   就是进账本与上下文的那一条（{@link SkillManager.skillsForRun}）。
+	 * - **技能**：收集一次，折出清单段（填 system prompt）与这次运行点名的名字表（给 system prompt
+	 *   末尾那句「先 read 再动手」的强指令）。点名不是装载——运行 prompt 一个字节都不改写，正文由
+	 *   模型按清单里的路径用 `read` 取（{@link SkillManager.skillsForRun}）。
 	 * - **项目指示**：那一族文件是工作目录的事实，读一次、折成请求开头的那条 user 消息的正文
 	 *   （{@link InstructionsManager.instructionsForRun}），随窗口一起交给循环——它不进 system
 	 *   prompt，也不进账本（ADR-0096）。
@@ -1648,10 +1649,10 @@ export class Agent {
 	 * 都由 `adoptAppend` 原地推进它，压缩由 `prepareRequest` 把窗口重新指向新视图，固定开销由
 	 * 每次请求的填充照它量一次（ADR-0051）。
 	 *
-	 * 返回的 `prompt` 是展开后的运行提示词，调用方不必再拿 `skillsForRun` 的中间结果：没有点名时
-	 * 它是原引用（`skillsForRun` 对 undefined 原样返回 undefined）。`instructions` 是那一条上下文
-	 * 消息的正文，没有项目指示时 `undefined`——它和窗口一样是这一次运行的冻结值，循环里每个请求
-	 * 都前置同一条。磁盘上的编辑在下一次运行生效，与设置同一时刻。
+	 * 返回的 `prompt` 就是入口递进来的那条运行消息，原引用、不改写——点名只改 system prompt 里的
+	 * 那句话，不改用户说的话。`instructions` 是那一条上下文消息的正文，没有项目指示时 `undefined`
+	 * ——它和窗口一样是这一次运行的冻结值，循环里每个请求都前置同一条。磁盘上的编辑在下一次运行
+	 * 生效，与设置同一时刻。
 	 */
 	private async prepareContext(
 		session: Session,
@@ -1667,13 +1668,14 @@ export class Agent {
 			getToolNameList: toolFace.names,
 			approvalTools: approvalToolsOf(settings.approval),
 			skills: skills.section,
+			designatedSkills: skills.designated,
 		});
 		const context: Context = {
 			messages: session.messages,
 			system: createSystemMessage(basePrompt),
 			tools: [...toolFace.declared],
 		};
-		return { context, prompt: skills.prompt ?? message, instructions };
+		return { context, prompt: message, instructions };
 	}
 
 	/**
