@@ -25,6 +25,12 @@ entry」的那一半——两文件格式、id 即地址、提交标记、prune 
 （五个值），domain 只补 `contextTokens` / `contextWindow`；「usage 记账按整份文件、不按分支」的口径与
 「记录动词返回视图、视图整体替换袋」不变，盘上格式与 `usage` 行不动。
 
+注记（2026-12-01）：会话视图的**时间形状**由 [0103](0103-one-message-one-timestamp.md) 取代——与
+`messages` 逐位对齐的 `stamps`（连同袋 v2 字段表里那一格与追加收据的 `at`）退场，每条消息只带自己的
+`timestamp`，消息行写盘原样采用它（状态行仍取行时间）；决定 2 的收据收窄成 `{ id, branched, created }`。
+这是继 [0097](0097-message-carries-its-entry-id.md)（`messageIds`）之后同一形状里再削一条平行数组；
+「账本下沉、施加半一个家、视图整体替换袋」不变，盘上格式与版本不动。
+
 ## 背景
 
 端口化（ADR-0030）之后，`SessionRepository` 的 11 个方法在边界上传递的仍是**类型化 entry 对象**：
