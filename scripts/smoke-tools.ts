@@ -7,6 +7,9 @@ import { join, relative } from "node:path";
 import {
 	ARG_TRIM_MARKER,
 	BRANCH_LABEL_MAX,
+	buildCheckpoint,
+	checkpointBlocksOf,
+	checkpointBudgetFor,
 	clearableToolResultIds,
 	clearedToolResultText,
 	ContextManager,
@@ -324,6 +327,9 @@ try {
 
 	process.stdout.write("compaction\n");
 	exerciseCompaction();
+
+	process.stdout.write("checkpoint blocks\n");
+	exerciseCheckpointBlocks();
 
 	process.stdout.write("stale tool results\n");
 	await exercisePruning();
@@ -912,6 +918,340 @@ function exerciseCompaction(): void {
 		String(session.messages.length),
 	);
 	check("and nothing left to compact again", prepareCompaction(session.messages) === undefined);
+}
+
+/** 一条 user 消息，形状与账本里的相同。 */
+function userMessage(text: string, at: number): Message {
+	return { role: "user", content: [{ type: "text", text }], timestamp: at };
+}
+
+/** 一次工具调用与它写进账本的结果：路径在参数里、正文在结果里，检查点的选取只从这里扫。 */
+function toolExchange(callId: string, toolName: string, path: string, text: string, at: number): Message[] {
+	return [
+		{
+			role: "assistant",
+			content: [{ type: "toolCall", id: callId, name: toolName, arguments: { path } }],
+			api: "t",
+			model: "m",
+			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "toolUse",
+			timestamp: at,
+		},
+		{ role: "toolResult", toolCallId: callId, toolName, content: [{ type: "text", text }], isError: false, timestamp: at + 1 },
+	];
+}
+
+/** 检查点正文里某一块的内容，标签不存在时为空串。 */
+function checkpointBlockOf(body: string, tag: string): string {
+	return new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`).exec(body)?.[1] ?? "";
+}
+
+function countOccurrences(text: string, needle: string): number {
+	return text.split(needle).length - 1;
+}
+
+/**
+ * 检查点四块（票 02）：纯函数直调，不跑会话——选取、预算、降级与跨压缩续传都在这里作答。
+ */
+function exerciseCheckpointBlocks(): void {
+	const summary = "the model's summary";
+
+	// 预算本身：触发线的十分之一，夹在 2k 与 20k 之间（decisions §3）。
+	check("the budget is a tenth of the trigger line", checkpointBudgetFor(128_000) === 9_500, String(checkpointBudgetFor(128_000)));
+	check("a mid-sized window follows the same tenth", checkpointBudgetFor(100_000) === 6_700, String(checkpointBudgetFor(100_000)));
+	check("a window under the reserve keeps the floor", checkpointBudgetFor(32_768) === 2_000, String(checkpointBudgetFor(32_768)));
+	check("a small window keeps the floor too", checkpointBudgetFor(4_096) === 2_000, String(checkpointBudgetFor(4_096)));
+	check("a big window is capped", checkpointBudgetFor(300_000) === 20_000, String(checkpointBudgetFor(300_000)));
+
+	// 用户原话：逐字、按时间序。
+	const spokenMessages: Message[] = [
+		userMessage("first ask", 1),
+		answerMessage("an answer", 2),
+		userMessage("second ask", 3),
+		userMessage("third ask", 4),
+	];
+	const spokenBody = buildCheckpoint({ summary, messages: spokenMessages, budgetTokens: 20_000 });
+	const spokenBlock = checkpointBlockOf(spokenBody, "user-messages");
+	check("the checkpoint keeps the user's own words in a block of their own", spokenBlock.length > 0);
+	check(
+		"verbatim and in the order they were said",
+		spokenBlock.includes("<user-message>\nfirst ask\n</user-message>") &&
+			spokenBlock.indexOf("first ask") < spokenBlock.indexOf("second ask") &&
+			spokenBlock.indexOf("second ask") < spokenBlock.indexOf("third ask"),
+		spokenBlock,
+	);
+	check("no block at all leaves the summary exactly as the model wrote it", buildCheckpoint({ summary, messages: [], budgetTokens: 20_000 }) === summary);
+
+	// 四十条上限：保留头尾、丢掉中段、把丢掉的条数写在原处。
+	const manyMessages: Message[] = [];
+	for (let index = 0; index < 45; index += 1) manyMessages.push(userMessage(`ask ${index}`, index));
+	const cappedBody = buildCheckpoint({ summary, messages: manyMessages, budgetTokens: 20_000 });
+	const cappedBlock = checkpointBlockOf(cappedBody, "user-messages");
+	check(
+		"past forty messages the middle goes, the head and tail stay, and the drop is counted",
+		countOccurrences(cappedBlock, "<user-message>") === 40 &&
+			cappedBlock.includes('<user-message omitted="5"/>') &&
+			cappedBlock.includes("ask 0") &&
+			cappedBlock.includes("ask 44") &&
+			!cappedBlock.includes("ask 22"),
+		cappedBlock,
+	);
+
+	// 最近读过的文件：按新近度、去重、最多五条。
+	const readMessages: Message[] = [];
+	for (const [index, path] of ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"].entries()) {
+		readMessages.push(...toolExchange(`read-${index}`, "read", path, `body of ${path}`, 10 + index * 2));
+	}
+	const readBody = buildCheckpoint({ summary, messages: readMessages, budgetTokens: 20_000 });
+	const readBlock = checkpointBlockOf(readBody, "recent-reads");
+	check(
+		"the newest five reads survive and the older two do not",
+		["c.ts", "d.ts", "e.ts", "f.ts", "g.ts"].every((path) => readBlock.includes(`path="${path}"`)) &&
+			!readBlock.includes('path="a.ts"') &&
+			!readBlock.includes('path="b.ts"'),
+		readBlock,
+	);
+	check(
+		"and the survivors run from oldest to newest",
+		["c.ts", "d.ts", "e.ts", "f.ts", "g.ts"]
+			.map((path) => readBlock.indexOf(`path="${path}"`))
+			.every((at, index, all) => index === 0 || at > all[index - 1]!),
+		readBlock,
+	);
+
+	const dedupedMessages: Message[] = [
+		...toolExchange("dup-1", "read", "src/dup.ts", "old dup body", 20),
+		...toolExchange("dup-other", "read", "src/other.ts", "other body", 22),
+		...toolExchange("dup-2", "read", "src/dup.ts", "new dup body", 24),
+	];
+	const dedupedBlock = checkpointBlockOf(buildCheckpoint({ summary, messages: dedupedMessages, budgetTokens: 20_000 }), "recent-reads");
+	check(
+		"a file read twice keeps one entry holding its newest body",
+		countOccurrences(dedupedBlock, 'path="src/dup.ts"') === 1 && dedupedBlock.includes("new dup body") && !dedupedBlock.includes("old dup body"),
+		dedupedBlock,
+	);
+
+	// 单条超预算：只留路径与一行说明，正文不进检查点。
+	const hugeReadBody = "z".repeat(4_000 * 4 + 400);
+	const bigReadBlock = checkpointBlockOf(
+		buildCheckpoint({ summary, messages: toolExchange("big-read", "read", "src/big.ts", hugeReadBody, 30), budgetTokens: 20_000 }),
+		"recent-reads",
+	);
+	check(
+		"a read too large for the block keeps its path and one line instead of its body",
+		bigReadBlock.includes('<file path="src/big.ts" truncated="true">') &&
+			bigReadBlock.includes("too large to keep in the checkpoint; read the file again if you need it") &&
+			!bigReadBlock.includes("z".repeat(100)),
+		bigReadBlock,
+	);
+
+	// 工具结果缺席（没有结果，或正文被清空）时只留路径。
+	const unansweredMessages: Message[] = [
+		{
+			role: "assistant",
+			content: [{ type: "toolCall", id: "unanswered", name: "read", arguments: { path: "src/unanswered.ts" } }],
+			api: "t",
+			model: "m",
+			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "toolUse",
+			timestamp: 31,
+		},
+	];
+	const unansweredBlock = checkpointBlockOf(buildCheckpoint({ summary, messages: unansweredMessages, budgetTokens: 20_000 }), "recent-reads");
+	check("a read with no result at all still keeps its path", unansweredBlock.includes('<file path="src/unanswered.ts" truncated="true">'), unansweredBlock);
+	const clearedBlock = checkpointBlockOf(
+		buildCheckpoint({ summary, messages: toolExchange("cleared", "read", "src/cleared.ts", "", 32), budgetTokens: 20_000 }),
+		"recent-reads",
+	);
+	check("and one whose body was cleared does the same", clearedBlock.includes('<file path="src/cleared.ts" truncated="true">'), clearedBlock);
+
+	// 分块份额：预算 2000 时用户原话 40%（800 token / 3200 字符）、最近读 25%（500 token）。
+	const readShareBlock = checkpointBlockOf(
+		buildCheckpoint({
+			summary,
+			messages: [
+				...toolExchange("share-read-old", "read", "src/old.ts", "o".repeat(1_500), 100),
+				...toolExchange("share-read-new", "read", "src/new.ts", "n".repeat(1_500), 102),
+			],
+			budgetTokens: 2_000,
+		}),
+		"recent-reads",
+	);
+	check(
+		"the reads block is held to its own quarter of the budget",
+		estimateTextTokens(readShareBlock) <= 500 &&
+			readShareBlock.includes('<file path="src/old.ts" truncated="true">') &&
+			readShareBlock.includes('<file path="src/new.ts">'),
+		readShareBlock,
+	);
+
+	const shareUserMessages: Message[] = [];
+	for (let index = 1; index <= 5; index += 1) shareUserMessages.push(userMessage(`m${index}` + "u".repeat(898), index));
+	const userShareBlock = checkpointBlockOf(buildCheckpoint({ summary, messages: shareUserMessages, budgetTokens: 2_000 }), "user-messages");
+	check(
+		"the user block is held to its own forty percent, dropping middle messages",
+		estimateTextTokens(userShareBlock) <= 800 &&
+			countOccurrences(userShareBlock, "<user-message>") === 3 &&
+			userShareBlock.includes('<user-message omitted="2"/>') &&
+			userShareBlock.includes("m1u") &&
+			userShareBlock.includes("m2u") &&
+			userShareBlock.includes("m5u") &&
+			!userShareBlock.includes("m3u"),
+		userShareBlock,
+	);
+
+	// 技能：按路径去重（读与编辑同一个 SKILL.md 是同一份）、单条超预算降级、总量超预算降级但不删。
+	const skillMessages: Message[] = [
+		...toolExchange("skill-1", "read", "skills/deploy/SKILL.md", "first deploy body", 40),
+		...toolExchange("skill-2", "edit", "skills/deploy/SKILL.md", "second deploy body", 42),
+	];
+	const skillBody = checkpointBlockOf(buildCheckpoint({ summary, messages: skillMessages, budgetTokens: 20_000 }), "loaded-skills");
+	check(
+		"a skill loaded twice is one entry holding the newest body, named after its directory",
+		countOccurrences(skillBody, "<skill ") === 1 &&
+			skillBody.includes('<skill name="deploy" path="skills/deploy/SKILL.md">') &&
+			skillBody.includes("second deploy body") &&
+			!skillBody.includes("first deploy body"),
+		skillBody,
+	);
+
+	const hugeSkillBody = "s".repeat(5_000 * 4 + 400);
+	const hugeSkillBlock = checkpointBlockOf(
+		buildCheckpoint({
+			summary,
+			messages: toolExchange("huge-skill", "read", "skills/huge/SKILL.md", hugeSkillBody, 44),
+			budgetTokens: 20_000,
+		}),
+		"loaded-skills",
+	);
+	check(
+		"a skill too large keeps its name and path and says it was truncated",
+		hugeSkillBlock.includes('<skill name="huge" path="skills/huge/SKILL.md" truncated="true">') && !hugeSkillBlock.includes("s".repeat(100)),
+		hugeSkillBlock,
+	);
+
+	const crowdedSkills: Message[] = [
+		...toolExchange("skill-old", "read", "skills/older/SKILL.md", "o".repeat(2_000), 50),
+		...toolExchange("skill-new", "read", "skills/newer/SKILL.md", "n".repeat(2_000), 52),
+	];
+	const crowdedBody = buildCheckpoint({ summary, messages: crowdedSkills, budgetTokens: 2_000 });
+	const crowdedSkillBlock = checkpointBlockOf(crowdedBody, "loaded-skills");
+	check(
+		"a skills block over its own budget degrades the oldest to name and path without deleting it",
+		countOccurrences(crowdedSkillBlock, "<skill ") === 2 &&
+			crowdedSkillBlock.includes('<skill name="older" path="skills/older/SKILL.md" truncated="true">') &&
+			crowdedSkillBlock.includes('<skill name="newer" path="skills/newer/SKILL.md">') &&
+			!crowdedSkillBlock.includes("o".repeat(100)),
+		crowdedSkillBlock,
+	);
+
+	// 跨压缩续传：上一份检查点的块与新扫到的合并，同键取新、新键追加。
+	const firstCheckpoint = buildCheckpoint({
+		summary: "first checkpoint",
+		messages: [
+			...toolExchange("carry-read", "read", "src/keep.ts", "old keep body", 60),
+			...toolExchange("carry-skill", "read", "skills/deploy/SKILL.md", "old skill body", 62),
+		],
+		budgetTokens: 20_000,
+	});
+	const secondCheckpoint = buildCheckpoint({
+		summary: "second checkpoint",
+		messages: [
+			...toolExchange("carry-read-2", "read", "src/keep.ts", "new keep body", 70),
+			...toolExchange("carry-read-new", "read", "src/added.ts", "added body", 72),
+		],
+		previous: firstCheckpoint,
+		budgetTokens: 20_000,
+	});
+	const carriedReads = checkpointBlockOf(secondCheckpoint, "recent-reads");
+	const carriedSkills = checkpointBlockOf(secondCheckpoint, "loaded-skills");
+	check(
+		"the previous checkpoint's reads carry forward, the same key taking the newer body",
+		carriedReads.includes("new keep body") && !carriedReads.includes("old keep body"),
+		carriedReads,
+	);
+	check(
+		"and a file read only in this segment is appended after it",
+		carriedReads.includes("added body") && carriedReads.indexOf("new keep body") < carriedReads.indexOf("added body"),
+		carriedReads,
+	);
+	check(
+		"a skill loaded before this segment survives the next checkpoint",
+		carriedSkills.includes("old skill body") && carriedSkills.includes('<skill name="deploy"'),
+		carriedSkills,
+	);
+
+	// 旧格式（没有这些标签）读作「没有块」，什么也不合并。
+	const oldCheckpointBlocks = checkpointBlocksOf("a summary written before the blocks existed");
+	check("an old checkpoint with no tags reads as no blocks at all", oldCheckpointBlocks.skills.length === 0 && oldCheckpointBlocks.reads.length === 0);
+	check(
+		"so nothing is merged from it into the next checkpoint",
+		buildCheckpoint({ summary: "new summary", messages: [], previous: "a summary written before the blocks existed", budgetTokens: 20_000 }) === "new summary",
+	);
+
+	// 预算为 0 退回今天的行为：只有模型写的摘要正文。
+	check(
+		"a zero budget falls back to the model's summary alone",
+		buildCheckpoint({ summary, messages: spokenMessages, budgetTokens: 0 }) === summary,
+	);
+
+	// 四块合计超总量：先读的正文、再技能的正文、最后用户原话的中段。
+	const tightSummary = "m".repeat(5_200);
+	const tightBody = buildCheckpoint({
+		summary: tightSummary,
+		messages: [
+			...["one", "two", "three"].map((word, index) => userMessage(word + "u".repeat(999), 80 + index)),
+			...toolExchange("tight-read", "read", "src/tight.ts", "r".repeat(1_900), 86),
+			...toolExchange("tight-skill", "read", "skills/tight/SKILL.md", "s".repeat(2_700), 88),
+		],
+		budgetTokens: 2_000,
+	});
+	const tightReadBlock = checkpointBlockOf(tightBody, "recent-reads");
+	const tightSkillBlock = checkpointBlockOf(tightBody, "loaded-skills");
+	const tightUserBlock = checkpointBlockOf(tightBody, "user-messages");
+	check(
+		"over the total budget the reads give up their bodies first",
+		tightReadBlock.includes('truncated="true"') && !tightReadBlock.includes("r".repeat(100)),
+		tightReadBlock,
+	);
+	check(
+		"then the skills give up theirs, keeping name and path",
+		tightSkillBlock.includes('truncated="true"') && tightSkillBlock.includes('<skill name="tight"') && !tightSkillBlock.includes("s".repeat(100)),
+		tightSkillBlock,
+	);
+	check(
+		"and only then does the middle of what the user said go",
+		countOccurrences(tightUserBlock, "<user-message>") === 2 &&
+			tightUserBlock.includes('<user-message omitted="1"/>') &&
+			tightUserBlock.includes("oneu") &&
+			tightUserBlock.includes("threeu") &&
+			!tightUserBlock.includes("twou"),
+		tightUserBlock,
+	);
+	check("and the checkpoint is back inside its budget", estimateTextTokens(tightBody) <= 2_000, String(estimateTextTokens(tightBody)));
+	check("the model's summary is never cut", tightBody.includes(tightSummary));
+
+	// 往返：拼进去的条目与解析出来的一致。
+	const roundTripBody = buildCheckpoint({
+		summary,
+		messages: [
+			...toolExchange("rt-read", "read", "src/rt.ts", "round-trip body", 90),
+			...toolExchange("rt-skill", "read", "skills/rt/SKILL.md", "round-trip skill", 92),
+		],
+		budgetTokens: 20_000,
+	});
+	const parsed = checkpointBlocksOf(roundTripBody);
+	check(
+		"parsing a built checkpoint gives back what was written",
+		parsed.reads.length === 1 &&
+			parsed.reads[0]?.path === "src/rt.ts" &&
+			parsed.reads[0]?.body === "round-trip body" &&
+			parsed.skills.length === 1 &&
+			parsed.skills[0]?.name === "rt" &&
+			parsed.skills[0]?.path === "skills/rt/SKILL.md" &&
+			parsed.skills[0]?.body === "round-trip skill",
+		JSON.stringify(parsed),
+	);
 }
 
 /** An assistant turn whose only content is one tool call, as the loop records it. */
