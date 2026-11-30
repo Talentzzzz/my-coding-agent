@@ -484,22 +484,29 @@ try {
 	}
 
 	// ------------------------------------------------------------------ 12. 非持久会话：同样的合成消息
-	process.stdout.write("非持久会话（不落盘）：合成消息推进袋、无 id、戳对齐\n");
+	process.stdout.write("非持久会话（不落盘）：合成消息推进袋、无 id、自带时间\n");
 	{
 		const memorySession = inMemorySession(root);
+		const absInstruction = join(root, "packages", "web", "CLAUDE.md");
 		const text = "<system-reminder>\n# Loaded project instructions\n\n### packages/web/CLAUDE.md\nWEB-PACKAGE-RULE\n</system-reminder>";
-		sessionManager.recordInstructionLoaded(memorySession, { absPath: join(root, "packages", "web", "CLAUDE.md"), text });
+		sessionManager.recordInstructionLoaded(memorySession, { absPath: absInstruction, text });
 		const message = memorySession.messages[0];
 		check(
-			"非持久会话行为一致：一条无 id 的 user 消息进袋、stamps 逐位对齐、『已加载』跟着装",
+			"非持久会话行为一致：一条无 id 的 user 消息进袋、自带 timestamp、『已加载』跟着装",
 			memorySession.fileCreated === false &&
 				memorySession.messages.length === 1 &&
-				memorySession.stamps.length === memorySession.messages.length &&
 				message?.role === "user" &&
 				message.id === undefined &&
 				firstTextOf(message) === text &&
-				memorySession.loadedInstructions.length === 1,
-			JSON.stringify({ messages: memorySession.messages.length, stamps: memorySession.stamps.length, loaded: memorySession.loadedInstructions.length }),
+				typeof message.timestamp === "number" &&
+				Number.isFinite(message.timestamp) &&
+				memorySession.loadedInstructions.length === 1 &&
+				memorySession.loadedInstructions[0] === absInstruction,
+			JSON.stringify({
+				messages: memorySession.messages.length,
+				timestamp: message?.timestamp,
+				loaded: memorySession.loadedInstructions.length,
+			}),
 		);
 	}
 } finally {

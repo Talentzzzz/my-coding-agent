@@ -266,7 +266,6 @@ export class ContextManager {
 		return {
 			...sessionLedgerView,
 			messages: messageList,
-			stamps: [at, ...sessionLedgerView.stamps.slice(keepFrom)],
 			leafId: uuidv7(),
 			usage:
 				compactionResult.usage === undefined
