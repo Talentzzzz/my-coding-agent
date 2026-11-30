@@ -19,7 +19,9 @@ Blocked by: 01
   里 `usage: { input, output, cacheRead, cacheWrite, totalTokens, cost }` 那几处。
 - 已经由票 01 改过的：`scripts/smoke-projection.ts` `:307`、`scripts/smoke-backpressure.ts` `:113`
   （它们在 `tsc -p tsconfig.json` 的 include 里，所以跟着票 01 走）。本票只做「复查 + 不改」。
-- `tsconfig.json` 的 `include`：`smoke-replay` / `smoke-mux-client` **不在**里面，所以它们是运行时红、不是编译红。
+- **编译单元**：`smoke-replay` / `smoke-mux-client` 在 `packages/web/tsconfig.json` 的 `include` 里
+  （`../../scripts/smoke-mux-client.ts` / `../../scripts/smoke-replay.ts`），所以它们是**编译红**，不是运行时红——
+  票 01 合入后 web 工程就红在这两处（另加票 02 的 `statusbar.ts`）。
 
 ## 改动（逐条）
 
@@ -44,13 +46,17 @@ Blocked by: 01
 ## 验收
 
 ```bash
-npm run check                       # 全绿
+npx tsc -p packages/web/tsconfig.json   # 见「编译单元」：本票的地盘必须零错
+npm run check                           # 同上，会停在 web 工程这一棒
 node scripts/smoke-replay.ts
 node scripts/smoke-mux-client.ts
 node scripts/smoke-sessions.ts
 node scripts/smoke-backpressure.ts
-node scripts/smoke-projection.ts    # 只应有票前既有那一条红
+node scripts/smoke-projection.ts        # 只应有票前既有那一条红
 ```
+
+- 判定标准是**自己地盘零错**：两个脚本的报错一条不剩；若 `packages/web/src/render/statusbar.ts` 还红，那是票 02
+  的地盘（它并行在走），记进结果、不要修。全绿由 02、03 都合入后的那次合并确认。
 
 - 逐条跑，不要并行跑 smoke（并行负载会造成 mux 握手假超时）。
 - `smoke-projection` 的那一条票前既有红是「a new root is named from the message it started with」，不是回归。

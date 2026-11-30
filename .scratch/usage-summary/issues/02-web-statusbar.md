@@ -48,11 +48,16 @@ Blocked by: 01
 ## 验收
 
 ```bash
-npm run check                          # 两个 tsc + token 审计 + 分层守卫，全绿
-node scripts/smoke-mux.ts              # 客户端 reducer 的既有绿
-node scripts/smoke-projection.ts       # 只应有票前既有那一条红（见下）
+npx tsc -p packages/web/tsconfig.json   # 见下方「编译单元」注记
+npm run check                           # 同上，会停在 web 工程这一棒
+node scripts/smoke-mux.ts
+node scripts/smoke-projection.ts
 ```
 
+- **编译单元注记（实测确认）**：`packages/web/tsconfig.json` 的 `include` 里还带着
+  `../../scripts/smoke-mux-client.ts` 与 `../../scripts/smoke-replay.ts`，那两个旧 `UsageTotals` 夹具是**票 03**
+  的地盘。所以本票合入前，web 工程的红是「本票的 `statusbar.ts` + 票 03 的两个夹具」。判定标准是**自己地盘零错**：
+  `statusbar.ts` 一条不剩，剩下的错误只许出现在那两个脚本里，逐条记进结果；全绿由 02、03 都合入后的那次合并确认。
 - `smoke-projection` 有一条**票前既有**失败（「a new root is named from the message it started with」），与本次无关：
   改完只应有这一条红，把它逐条记进结果，别当回归。
 - 本票是纯读侧改动，没有新的算术：改完 `statusbar.ts` 里不应再出现 `usage.input` / `usage.cacheWrite` / `cost`。
