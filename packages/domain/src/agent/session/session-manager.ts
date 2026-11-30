@@ -13,6 +13,7 @@ import {
 	DEFAULT_GLOBAL_SETTINGS,
 	EMPTY_USAGE_SUMMARY,
 	groupSessionsByDirectory,
+	nestedInstructionOf,
 	normalizePath,
 	resolvePath,
 	uuidv7,
@@ -590,6 +591,28 @@ export class SessionManager {
 	}
 
 	/**
+	 * 记录一条懒加载的项目指示（ADR-0101）。写侧（`instructions/manager.ts` 的 `instructionsBelow`）
+	 * 把已经套好外框的正文交进来，本方法只决定它落在哪里。
+	 *
+	 * 有账本的会话走端口的 `recordInstructionLoaded`：一行第七种状态行挂在当前叶子之下，重投影把它
+	 * 变成窗口里的一条 user 消息——没有行 id，与压缩摘要同一先例（它是状态的投影，不是一条消息行）。
+	 * 袋经 `adoptView` 整体收下新视图，`messages` 与 `stamps` 仍逐位对齐。不落盘的会话没有 entry 可
+	 * 写，合成的同形消息直接推进袋：同样没有 id、同样推进 `lastStamp` 与「已加载」列表，语义一致，
+	 * 只是不落盘。
+	 */
+	recordInstructionLoaded(session: Session, record: { absPath: string; text: string }): void {
+		if (SessionManager.onDisk(session)) {
+			this.adoptView(session, this.agentRepository.recordInstructionLoaded(session.sessionFileAbsPath, record));
+			return;
+		}
+		const timestamp = Date.now();
+		session.messages.push({ role: "user", content: [{ type: "text", text: record.text }], timestamp });
+		session.stamps.push(timestamp);
+		if (timestamp > session.lastStamp) session.lastStamp = timestamp;
+		session.loadedInstructions.push(record.absPath);
+	}
+
+	/**
 	 * 日志的分支图（{@link BranchGraph}）——对端口 `branchGraph` 的转发。
 	 *
 	 * 主 list 是活跃链上的 user 消息，`branches` 是离开它的每条路。遍历覆盖**每一条**行而不只是
@@ -1017,6 +1040,9 @@ export function deriveTitle(messages: readonly Message[]): string {
 		// 压缩检查点按形状是 user turn，按说话者不是；context 从一个检查点开始的恢复 session，不能被
 		// 它保留的摘要命名。
 		if (compactionSummaryOf(message) !== undefined) continue;
+		// 懒加载的项目指示同样按形状是 user turn、按说话者不是（ADR-0101）：应用注入的上下文不配
+		// 命名一场对话。
+		if (nestedInstructionOf(message)) continue;
 		const text = shortenTitle(textOf(message.content));
 		if (text.length > 0) return text;
 	}

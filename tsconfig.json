@@ -41,6 +41,7 @@
 		"scripts/smoke-session-settings.ts",
 		"scripts/smoke-ui-settings.ts",
 		"scripts/smoke-tools.ts",
+		"scripts/smoke-instructions-nested.ts",
 		"scripts/smoke-sessions.ts",
 		"scripts/smoke-stream.ts",
 		"scripts/smoke-approval.ts",
