@@ -1,7 +1,7 @@
 # 05 全量验收：十条命令、数字闭合与手工核对的分工
 
 Type: task
-Status: ready
+Status: done
 Blocked by: 01, 02, 03, 04
 
 ## 目标（一句话）
