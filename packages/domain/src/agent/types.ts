@@ -516,6 +516,66 @@ export function contentText(content: string | readonly (TextContent | ImageConte
 		.join(separator);
 }
 
+/**
+ * 把每条迟到的工具结果挪回它所回答的调用旁边。
+ *
+ * 账本只增不改，所以一个结果可能站在它的调用从未见过的消息之后：一次编排层在运行的恢复遍关闭调用
+ * 之前写下的 prompt，或闸门已让调用悬空之后运行在末尾 flush 的一条消息。在磁盘上那个顺序是诚实的
+ * ——prompt 确实先于答案——但携带它的供应商请求并不合法：wire 要求每个工具结果待在紧随其自身
+ * assistant 消息的 user 轮次里，两轮之后才被回答的调用读起来就像从未被回答。
+ *
+ * 修补是请求的、绝不是文件的：结果迟到，当它的调用被发出、隔着一条非结果消息未获回答、事后才被
+ * 回答；每条迟到结果被提升到携带其调用的 assistant 消息之后，按调用发出的顺序。其余一切留在账本
+ * 放它的地方。
+ *
+ * 与 {@link contentText} 同一层：纯消息变换，引擎与 context 的摘要请求两处消费（票 01：压缩请求
+ * 复用本请求前缀——摘要请求和普通请求走同一条装配路）。
+ */
+export function pairLateToolResults(messages: readonly Message[]): Message[] {
+	// 哪些结果迟到：一条非结果消息到达时仍开着的调用，被其后任何东西回答都太晚，因为 wire 已经
+	// 往前走了。
+	const lateIds = new Set<string>();
+	{
+		const open = new Set<string>();
+		for (const message of messages) {
+			if (message.role === "assistant") {
+				for (const block of message.content) {
+					if (block.type === "toolCall") open.add(block.id);
+				}
+			} else if (message.role === "toolResult") {
+				open.delete(message.toolCallId);
+			} else if (open.size > 0) {
+				for (const id of open) lateIds.add(id);
+			}
+		}
+	}
+	if (lateIds.size === 0) return messages as Message[];
+
+	// 迟到的结果，按调用 id 分组，保持账本给出的顺序。
+	const late = new Map<string, Message[]>();
+	for (const message of messages) {
+		if (message.role === "toolResult" && lateIds.has(message.toolCallId)) {
+			const grouped = late.get(message.toolCallId) ?? [];
+			grouped.push(message);
+			late.set(message.toolCallId, grouped);
+		}
+	}
+
+	const messageList: Message[] = [];
+	for (const message of messages) {
+		if (message.role === "toolResult" && lateIds.has(message.toolCallId)) continue;
+		messageList.push(message);
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				const grouped = late.get(block.id);
+				if (grouped !== undefined) messageList.push(...grouped);
+			}
+		}
+	}
+	return messageList;
+}
+
 // ============================================================================
 // 政策词汇（根自定义——无自然属主、被多个子包消费，§2.3）
 // ============================================================================
@@ -1447,6 +1507,16 @@ export interface ContextRequest {
 	view: SessionLedgerView;
 	/** 落盘会话的 `.jsonl` 绝对路径；缺席即纯内存会话。 */
 	absJsonl?: string;
+	/**
+	 * 这一请求的骨架：打头的 system 消息、有项目指示时它那条 user 消息。
+	 *
+	 * 摘要请求原样复用它（票 01：压缩请求复用本请求前缀）——system 文本逐字节相同，prompt 缓存
+	 * 才命中。骨架由编排层按整轮冻结的值拼一次（ADR-0069、ADR-0096），context 包只把它排到消息
+	 * 前面，不另造一只 system。
+	 */
+	header: Message[];
+	/** 本次请求声明的工具，与正常请求同一个数组、同一个顺序（工具声明排在消息之前，少一条整段前缀作废）。 */
+	tools: Tool<any>[];
 	/**
 	 * 消息之外那部分请求的估算：system prompt 与工具声明。
 	 *

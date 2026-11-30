@@ -113,10 +113,18 @@ export class ContextManager {
 		}
 
 		// 3. 折叠：与那一轮相同的模型，带着摘要指令——模型值与取消点随请求递进来（ADR-0050 反转后
-		// 值旅行），补全走构造收进的模型端口。
+		// 值旅行），补全走构造收进的模型端口。骨架（system 与工具声明）也随请求递进来：摘要请求原样
+		// 复用它，前缀与普通请求逐字节相同（票 01）。
 		let result: CompactionResult | undefined;
 		try {
-			result = await compact(view.messages, contextRequest.model, contextRequest.signal, this.modelPort);
+			result = await compact(
+				view.messages,
+				contextRequest.header,
+				contextRequest.tools,
+				contextRequest.model,
+				contextRequest.signal,
+				this.modelPort,
+			);
 		} catch (error) {
 			// abort 不是压缩失败：运行正在结束。其余的值得大声说出来，因为下一个请求可能就是溢出的
 			// 那一个。

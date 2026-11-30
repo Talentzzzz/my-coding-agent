@@ -18,6 +18,8 @@ import {
 	isBusyPhase,
 	SessionManager,
 	narrowToKnown,
+	SUMMARIZATION_PROMPT,
+	toToolDeclaration,
 	type Agent,
 	type AgentSessionEvent,
 	type SessionEventListener,
@@ -29,6 +31,7 @@ import {
 	type ToolManager,
 	type ModelConfig,
 	type AssistantMessage,
+	type CacheRetention,
 	type ModelPort,
 	type Context,
 	type ToolResultMessage,
@@ -406,6 +409,12 @@ interface SentRequest {
 	texts: string[];
 	/** Every message's role, in the same order. */
 	roles: string[];
+	/** The messages the request carried, cloned where they were recorded. */
+	messages: readonly Message[];
+	/** The tool declarations the request carried, serialized so two requests compare byte for byte. */
+	toolDeclarations: string;
+	/** The prompt-cache retention the request asked for; `undefined` is the implementation default. */
+	cacheRetention: CacheRetention | undefined;
 	/** The key the request would have authenticated with, as the transport was handed it. */
 	apiKey: string | undefined;
 }
@@ -432,6 +441,9 @@ function recordRequests(seen: SentRequest[], responses: AssistantMessage[]): voi
 				instances: context.tools,
 				texts: context.messages.map((message) => textOf(message as Message)),
 				roles: context.messages.map((message) => String((message as { role?: string }).role ?? "")),
+				messages: structuredClone(context.messages),
+				toolDeclarations: JSON.stringify(context.tools.map((tool) => toToolDeclaration(tool))),
+				cacheRetention: simpleStreamOptions?.cacheRetention,
 				apiKey: simpleStreamOptions?.apiKey,
 			});
 			return response;
@@ -862,7 +874,11 @@ async function exerciseCompactionEvent(): Promise<void> {
 	const questions = ["one", "two", "three"].map(
 		(nth) => `question ${nth} with enough words to estimate tokens ${"x".repeat(8_000)}`,
 	);
-	for (const text of questions) {
+	// 第三个问题在请求准备之前就写进了账本（ADR-0093），所以摘要请求是「这一轮本来要发的那只
+	// 请求 + 末尾一条指令」；这一份账本快照是那只请求的对话部分，用来把末尾那一条单挑出来。
+	const beforeThirdQuestion: Message[] = [];
+	for (const [index, text] of questions.entries()) {
+		if (index === 2) beforeThirdQuestion.push(...allMessages(agent).map((message) => structuredClone(message)));
 		const run = await within("a run", 10_000, agent.prompt(sidOf(agent), text));
 		check(`"${text.slice(0, 12)}..." completes`, run.ok);
 	}
@@ -887,6 +903,36 @@ async function exerciseCompactionEvent(): Promise<void> {
 	// the summary is made with, which is what makes compaction work on a session whose row has a key and
 	// whose key the loop is not there to copy in — this call never travels through the loop.
 	check("and the summary carried the row's key", sentRequestList[2]?.apiKey === ROW.apiKey, String(sentRequestList[2]?.apiKey));
+
+	// 压缩不再另起一只请求（票 01）：摘要请求就是这一轮本来要发的那只请求，只在末尾追加一条
+	// 指令。上一条普通请求共享同一份 system、工具声明与账本前缀，是这条前缀的独立参照。
+	const previousRequest = sentRequestList[1];
+	const summaryRequest = sentRequestList[2];
+	const summaryMessageList: readonly Message[] = summaryRequest?.messages ?? [];
+	check(
+		"the summary request opens with the previous request's messages",
+		JSON.stringify(summaryMessageList.slice(0, previousRequest?.messages.length ?? 0)) ===
+			JSON.stringify(previousRequest?.messages ?? []),
+		JSON.stringify(summaryMessageList.map((message) => textOf(message as Message))),
+	);
+	check(
+		"and carries the same system text, tool declarations and cache retention",
+		summaryRequest?.prompt === previousRequest?.prompt &&
+			summaryRequest?.toolDeclarations === previousRequest?.toolDeclarations &&
+			summaryRequest?.cacheRetention === undefined &&
+			previousRequest?.cacheRetention === undefined,
+		JSON.stringify([summaryRequest?.prompt, summaryRequest?.toolDeclarations, summaryRequest?.cacheRetention]),
+	);
+	check(
+		"so it is this round's request plus exactly one trailing instruction",
+		JSON.stringify(summaryMessageList.slice(1, -1).map((message) => textOf(message as Message))) ===
+			JSON.stringify([BIRTH_TEXT, ...beforeThirdQuestion.map((message) => textOf(message)), questions[2]]),
+		JSON.stringify(summaryMessageList.map((message) => message.role)),
+	);
+	check(
+		"whose text is the shipped summary instruction",
+		summaryMessageList.length > 0 && textOf(summaryMessageList[summaryMessageList.length - 1] as Message) === SUMMARIZATION_PROMPT,
+	);
 
 	// The conversation the provider was sent for the third question is where compaction shows: the two
 	// summarized exchanges are gone, and the summary is there in their place.

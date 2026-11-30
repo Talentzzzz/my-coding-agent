@@ -32,7 +32,13 @@ interface AgentInternals {
 	withLiveFields(sessionRow: SessionRow): SessionRow;
 	sessionStateMap: Map<string, SessionState>;
 	sessionStateOf(session: Session): SessionState;
-	compact(sessionState: SessionState, session: Session, now: number, signal?: AbortSignal): Promise<Message[]>;
+	compact(
+		sessionState: SessionState,
+		session: Session,
+		now: number,
+		signal?: AbortSignal,
+		skeleton?: { header: Message[]; tools: Tool<any>[] },
+	): Promise<Message[]>;
 	/** 本进程的工具表（ADR-0011）：恢复遍随 ADR-0089 迁到它身上，冒烟直接驱动那里。 */
 	toolManager: ToolManager;
 	/**
@@ -80,9 +86,25 @@ export function approvalsOf(agent: Agent, id: string): Record<string, boolean> {
  * 对一个会话手动跑一次压缩阶梯（原 `Agent.maybeCompact`，随公开面收窄迁到测试侧）。
  *
  * 生产的填充链在循环内部跑同样三步；演练阶梯的 smoke 需要按自己指定的时刻驱动它。
+ *
+ * `skeleton` 是这一请求的骨架（system 与工具声明）：摘要请求原样复用它（票 01）。不传时两条都为空
+ * ——那条路不装配请求，与 `overheadTokens: 0` 同一纪律；canned 冒烟递一只合成骨架，从而真的断言
+ * 「system / 工具 / 消息原样复用」。
  */
-export function maybeCompact(agent: Agent, id: string, now: number, signal?: AbortSignal): Promise<Message[]> {
+export function maybeCompact(
+	agent: Agent,
+	id: string,
+	now: number,
+	signal?: AbortSignal,
+	skeleton?: { header: Message[]; tools: Tool<any>[] },
+): Promise<Message[]> {
 	const internals = internalsOf(agent);
 	const session = internals.sessionManager.open(id);
-	return internals.compact(internals.sessionStateMap.get(id) ?? internals.sessionStateOf(session), session, now, signal);
+	return internals.compact(
+		internals.sessionStateMap.get(id) ?? internals.sessionStateOf(session),
+		session,
+		now,
+		signal,
+		skeleton,
+	);
 }

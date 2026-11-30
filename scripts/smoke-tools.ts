@@ -9,6 +9,7 @@ import {
 	BRANCH_LABEL_MAX,
 	clearableToolResultIds,
 	clearedToolResultText,
+	contentText,
 	ContextManager,
 	compactionThresholdFor,
 	CURRENT_SESSION_VERSION,
@@ -30,7 +31,7 @@ import {
 	shouldCompact,
 	spillPathFor,
 	SUMMARIZATION_PROMPT,
-	SUMMARIZATION_SYSTEM_PROMPT,
+	toToolDeclaration,
 	trimmableMessageIds,
 	UPDATE_SUMMARIZATION_PROMPT,
 	fillTools,
@@ -1124,14 +1125,9 @@ async function exercisePruning(): Promise<void> {
  * The canned model port's compaction contract: the summary request's bytes and budget, and every
  * exit a summary can take.
  *
- * What the checks pin, all through the orchestration layer (`createSessionAgent` 的 modelPort 注入
- * + `maybeCompact` + 订阅)：golden 场景（精修请求）把 canned 端口实际记录到的 prompt 全文逐字节
- * 钉死——spec Testing Decisions「摘要请求文本逐字节一致」的真钉；其余场景用出货常量自拼，钉的
- * 只是 `<conversation>` 包装与序列化格式加预算，prompt 本体不在其列（由 golden 兜底）；the
- * budget is 80% of the 16384 reserve capped by the model row; and the failure branches —
- * length、error、aborted、toolCall 妄图、空摘要 —— each leave the ledger untouched behind a
- * `compaction_failed`, while an aborted run（signal 已中止）根本不是失败：不发事件的判定住在
- * 编排层，context 只报告结果。
+ * 票 01 之后摘要请求不再是「换一份 system、把对话序列化成一段文本」：它就是本请求的骨架（这里的
+ * system 消息与工具声明由探针递进来）+ 账本投影出的消息 + 末尾一条指令。所以这一块钉的是骨架原样
+ * 复用、指令换变体、预算取行上限、以及失败分支一个 entry 都不写。
  */
 async function exerciseCannedCompaction(): Promise<void> {
 	const now = Date.now();
@@ -1146,13 +1142,17 @@ async function exerciseCannedCompaction(): Promise<void> {
 		sessionManager.appendMessage(session, answerMessage(a1, 2));
 		return { secondQuestionId: sessionManager.appendMessage(session, question(u2, 3)).id };
 	};
-	// 包装与预算钉在出货常量上：包装断言钉住的是 `<conversation>` 序列化格式（与精修场景的
-	// `<previous-summary>` 位置）与预算——用出货常量自拼，改包装两边都会看见，改 prompt 本体
-	// 这里看不见；prompt 本体的逐字节钉死由下面的 golden 全文副本承担（精修场景，记录值抄成字面）。
-	const expectedFirstPrompt = `<conversation>\n[User]: ${u1}\n\n[Assistant]: ${a1}\n</conversation>\n\n${SUMMARIZATION_PROMPT}`;
-	// golden 全文副本（spec Testing Decisions「摘要请求文本逐字节一致」的真钉）：canned 端口
-	// 实际记录到的精修摘要请求 prompt——先跑一次抓记录值，再逐字节抄成字面（不手拼、不引常量）。
-	const goldenRefinementPrompt = "<conversation>\n[User]: 第二问 zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n</conversation>\n\n<previous-summary>\n第一版摘要\n</previous-summary>\n\nThe messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\nUpdate the existing structured summary with new information. RULES:\n- PRESERVE all existing information from the previous summary\n- ADD new progress, decisions, and context from the new messages\n- UPDATE \"Progress\" section: move items from \"In Progress\" to \"Done\" when completed\n- UPDATE \"Next Steps\" based on what was accomplished\n- PRESERVE exact file paths, function names, and error messages\n- If something is no longer relevant, you may remove it\n\nUse this EXACT format:\n\n## Goal\n[Preserve existing goals, add new ones if the task expanded]\n\n## Constraints & Preferences\n- [Preserve existing, add new ones discovered]\n\n## Progress\n### Done\n- [x] [Include previously done items AND newly completed items]\n\n### In Progress\n- [ ] [Current work - update based on progress]\n\n### Blocked\n- [Current blockers - remove if resolved]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale] (preserve all previous, add new)\n\n## Next Steps\n1. [Update based on current state]\n\n## Critical Context\n- [Preserve important context, add new if needed]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
+	// 探针递进来的一只合成骨架：摘要请求必须原样复用它（system 消息与工具声明），而不是自己另造。
+	// 真实运行的骨架子集由 `prepareRequest` 拼出（system + 项目指示），这条断言钉的是「摘要请求拿
+	// 到的东西与普通请求同形」。
+	const skeletonSystemText = "canned 骨架 system prompt";
+	const readTool = toolManager.get("read");
+	if (readTool === undefined) throw new Error("the built-in read tool is missing");
+	const skeleton = {
+		header: [{ role: "system", content: skeletonSystemText, timestamp: 0 } as Message],
+		tools: [readTool],
+	};
+	const skeletonDeclarations = JSON.stringify([toToolDeclaration(readTool)]);
 
 	/** 一只 canned 假端口的编排层：临时 home 种一行模型（窗口 33_500 → 触发线 500），账本落 storeRoot。 */
 	async function cannedAgent(fakeModelPort: FakeModelPort, maxTokens: number): Promise<{
@@ -1186,21 +1186,54 @@ async function exerciseCannedCompaction(): Promise<void> {
 	]);
 	const a = await cannedAgent(fakeA, 8_192);
 	const { secondQuestionId } = seedOverThreshold(a.session);
-	await maybeCompact(a.agent, a.id, now);
+	await maybeCompact(a.agent, a.id, now, undefined, skeleton);
 
-	check("the summary request carries the shipped system prompt", fakeA.requests[0]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT, JSON.stringify(fakeA.requests[0]?.systemPrompt?.slice(0, 60)));
-	check("the summary request's prompt is the serialized conversation and the shipped prompt, byte for byte", fakeA.requests[0]?.prompt === expectedFirstPrompt, fakeA.requests[0]?.prompt.slice(-120));
-	check("and its budget is the row's own cap", fakeA.requests[0]?.maxTokens === 8_192, String(fakeA.requests[0]?.maxTokens));
+	const firstRequest = fakeA.requests[0];
+	check(
+		"the summary request reuses the skeleton's system text",
+		firstRequest?.systemPrompt === skeletonSystemText,
+		JSON.stringify(firstRequest?.systemPrompt),
+	);
+	check(
+		"and its tool declarations",
+		JSON.stringify(firstRequest?.tools ?? []) === skeletonDeclarations,
+		JSON.stringify(firstRequest?.tools),
+	);
+	check(
+		"its messages are that skeleton, the ledger view and one trailing instruction",
+		JSON.stringify((firstRequest?.messages ?? []).map(messageText)) ===
+			JSON.stringify([skeletonSystemText, u1, a1, u2, SUMMARIZATION_PROMPT]),
+		JSON.stringify((firstRequest?.messages ?? []).map(messageText)),
+	);
+	check("with the run's default cache retention", firstRequest?.cacheRetention === undefined, String(firstRequest?.cacheRetention));
+	check("and its budget is the row's own cap", firstRequest?.maxTokens === 8_192, String(firstRequest?.maxTokens));
 	check("the compaction is announced with the canned summary", a.announced.length === 1 && a.announced[0]?.type === "compaction" && a.announced[0].summary === "第一版摘要" && a.announced[0].summarized === 2, JSON.stringify(a.announced));
 	check("naming the turn it kept", a.announced[0]?.type === "compaction" && a.announced[0].firstKeptEntryId === secondQuestionId, `${a.announced[0]?.type === "compaction" ? a.announced[0].firstKeptEntryId : ""} vs ${secondQuestionId}`);
 	check("one compaction entry is on the ledger", ledgerLines(a.fixture).filter((line) => line.type === "compaction").length === 1, JSON.stringify(ledgerLines(a.fixture).map((line) => line.type)));
 
-	// 精修：压缩后再长出一轮、重新过线——上一次的摘要以 <previous-summary> 旅行，prompt 换第三段。
+	// 精修：压缩后再长出一轮、重新过线——上一份检查点已经是 messages[0]，指令换成 update 变体，
+	// 不再有 `<previous-summary>` 包装。
 	sessionManager.appendMessage(fillSession(a.fixture, sessionStore), question(u3, 4));
-	await maybeCompact(a.agent, a.id, now);
-	check("the refinement request updates the previous summary", fakeA.requests[1]?.prompt === `<conversation>\n[User]: ${u2}\n</conversation>\n\n<previous-summary>\n第一版摘要\n</previous-summary>\n\n${UPDATE_SUMMARIZATION_PROMPT}`, fakeA.requests[1]?.prompt.slice(0, 120));
-	check("the refinement prompt is the recorded golden, byte for byte", fakeA.requests[1]?.prompt === goldenRefinementPrompt, String(fakeA.requests[1]?.prompt.length));
-	check("with the same system prompt and budget", fakeA.requests[1]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT && fakeA.requests[1]?.maxTokens === 8_192, String(fakeA.requests[1]?.maxTokens));
+	await maybeCompact(a.agent, a.id, now, undefined, skeleton);
+	const refinementMessages = (fakeA.requests[1]?.messages ?? []).map(messageText);
+	check(
+		"the refinement request carries the previous checkpoint as a real message",
+		refinementMessages.length === 5 &&
+			refinementMessages[0] === skeletonSystemText &&
+			refinementMessages[1]?.includes("第一版摘要") === true &&
+			refinementMessages[2] === u2 &&
+			refinementMessages[3] === u3 &&
+			refinementMessages[4] === UPDATE_SUMMARIZATION_PROMPT,
+		JSON.stringify(refinementMessages),
+	);
+	check(
+		"with the same system text, tools and cache retention",
+		fakeA.requests[1]?.systemPrompt === skeletonSystemText &&
+			JSON.stringify(fakeA.requests[1]?.tools ?? []) === skeletonDeclarations &&
+			fakeA.requests[1]?.cacheRetention === undefined,
+		JSON.stringify(fakeA.requests[1]?.tools),
+	);
+	check("and the same budget", fakeA.requests[1]?.maxTokens === 8_192, String(fakeA.requests[1]?.maxTokens));
 	check("two compactions announced, no failure", a.announced.filter((event) => event.type === "compaction").length === 2 && a.announced.every((event) => event.type !== "compaction_failed"), JSON.stringify(a.announced.map((event) => event.type)));
 	check("two entries on the ledger", ledgerLines(a.fixture).filter((line) => line.type === "compaction").length === 2);
 	const reloadedA = fillSession(a.fixture, sessionStore);
@@ -1212,7 +1245,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 	fakeB.program([{ stopReason: "stop", text: "预算摘要" }]);
 	const b = await cannedAgent(fakeB, 200_000);
 	seedOverThreshold(b.session);
-	await maybeCompact(b.agent, b.id, now);
+	await maybeCompact(b.agent, b.id, now, undefined, skeleton);
 	check("the budget is 80% of the 16384 reserve when the row allows it", fakeB.requests[0]?.maxTokens === 13_107, String(fakeB.requests[0]?.maxTokens));
 
 	// 失败出口：五个分支各写一条 compaction_failed、一个 entry 都不写、袋子原样；同一个 aborted
@@ -1229,14 +1262,14 @@ async function exerciseCannedCompaction(): Promise<void> {
 	const c = await cannedAgent(fakeC, 8_192);
 	seedOverThreshold(c.session);
 	const viewBefore = JSON.stringify(fillSession(c.fixture, sessionStore).messages);
-	await maybeCompact(c.agent, c.id, now); // length
-	await maybeCompact(c.agent, c.id, now); // error
-	await maybeCompact(c.agent, c.id, now); // aborted，signal 未中止
-	await maybeCompact(c.agent, c.id, now); // toolCall 妄图
-	await maybeCompact(c.agent, c.id, now); // 空摘要
+	await maybeCompact(c.agent, c.id, now, undefined, skeleton); // length
+	await maybeCompact(c.agent, c.id, now, undefined, skeleton); // error
+	await maybeCompact(c.agent, c.id, now, undefined, skeleton); // aborted，signal 未中止
+	await maybeCompact(c.agent, c.id, now, undefined, skeleton); // toolCall 妄图
+	await maybeCompact(c.agent, c.id, now, undefined, skeleton); // 空摘要
 	const controller = new AbortController();
 	controller.abort();
-	await maybeCompact(c.agent, c.id, now, controller.signal); // 同一 aborted 剧本，signal 已中止
+	await maybeCompact(c.agent, c.id, now, controller.signal, skeleton); // 同一 aborted 剧本，signal 已中止
 	const failures = c.announced.flatMap((event) => (event.type === "compaction_failed" ? [event.message] : []));
 	check(
 		"each failed summary reports itself and nothing is announced for an aborted run",
@@ -1252,7 +1285,20 @@ async function exerciseCannedCompaction(): Promise<void> {
 	check("and no compaction is announced for any of them", c.announced.every((event) => event.type !== "compaction"), JSON.stringify(c.announced.map((event) => event.type)));
 	check("the ledger keeps no compaction entry", ledgerLines(c.fixture).filter((line) => line.type === "compaction").length === 0, JSON.stringify(ledgerLines(c.fixture).map((line) => line.type)));
 	check("the session view is exactly what it was", JSON.stringify(fillSession(c.fixture, sessionStore).messages) === viewBefore);
-	check("every failed attempt asked byte-for-byte the same request", fakeC.requests.length === 6 && fakeC.requests.every((request) => request.prompt === expectedFirstPrompt && request.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT && request.maxTokens === 8_192), String(fakeC.requests.length));
+	check(
+		"every failed attempt asked byte-for-byte the same request",
+		fakeC.requests.length === 6 &&
+			fakeC.requests.every(
+				(request) =>
+					request.systemPrompt === skeletonSystemText &&
+					JSON.stringify(request.tools) === skeletonDeclarations &&
+					JSON.stringify(request.messages.map(messageText)) ===
+						JSON.stringify([skeletonSystemText, u1, a1, u2, SUMMARIZATION_PROMPT]) &&
+					request.maxTokens === 8_192 &&
+					request.cacheRetention === undefined,
+			),
+		String(fakeC.requests.length),
+	);
 }
 
 /**
@@ -1421,4 +1467,9 @@ function exerciseSpilling(): void {
 
 function compactionSummaryText(message: unknown): string | undefined {
 	return compactionSummaryOf(message as Message);
+}
+
+/** 一条消息的文本正文——摘要请求的消息数组按它与独立语料逐条对齐。 */
+function messageText(message: Message): string {
+	return contentText(message.content);
 }

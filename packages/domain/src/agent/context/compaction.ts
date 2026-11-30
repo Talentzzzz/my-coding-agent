@@ -3,11 +3,20 @@
 // （manager.ts——记账经 AgentRepository 落 entry）与 Agent 的事件出口；施加半（记录施加到视图上
 // 长什么样）随账本下沉 infra——记录动词返回重投影后的视图，施加只有一个家。检查点标签
 // `compactionSummaryOf` 住根 types.ts 共享内核（infra、context、session 三处消费）。
-import { compactionSummaryOf, contentText, type AssistantMessage, type Message, type Usage } from "../types.ts";
+import {
+	compactionSummaryOf,
+	contentText,
+	pairLateToolResults,
+	type AssistantMessage,
+	type Message,
+	type Tool,
+	type Usage,
+} from "../types.ts";
 import type { ModelPort } from "../model-port.ts";
-// 摘要调用的新形状（票 01：端口统一——`complete` 的一次性契约消亡，收干事件流降为消费方自己的
-// 用法）：`Model` 纯记录、`Context` 与 system 消息构造器随词汇半归根共享内核（R2 清单收它）。
-import { createSystemMessage, type Context, type Model } from "../model-wire.ts";
+// 摘要请求与引擎请求同形（票 01：压缩请求复用本请求前缀）：`Context` 与 `Model` 随词汇半归根共享内核，
+// 工具在这里削成 wire 会读的声明形状——引擎在把请求交给端口之前做的是同一件事。不再有摘要专用的
+// system 消息：system 就是骨架里那条。
+import { toToolDeclaration, type Context, type Model } from "../model-wire.ts";
 
 /**
  * 一次压缩的产物，随时可用 `ContextManager.recordCompaction` 写入。
@@ -148,16 +157,19 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
 /**
  * 压缩会话记录：摘要一切已结束的内容，报告要保留的 turn。
  *
- * 摘要由 session 正在用的同一个模型生成，所以代价是一次请求。模型值（配置行 + 档位）与取消点由
- * 编排层解析成值递入，请求经注入的模型端口（`ModelPort`，票 01：端口统一——`request` 返回事件流，
- * 摘要在这里收干；原 `complete` 的一次性契约随端口统一消亡）；请求面——messages 的构造、system
- * 消息、`cacheRetention: "none"`、预算——与原 `modelPortOf.complete` 实现内固定的那套逐字节逐分支
- * 一致，`cacheRetention` 自端口的固定契约降为本调用方的实参。三段 prompt 文本、预算与失败判别
- * 逐字节逐分支不变。这里什么都不写：调用方把结果交给 `ContextManager.recordCompaction`，这让盘上
- * 的账本成为所发生之事的唯一记录，袋的对齐数组由记录动词返回的视图整体替换（ADR-0035）。
+ * 摘要由 session 正在用的同一个模型生成，所以代价是一次请求——但它不再另起一只请求（票 01）：把这一
+ * 轮本来要发的那只请求原样发出，只在末尾追加一条「把上面总结成检查点」的 user 指令。骨架（system
+ * 消息与项目指示）与工具声明由调用方按整轮冻结的值递进来，消息就是本请求的视图（去掉 system），
+ * 所以前缀与普通请求逐字节相同、prompt 缓存照旧命中。模型值（配置行 + 档位）与取消点由编排层解析
+ * 成值递入，请求经注入的模型端口（`ModelPort`：`request` 返回事件流，摘要在这里收干）。预算、失败
+ * 判别与「不写记录」的纪律逐字节不变；`cacheRetention` 不再传——省略即实现的缺省（`"short"`），
+ * 与引擎请求一致。这里什么都不写：调用方把结果交给 `ContextManager.recordCompaction`，这让盘上的
+ * 账本成为所发生之事的唯一记录，袋的对齐数组由记录动词返回的视图整体替换（ADR-0035）。
  */
 export async function compact(
 	messages: readonly Message[],
+	header: readonly Message[],
+	tools: readonly Tool<any>[],
 	model: Model,
 	signal: AbortSignal | undefined,
 	modelPort: ModelPort,
@@ -169,11 +181,15 @@ export async function compact(
 	// 递入的是运行冻结的那只，密钥、端点、窗口与档位已随它旅行，这里不再从配置行现造。
 	const summaryModel = model;
 	const context: Context = {
+		// 与引擎的装配同形：骨架在前，账本投影出的消息在后（去掉 system——它已经由骨架带着，且
+		// 开头的 system 消息是唯一的那一条），指令是最后一条 user 消息。
 		messages: [
-			{ role: "user", content: [{ type: "text", text: summarizationPrompt(preparation) }], timestamp: Date.now() },
+			...header,
+			...pairLateToolResults(messages.filter((message) => message.role !== "system")),
+			instructionMessage(preparation),
 		],
-		system: createSystemMessage(SUMMARIZATION_SYSTEM_PROMPT),
-		tools: [],
+		// 本次运行声明过的工具数组，声明化之后与原请求逐字节可比（引擎在交给端口之前做同一件事）。
+		tools: tools.map((tool) => toToolDeclaration(tool)),
 	};
 	const response = await modelPort
 		.request(summaryModel, context, {
@@ -181,9 +197,8 @@ export async function compact(
 			// 直接对着端口发——密钥由这里的摘要调用方从模型行抄进 options。
 			apiKey: summaryModel.apiKey,
 			maxTokens: summarizationMaxTokens(model.maxTokens),
-			// 一次性的补全不会再发第二次，为它付缓存的费用买不到任何东西——由调用方实参说出，
-			// 不再固定在实现内（票 01）。
-			cacheRetention: "none",
+			// `cacheRetention` 不再显式传（票 01）：省略即实现的缺省 `"short"`，与引擎请求完全一致；
+			// 传 `"none"` 会让前缀相同也不读缓存。
 			...(signal === undefined ? {} : { signal }),
 		})
 		.result();
@@ -234,22 +249,22 @@ function summarizationFailure(assistantMessage: AssistantMessage): string | unde
 	return undefined;
 }
 
-function summarizationPrompt(compactionPreparation: CompactionPreparation): string {
-	const conversation = serializeConversation(compactionPreparation.messagesToSummarize);
-	let prompt = `<conversation>\n${conversation}\n</conversation>\n\n`;
-	if (compactionPreparation.previousSummary !== undefined) {
-		prompt += `<previous-summary>\n${compactionPreparation.previousSummary}\n</previous-summary>\n\n`;
-	}
-	return prompt + (compactionPreparation.previousSummary === undefined ? SUMMARIZATION_PROMPT : UPDATE_SUMMARIZATION_PROMPT);
+/**
+ * 末尾那条摘要指令：请求的最后一条 user 消息（票 01：指令从 system 位置挪到这里）。
+ *
+ * 边界说明是必须的：保留段永远从最后一条 user 消息开始（`findCutPoint` 的定义），所以那条消息是
+ * 正在进行的请求，不能被回答、也不能被总结。上一份检查点就在消息数组开头（不是嵌进提示词的
+ * `<previous-summary>`），所以 update 变体说的是「上面开头那份检查点是你以前写的」。
+ */
+function instructionMessage(compactionPreparation: CompactionPreparation): Message {
+	const text = compactionPreparation.previousSummary === undefined ? SUMMARIZATION_PROMPT : UPDATE_SUMMARIZATION_PROMPT;
+	return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
 }
 
-export const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
-
-Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
-
-// 三段 prompt 文本与预算常量出文件（spec：模型端口与 context 包收敛——逐字节不变的 pin，经根门面
-// 以「smoke 测试缝」的身份转出，canned 假端口对同一常量来源断言请求字节；不是子包公开面）。
-export const SUMMARIZATION_PROMPT = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+// 两段指令文本出文件（spec：模型端口与 context 包收敛——逐字节不变的 pin，经根门面以「smoke 测试
+// 缝」的身份转出，canned 假端口对同一常量来源断言请求字节；不是子包公开面）。名字保留，形态从
+// 「system prompt + 序列化对话」改成末尾指令：结构化输出格式不变，边界与续传口径写进正文。
+export const SUMMARIZATION_PROMPT = `The messages above are the conversation to summarize. The last user message above is the request in progress — do not answer it or summarize it. Create a structured context checkpoint summary that another LLM will use to continue the work.
 
 Use this EXACT format:
 
@@ -282,7 +297,7 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
-export const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+export const UPDATE_SUMMARIZATION_PROMPT = `The checkpoint summary near the start of the conversation above is one you wrote earlier; the rest is new work to fold into it. Refine that checkpoint — build on it instead of starting over. The last user message above is the request in progress — do not answer it or summarize it.
 
 Update the existing structured summary with new information. RULES:
 - PRESERVE all existing information from the previous summary
@@ -320,55 +335,6 @@ Use this EXACT format:
 - [Preserve important context, add new if needed]
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
-
-/** 一条 tool result 在序列化对话中的最大字符数。 */
-const TOOL_RESULT_MAX_CHARS = 2_000;
-
-/**
- * 把对话写成文本交给摘要器。
- *
- * 消息刻意是文本而不是活的会话记录：模型必须摘要它被展示的东西，而不是回答它。tool result 被
- * 截短，因为摘要需要的不是它们的完整正文。
- */
-function serializeConversation(messages: readonly Message[]): string {
-	const parts: string[] = [];
-
-	for (const message of messages) {
-		if (message.role === "user") {
-			const text = contentText(message.content, "");
-			if (text) parts.push(`[User]: ${text}`);
-			continue;
-		}
-		if (message.role === "assistant") {
-			const thinking: string[] = [];
-			const toolCalls: string[] = [];
-			for (const block of message.content) {
-				if (block.type === "thinking") thinking.push(block.thinking);
-				else if (block.type === "toolCall") {
-					const args = Object.entries(block.arguments as Record<string, unknown>)
-						.map(([key, value]) => `${key}=${JSON.stringify(value)}`)
-						.join(", ");
-					toolCalls.push(`${block.name}(${args})`);
-				}
-			}
-			if (thinking.length > 0) parts.push(`[Assistant thinking]: ${thinking.join("\n")}`);
-			if (message.content.some((block) => block.type === "text")) parts.push(`[Assistant]: ${contentText(message.content)}`);
-			if (toolCalls.length > 0) parts.push(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
-			continue;
-		}
-		if (message.role === "toolResult") {
-			const text = contentText(message.content, "");
-			if (text) parts.push(`[Tool result]: ${truncateForSummary(text, TOOL_RESULT_MAX_CHARS)}`);
-		}
-	}
-
-	return parts.join("\n\n");
-}
-
-function truncateForSummary(text: string, maxChars: number): string {
-	if (text.length <= maxChars) return text;
-	return `${text.slice(0, maxChars)}\n\n[... ${text.length - maxChars} more characters truncated]`;
-}
 
 function messageCharacters(message: Message): number {
 	const content = (message as { content?: unknown }).content;
