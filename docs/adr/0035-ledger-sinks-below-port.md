@@ -20,6 +20,11 @@ entry」的那一半——两文件格式、id 即地址、提交标记、prune 
 平行数组 `messageIds`（以及快照的 `messageEntryIds`、历史页的 `entryIdList`）退场，地址骑在每条消息的
 `Message.id` 上；「袋就是视图、记录动词返回视图、施加半住 infra、视图整体替换袋」不变，盘上格式不动。
 
+注记（2026-11-30）：会话视图的**用量形状**由 [0098](0098-usage-folds-into-a-summary.md) 取代——
+`usageRecords` 明细数组退场，换成一份由 infra 在重放时按整份文件、文件序折好的 `UsageSummary`
+（五个值），domain 只补 `contextTokens` / `contextWindow`；「usage 记账按整份文件、不按分支」的口径与
+「记录动词返回视图、视图整体替换袋」不变，盘上格式与 `usage` 行不动。
+
 ## 背景
 
 端口化（ADR-0030）之后，`SessionRepository` 的 11 个方法在边界上传递的仍是**类型化 entry 对象**：
