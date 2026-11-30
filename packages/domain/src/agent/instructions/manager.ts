@@ -46,7 +46,7 @@ export const PROJECT_INSTRUCTION_FILES = [
 const MAX_TOTAL_CHARS = 32_000;
 
 /**
- * 单份懒加载指示的字符上限（ADR-0100）：按需档位，比启动集的整块预算宽——一份子目录的规矩自己
+ * 单份懒加载指示的字符上限（ADR-0101）：按需档位，比启动集的整块预算宽——一份子目录的规矩自己
  * 就是一份文件。超了只送开头，接一句指路，无声截断不行。
  */
 const MAX_NESTED_INSTRUCTION_CHARS = 40_000;
@@ -66,7 +66,7 @@ const REMINDER_CLOSE = "</system-reminder>";
  * 运行循环之前**调一次，与 `SkillManager.skillsForRun` 同一个时刻；折好的这一块随循环里每次请求前置
  * 成第一条 user 消息（ADR-0096），一次运行之内固定。
  *
- * **`instructionsBelow(cwd, absPaths, loaded)`**——懒加载的那一条（ADR-0100）：工具成功碰过 `cwd`
+ * **`instructionsBelow(cwd, absPaths, loaded)`**——懒加载的那一条（ADR-0101）：工具成功碰过 `cwd`
  * 之下的文件之后，把它目录链上还没加载过的指示折成可落账的条目。它只做策略，收集经端口的
  * `collectBelow`，落账与投影归账本的第七种行。
  *
@@ -99,7 +99,7 @@ export class InstructionsManager {
 	}
 
 	/**
-	 * 这一次工具批碰过的目录链上、**还没加载过**的项目指示（懒加载半，ADR-0100）：只做策略、不碰盘。
+	 * 这一次工具批碰过的目录链上、**还没加载过**的项目指示（懒加载半，ADR-0101）：只做策略、不碰盘。
 	 *
 	 * `absPaths` 是这一批成功碰过的文件的绝对路径（`read` / `write` / `edit` 的实参经
 	 * `resolveToolPath` 解析过，与工具本身同一口径），`loaded` 是本会话已经加载过的绝对路径。对每个

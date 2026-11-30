@@ -665,7 +665,7 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 
 	const messageList: Message[] = [];
 	const stamps: number[] = [];
-	// 「哪些懒加载指示已经加载过」是推导量（ADR-0100）：它从**施加过投影**的同一批行折出来，链序、
+	// 「哪些懒加载指示已经加载过」是推导量（ADR-0101）：它从**施加过投影**的同一批行折出来，链序、
 	// 压缩切口之后。于是分支切走时它自然变短，压缩折掉之后它同样变短，fork 随日志继承，resume 重放
 	// 即恢复——不为它新增任何持久字段。
 	const loadedInstructions: string[] = [];
@@ -1389,7 +1389,7 @@ export class AgentFileStore implements AgentRepository {
 	}
 
 	recordInstructionLoaded(absJsonl: string, record: { absPath: string; text: string }): SessionLedgerView {
-		// 第七种状态行（ADR-0100）：挂在当前叶子之下、推进叶子——位置就是行在链上的位置，所以投影
+		// 第七种状态行（ADR-0101）：挂在当前叶子之下、推进叶子——位置就是行在链上的位置，所以投影
 		// 出来天然落在触发它的工具结果之后。外框已经在 `text` 里，这里不认识那个标签。
 		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
 			type: "instruction",

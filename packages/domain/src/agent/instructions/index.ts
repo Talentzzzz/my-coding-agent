@@ -2,7 +2,7 @@
 // `InstructionsManager` 收「收取 → 折成请求前置的那一块」，唯一的对外动词是实例方法——要用它就得先有
 // 一只 Manager，本包没有静态动词。认哪些文件名的清单随它一并出包（infra 的收集实现按它走）。
 //
-// 两条通路同住这一个 Manager（ADR-0100）：启动集（`instructionsForRun`，每次运行收一次、不进账本）
+// 两条通路同住这一个 Manager（ADR-0101）：启动集（`instructionsForRun`，每次运行收一次、不进账本）
 // 与懒加载（`instructionsBelow`，工具碰过 cwd 之下的目录之后按需收、落成账本行）——外框、标签与
 // 文件清单是同一份，只有生命周期不同。
 //

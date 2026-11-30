@@ -124,7 +124,7 @@ export type { ModelPortRequestOptions } from "./agent/model-wire.ts";
 // `collect`）与折段（32k 预算）都在它身上，与 `SkillManager` 同形（ADR-0048）。
 export type { ProjectInstructionFile, NestedInstruction } from "./agent/types.ts";
 export { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./agent/instructions/index.ts";
-// 懒加载项目指示（ADR-0100）：标题常量与谓词是注入身的「读写两侧共用一份定义」——write 侧在
+// 懒加载项目指示（ADR-0101）：标题常量与谓词是注入身的「读写两侧共用一份定义」——write 侧在
 // instructions 子包套外框，读侧（快照过滤、标题派生、窗口之外的一切消费者）靠谓词认它，与
 // `compactionSummaryOf` 同址同形。
 export { NESTED_INSTRUCTIONS_TITLE, nestedInstructionOf } from "./agent/types.ts";

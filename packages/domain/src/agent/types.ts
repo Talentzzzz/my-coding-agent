@@ -1053,7 +1053,7 @@ export type AgentSessionEvent =
 	| { type: "retry_end"; success: boolean; attempt: number; finalError?: string }
 	/**
 	 * 一条懒加载的项目指示进了账本：`read` / `write` / `edit` 成功碰过 `cwd` 之下的某个目录之后，
-	 * 那个目录链上还没加载过的指示文件被折进对话（ADR-0100）。
+	 * 那个目录链上还没加载过的指示文件被折进对话（ADR-0101）。
 	 *
 	 * 客户端看不到那条消息（它不是消息行，快照里没有它），所以这个事件是「上下文刚刚变了」的唯一
 	 * 提示。`path` 是显示用路径（相对 `cwd`，与启动集标签同一口径）——不是绝对路径，窗口不必做路径

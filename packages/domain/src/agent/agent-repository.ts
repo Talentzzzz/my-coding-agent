@@ -268,7 +268,7 @@ export interface AgentRepository {
 
 	/**
 	 * 收集 `cwd` **之下**、`absDirectory` 自己及以上每一层命中的项目指示文件（懒加载的存储半，
-	 * ADR-0100）。
+	 * ADR-0101）。
 	 *
 	 * 与 {@link collect} 是同一条清单、同一个单文件上限，方向相反：从 `absDirectory` 沿父目录往上
 	 * 走到 `cwd` 为止（**不含** `cwd`——那一层属于启动集，两条通路在路径上不重叠），返回顺序由浅到
