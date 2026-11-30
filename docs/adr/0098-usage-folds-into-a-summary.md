@@ -11,7 +11,8 @@
 ## 背景
 
 0035 把账本投影成会话视图时，`usageRecords` 是作为「整份文件的 usage 事实清单」进视图的：`projectView`
-遍历整份文件，把每条 `jsonUsage`（assistant 消息身、`compaction` 行、`usage` 行三处来源）收进一个
+遍历整份文件，把每条 `jsonUsage`（assistant 消息身上的 `usage`、`compaction` 行、`usage` 行三处来源）
+收进一个
 `Usage[]`；`Session.usageRecords` 跟着视图走——`fillSession` / `adoptView` 整体替换，`adoptAppend` 在
 追加 assistant 消息时自己 push 一份，`appendUsage` push 非消息行的一份，不落盘会话的压缩在
 `ContextManager` 里也 push 一份。
@@ -47,8 +48,9 @@
 
 ## 后果
 
-- **线协议换字段。** `SessionSnapshot.usage` 从 `input` / `cacheWrite` / `cost` 换成 `uncachedInput` /
-  `totalTokens` / `cacheHitRate`；同一构建的客户端与服务端一起换。
+- **线协议换字段。** `SessionSnapshot.usage` 删掉 `input` / `cacheWrite` / `cost`，加上 `uncachedInput` /
+  `totalTokens` / `cacheHitRate`（`output` / `contextTokens` / `contextWindow` 保留）；同一构建的客户端与
+  服务端一起换。
 - **状态行 tooltip 少一行。** 「written」那一行随 `cacheWrite` 退出汇总而消失；context 百分比、token
   总数、命中率不动。
 - **命中率与总数可直接读。** 窗口不再自己求和，读字段即可；它在 `turn_end` 上增量折 assistant 消息、
