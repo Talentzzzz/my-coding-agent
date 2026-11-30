@@ -210,6 +210,7 @@ export function inMemorySession(cwd: string = process.cwd()): Session {
 		leafId: null,
 		usage: { ...EMPTY_USAGE_SUMMARY },
 		lastStamp: 0,
+		loadedInstructions: [],
 	};
 	newSession(session);
 	return session;
@@ -254,6 +255,7 @@ export function fillSession(absFilePath: string, agentRepository: AgentRepositor
 		usage: view.usage,
 		...(view.firstUserText === undefined ? {} : { firstUserText: view.firstUserText }),
 		lastStamp: view.lastStamp,
+		loadedInstructions: view.loadedInstructions,
 	};
 }
 
@@ -275,6 +277,7 @@ export function newSession(session: Session): string | undefined {
 	delete session.checkpointRowId;
 	session.usage = { ...EMPTY_USAGE_SUMMARY };
 	session.lastStamp = 0;
+	session.loadedInstructions = [];
 	session.fileCreated = false;
 
 	const dir = session.sessionDirAbsPath;
@@ -392,6 +395,7 @@ export class SessionManager {
 			leafId: null,
 			usage: { ...EMPTY_USAGE_SUMMARY },
 			lastStamp: 0,
+			loadedInstructions: [],
 		};
 		newSession(session);
 		return session;
@@ -551,8 +555,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * 把一次重投影视图收进袋：messages / stamps / leafId / usage / firstUserText / lastStamp
-	 * 整体替换——无镜像、无漂移。视图由这一次调用拥有、用完即弃，袋拿走的正是它的形状。
+	 * 把一次重投影视图收进袋：messages / stamps / leafId / usage / firstUserText / lastStamp /
+	 * loadedInstructions 整体替换——无镜像、无漂移。视图由这一次调用拥有、用完即弃，袋拿走的正是
+	 * 它的形状。
 	 *
 	 * 公开是给编排层的接缝：`ContextManager.prepare` 交回的视图由它收进袋（ADR-0037），上下文
 	 * 收缩的记录动词不再经过本类。
@@ -567,6 +572,7 @@ export class SessionManager {
 		if (sessionLedgerView.firstUserText === undefined) delete session.firstUserText;
 		else session.firstUserText = sessionLedgerView.firstUserText;
 		session.lastStamp = sessionLedgerView.lastStamp;
+		session.loadedInstructions = sessionLedgerView.loadedInstructions;
 	}
 
 	/**

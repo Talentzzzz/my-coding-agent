@@ -122,8 +122,12 @@ export type { ModelPortRequestOptions } from "./agent/model-wire.ts";
 // 随 2026-11-24 的合并从 instructions 子包迁入，ADR-0038）；`PROJECT_INSTRUCTION_FILES` 是认哪些文件名的政策，infra 的收集实现按它走
 // ——加一家约定只改这一行。`InstructionsManager` 是这一段文本的唯一生产者：收取（转发端口的
 // `collect`）与折段（32k 预算）都在它身上，与 `SkillManager` 同形（ADR-0048）。
-export type { ProjectInstructionFile } from "./agent/types.ts";
+export type { ProjectInstructionFile, NestedInstruction } from "./agent/types.ts";
 export { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./agent/instructions/index.ts";
+// 懒加载项目指示（ADR-0100）：标题常量与谓词是注入身的「读写两侧共用一份定义」——write 侧在
+// instructions 子包套外框，读侧（快照过滤、标题派生、窗口之外的一切消费者）靠谓词认它，与
+// `compactionSummaryOf` 同址同形。
+export { NESTED_INSTRUCTIONS_TITLE, nestedInstructionOf } from "./agent/types.ts";
 // skill 子包（ADR-0042）：磁盘约定（全局 `<agent home>/skills`、项目级 `.my-agent/skills`）、
 // skill 子包的公开面是一只无状态的 `SkillManager`：清单折叠与 `/名字` 点名的提取与展开都在它身上
 // （全是实例方法）；磁盘约定（目录位置与文件名）随它一并出包，infra 的 `AgentFileStore` 按约定拼路径。

@@ -1,5 +1,5 @@
 // @my-agent/infra 的类型之家（2026-11-29 自 agent-repository.ts 拆出）：构造 options 是包的
-// 公开面，src/index.ts 从这里转发；六种 entry JSON、已解析行索引与子树描述是账本实现的私有词汇
+// 公开面，src/index.ts 从这里转发；七种 entry JSON、已解析行索引与子树描述是账本实现的私有词汇
 // （ADR-0035：JSON 词汇是 infra 的私有实现），只为跨文件共享而导出，不进包门面。
 import type { Message, Usage } from "@my-agent/domain";
 
@@ -12,11 +12,11 @@ export interface AgentFileStoreOptions {
 // ============================================================================
 // 会话账本的 JSON 词汇（ADR-0035 起是 infra 的私有实现）
 //
-// jsonl 的每一行就是一只 JSON，所以六种 kind 都以 `Json` 命名：名字说的是它在盘上的形状，不是
+// jsonl 的每一行就是一只 JSON，所以七种 kind 都以 `Json` 命名：名字说的是它在盘上的形状，不是
 // 表格的一行。这也把它与协议层的 `SessionRow`（侧栏的一行会话）分开——两者不是同一件东西。
 // ============================================================================
 
-/** 六种 JSON 共有的骨架：id 即地址，parentId 把它们串成一棵树。 */
+/** 七种 JSON 共有的骨架：id 即地址，parentId 把它们串成一棵树。 */
 export interface SessionJsonBase {
 	type: string;
 	id: string;
@@ -99,7 +99,24 @@ export interface UsageJson extends SessionJsonBase {
 }
 
 /**
- * 一行 JSON 可能的形状：六种本构建认识的 kind，或一个更年轻的构建写下的行——后者按骨架原样穿过，
+ * 一行懒加载的项目指示（第七种）：工具成功碰过 `cwd` 之下的某个目录之后，那个目录链上还没加载过的
+ * 指示文件被折进对话（ADR-0100）。
+ *
+ * 它是**状态行**，与压缩、清空、截短同族：不产生「一条消息行」的身份（投影出来的 user 消息没有
+ * `id`），但贡献一条属于对话历史的内容。`text` 已经带好 `<system-reminder>` 外框——外框是 domain 的
+ * 政策（`instructions/manager.ts`），本实现不认识那个标签，只把 `text` 变成一条消息。`absPath` 是
+ * 「哪些目录已经加载过」的判定键，它也是这行在视图里的投影（`loadedInstructions`）。
+ */
+export interface InstructionJson extends SessionJsonBase {
+	type: "instruction";
+	/** 加载的是哪一份文件，绝对路径——去重键，也是视图 `loadedInstructions` 的元素。 */
+	absPath: string;
+	/** 已带 `<system-reminder>` 外框的正文，落账原样。 */
+	text: string;
+}
+
+/**
+ * 一行 JSON 可能的形状：七种本构建认识的 kind，或一个更年轻的构建写下的行——后者按骨架原样穿过，
  * 携带它自己的一切字段。判定 kind 时以谓词收窄（字面量与骨架 union 对 `.type` 的判别不可收窄）。
  */
 export type SessionJson =
@@ -109,6 +126,7 @@ export type SessionJson =
 	| TrimToolCallArgJson
 	| LeafJson
 	| UsageJson
+	| InstructionJson
 	| SessionJsonBase;
 
 // ============================================================================

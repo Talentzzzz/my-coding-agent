@@ -615,6 +615,35 @@ export function compactionSummaryOf(message: Message): string | undefined {
 	return text.slice(COMPACTION_SUMMARY_PREFIX.length, text.length - COMPACTION_SUMMARY_SUFFIX.length);
 }
 
+/**
+ * 懒加载的项目指示块的标题。`cwd` 之下的指示文件被工具碰过之后，按需落成一条账本行（第七种），
+ * 投影成一条 user 消息——它与启动集那条 `<system-reminder>` 共用外框与标签规则（ADR-0096），但标题
+ * 不同：读侧靠标题分辨这两种注入的正文。
+ *
+ * 写侧住 `instructions/manager.ts`（`instructionsBelow` 逐份套外框），读侧是
+ * {@link nestedInstructionOf}——与 `COMPACTION_SUMMARY_PREFIX` / `compactionSummaryOf` 同址同形的
+ * 一对，所以它住在共享内核而不是某一个子包（重放、快照过滤、标题派生都要认它）。
+ */
+export const NESTED_INSTRUCTIONS_TITLE = "# Loaded project instructions";
+
+/**
+ * 一条懒加载记录投影出的 user 消息是不是「已加载的项目指示」。
+ *
+ * 判据是标签而不是 role：投影出来的东西按形状是 user turn，按说话者不是——应用注入的上下文。
+ * 四个条件缺一不可：`role === "user"`、没有行 id（它是状态的投影，不是一条消息行，与压缩摘要同一
+ * 先例）、正文以 `<system-reminder>` 开头、含换行包住的 {@link NESTED_INSTRUCTIONS_TITLE}。
+ * 与压缩摘要消息必须互斥：两者的标题不同，`compactionSummaryOf` 认的那一条在这里回答 false。
+ *
+ * 写侧（infra 的投影与 domain 的折段）与读侧（快照过滤、标题派生）共用这一份定义，不会漂移。
+ */
+export function nestedInstructionOf(message: Message): boolean {
+	if (message.role !== "user") return false;
+	if (message.id !== undefined) return false;
+	const first = Array.isArray(message.content) ? message.content[0] : undefined;
+	if (first?.type !== "text") return false;
+	return first.text.startsWith("<system-reminder>") && first.text.includes(`\n${NESTED_INSTRUCTIONS_TITLE}\n`);
+}
+
 /** tool call 的简短人类可读摘要，供审批 prompt 和会话记录用。 */
 export function describeToolCall(name: string, args: unknown): string {
 	const record = isRecord(args) ? args : {};
@@ -721,6 +750,14 @@ export interface SessionLedgerView {
 	readonly firstUserText?: string;
 	/** 整份文件最大的消息时间戳（ms）：`nextStamp` 的下限，防同一毫秒的 echo 撞戳。 */
 	readonly lastStamp: number;
+	/**
+	 * 已经加载过的懒加载项目指示：活跃链上、压缩切口之后、按链序排列的 `absPath`。
+	 *
+	 * 它是**推导量**，不是持久字段：账本里那些 instruction 行投影成没有 id 的 user 消息，这一个读
+	 * 列表从同一批行折出来。分支切走时它自然变短（那个目录重新算「没加载」），压缩把行折进切口之后
+	 * 它同样变短，fork 随日志整体继承，resume 重放即恢复——四处不需要各自的账。
+	 */
+	readonly loadedInstructions: string[];
 }
 // ============================================================================
 // 引擎的契约
@@ -1013,7 +1050,16 @@ export type AgentSessionEvent =
 	/**
 	 * 重试循环结束，无论以哪种方式结束。每次排定的重试发一次。
 	 */
-	| { type: "retry_end"; success: boolean; attempt: number; finalError?: string };
+	| { type: "retry_end"; success: boolean; attempt: number; finalError?: string }
+	/**
+	 * 一条懒加载的项目指示进了账本：`read` / `write` / `edit` 成功碰过 `cwd` 之下的某个目录之后，
+	 * 那个目录链上还没加载过的指示文件被折进对话（ADR-0100）。
+	 *
+	 * 客户端看不到那条消息（它不是消息行，快照里没有它），所以这个事件是「上下文刚刚变了」的唯一
+	 * 提示。`path` 是显示用路径（相对 `cwd`，与启动集标签同一口径）——不是绝对路径，窗口不必做路径
+	 * 算术。它不借用 `entry_appended`：那条事件的 `kind` 只认消息行。
+	 */
+	| { type: "instruction_loaded"; path: string };
 
 /** session 发布的每个事件都按发生顺序交给它（自 events.ts 收编）。 */
 export type SessionEventListener = (agentSessionEvent: AgentSessionEvent) => void;
@@ -1582,6 +1628,23 @@ export interface ProjectInstructionFile {
 	content: string;
 }
 
+/**
+ * 一条可以落账的懒加载项目指示：`InstructionsManager.instructionsBelow` 的返回形状，也是端口
+ * `recordInstructionLoaded` 的进件（逐字段原样落成账本行的第七种）。
+ *
+ * 与 {@link ProjectInstructionFile} 差的正是两件事：`text` 已经套好 `<system-reminder>` 外框（infra
+ * 不认识这个标签，它只把 `text` 变成一条消息），`absPath` 是去重键。所以这不是「又一份文件读法」，
+ * 是读完之后的那一份成品。
+ */
+export interface NestedInstruction {
+	/** 文件的绝对路径：会话里「哪些目录已经加载过」的判定键就是它。 */
+	absPath: string;
+	/** 已带外框的正文，落账原样——重放不重新拼外框（标签政策只在 domain 一处）。 */
+	text: string;
+	/** 显示用路径：相对工作目录、正斜杠，与启动集 `labelOf` 同一口径。 */
+	label: string;
+}
+
 // ----------------------------------------------------------------------------
 // session（原 session/types.ts，ADR-0035、ADR-0043）
 // ----------------------------------------------------------------------------
@@ -1923,6 +1986,13 @@ export interface Session {
 	firstUserText?: string;
 	/** 整份文件最大的消息时间戳（ms）：`nextStamp` 的下限，防同一毫秒的 echo 撞戳。 */
 	lastStamp: number;
+	/**
+	 * 已经加载过的懒加载项目指示（绝对路径），与视图同名字段同口径：活跃链上、压缩切口之后、链序。
+	 *
+	 * 袋上不缓存第二份账：它来自最近一次视图（记录动词 / `load` / `adoptView`），与 `messages` 一
+	 * 起整体替换。去重读它，而不是读任何「加载过什么」的持久字段。
+	 */
+	loadedInstructions: string[];
 }
 
 // ----------------------------------------------------------------------------
