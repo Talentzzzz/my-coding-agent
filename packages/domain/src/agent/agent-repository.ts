@@ -255,21 +255,22 @@ export interface AgentRepository {
 	writeIfAbsent(absPath: string, text: string): boolean;
 
 	// ── 项目指示收集（ADR-0031 端口化、ADR-0032 随 prompt 子包并入、ADR-0038 归 instructions 子包）
-	// ──prompt 装配对磁盘只认这个动词：system prompt 在每次运行开始之前经它收一次项目指示文件。
+	// ── 请求装配对磁盘只认这个动词：每次运行开始之前经它收一次项目指示文件，折成请求开头那条 user
+	// ── 消息（ADR-0096）。
 	/**
 	 * 收集作用于一个工作目录的项目指示文件。
 	 *
 	 * 认哪些名字由 domain 的 `PROJECT_INSTRUCTION_FILES` 决定（AGENTS.md / CLAUDE.md / GEMINI.md /
-	 * .cursorrules / .github/copilot-instructions.md，ADR-0038）——实现按那份清单逐目录找，不自己
-	 * 发明名字。遍历从 `cwd` 向上爬到文件系统根，返回顺序为根先、最近的后——拼装 prompt
-	 * 时后到的条目盖过先前的。单个文件过大或读不出来时静默跳过；内容已 trim，空文件不进结果。
+	 * .cursorrules / .github/copilot-instructions.md，ADR-0038）——实现按那份清单找，不自己发明名字。
+	 * **只读 `cwd` 这一层，不向祖先爬**：这是刻意的收窄（2026-11-30），规则来源可预测，请求开头那条
+	 * 检查点的位置也因此恒定；子目录 / 路径限定规则不在范围内。返回顺序是清单的先后。单个文件过大或
+	 * 读不出来时静默跳过；内容已 trim，空文件不进结果。技能不受影响：`collectSkills` 仍按祖先收集。
 	 */
 	collect(cwd: string): Promise<ProjectInstructionFile[]>;
 
 	// ── skill 的收集（ADR-0042）──两级作用域（全局住 home、项目级沿工作目录向上），位置约定与
 	// 文件名住 `skill/manager.ts` 的约定常量，实现按那两行拼路径。返回的是**已按名字去重**的表——同名时
-	// 近的那一级赢。只有一个动词：解析一份 `SKILL.md` 本来就要读整份文件，正文在同一次读取里，
-	// 「清单不带正文」是装出来的第二次读取。
+	// 近的那一级赢。只有一个动词：正文由模型用 `read` 按清单里的路径取，收集方不带它。
 	/**
 	 * 收集对一个工作目录生效的技能，每条带全 {@link Skill} 的所有字段。
 	 *
@@ -278,11 +279,10 @@ export interface AgentRepository {
 	 * 顺序是**由近及远、全局最后**，同名只留第一条：近的定义盖过远的。读不出、名字非法或正文为空的
 	 * 目录静默跳过——一个坏技能不该连累清单。
 	 *
-	 * `designatedNames` 是用户点名的技能（消息里的 `/名字`，名字集）：命名的技能带 `content`（正文
-	 * 全文，同一次读取就有，不是第二次读），其余技能没有 `content` 字段——正文仍由模型用 `read`
-	 * 按路径自己取。参数缺席或为空表 = 没有点名，所有技能都不带正文。
+	 * 正文不在返回值里，也没有点名参数：用户 `/名字` 点名只是让模型去 `read` 那份文件，不是让收集方
+	 * 把正文装进记录。清单里的路径就是模型递给 `read` 的实参。
 	 */
-	collectSkills(cwd: string, designatedNames?: ReadonlySet<string>): Promise<Skill[]>;
+	collectSkills(cwd: string): Promise<Skill[]>;
 
 	// ── 出生落点的目录校验（ADR-0065、ADR-0068）──「这个目录存在吗、是不是目录」的**判定**住
 	// 编排层（`createAndPrompt`）；程序从不替用户创建目录（ADR-0068 撤掉了重建半），所以这里只剩

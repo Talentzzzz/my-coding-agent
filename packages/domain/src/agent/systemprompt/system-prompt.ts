@@ -58,12 +58,18 @@ export function buildSystemPrompt(systemPromptInput: SystemPromptInput): string 
 
 	// 技能清单是「能做什么」的一部分（可复用的流程），留在系统提示词里；项目指示是「这个仓库怎么
 	// 做事」的约束，随项目而变，走消息前置（ADR-0096）。正文不在这一层——每行末尾是文件路径，加载
-	// 它的手段是工具段里的 `read`。
+	// 它的手段是工具段里的 `read`。用户 `/名字` 点名时，清单之后追加一句强指令：先 read 再动手，
+	// 别凭名字猜——点名不是装载，正文仍由模型自己去读。
 	const skills = systemPromptInput.skills;
 	if (skills !== undefined && skills.length > 0) {
+		const designated = systemPromptInput.designatedSkills ?? [];
+		const named =
+			designated.length === 0
+				? ""
+				: `\n\nThe user named these skills for this run: ${designated.join(", ")}. Before acting, read the \`path\` listed for each of them above with \`read\`, and do what that file says — do not guess a skill's behavior from its name alone.`;
 		sections.push(
 			`## Skills\nReusable procedures installed on this machine or in this project. Each entry names its file; when a task matches one, read that file and follow the instructions inside.`,
-			skills,
+			`${skills}${named}`,
 		);
 	}
 

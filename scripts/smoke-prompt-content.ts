@@ -80,6 +80,15 @@ const blocksOf = (message: Message | undefined): (TextContent | ImageContent)[] 
 	return message.content;
 };
 
+const textOfMessage = (message: Message): string =>
+	typeof message.content === "string"
+		? message.content
+		: message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+
+/** 模型收到的 system 文本：引擎把 system 拼成请求的第一条消息（`Context.system` 缺席）。 */
+const systemTextOf = (context: Context | undefined): string =>
+	(context?.messages ?? []).filter((message) => message.role === "system").map(textOfMessage).join("\n\n");
+
 const root = await mkdtemp(join(tmpdir(), "my-agent-prompt-content-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-prompt-content--store-"));
 const home = join(root, "home");
@@ -145,7 +154,7 @@ try {
 	}
 	check("空的出生请求被拒绝", birthRefused);
 
-	process.stdout.write("\n技能点名：只展开开头那个文本块，图片不动\n");
+	process.stdout.write("\n技能点名：user 消息逐字保留，system prompt 里只给「先 read」的强指令\n");
 
 	const skillDir = join(home, "skills", "deploy");
 	await mkdir(skillDir, { recursive: true });
@@ -155,14 +164,25 @@ try {
 		"utf8",
 	);
 	answerNext();
-	await agent.prompt(id, [{ type: "text", text: "/deploy and mind this picture" }, imageOf()]);
+	await agent.prompt(id, [{ type: "text", text: "/deploy 帮我部署" }, imageOf()]);
 	const sentSkill = blocksOf(lastUserOf(sentContextList[2]));
 	check(
-		"展开后的点名文本带着技能正文",
-		sentSkill[0]?.type === "text" && sentSkill[0].text.includes("Run the deploy script.") && sentSkill[0].text.includes("mind this picture"),
-		sentSkill[0]?.type === "text" ? sentSkill[0].text.slice(0, 80) : "",
+		"点名的 user 消息逐字保留",
+		sentSkill[0]?.type === "text" && sentSkill[0].text === "/deploy 帮我部署",
+		sentSkill[0]?.type === "text" ? sentSkill[0].text : "",
 	);
 	check("图片块留在原位", sentSkill[1]?.type === "image");
+	const skillSystem = systemTextOf(sentContextList[2]);
+	check(
+		"system prompt 里出现「先 read」强指令与技能名",
+		skillSystem.includes("deploy") && skillSystem.includes("Before acting"),
+		skillSystem.slice(-400),
+	);
+	check(
+		"技能正文不在请求的任何文本里",
+		!JSON.stringify(sentContextList[2]).includes("Run the deploy script."),
+		skillSystem.slice(-400),
+	);
 
 	process.stdout.write("\n项目指示：作为 <system-reminder> 的 user 消息前置，不进 system prompt、不进账本\n");
 
@@ -191,6 +211,45 @@ try {
 	check(
 		"账本里没有那一条（它只活在请求里）",
 		!agent.snapshot(id).messages.some((message) => typeof message.content === "string" && message.content.includes("Always run the tests before you report.")),
+	);
+
+	process.stdout.write("\n项目指示：只认当前工作目录这一层，不向祖先爬\n");
+
+	// 换一个工作目录：它是 root 的子目录，自己还没有指示文件。旧的收集会沿祖先爬到 root 那份
+	// AGENTS.md 并把它带进请求；收窄之后请求里不该多出那一条。
+	const nested = join(root, "nested-project");
+	await mkdir(nested, { recursive: true });
+	answerNext();
+	const nestedId = await agent.createAndPrompt(nested, "inside the nested project", undefined, SELECTION);
+	const nestedBirth = sentContextList.at(-1) as Context;
+	const nestedBirthFirst = firstNonSystem(nestedBirth);
+	const nestedBirthText = blocksOf(nestedBirthFirst).find((block) => block.type === "text")?.text ?? "";
+	check(
+		"祖先目录的 AGENTS.md 不再进请求",
+		nestedBirthFirst?.role === "user" && nestedBirthText === "inside the nested project",
+		JSON.stringify(nestedBirthFirst?.content).slice(0, 80),
+	);
+	check(
+		"整条请求里都没有祖先那份指示的正文",
+		!nestedBirth.messages.some((message) => JSON.stringify(message.content).includes("Always run the tests before you report.")),
+	);
+
+	// 同一层放一份：它仍是请求的第一条 user 消息，标签是相对当前工作目录的文件名（不是 `../AGENTS.md`）。
+	await writeFile(join(nested, "AGENTS.md"), "# nested rules\n\nNested projects own their rules.\n", "utf8");
+	answerNext();
+	await agent.prompt(nestedId, "check the nested footer");
+	const nestedInstructed = sentContextList.at(-1) as Context;
+	const nestedReminder = firstNonSystem(nestedInstructed);
+	const nestedReminderText = nestedReminder !== undefined && typeof nestedReminder.content === "string" ? nestedReminder.content : "";
+	check(
+		"当前工作目录里的那份仍是第一条 user 消息，标签是相对 cwd 的文件名",
+		nestedReminder?.role === "user"
+			&& nestedReminderText.startsWith("<system-reminder>")
+			&& nestedReminderText.includes("### AGENTS.md")
+			&& nestedReminderText.includes("Nested projects own their rules.")
+			&& !nestedReminderText.includes("../AGENTS.md")
+			&& !nestedReminderText.includes("Always run the tests before you report."),
+		nestedReminderText.slice(0, 120),
 	);
 
 	process.stdout.write("\nREST 解析：text / images 合成内容，坏形状是 400\n");
