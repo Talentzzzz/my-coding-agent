@@ -38,6 +38,7 @@ export type {
 	GlobalSubscription,
 	SubscriptionOwner,
 	Settings,
+	UsageSummary,
 	UsageTotals,
 } from "./agent/types.ts";
 // 模型行的公开词汇（ModelConfig / ModelOption / ModelInput / ModelSelection）与档位随类型归拢住
@@ -253,6 +254,9 @@ export {
 // session 子包迁入；ADR-0043 的分工被「agent 包一份限界上下文」取代）。`SessionLedgerView` 与它们
 // 现在同住一份，context 子包也从那里取（ContextManager 的进件）。
 export { BRANCH_LABEL_MAX } from "./agent/types.ts";
+// 用量汇总的离线加法与空值：infra 在重放时折整份文件（只走包入口，不走深路径），窗口与服务端
+// 因此共用同一个口径（ADR-0098）。
+export { addUsageSummary, EMPTY_USAGE_SUMMARY } from "./agent/types.ts";
 // 侧栏的分组规则：服务端与窗口共用这一份（窗口必须自己分组——通道一帧只到达一行），所以它随行族
 // 出包，两条路都不再各写一份。
 export { groupSessionsByDirectory } from "./agent/types.ts";

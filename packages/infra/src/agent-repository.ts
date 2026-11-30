@@ -38,6 +38,7 @@ import { StringDecoder } from "node:string_decoder";
 // 以及施加半要用的共享政策与文案（标签对、截短界、清空通知、标题截短），还有项目指示与技能的位置
 // 约定（ADR-0038、ADR-0042）。
 import {
+	addUsageSummary,
 	ARG_KEEP_CHARS,
 	ARG_TRIM_MARKER,
 	ARG_TRIM_THRESHOLD_CHARS,
@@ -47,6 +48,7 @@ import {
 	COMPACTION_SUMMARY_SUFFIX,
 	compactionSummaryOf,
 	clearedToolResultText,
+	EMPTY_USAGE_SUMMARY,
 	GLOBAL_SKILLS_DIR,
 	PROJECT_INSTRUCTION_FILES,
 	PROJECT_SKILLS_DIR,
@@ -637,7 +639,7 @@ function extractTextContent(message: Message): string {
 
 /**
  * 把一份账本投影成会话视图：活跃链上的消息（每条带着自己那一行的 `id`）、对齐的落账戳、
- * 整份文件的 usage 事实、标题回落与时间戳下限。`load` 与每条记录动词的返回都经过这里——施加半
+ * 整份文件的用量汇总、标题回落与时间戳下限。`load` 与每条记录动词的返回都经过这里——施加半
  * 只有一个家。
  */
 function projectView(jsons: SessionJson[], leafId: string | null): SessionLedgerView {
@@ -661,10 +663,11 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 	}
 
 	let lastStamp = 0;
-	const usageList: Usage[] = [];
+	// 用量按整份文件、文件序在重放里折好（端口契约）：切走的分支、压缩之前、摘要调用与 usage 行都算。
+	let usage = EMPTY_USAGE_SUMMARY;
 	for (const json of jsons) {
-		const usage = jsonUsage(json);
-		if (usage) usageList.push(usage);
+		const usageRecord = jsonUsage(json);
+		if (usageRecord) usage = addUsageSummary(usage, usageRecord);
 		if (isMessageJson(json) && typeof json.message.timestamp === "number" && json.message.timestamp > lastStamp) {
 			lastStamp = json.message.timestamp;
 		}
@@ -687,7 +690,7 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 		stamps,
 		leafId,
 		...(checkpointJsonId === undefined ? {} : { checkpointRowId: checkpointJsonId }),
-		usageRecords: usageList,
+		usage,
 		...(firstUserText === undefined ? {} : { firstUserText }),
 		lastStamp,
 	};
