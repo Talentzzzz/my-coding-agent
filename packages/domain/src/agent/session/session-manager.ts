@@ -13,6 +13,7 @@ import {
 	DEFAULT_GLOBAL_SETTINGS,
 	EMPTY_USAGE_SUMMARY,
 	groupSessionsByDirectory,
+	nestedInstructionOf,
 	normalizePath,
 	resolvePath,
 	uuidv7,
@@ -210,6 +211,7 @@ export function inMemorySession(cwd: string = process.cwd()): Session {
 		leafId: null,
 		usage: { ...EMPTY_USAGE_SUMMARY },
 		lastStamp: 0,
+		loadedInstructions: [],
 	};
 	newSession(session);
 	return session;
@@ -254,6 +256,7 @@ export function fillSession(absFilePath: string, agentRepository: AgentRepositor
 		usage: view.usage,
 		...(view.firstUserText === undefined ? {} : { firstUserText: view.firstUserText }),
 		lastStamp: view.lastStamp,
+		loadedInstructions: view.loadedInstructions,
 	};
 }
 
@@ -275,6 +278,7 @@ export function newSession(session: Session): string | undefined {
 	delete session.checkpointRowId;
 	session.usage = { ...EMPTY_USAGE_SUMMARY };
 	session.lastStamp = 0;
+	session.loadedInstructions = [];
 	session.fileCreated = false;
 
 	const dir = session.sessionDirAbsPath;
@@ -392,6 +396,7 @@ export class SessionManager {
 			leafId: null,
 			usage: { ...EMPTY_USAGE_SUMMARY },
 			lastStamp: 0,
+			loadedInstructions: [],
 		};
 		newSession(session);
 		return session;
@@ -551,8 +556,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * 把一次重投影视图收进袋：messages / stamps / leafId / usage / firstUserText / lastStamp
-	 * 整体替换——无镜像、无漂移。视图由这一次调用拥有、用完即弃，袋拿走的正是它的形状。
+	 * 把一次重投影视图收进袋：messages / stamps / leafId / usage / firstUserText / lastStamp /
+	 * loadedInstructions 整体替换——无镜像、无漂移。视图由这一次调用拥有、用完即弃，袋拿走的正是
+	 * 它的形状。
 	 *
 	 * 公开是给编排层的接缝：`ContextManager.prepare` 交回的视图由它收进袋（ADR-0037），上下文
 	 * 收缩的记录动词不再经过本类。
@@ -567,6 +573,7 @@ export class SessionManager {
 		if (sessionLedgerView.firstUserText === undefined) delete session.firstUserText;
 		else session.firstUserText = sessionLedgerView.firstUserText;
 		session.lastStamp = sessionLedgerView.lastStamp;
+		session.loadedInstructions = sessionLedgerView.loadedInstructions;
 	}
 
 	/**
@@ -581,6 +588,28 @@ export class SessionManager {
 			return;
 		}
 		session.usage = addUsageSummary(session.usage, usage);
+	}
+
+	/**
+	 * 记录一条懒加载的项目指示（ADR-0101）。写侧（`instructions/manager.ts` 的 `instructionsBelow`）
+	 * 把已经套好外框的正文交进来，本方法只决定它落在哪里。
+	 *
+	 * 有账本的会话走端口的 `recordInstructionLoaded`：一行第七种状态行挂在当前叶子之下，重投影把它
+	 * 变成窗口里的一条 user 消息——没有行 id，与压缩摘要同一先例（它是状态的投影，不是一条消息行）。
+	 * 袋经 `adoptView` 整体收下新视图，`messages` 与 `stamps` 仍逐位对齐。不落盘的会话没有 entry 可
+	 * 写，合成的同形消息直接推进袋：同样没有 id、同样推进 `lastStamp` 与「已加载」列表，语义一致，
+	 * 只是不落盘。
+	 */
+	recordInstructionLoaded(session: Session, record: { absPath: string; text: string }): void {
+		if (SessionManager.onDisk(session)) {
+			this.adoptView(session, this.agentRepository.recordInstructionLoaded(session.sessionFileAbsPath, record));
+			return;
+		}
+		const timestamp = Date.now();
+		session.messages.push({ role: "user", content: [{ type: "text", text: record.text }], timestamp });
+		session.stamps.push(timestamp);
+		if (timestamp > session.lastStamp) session.lastStamp = timestamp;
+		session.loadedInstructions.push(record.absPath);
 	}
 
 	/**
@@ -1011,6 +1040,9 @@ export function deriveTitle(messages: readonly Message[]): string {
 		// 压缩检查点按形状是 user turn，按说话者不是；context 从一个检查点开始的恢复 session，不能被
 		// 它保留的摘要命名。
 		if (compactionSummaryOf(message) !== undefined) continue;
+		// 懒加载的项目指示同样按形状是 user turn、按说话者不是（ADR-0101）：应用注入的上下文不配
+		// 命名一场对话。
+		if (nestedInstructionOf(message)) continue;
 		const text = shortenTitle(textOf(message.content));
 		if (text.length > 0) return text;
 	}

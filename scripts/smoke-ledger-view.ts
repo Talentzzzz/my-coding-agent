@@ -11,7 +11,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	ContextManager,
+	compactionSummaryOf,
 	fillSession,
+	nestedInstructionOf,
 	SessionManager,
 	type Message,
 	type Session,
@@ -69,6 +71,9 @@ function checkViewAligned(label: string, session: Session, sessionLedgerView: Se
 	if (JSON.stringify(session.usage) !== JSON.stringify(sessionLedgerView.usage)) mismatches.push("usage");
 	if (session.firstUserText !== sessionLedgerView.firstUserText) mismatches.push("firstUserText");
 	if (session.lastStamp !== sessionLedgerView.lastStamp) mismatches.push("lastStamp");
+	if (JSON.stringify(session.loadedInstructions) !== JSON.stringify(sessionLedgerView.loadedInstructions)) {
+		mismatches.push("loadedInstructions");
+	}
 	check(label, mismatches.length === 0, mismatches.join(","));
 }
 
@@ -317,6 +322,101 @@ try {
 			JSON.stringify(closureUsage),
 		);
 	}
+	process.stdout.write("懒加载行的投影与「已加载」推导\n");
+	{
+		// 第七种行：懒加载记录。正文按写侧（instructions/manager.ts）折好的样子原样落账，这里递进去的
+		// 就是它——投影不重新拼外框，只把它变成一条没有行 id 的 user 消息。位置即行在链上的位置，
+		// 所以它天然紧跟触发它的 tool result。
+		const bag = sessionManager.createSession(root);
+		sessionManager.appendMessage(bag, userMessage("看看这个包", 1));
+		sessionManager.appendMessage(bag, assistantMessage("我先读一个文件", 2));
+		sessionManager.appendMessage(bag, {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call-nested", name: "read", arguments: { path: "packages/web/src/a.ts" } }],
+			api: "t",
+			model: "m",
+			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "toolUse",
+			timestamp: 3,
+		});
+		sessionManager.appendMessage(bag, resultMessage("call-nested", "read", "文件正文", 4));
+		const absInstruction = join(root, "packages", "web", "CLAUDE.md");
+		const nestedText = [
+			"<system-reminder>",
+			"As you answer the user's questions, you can use the following context:",
+			"# Loaded project instructions",
+			"The user's project ships these instructions. Follow them.",
+			"",
+			"### packages/web/CLAUDE.md",
+			"只改这个包里的东西。",
+			"</system-reminder>",
+		].join("\n");
+		const nestedView = sessionStore.recordInstructionLoaded(bag.sessionFileAbsPath!, { absPath: absInstruction, text: nestedText });
+
+		const textOf = (message: Message): string => {
+			const content = Array.isArray(message.content) ? message.content : [];
+			const first = content[0];
+			return first?.type === "text" ? first.text : "";
+		};
+		const resultIndex = nestedView.messages.findIndex((message) => textOf(message) === "文件正文");
+		const nestedIndex = nestedView.messages.findIndex((message) => textOf(message) === nestedText);
+		check(
+			"记录之后视图里多了一条紧跟 tool result 的 user 消息",
+			resultIndex >= 0 && nestedIndex === resultIndex + 1,
+			`${resultIndex} -> ${nestedIndex}`,
+		);
+		const nestedMessage = nestedView.messages[nestedIndex];
+		check(
+			"投影形状：role user、没有行 id、正文原样",
+			nestedMessage?.role === "user" && nestedMessage.id === undefined && textOf(nestedMessage) === nestedText,
+			JSON.stringify(nestedMessage),
+		);
+		check("懒加载谓词认得这条消息", nestedMessage !== undefined && nestedInstructionOf(nestedMessage));
+		check(
+			"视图的 loadedInstructions 含该文件",
+			nestedView.loadedInstructions.length === 1 && nestedView.loadedInstructions[0] === absInstruction,
+			JSON.stringify(nestedView.loadedInstructions),
+		);
+		const reloaded = sessionStore.load(bag.sessionFileAbsPath!).view;
+		check(
+			"重新 load 之后 loadedInstructions 仍然含它（推导量，不是持久字段）",
+			reloaded.loadedInstructions.length === 1 && reloaded.loadedInstructions[0] === absInstruction,
+			JSON.stringify(reloaded.loadedInstructions),
+		);
+		check(
+			"记录动词返回的视图就是重放",
+			JSON.stringify(nestedView.messages) === JSON.stringify(reloaded.messages) &&
+				JSON.stringify(nestedView.stamps) === JSON.stringify(reloaded.stamps) &&
+				nestedView.leafId === reloaded.leafId &&
+				JSON.stringify(nestedView.loadedInstructions) === JSON.stringify(reloaded.loadedInstructions),
+		);
+		sessionManager.adoptView(bag, nestedView);
+		checkViewAligned("adoptView 之后，袋的 loadedInstructions 与 messages 和重放一致", bag, reloaded);
+		check(
+			"adoptView 之后袋的 loadedInstructions 与视图一致",
+			JSON.stringify(bag.loadedInstructions) === JSON.stringify(nestedView.loadedInstructions) &&
+				JSON.stringify(bag.messages) === JSON.stringify(nestedView.messages),
+		);
+
+		// 压缩把该行切掉：切口之前的懒加载行跟着消失，「已加载」是推导量，于是它同一刻变空——
+		// 那个目录重新算「没加载」，下次再被碰到会重新读盘。
+		const after = sessionManager.appendMessage(bag, userMessage("压缩之后的新问题", 5));
+		const compacted = sessionStore.recordCompaction(bag.sessionFileAbsPath!, { summary: "摘要", firstKeptId: after.id, tokensBefore: 10 });
+		sessionManager.adoptView(bag, compacted);
+		check(
+			"压缩切掉懒加载行之后，视图里没有那条消息了",
+			compacted.messages.every((message) => textOf(message) !== nestedText),
+			JSON.stringify(compacted.messages.map(textOf)),
+		);
+		check("切口之后 loadedInstructions 为空", compacted.loadedInstructions.length === 0, JSON.stringify(compacted.loadedInstructions));
+		const summaryMessage = compacted.messages[0];
+		check(
+			"nestedInstructionOf 对压缩摘要消息回答 false",
+			summaryMessage !== undefined && compactionSummaryOf(summaryMessage) !== undefined && !nestedInstructionOf(summaryMessage),
+			JSON.stringify(summaryMessage),
+		);
+	}
+
 } finally {
 	await rm(storeRoot, { recursive: true, force: true });
 	await rm(root, { recursive: true, force: true });

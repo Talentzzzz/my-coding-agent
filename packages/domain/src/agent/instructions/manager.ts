@@ -15,9 +15,9 @@
 // 形状，这条 wire 上「应用注入的上下文」的既有写法。
 //
 // 本包零触盘（R3）：收集经构造注入的端口，domain 不知道「真实的工作目录之外」还有什么。
-import { isAbsolute, relative } from "node:path";
+import { dirname, isAbsolute, relative } from "node:path";
 import type { AgentRepository } from "../agent-repository.ts";
-import type { ProjectInstructionFile } from "../types.ts";
+import { NESTED_INSTRUCTIONS_TITLE, type NestedInstruction, type ProjectInstructionFile } from "../types.ts";
 
 /**
  * 项目指示（project instructions）的文件约定清单：各家的 agent 各认各的固定文件名，我们全认、一家
@@ -50,6 +50,12 @@ export const PROJECT_INSTRUCTION_FILES = [
 const MAX_TOTAL_CHARS = 32_000;
 
 /**
+ * 单份懒加载指示的字符上限（ADR-0101）：按需档位，比启动集的整块预算宽——一份子目录的规矩自己
+ * 就是一份文件。超了只送开头，接一句指路，无声截断不行。
+ */
+const MAX_NESTED_INSTRUCTION_CHARS = 40_000;
+
+/**
  * 上下文块的外框。`<system-reminder>` 说的是「这一段是应用加的上下文，不是用户说的话」——没有这个
  * 身份，模型会把它读成一条请求，然后去执行一份本该只当约束的说明书。system prompt 里有一段解释这
  * 个标签是什么，两处是同一件事的两半。
@@ -58,14 +64,18 @@ const REMINDER_OPEN = "<system-reminder>";
 const REMINDER_CLOSE = "</system-reminder>";
 
 /**
- * 项目指示的持有者（ADR-0038 的整合形态）：对外只有一个方法，服务一件事——
+ * 项目指示的持有者（ADR-0038 的整合形态）：对外两个方法，服务两条通路——
  *
  * **`instructionsForRun(abs)`**——这一次运行要用的项目指示块：收集、折段与外框一次拿全。编排层在**进入
  * 运行循环之前**调一次，与 `SkillManager.skillsForRun` 同一个时刻；折好的这一块随循环里每次请求前置
  * 成第一条 user 消息（ADR-0096），一次运行之内固定。
  *
+ * **`instructionsBelow(cwd, absPaths, loaded)`**——懒加载的那一条（ADR-0101）：工具成功碰过 `cwd`
+ * 之下的文件之后，把它目录链上还没加载过的指示折成可落账的条目。它只做策略，收集经端口的
+ * `collectBelow`，落账与投影归账本的第七种行。
+ *
  * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。本类**没有静态动词**——包括只碰
- * 参数的折段（私有的 `section`）：要用它就得先有一只 `InstructionsManager`。
+ * 参数的折段（私有的 `section` / `nestedSection`）：要用它就得先有一只 `InstructionsManager`。
  */
 export class InstructionsManager {
 	/** domain 对存储的唯一端口（ADR-0036）：收集转发它的 `collect`（infra 的 `AgentFileStore` 实现）。 */
@@ -92,6 +102,70 @@ export class InstructionsManager {
 	}
 
 	/**
+	 * 这一次工具批碰过的目录链上、**还没加载过**的项目指示（懒加载半，ADR-0101）：只做策略、不碰盘。
+	 *
+	 * `absPaths` 是这一批成功碰过的文件的绝对路径（`read` / `write` / `edit` 的实参经
+	 * `resolveToolPath` 解析过，与工具本身同一口径），`loaded` 是本会话已经加载过的绝对路径。对每个
+	 * 文件所在的目录问一次端口的 {@link AgentRepository.collectBelow}，合并之后按绝对路径去重（同一
+	 * 批里两个调用指向同一个目录也只加载一次）、滤掉 `loaded` 里的、按目录深度升序排（浅的先来，最后
+	 * 一份最具体——与启动集「根先、最近的后」同向），逐份套外框。
+	 *
+	 * 交回的条目就是落账顺序，空表即什么都不做。`cwd` 自己那一层不在这里：它属于启动集，端口对
+	 * 「正好是 `cwd`」回答空表，两条通路因此不可能重叠。
+	 */
+	async instructionsBelow(
+		cwd: string,
+		absPaths: readonly string[],
+		loaded: readonly string[],
+	): Promise<NestedInstruction[]> {
+		const seen = new Set<string>(loaded.map(dedupeKeyOf));
+		const byPath = new Map<string, ProjectInstructionFile>();
+		for (const absPath of absPaths) {
+			for (const file of await this.repository.collectBelow(cwd, dirname(absPath))) {
+				const key = dedupeKeyOf(file.absPath);
+				if (seen.has(key)) continue;
+				seen.add(key);
+				byPath.set(key, file);
+			}
+		}
+		const ordered = [...byPath.values()].sort((a, b) => depthBelow(a.absPath, cwd) - depthBelow(b.absPath, cwd));
+		return ordered.map((file) => {
+			const label = labelOf(file.absPath, cwd);
+			return { absPath: file.absPath, text: this.nestedSection(file, label), label };
+		});
+	}
+
+	/**
+	 * 一条 `<system-reminder>` 上下文消息的正文：外框、两句英文与标题对两条通路一字不差，只有标题与
+	 * 正文由调用方给（ADR-0096、ADR-0101）。抽成一处，改措辞就只有一处要改——懒加载那条通路的读侧
+	 * 谓词（`nestedInstructionOf`）认的正是这里拼出来的标题。
+	 */
+	private reminder(title: string, body: string): string {
+		return [
+			REMINDER_OPEN,
+			"As you answer the user's questions, you can use the following context:",
+			title,
+			"The user's project ships these instructions. Follow them.",
+			"",
+			body,
+			REMINDER_CLOSE,
+		].join("\n");
+	}
+
+	/**
+	 * 一份懒加载文件的块：与 {@link section} 同一个外框、同两句说明，标题换成
+	 * {@link NESTED_INSTRUCTIONS_TITLE}，一次只装一份。超单份上限时只送开头，接一句英文指路（含该
+	 * 文件的绝对路径）——模型知道自己被截断了，也拿得到取余下正文的办法。
+	 */
+	private nestedSection(file: ProjectInstructionFile, label: string): string {
+		const content =
+			file.content.length > MAX_NESTED_INSTRUCTION_CHARS
+				? `${file.content.slice(0, MAX_NESTED_INSTRUCTION_CHARS)}\n[... truncated: use the read tool to read the rest of ${file.absPath}]`
+				: file.content;
+		return this.reminder(NESTED_INSTRUCTIONS_TITLE, `### ${label}\n${content}`);
+	}
+
+	/**
 	 * 折段：从清单末尾往回走，超预算的截断、预算见底即停，最后翻回清单顺序，再套上外框。
 	 *
 	 * 两句话在框内、不在 system prompt 里：一句说这是上下文（免得模型把它读成一条请求），一句说它是
@@ -109,15 +183,7 @@ export class InstructionsManager {
 			sections.push(`### ${label}\n${content}`);
 			if (budget <= 0) break;
 		}
-		return [
-			REMINDER_OPEN,
-			"As you answer the user's questions, you can use the following context:",
-			"# Project instructions",
-			"The user's project ships these instructions. Follow them.",
-			"",
-			sections.reverse().join("\n\n"),
-			REMINDER_CLOSE,
-		].join("\n");
+		return this.reminder("# Project instructions", sections.reverse().join("\n\n"));
 	}
 }
 
@@ -127,4 +193,16 @@ export class InstructionsManager {
 function labelOf(absPath: string, cwd: string): string {
 	const rel = relative(cwd, absPath);
 	return rel.length > 0 && !isAbsolute(rel) ? rel.replaceAll("\\", "/") : absPath;
+}
+
+/** 去重键：绝对路径；文件系统不区分大小写的地方同样折叠（与 infra 的 `absPathKey` 同一口径）。 */
+function dedupeKeyOf(absPath: string): string {
+	return process.platform === "win32" ? absPath.toLowerCase() : absPath;
+}
+
+/** 一份文件落在 `cwd` 之下的第几层目录：数字越小越浅。`cwd` 之外按最浅算（端口本就不给）。 */
+function depthBelow(absPath: string, cwd: string): number {
+	const rel = relative(cwd, absPath);
+	if (rel.length === 0 || isAbsolute(rel)) return 0;
+	return rel.split(/[\\/]/).length - 1;
 }

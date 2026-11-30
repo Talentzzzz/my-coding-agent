@@ -74,6 +74,7 @@ import {
 	DEFAULT_MODE_NAME,
 	describeToolCall,
 	EMPTY_USAGE_SUMMARY,
+	nestedInstructionOf,
 	requestMessagesOf,
 	SESSION_BASELINE_TAIL_LIMIT,
 } from "./types.ts";
@@ -85,6 +86,8 @@ import { InvalidDirectoryError, UnknownSessionError, type AgentRepository } from
 // 写边界的字节上限不值得一个文件，与 `truncate` 的复用一起住本文件的「写边界」一节（文件尾）。
 import { truncate } from "./tool/truncate.ts";
 import { messageOf } from "./tool/result.ts";
+// 懒加载的触发口径（ADR-0101）与工具本身同一口径：路径照工具那样解析，`cwd` 之外一律不加载。
+import { resolveToolPath } from "./tool/workdir.ts";
 // system prompt 的三个平级子包在这里、在编排层被串起来（ADR-0038、ADR-0039、ADR-0042）：它们互不
 // import（R2），而「收项目指示与技能清单 → 各自折成段落 / 清单 → 塞进 system prompt」正好跨三个包。
 // 接起来的这一行没有状态、没有策略，就是几次调用的顺序，所以它住在唯一的调用方里，不单占一个文件。
@@ -113,6 +116,15 @@ import {
  * 一个只活在文档里的数字，改代码的人看不见。
  */
 const DELETE_SETTLE_MAX_ROUNDS = 10;
+
+/**
+ * 会触发懒加载的项目指示的三个文件工具（ADR-0101）。
+ *
+ * 口径刻意只有这三个名字：`grep` / `glob` / `bash` 扫过或跑过的目录一律不算「碰过」——Claude Code
+ * 的「bash 读类命令」清单要按平台分 sh/cmd，第一版不做，宁可口径小、行为可预期。只认成功结果
+ * （`ToolResultMessage.isError === false`）：「length」截断的整批失败与挂起的批都不触发。
+ */
+const NESTED_INSTRUCTION_TOOL_NAMES: ReadonlySet<string> = new Set(["read", "write", "edit"]);
 
 /**
  * 一条会话订阅的私有记录：订阅元素本身、它是否还欠着一份 baseline、以及欠着期间到达的一切。
@@ -1800,6 +1812,11 @@ export class Agent {
 				// 之外抵达、启动下一次运行。
 				if (suspended) break;
 
+				// 批之后、取走点之前（ADR-0101）：这一批成功碰过的目录链上，还没加载过的项目指示
+				// 折进账本，下一个请求就带着它们。挂起的批已经在上面结束，`length` 截断的批全是
+				// 错误结果——两条路都不会在这里带出任何东西。
+				await this.loadNestedInstructions(session, context, message, toolResultMessageList);
+
 				pendingMessageList = await this.drainTranscribed(sessionState.steeringQueue, session);
 			}
 
@@ -1819,6 +1836,56 @@ export class Agent {
 		}
 
 		await this.handleEvent(sessionState, session, { type: "agent_end" });
+	}
+
+	/**
+	 * 把这一批成功碰过的目录链上、还没加载过的项目指示写进账本（ADR-0101 的懒加载半）。
+	 *
+	 * 触发口径与工具本身同一口径：只认 `read` / `write` / `edit` 的成功结果
+	 * （`ToolResultMessage.isError === false`），路径取原调用的 `arguments.path`、经
+	 * {@link resolveToolPath} 解析；`cwd` 从账本现读，与 {@link Agent.toolBatchOf} 同源。一条都没
+	 * 命中时一次端口调用都不发。策略（目录链、去重、顺序、外框与截断）归
+	 * `InstructionsManager.instructionsBelow`，这里只做「哪一批、哪些调用、往哪写」。
+	 *
+	 * 每条记录经 {@link SessionManager.recordInstructionLoaded} 落账（有文件的会话走端口并换掉袋里
+	 * 的那只数组），并宣布 `instruction_loaded`。写完把窗口重新指向袋里的数组：写行动词经
+	 * `adoptView` 整体替换了它（ADR-0081 的同一只数组纪律），漏掉这一步，下一次请求发出的还是旧
+	 * 数组——{@link Agent.prepareRequest} 的同一条断言会在那里接住它。
+	 */
+	private async loadNestedInstructions(
+		session: Session,
+		context: Context,
+		assistantMessage: AssistantMessage,
+		toolResultMessageList: readonly ToolResultMessage[],
+	): Promise<void> {
+		if (toolResultMessageList.length === 0) return;
+		const succeededCallIds = new Set(
+			toolResultMessageList.filter((message) => !message.isError).map((message) => message.toolCallId),
+		);
+		const absPaths: string[] = [];
+		for (const block of assistantMessage.content) {
+			if (block.type !== "toolCall") continue;
+			if (!NESTED_INSTRUCTION_TOOL_NAMES.has(block.name)) continue;
+			if (!succeededCallIds.has(block.id)) continue;
+			const pathArgument = block.arguments.path;
+			if (typeof pathArgument !== "string" || pathArgument.length === 0) continue;
+			absPaths.push(resolveToolPath(session.settings.cwd, pathArgument));
+		}
+		if (absPaths.length === 0) return;
+		const nestedInstructionList = await this.instructionsManager.instructionsBelow(
+			session.settings.cwd,
+			absPaths,
+			session.loadedInstructions,
+		);
+		if (nestedInstructionList.length === 0) return;
+		for (const nestedInstruction of nestedInstructionList) {
+			this.sessionManager.recordInstructionLoaded(session, nestedInstruction);
+			this.publishEvent(session.sessionId, { type: "instruction_loaded", path: nestedInstruction.label });
+		}
+		// 写完把窗口重新指向袋里的数组：写行动词经 `adoptView` 整体替换了它（ADR-0081 的同一只数组
+		// 纪律），漏掉这一步，下一次请求发出的还是旧数组。真正的对账点是 `prepareRequest` 里的同一条
+		// 断言——那里比对的是两只不同的数组，这里赋值之后没有可比的第二只。
+		context.messages = session.messages;
 	}
 
 	/**
@@ -3427,7 +3494,10 @@ export function sessionSnapshot(snapshotInput: SnapshotInput): SessionSnapshot {
 	// 消息；整页只有摘要消息（切口之后还没有新消息）时回落到检查点行自己的 id——切口前的历史照常
 	// 可翻，null 只剩「没有切口也没有历史」一种。
 	const tailLimit = snapshotInput.historyTailLimit;
-	let messageList = session.messages;
+	// 懒加载的项目指示是账本的第七种行，投影成一条 user 消息，但它不是对话里的一条（ADR-0101）：
+	// 客户端看不到、标题也不从它派生。在截页之前先滤掉，页的游标口径（带 id 的消息 / 检查点行）
+	// 保持原样。
+	let messageList = session.messages.filter((message) => !nestedInstructionOf(message));
 	let history: SessionSnapshot["history"];
 	if (tailLimit !== undefined) {
 		const truncated = messageList.length > tailLimit;

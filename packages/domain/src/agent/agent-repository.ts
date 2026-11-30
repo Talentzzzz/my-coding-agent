@@ -268,6 +268,29 @@ export interface AgentRepository {
 	 */
 	collect(cwd: string): Promise<ProjectInstructionFile[]>;
 
+	/**
+	 * 收集 `cwd` **之下**、`absDirectory` 自己及以上每一层命中的项目指示文件（懒加载的存储半，
+	 * ADR-0101）。
+	 *
+	 * 与 {@link collect} 是同一条清单、同一个单文件上限，方向相反：从 `absDirectory` 沿父目录往上
+	 * 走到 `cwd` 为止（**不含** `cwd`——那一层属于启动集，两条通路在路径上不重叠），返回顺序由浅到
+	 * 深，最后一份最具体。`cwd` 之外、正好是 `cwd`、或不是一个目录时回答空表：绝对路径指向别的仓库
+	 * 不该把那里的规矩带进来。
+	 *
+	 * 为什么归端口：判定「严格在 `cwd` 之下」要路径算术与逐目录 stat，都是存储事实（ADR-0036）；
+	 * domain 的 `InstructionsManager` 只做排序、去重、套外框与截断。
+	 */
+	collectBelow(cwd: string, absDirectory: string): Promise<ProjectInstructionFile[]>;
+
+	/**
+	 * 写一行懒加载的项目指示记录（账本的第七种行），返回重投影后的视图。
+	 *
+	 * `absPath` 是去重键，`text` 是已经带好 `<system-reminder>` 外框的正文——外框由 domain 的
+	 * `instructionsBelow` 拼好，实现不认识那个标签，只把 `text` 变成一条没有行 id 的 user 消息。行
+	 * 挂在当前叶子之下并推进叶子，与其余状态行同形；投影之后它落在触发它的工具结果之后。
+	 */
+	recordInstructionLoaded(absJsonl: string, record: { absPath: string; text: string }): SessionLedgerView;
+
 	// ── skill 的收集（ADR-0042）──两级作用域（全局住 home、项目级沿工作目录向上），位置约定与
 	// 文件名住 `skill/manager.ts` 的约定常量，实现按那两行拼路径。返回的是**已按名字去重**的表——同名时
 	// 近的那一级赢。只有一个动词：正文由模型用 `read` 按清单里的路径取，收集方不带它。

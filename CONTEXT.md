@@ -14,7 +14,8 @@
 system prompt 拼装就地串起 `systemprompt` + `instructions` 两个子包（ADR-0038、ADR-0039）；
 项目指示那一块由 `InstructionsManager.instructionsForRun(abs)` 在进入循环之前折好、由 `prepareRequest`
 前置成每个请求的第一条 user 消息（ADR-0048、ADR-0096）；它的来源只有**当前工作目录这一层**
-（`collect(cwd)` 不向祖先爬，ADR-0100）。存储经自己声明的端口触达。
+（`collect(cwd)` 不向祖先爬，ADR-0100），`cwd` 之下按需的那几份走第二条通路、由引擎在工具批之后写成
+账本行（`instructionsBelow`，ADR-0101）。存储经自己声明的端口触达。
 _Avoid_: orchestrator、编排器
 
 **context（上下文策略）**：
@@ -114,12 +115,24 @@ system prompt 只放清单（名字 + 一句话描述 + 相对工作目录的文
 用户 `/名字` 点名时也**不展开正文**：只在清单之后补一句「先 `read` 再动手」的强指令（ADR-0100）。
 _Avoid_: 提示词模板、规则（rules 是另一层，带作用域）、`.claude/skills`（不认别家的目录）
 
-**项目指示（project instructions）**：
-工作目录里的 AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules / .github/copilot-instructions.md，
-**只收当前工作目录这一层**，不向祖先爬（ADR-0100；认哪些名字住 domain 的 `instructions` 子包，逐文件
-查找住 infra 的 `collect`）。每运行在进入循环之前收一次、折成请求开头那条 `<system-reminder>` user
-消息：**每请求前置、不进 system prompt、不进账本、不进快照**，所以压缩够不着它，每个请求都重新前置。
-_Avoid_: 把它叫成「系统提示词的一部分」、按目录向上收集、把它折进账本或检查点
+**project instructions（项目指示）**：
+工作目录里的 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `.cursorrules` / `.github/copilot-instructions.md`，
+认哪些位置是 domain `instructions` 子包里的 `PROJECT_INSTRUCTION_FILES`。两条通路，界线是会话的 `cwd`：
+**启动集**只收 `cwd` 这一层（`collect` 不向祖先爬，ADR-0100），进入运行循环之前收一次、折成请求开头
+那条 `<system-reminder>` user 消息——运行级，不进账本，每个请求都重新前置（ADR-0096）；`cwd` **之下**
+的那些按需加载，跟着工具结果写进账本——会话级，压缩即消失、fork 继承、resume 复原（ADR-0101）。两条
+通路共用同一个外框与同一份标签规则（相对 `cwd` 的正斜杠路径），收文件都是只读端口（`collect` /
+`collectBelow`）。
+_Avoid_: 把它说成 system prompt 的一段（ADR-0096 起不在 system prompt 里）、规则（rules 是另一层）、
+按目录向祖先收集、把两条通路说成「同一份清单的两次收集」
+
+**nested instructions（按需加载的项目指示）**：
+`cwd` 之下的那份项目指示：`read` / `write` / `edit` 成功碰到某个文件之后，沿它所在的目录链向上（到
+`cwd` 为止、**不含** `cwd`）把还没加载过的指示收进来，由远及近；一份文件在一条分支上只加载一次
+（ADR-0101）。正文是账本里的一种行（`type: "instruction"`），投影成一条**没有消息 id** 的 user 消息，
+因此就落在触发它的工具结果之后；「哪些已经加载」是 `SessionLedgerView.loadedInstructions` 现算的推导量，
+不是持久字段、也不在 `SessionState` 里缓存。`grep` / `glob` / `bash` 不触发。
+_Avoid_: 子目录项目指示、嵌套规则、把「已加载」当成会话状态里的一个集合
 
 **组合根（app / start）**：
 `@my-agent/app` 的 `start(options)`——把 home 路径翻译成 infra 实现的唯一地点（`AgentFileStore`

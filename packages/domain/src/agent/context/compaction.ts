@@ -6,6 +6,7 @@
 import {
 	compactionSummaryOf,
 	contentText,
+	nestedInstructionOf,
 	requestMessagesOf,
 	type AssistantMessage,
 	type Message,
@@ -143,6 +144,10 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
 		const message = messages[index]!;
 		// 检查点按形状是 user turn，按说话者不是——靠标签而不是靠 role 识别它。
 		if (compactionSummaryOf(message) !== undefined) continue;
+		// 懒加载的项目指示同一处境（ADR-0101）：按形状是 user turn，按说话者不是，而且它没有自己的
+		// 消息行（行地址归 `SessionLedgerView.loadedInstructions`）。拿它当切点就取不到「第一条保留
+		// 消息的行地址」，整次压缩只能静默放弃；它属于触发它的那一个 turn，跟着那个 turn 走。
+		if (nestedInstructionOf(message)) continue;
 		if (message.role === "user") return index;
 	}
 	return undefined;
