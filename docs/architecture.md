@@ -368,7 +368,7 @@ type AgentSessionEvent =
 
 ### 压缩
 
-一段长对话是**被折叠**的，不是被截断的。触发条件是**整个请求**：`estimateTokens` 量的消息（图片按固定占位计入，不按 base64 长度——它没有可数的文本，但确实占窗口）加上 prompt 与工具声明（`prepareRequest` 每次请求按冻结的 prompt 与声明量一次、作为 `overheadTokens` 递进 context 包，[ADR-0051](adr/0051-compaction-measures-whole-request.md)），与模型的上下文窗口减去固定的 33,000 token 保留量（`compactionThresholdFor`）比较，所以同一份会话在小窗口模型下会压缩，在大窗口下不会。保留量如今只兜住两件量不到的事——即将生成的那条回复、以及「四个字符一个 token」对中文这类文本的低估；一个拿不出 33k 的窗口改为拿出自己的一半，因为非正的触发条件会被读成"永不压缩"。报告出去的两个数字（`tokensBefore` / `contextTokens`）仍是消息自己的估算，与事件和账本一贯的含义一致。
+一段长对话是**被折叠**的，不是被截断的。触发条件量的是**整个请求**，而那个数优先来自 provider：`estimateContextTokens` 拿最近一次成功响应报告的 `input + cacheRead + cacheWrite + output` 当锚，再加上锚之后新增消息的本地估算；锚算不算数由 `lastMeasuredAnchor` 判（成功响应、usage 非零、同 api 同模型、且它之前没有更新的消息——压缩检查点的戳比被它替换的消息新，所以压缩之后旧锚自动失效）。没有可用锚时（首个请求、压缩之后、截短 / 清空改写过账本的那一步之后）退回全量 `estimateTokens` 加 `overheadTokens`（`prepareRequest` 每次请求按冻结的 prompt、工具声明与项目指示量一次，[ADR-0051](adr/0051-compaction-measures-whole-request.md)）；有锚时那一段已经含在 usage 里，不再另加。本地那把尺子 ASCII 四字符一 token、非 ASCII 一字符一 token、图片按固定占位计入（[ADR-0099](adr/0099-context-measured-anchor.md)）。这样量出来的数再与模型的上下文窗口减去固定的 33,000 token 保留量（`compactionThresholdFor`）比较，所以同一份会话在小窗口模型下会压缩，在大窗口下不会；保留量如今只兜住两件量不到的事——即将生成的那条回复、以及尾部估算的误差。一个拿不出 33k 的窗口改为拿出自己的一半，因为非正的触发条件会被读成"永不压缩"。报告出去的两个数字（`tokensBefore` / `contextTokens`）仍是消息自己的估算，与事件和账本一贯的含义一致。
 
 **先截参数，再清结果，只有还不够时才摘要。** `maybeCompact` 走三步：
 

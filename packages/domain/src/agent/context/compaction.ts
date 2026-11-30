@@ -53,10 +53,10 @@ interface CompactionPreparation {
 /**
  * 计算触发条件时从模型窗口扣回的 token 数。
  *
- * 触发条件比较的是**整个请求**：消息 + 调用方量好的非消息部分（system prompt 与工具声明，见
- * {@link shouldCompact} 的 `overheadTokens`）+ 即将生成的那条回答。最后一项对任何输入都不可见，
- * 所以触发点设在窗口之下这么远处给回复与估算误差留余量，而不是贴着窗口——四个字符一个 token 对
- * 中文这类「一字符约一 token」的文本是低估，这份余量同时兜着它。
+ * 触发条件比较的是**整个请求**：消息 + 非消息部分（有锚时已含在 usage 里，没有锚时由调用方量好
+ * 递进来）+ 即将生成的那条回答。最后一项对任何输入都不可见，尾部估算也仍有误差（一汉字按一 token
+ * 是保守值，英文与代码的 4:1 也可能偏低），所以触发点设在窗口之下这么远处给它们留余量，而不是
+ * 贴着窗口。ADR-0099 之后它兜的只剩这两件，中文低估不再是它的职责。
  */
 const COMPACTION_RESERVE_TOKENS = 33_000;
 
@@ -93,13 +93,12 @@ export function checkpointBudgetFor(contextWindow: number): number {
 /**
  * 整个请求大到下一次调用有溢出窗口的风险时为 true。
  *
- * `overheadTokens` 是消息之外那部分的估算：开头的 system prompt 与工具声明。provider 把它们和消息
- * 一起计费，所以触发线不能只量对话。缺省 0 是「只量消息」——不装配请求的调用方（演练阶梯的 smoke
- * 走 `scripts/agent-internals.ts` 的 `maybeCompact`）走的就是那条路。
+ * 收的是量好的整个请求 token 数：{@link estimateContextTokens} 有锚时已经含了非消息那一段，没有
+ * 锚时调用方把 `overheadTokens` 加上再递进来。阈值归决策半（ADR-0051），量法归上一行（ADR-0099）。
  */
-export function shouldCompact(messages: readonly Message[], threshold: number, overheadTokens = 0): boolean {
+export function shouldCompact(contextTokens: number, threshold: number): boolean {
 	if (threshold <= 0) return false;
-	return estimateTokens(messages) + overheadTokens > threshold;
+	return contextTokens > threshold;
 }
 
 /**

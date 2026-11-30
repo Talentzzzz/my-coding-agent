@@ -173,7 +173,7 @@ export {
 } from "./agent/context/compaction.ts";
 // 纯测量住 context 包的叶子 `tokens.ts`（ADR-0100）：决策半与检查点组成半共用同一把尺子，
 // 依赖是 compaction → checkpoint → tokens，没有环；包对外的名字不变。
-export { estimateTextTokens, estimateTokens } from "./agent/context/tokens.ts";
+export { estimateContextTokens, estimateTextTokens, estimateTokens } from "./agent/context/tokens.ts";
 // 检查点四块的组成半（ADR-0100，「smoke 测试缝」）：拼装、选取、预算与降级、跨压缩续传的解析。
 // 纯函数，不接进 `compact()`——那一步在 `compaction.ts`；这里只让 smoke 能直接驱动它。
 export { buildCheckpoint, checkpointBlocksOf } from "./agent/context/checkpoint.ts";

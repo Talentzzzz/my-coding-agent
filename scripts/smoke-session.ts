@@ -1107,6 +1107,7 @@ async function exerciseCompactionEvent(): Promise<void> {
 }
 
 /**
+/**
  * 压缩期间排队中的 steer / followUp 不丢（03 之前的既有行为，ADR-0100 加断言钉住）。
  *
  * 摘要调用是一次真实的 provider 调用，所以它也是「运行中」的一个窗口：压缩正在飞时排队的消息，
@@ -1181,6 +1182,56 @@ async function exerciseCompactionQueue(): Promise<void> {
 
 		await internalsOf(agent).close(sidOf(agent));
 	}
+}
+
+/**
+ * ADR-0099：触发线可以由 provider 报的 usage 推过去，哪怕对话本身还很小。
+ *
+ * 第一问的回答自报 96k input——窗口 128k、触发线 95k——第二问的请求只剩这一条路会压：
+ * `tokensBefore` 是消息自己的估算，仍在千位以下。
+ */
+async function exerciseMeasuredTrigger(): Promise<void> {
+	process.stdout.write("measured trigger\n");
+	const base = fake.fakeState.callCount;
+	const summary = "SUMMARY: folded before the window filled.";
+	// 剧本在请求到达时才落戳：预构建的回答带着构建那一刻的时间，比会话的出生消息还早，会被
+	// 「锚之前有更新的消息」那条规则当成压缩前的旧读数。
+	fake.setResponses([
+		() =>
+			fakeAssistantMessage(`answer one ${"y".repeat(2_400)}`, {
+				usage: {
+					input: 96_000,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 96_010,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			}),
+		() => fakeAssistantMessage(summary),
+		() => fakeAssistantMessage("answer two"),
+	]);
+	const agent = await openSession({}, { models: windowedRows(128_000) });
+	const announced: Extract<AgentSessionEvent, { type: "compaction" }>[] = [];
+	onSessionEvent(agent, (event) => {
+		if (event.type === "compaction") announced.push(event);
+	});
+
+	for (const text of ["question one", "question two"]) {
+		const run = await within("a run", 10_000, agent.prompt(sidOf(agent), text));
+		check(`"${text}" completes`, run.ok);
+	}
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
+
+	check("the measured anchor alone tripped the trigger", announced.length === 1, JSON.stringify(announced.length));
+	check(
+		"while the messages' own estimate stayed far below it",
+		(announced[0]?.tokensBefore ?? Number.POSITIVE_INFINITY) < 1_000,
+		String(announced[0]?.tokensBefore),
+	);
+	check("three provider calls were made: two answers and one summary", fake.fakeState.callCount - base === 3, String(fake.fakeState.callCount - base));
+
+	await internalsOf(agent).close(sidOf(agent));
 }
 
 /** `applyConfig` says what moved and nothing else: unchanged fields stay out of the event. */
@@ -2387,6 +2438,7 @@ try {
 	await exerciseEventStream();
 	await exerciseCompactionEvent();
 	await exerciseCompactionQueue();
+	await exerciseMeasuredTrigger();
 	await exerciseCompactionFailure();
 	await exerciseConfigChanged();
 	await exerciseOutputBackstop();

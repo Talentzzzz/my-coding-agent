@@ -74,6 +74,8 @@ export function fakeAssistantMessage(
 		responseId?: string;
 		timestamp?: number;
 		thinkingLevel?: ThinkingLevel;
+		/** 剧本自带一份 usage：传输层不再按请求面覆盖，用来演练「provider 报的数」驱动的那条路。 */
+		usage?: Usage;
 	} = {},
 ): AssistantMessage {
 	return {
@@ -81,7 +83,7 @@ export function fakeAssistantMessage(
 		content: normalizeContent(content),
 		api: "anthropic-messages",
 		model: "fake",
-		usage: DEFAULT_USAGE,
+		usage: options.usage ?? DEFAULT_USAGE,
 		stopReason: options.stopReason ?? "stop",
 		...(options.errorMessage === undefined ? {} : { errorMessage: options.errorMessage }),
 		...(options.responseId === undefined ? {} : { responseId: options.responseId }),
@@ -194,9 +196,11 @@ function serializeContext(context: Context): string {
  * 为回答填一个 token 数。
  *
  * 缓存读与缓存写保持为零：这个替身从队列作答而不是从 provider 作答，没有 prompt-cache 身份
- * 可以用来模拟。
+ * 可以用来模拟。剧本自带一份数（`usage.totalTokens > 0`）时原样保留——那是夹具在冒充
+ * 「provider 数出来的量」，覆盖它就没法演练 usage 作锚的触发路径（ADR-0099）。
  */
 function withUsageEstimate(assistantMessage: AssistantMessage, context: Context): AssistantMessage {
+	if (assistantMessage.usage.totalTokens > 0) return assistantMessage;
 	const input = estimateTokens(serializeContext(context));
 	const outputTokens = estimateTokens(assistantContentToText(assistantMessage.content));
 

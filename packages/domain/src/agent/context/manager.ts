@@ -32,7 +32,7 @@ import type { AgentRepository } from "../agent-repository.ts";
 import type { ModelPort } from "../model-port.ts";
 import { clearableToolResultIds, isCacheProbablyExpired } from "./clear.ts";
 import { compact, compactionThresholdFor, shouldCompact, type CompactionResult } from "./compaction.ts";
-import { estimateTokens } from "./tokens.ts";
+import { estimateContextTokens, estimateTokens } from "./tokens.ts";
 import { SPILL_KEEP_CHARS, oversizedText, spillPathFor, spillView } from "./spill.ts";
 import { trimmableMessageIds } from "./trim.ts";
 
@@ -42,6 +42,8 @@ import { trimmableMessageIds } from "./trim.ts";
  * **两个时机，同一个问题**（「这一条/这一次占多少上下文」）：
  *
  * - **请求之前**（`prepare`）——三段阶梯按代价排序，每一步之后重新计量：最便宜的先做，够用就停。
+ *   计量优先用 provider 上次报的 usage 当锚（`estimateContextTokens`），只有锚之后新增的那一段
+ *   走本地估算；截短 / 清空改写账本之后锚失效，退回全量估算（ADR-0099）。
  *
  *   1. **截短**：`write` / `edit` 携带的正文已经活在它们改过的文件里，丢掉参数不损失任何东西，
  *      也不花一次请求。这一步与缓存无关——视图超过触发线时，下一个请求已经在麻烦之中。
@@ -71,23 +73,32 @@ export class ContextManager {
 	/**
 	 * 跑一次请求前的阶梯，返回要发送的消息与「发生了什么」。
 	 *
-	 * 触发与每一步之后的再计量看的是**整个请求**：消息加上 `overheadTokens`（system prompt 与工具
-	 * 声明）。报告出去的 `tokensBefore` / `contextTokens` 仍是消息自己的估算——那是事件与账本一直
-	 * 以来的含义，量它的尺子没换。
+	 * 触发与每一步之后的再计量看的是**整个请求**：有锚时是 provider 报的占用量加上锚后的增量，
+	 * 没有锚时是消息估算加上 `overheadTokens`（system prompt、工具声明与项目指示）。报告出去的
+	 * `tokensBefore` / `contextTokens` 仍是消息自己的估算——那是事件与账本一直以来的含义（尺子见
+	 * ADR-0099：ASCII 四字符一 token、非 ASCII 一字符一 token）。
 	 *
 	 * 返回的 `view` 只在有一步真的写了东西时出现：调用方用它整体替换袋，于是恢复的进程、下一个
 	 * 请求、窗口读到的是同一份会话视图，而不是各判各的。
 	 */
 	async prepare(contextRequest: ContextRequest): Promise<ContextOutcome> {
 		const threshold = compactionThresholdFor(contextRequest.model.contextWindow);
-		// 触发线量的是整个请求：消息加上调用方量好的非消息部分（system prompt 与工具声明）。三步
-		// 之后各自重新计量时那一份不变，变的只有消息。
+		// 触发线量的是整个请求：有锚时锚自己就含了非消息那一段（它量的是上一次真正发出的请求），
+		// 没有锚时才由这里加上调用方量好的那份（system prompt、工具声明与项目指示）。
 		const overheadTokens = contextRequest.overheadTokens;
-		const overThreshold = (messages: readonly Message[]): boolean =>
-			shouldCompact(messages, threshold, overheadTokens);
-		if (!overThreshold(contextRequest.view.messages)) return { messages: contextRequest.view.messages };
-
 		let view = contextRequest.view;
+		// 锚只对这一请求的第一次判定有效：截短 / 清空改写了账本内容，而 provider 上次报的数描述的
+		// 是改写之前那一版。之后的再计量退回全量估算（ADR-0099）。
+		let anchorValid = true;
+		const overThreshold = (): boolean =>
+			shouldCompact(
+				anchorValid
+					? estimateContextTokens(view.messages, overheadTokens, contextRequest.model)
+					: estimateTokens(view.messages) + overheadTokens,
+				threshold,
+			);
+		if (!overThreshold()) return { messages: view.messages };
+
 		const contextOutcome: ContextOutcome = { messages: view.messages };
 
 		// 1. 截短：最便宜的一步，不发请求、不等时钟。
@@ -95,10 +106,11 @@ export class ContextManager {
 		if (trimmable.length > 0) {
 			const tokensBefore = estimateTokens(view.messages);
 			view = this.recordTrimmedArgs(view, contextRequest.absJsonl, trimmable, tokensBefore);
+			anchorValid = false;
 			contextOutcome.view = view;
 			contextOutcome.messages = view.messages;
 			contextOutcome.trimmed = { trimmed: trimmable.length, tokensBefore, contextTokens: estimateTokens(view.messages) };
-			if (!overThreshold(view.messages)) return contextOutcome;
+			if (!overThreshold()) return contextOutcome;
 		}
 
 		// 2. 清空：只在供应商大概已丢弃缓存时值得失效它。
@@ -107,10 +119,11 @@ export class ContextManager {
 			if (clearable.length > 0) {
 				const tokensBefore = estimateTokens(view.messages);
 				view = this.recordClearedResults(view, contextRequest.absJsonl, clearable, tokensBefore);
+				anchorValid = false;
 				contextOutcome.view = view;
 				contextOutcome.messages = view.messages;
 				contextOutcome.cleared = { cleared: clearable.length, tokensBefore, contextTokens: estimateTokens(view.messages) };
-				if (!overThreshold(view.messages)) return contextOutcome;
+				if (!overThreshold()) return contextOutcome;
 			}
 		}
 

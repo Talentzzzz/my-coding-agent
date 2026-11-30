@@ -12,15 +12,19 @@ import {
 	checkpointBudgetFor,
 	clearableToolResultIds,
 	clearedToolResultText,
+	COMPACTION_SUMMARY_PREFIX,
+	COMPACTION_SUMMARY_SUFFIX,
 	contentText,
 	ContextManager,
 	compactionThresholdFor,
 	CURRENT_SESSION_VERSION,
+	createModel,
 	createToolManager,
 	deriveTitle,
 	DIFF_MAX_ROWS,
 	DIFF_TEXT_MAX_ROWS,
 	diffText,
+	estimateContextTokens,
 	estimateTextTokens,
 	estimateTokens,
 	fillSession,
@@ -877,18 +881,26 @@ function exerciseCompaction(): void {
 	const threshold = 10;
 
 	check("estimates tokens from content", estimateTokens(messages) > 0);
-	check("does not compact below the threshold", shouldCompact(messages, 1_000_000) === false);
-	check("compacts above the threshold", shouldCompact(messages, threshold) === true);
+	check("does not compact below the threshold", shouldCompact(estimateTokens(messages), 1_000_000) === false);
+	check("compacts above the threshold", shouldCompact(estimateTokens(messages), threshold) === true);
 
-	// 触发线量的是整个请求（ADR-0051）：prompt 与工具声明不在消息里，由调用方量好递进来，和消息一起
-	// 过同一条线。语料没变、只多出那两处，就该从「不压」翻成「压」。
+	// 触发线量的是整个请求（ADR-0051）：没有锚时，prompt 与工具声明由调用方量好加上。
 	const conversationOnly = estimateTokens(messages);
 	check("text is measured on the same ruler as messages", estimateTextTokens("x".repeat(400)) === 100, String(estimateTextTokens("x".repeat(400))));
 	check(
 		"a request whose prompt and tools push it over the trigger",
-		shouldCompact(messages, conversationOnly + 50) === false &&
-			shouldCompact(messages, conversationOnly + 50, 100) === true,
+		shouldCompact(conversationOnly, conversationOnly + 50) === false &&
+			shouldCompact(conversationOnly + 100, conversationOnly + 50),
 	);
+
+	// ADR-0099 的尺子：非 ASCII 一字符一 token，ASCII 仍是四字符一 token。
+	check("CJK counts one token per character", estimateTextTokens("中".repeat(400)) === 400, String(estimateTextTokens("中".repeat(400))));
+	check(
+		"and mixed text adds both sides",
+		estimateTextTokens("x".repeat(400) + "中".repeat(40)) === 140,
+		String(estimateTextTokens("x".repeat(400) + "中".repeat(40))),
+	);
+	exerciseMeasuredAnchor();
 
 	const prepared = prepareCompaction(session.messages);
 	check("produces a preparation", prepared !== undefined);
@@ -1376,6 +1388,86 @@ function exerciseCheckpointBlocks(): void {
 			parsed.skills[0]?.path === "skills/rt/SKILL.md" &&
 			parsed.skills[0]?.body === "round-trip skill",
 		JSON.stringify(parsed),
+	);
+}
+
+/**
+ * ADR-0099：触发线优先拿 provider 上次报的 usage 当锚，本地尺子只量锚之后新增的那一段。
+ *
+ * 锚量的是**上一次真正发出的请求**——system prompt、工具声明与项目指示都在里面，所以有锚时
+ * `overheadTokens` 不再另加（加了就是重复记同一批东西）。
+ */
+function exerciseMeasuredAnchor(): void {
+	const model = createModel({ id: "acme", name: "acme", baseUrl: "https://example.invalid", contextWindow: 200_000, maxTokens: 8_000 });
+	const assistant = (
+		input: number,
+		output: number,
+		timestamp: number,
+		options: { model?: string; stopReason?: "stop" | "error" } = {},
+	): Message => ({
+		role: "assistant",
+		content: [{ type: "text", text: "answer" }],
+		api: "anthropic-messages",
+		model: options.model ?? model.id,
+		usage: {
+			input,
+			output,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: input + output,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: options.stopReason ?? "stop",
+		timestamp,
+	});
+	const user = (text: string, timestamp: number): Message => ({ role: "user", content: [{ type: "text", text }], timestamp });
+
+	const measured = [user("q", 1), assistant(80_000, 200, 2)];
+	check(
+		"a measured anchor replaces the whole-history estimate",
+		estimateContextTokens(measured, 5_000, model) === 80_200,
+		String(estimateContextTokens(measured, 5_000, model)),
+	);
+	// 400 个 ASCII 字符 = 100 token，只加在锚后面。
+	const withTrailing = [...measured, user("x".repeat(400), 3)];
+	check(
+		"only what arrived after the anchor is estimated",
+		estimateContextTokens(withTrailing, 5_000, model) === 80_300,
+		String(estimateContextTokens(withTrailing, 5_000, model)),
+	);
+
+	const noUsage = [user("q", 1), assistant(0, 0, 2)];
+	check(
+		"a zero usage response is not an anchor",
+		estimateContextTokens(noUsage, 5_000, model) === estimateTokens(noUsage) + 5_000,
+		String(estimateContextTokens(noUsage, 5_000, model)),
+	);
+
+	const failed = [user("q", 1), assistant(80_000, 200, 2, { stopReason: "error" })];
+	check(
+		"a failed response is not an anchor",
+		estimateContextTokens(failed, 5_000, model) === estimateTokens(failed) + 5_000,
+		String(estimateContextTokens(failed, 5_000, model)),
+	);
+
+	const otherModel = [user("q", 1), assistant(80_000, 200, 2, { model: "other" })];
+	check(
+		"an anchor from another model is not usable",
+		estimateContextTokens(otherModel, 5_000, model) === estimateTokens(otherModel) + 5_000,
+		String(estimateContextTokens(otherModel, 5_000, model)),
+	);
+
+	// 压缩检查点的戳比它替换掉的消息新：旧响应因此描述不了当前这条前缀。
+	const summary: Message = {
+		role: "user",
+		content: [{ type: "text", text: `${COMPACTION_SUMMARY_PREFIX}older turns${COMPACTION_SUMMARY_SUFFIX}` }],
+		timestamp: 100,
+	};
+	const afterCompaction = [summary, user("q", 1), assistant(80_000, 200, 2)];
+	check(
+		"a compaction checkpoint invalidates the anchor before it",
+		estimateContextTokens(afterCompaction, 5_000, model) === estimateTokens(afterCompaction) + 5_000,
+		String(estimateContextTokens(afterCompaction, 5_000, model)),
 	);
 }
 

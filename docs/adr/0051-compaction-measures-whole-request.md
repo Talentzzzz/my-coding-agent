@@ -12,6 +12,12 @@
 [0035](0035-ledger-sinks-below-port.md) 的施加半下沉、[0036](0036-agent-repository-one-interface.md)
 的端口。
 
+（取代者注记，2026-11-30：计量公式由 [0099](0099-context-measured-anchor.md) 取代——触发线改收
+`estimateContextTokens` 量好的数（最近一次成功响应的 usage 作锚 + 锚后增量），`shouldCompact` 不再
+收消息与 `overheadTokens`，本文决定 1 的比较式退场。决定 2–6 全部成立：`estimateTextTokens` 仍用
+同一把尺子（0099 起非 ASCII 一字符一 token）、`overheadTokens` 仍是必填值且由 `prepareRequest`
+先量、33k 保留量不动、报告出去的 `tokensBefore` / `contextTokens` 仍是消息估算。）
+
 ## 背景
 
 触发线原来只量对话：`shouldCompact(messages, window − 33_000)`。那个 33k 是一个刻意的**代理**，
