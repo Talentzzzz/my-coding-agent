@@ -298,8 +298,9 @@ async function openSession(
 	overrides: Partial<GlobalSettings> = {},
 	runOptions: RunOptions = {},
 	customToolManager?: ToolManager,
+	cwd: string = root,
 ): Promise<Agent> {
-	const session = sessionManager.createSession(root);
+	const session = sessionManager.createSession(cwd);
 	// 出生（ADR-0021）：一条 user 消息落盘，文件与快照同时诞生。经本脚本自己的 store 追加——
 	// 文件是共享状态，编排层随后按 id 重放的就是它。不跑引擎、不耗剧本回答。
 	const birthEntryId = sessionManager.appendMessage(session, userMessage(BIRTH_TEXT)).id;
@@ -841,44 +842,109 @@ async function exerciseEventStream(): Promise<void> {
 }
 
 /**
- * Compaction replaces history with a summary the model wrote, and announces both.
+ * 压缩夹具：问题短（检查点的用户原话份额装得下两问）、回答长（被摘要段确实缩小上下文，闸门才放行）。
+ *
+ * 窗口取 39_500 → 触发线 6_500：第三问的请求（约 6.1k 消息 + 一千 token 的 prompt/工具/项目指示）
+ * 越线，第二问的（约 3.2k + 一千）在线下。消息量必须留出余量，因为「消息本身仍在线下」也是断言。
+ */
+function compactionFixture(): { questions: string[]; answers: string[]; summary: string } {
+	return {
+		questions: ["one", "two", "three"].map(
+			(nth) => `question ${nth} with enough words to estimate tokens ${"x".repeat(750)}`,
+		),
+		answers: ["one", "two"].map(
+			(nth) => `answer ${nth} with enough words to estimate tokens ${"y".repeat(11_000)}`,
+		),
+		summary: "SUMMARY: the user asked two questions and both were answered.",
+	};
+}
+
+/**
+ * 把一段已结束的「读技能 + 读文件」工具轮写进账本（票 03 的夹具）。
+ *
+ * 检查点的选取只扫账本视图（decisions §4），所以不必真的跑工具：一条带两个 `read` 调用的 assistant
+ * 消息加两条结果，就足以让 `<loaded-skills>` / `<recent-reads>` 两块都出现。
+ */
+function seedCompactionHistory(agent: Agent, body: { skill: string; file: string }): void {
+	const session = bagOf(agent);
+	const at = Date.now();
+	sessionManager.appendMessage(session, {
+		role: "assistant",
+		content: [
+			{ type: "toolCall", id: `call-skill-${at}`, name: "read", arguments: { path: "skills/deploy/SKILL.md" } },
+			{ type: "toolCall", id: `call-file-${at}`, name: "read", arguments: { path: "src/a.ts" } },
+		],
+		api: "t",
+		model: "fake",
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "toolUse",
+		timestamp: at,
+	});
+	sessionManager.appendMessage(session, {
+		role: "toolResult",
+		toolCallId: `call-skill-${at}`,
+		toolName: "read",
+		content: [{ type: "text", text: body.skill }],
+		isError: false,
+		timestamp: at + 1,
+	});
+	sessionManager.appendMessage(session, {
+		role: "toolResult",
+		toolCallId: `call-file-${at}`,
+		toolName: "read",
+		content: [{ type: "text", text: body.file }],
+		isError: false,
+		timestamp: at + 2,
+	});
+}
+
+/**
+ * Compaction replaces history with a checkpoint, and announces it.
  *
  * The summary is one extra provider call, so the scripted responses carry it in the order the requests
  * happen: answer, answer, summary, then the answer to the prompt whose request triggered the
- * compaction. What the assertions are really about is the session record: the summarized messages leave the
- * model's view, the summary takes their place, and the file keeps everything.
+ * compaction. 票 03 之后检查点正文是「模型摘要 + 各块」：用户原话逐字来自账本、技能与文件正文来自
+ * 账本里的工具结果；项目指示仍打头、且不进账本；事件里的 summary 与模型看到的是同一份。
  */
 async function exerciseCompactionEvent(): Promise<void> {
 	process.stdout.write("compaction event\n");
 	const base = fake.fakeState.callCount;
-	const summary = "SUMMARY: the user asked two questions and both were answered.";
+	const { questions, answers, summary } = compactionFixture();
 	const sentRequestList: SentRequest[] = [];
 	recordRequests(sentRequestList, [
-		fakeAssistantMessage("answer one"),
-		fakeAssistantMessage("answer two"),
+		fakeAssistantMessage(answers[0]!),
+		fakeAssistantMessage(answers[1]!),
 		fakeAssistantMessage(summary),
 		fakeAssistantMessage("answer three"),
 	]);
-	// 触发线是 `窗口 − 33k`，而它量的是**整个请求**（ADR-0051）：消息之外还有 prompt 与工具声明，
-	// 这份夹具里约一千 token。所以窗口取在「33k + 6.5k」——第二问的请求（约 4k 消息 + 那 1k）在
-	// 线下，第三问的（约 6k + 1k）在上，而**消息本身**仍在线下：这一问之外没有别的东西变过，所以
-	// 这次压缩确实是被整份请求推过去的。题目因此写到两千 token 一级，让对话自己长起来，而不是让
-	// 一个贴着 33k 的窗口去制造 35 token 的余量——那样的夹具量的是算术，不是压缩。
-	const agent = await openSession({}, { models: windowedRows(39_500) });
+	// 项目指示不变式（ADR-0096）：这条 user 消息每请求前置、压缩够不着它，也永远不进账本。
+	const cwd = join(root, "compaction-project");
+	await mkdir(cwd, { recursive: true });
+	const projectInstructionText = "When you deploy, run scripts/deploy.ts twice and never touch theme.css.";
+	await writeFile(join(cwd, "AGENTS.md"), projectInstructionText, "utf8");
+	// 触发线是 `窗口 − 33k`，而它量的是**整个请求**（ADR-0051）：消息之外还有 prompt、工具声明与
+	// 项目指示，这份夹具里约一千 token。所以窗口取在「33k + 6.5k」——第二问的请求（约 3.2k 消息 +
+	// 一千）在线下，第三问的（约 6.1k + 一千）在上，而**消息本身**仍在线下：这一问之外没有别的东西
+	// 变过，所以这次压缩确实是被整份请求推过去的。
+	const agent = await openSession({}, { models: windowedRows(39_500) }, undefined, cwd);
 
 	const announced: Extract<AgentSessionEvent, { type: "compaction" }>[] = [];
 	onSessionEvent(agent, (event) => {
 		if (event.type === "compaction") announced.push(event);
 	});
 
-	const questions = ["one", "two", "three"].map(
-		(nth) => `question ${nth} with enough words to estimate tokens ${"x".repeat(8_000)}`,
-	);
 	// 第三个问题在请求准备之前就写进了账本（ADR-0093），所以摘要请求是「这一轮本来要发的那只
 	// 请求 + 末尾一条指令」；这一份账本快照是那只请求的对话部分，用来把末尾那一条单挑出来。
 	const beforeThirdQuestion: Message[] = [];
+	const skillBody = "# deploy\n先读 scripts/deploy.ts，再跑两遍。";
+	const fileBody = 'export const deployScript = "scripts/deploy.ts";';
 	for (const [index, text] of questions.entries()) {
-		if (index === 2) beforeThirdQuestion.push(...allMessages(agent).map((message) => structuredClone(message)));
+		if (index === 2) {
+			// 票 03 的夹具：一段已结束的「读技能 + 读文件」工具轮直接写进账本——四块才有来源
+			// （选取只扫账本视图，decisions §4）。
+			seedCompactionHistory(agent, { skill: skillBody, file: fileBody });
+			beforeThirdQuestion.push(...allMessages(agent).map((message) => structuredClone(message)));
+		}
 		const run = await within("a run", 10_000, agent.prompt(sidOf(agent), text));
 		check(`"${text.slice(0, 12)}..." completes`, run.ok);
 	}
@@ -886,17 +952,56 @@ async function exerciseCompactionEvent(): Promise<void> {
 
 	check("exactly one compaction was announced", announced.length === 1, JSON.stringify(announced.length));
 	const event = announced[0];
-	check("carrying the summary the model produced", event?.summary === summary, JSON.stringify(event?.summary));
-	// 对话本身还在触发线下：越线的是整份请求——prompt 与工具声明也跟着进来了（ADR-0051）。
+	const checkpointBody = event?.summary ?? "";
+	check(
+		"carrying the checkpoint body the model saw",
+		checkpointBody.includes("<compaction-summary>") &&
+			checkpointBody.includes(summary) &&
+			checkpointBody.includes("<user-messages>") &&
+			checkpointBody.includes("<loaded-skills>") &&
+			checkpointBody.includes("<recent-reads>"),
+		JSON.stringify(checkpointBody.slice(0, 300)),
+	);
+	check(
+		"the checkpoint quotes the loaded skill and the recently read file",
+		checkpointBody.includes('<skill name="deploy" path="skills/deploy/SKILL.md">') &&
+			checkpointBody.includes(skillBody) &&
+			checkpointBody.includes('<file path="src/a.ts">') &&
+			checkpointBody.includes(fileBody),
+		JSON.stringify(checkpointBody),
+	);
+	// 用户原话逐字来自账本：检查点里的每一条都能在账本里逐字找到，两问都在，进行中的那一问不在。
+	const quotedUserMessages = [
+		...(
+			/<user-messages>([\s\S]*?)<\/user-messages>/.exec(checkpointBody)?.[1] ?? ""
+		).matchAll(/<user-message>\n([\s\S]*?)\n<\/user-message>/g),
+	].map((match) => match[1] ?? "");
+	const ledgerUserTexts = allMessages(agent)
+		.filter((message) => message.role === "user")
+		.map((message) => textOf(message));
+	check(
+		"every quoted user message is a ledger message verbatim",
+		quotedUserMessages.length > 0 &&
+			quotedUserMessages.every((text) => text === BIRTH_TEXT || ledgerUserTexts.includes(text)),
+		JSON.stringify(quotedUserMessages.map((text) => text.slice(0, 24))),
+	);
+	check(
+		"including both questions, and not the request in progress",
+		quotedUserMessages.includes(questions[0]!) &&
+			quotedUserMessages.includes(questions[1]!) &&
+			!quotedUserMessages.includes(questions[2]!),
+		JSON.stringify(quotedUserMessages.map((text) => text.slice(0, 24))),
+	);
+	// 对话本身还在触发线下：越线的是整份请求——prompt、工具声明与项目指示也跟着进来了（ADR-0051）。
 	check(
 		"the messages alone were still under the trigger",
 		(event?.tokensBefore ?? Number.POSITIVE_INFINITY) < compactionThresholdFor(39_500),
 		String(event?.tokensBefore),
 	);
 	// The third prompt is already written when its request is prepared, so the cut lands on that turn
-	// start and the two completed exchanges are what the summary stands for — plus the birth message
-	// `openSession` gave the session (ADR-0021), which is part of the history being folded.
-	check("with the messages it stands for", event?.summarized === 5, JSON.stringify(event?.summarized));
+	// start and the finished turns are what the summary stands for — plus the birth message
+	// `openSession` gave the session (ADR-0021), and the seeded tool round.
+	check("with the messages it stands for", event?.summarized === 8, JSON.stringify(event?.summarized));
 	check("and a live estimate of what is still in context", (event?.contextTokens ?? 0) > 0, JSON.stringify(event?.contextTokens));
 	check("four provider calls were made: three answers and one summary", fake.fakeState.callCount - base === 4, String(fake.fakeState.callCount - base));
 	// The summary is a request like any other, so it authenticates like one: the key rides on the model
@@ -923,9 +1028,11 @@ async function exerciseCompactionEvent(): Promise<void> {
 			previousRequest?.cacheRetention === undefined,
 		JSON.stringify([summaryRequest?.prompt, summaryRequest?.toolDeclarations, summaryRequest?.cacheRetention]),
 	);
+	// 骨架现在是 system + 项目指示两条（ADR-0096），前缀之后的对话从第 3 条开始。
+	const headerLength = 2;
 	check(
 		"so it is this round's request plus exactly one trailing instruction",
-		JSON.stringify(summaryMessageList.slice(1, -1).map((message) => textOf(message as Message))) ===
+		JSON.stringify(summaryMessageList.slice(headerLength, -1).map((message) => textOf(message as Message))) ===
 			JSON.stringify([BIRTH_TEXT, ...beforeThirdQuestion.map((message) => textOf(message)), questions[2]]),
 		JSON.stringify(summaryMessageList.map((message) => message.role)),
 	);
@@ -934,34 +1041,143 @@ async function exerciseCompactionEvent(): Promise<void> {
 		summaryMessageList.length > 0 && textOf(summaryMessageList[summaryMessageList.length - 1] as Message) === SUMMARIZATION_PROMPT,
 	);
 
-	// The conversation the provider was sent for the third question is where compaction shows: the two
-	// summarized exchanges are gone, and the summary is there in their place.
-	const last = sentRequestList[3];
+	// 项目指示不变式（ADR-0096）：压缩前、压缩请求、压缩之后的那一轮请求都以同一条项目指示 user
+	// 消息打头；文本逐字不变，且它不在账本里。
+	const instructionOf = (request: SentRequest | undefined): Message | undefined =>
+		(request?.messages ?? []).find((message) => message.role === "user" && textOf(message).includes("<system-reminder>")) as Message | undefined;
+	const beforeInstruction = instructionOf(previousRequest);
+	const duringInstruction = instructionOf(summaryRequest);
+	const afterInstruction = instructionOf(sentRequestList[3]);
 	check(
-		"the next request carries the summary",
-		(last?.texts ?? []).some((text) => text.includes(summary)),
-		JSON.stringify(last?.texts),
+		"every request still opens with the project instructions",
+		beforeInstruction !== undefined && duringInstruction !== undefined && afterInstruction !== undefined,
+		JSON.stringify([beforeInstruction !== undefined, duringInstruction !== undefined, afterInstruction !== undefined]),
 	);
 	check(
-		"and no longer carries what it replaced",
-		(last?.texts ?? []).every((text) => !text.includes("question one") && !text.includes("answer one")),
-		JSON.stringify(last?.texts),
+		"with the same text before and after compaction",
+		JSON.stringify(duringInstruction) === JSON.stringify(beforeInstruction) &&
+			JSON.stringify(afterInstruction) === JSON.stringify(beforeInstruction) &&
+			textOf(duringInstruction as Message).includes(projectInstructionText),
+		JSON.stringify(duringInstruction),
+	);
+	check(
+		"and it is the first user message of each request",
+		JSON.stringify((summaryRequest?.messages ?? []).find((message) => message.role === "user")) === JSON.stringify(beforeInstruction) &&
+			JSON.stringify((sentRequestList[3]?.messages ?? []).find((message) => message.role === "user")) === JSON.stringify(beforeInstruction),
+		JSON.stringify((summaryRequest?.messages ?? []).map((message) => message.role)),
+	);
+	check(
+		"while the ledger never carries it",
+		allMessages(agent).every((message) => !textOf(message).includes("<system-reminder>")),
+		JSON.stringify(allMessages(agent).map((message) => textOf(message).slice(0, 24))),
+	);
+
+	// The conversation the provider was sent for the third question is where compaction shows: the user
+	// words come back verbatim in the checkpoint, the answers they replaced are gone.
+	const last = sentRequestList[3];
+	check(
+		"the next request carries the user's own words again",
+		(last?.texts ?? []).some((text) => text.includes(questions[0]!)) &&
+			(last?.texts ?? []).some((text) => text.includes(questions[1]!)),
+		JSON.stringify((last?.texts ?? []).map((text) => text.slice(0, 24))),
+	);
+	check(
+		"and no longer carries the answers it replaced",
+		(last?.texts ?? []).every((text) => !text.includes(answers[0]!) && !text.includes(answers[1]!)),
+		JSON.stringify((last?.texts ?? []).map((text) => text.slice(0, 24))),
 	);
 	check(
 		"the prompt it was asked still is",
 		(last?.texts ?? []).some((text) => text === questions[2]),
-		JSON.stringify(last?.texts),
+		JSON.stringify((last?.texts ?? []).map((text) => text.slice(0, 24))),
 	);
 
 	// The file is the record of everything: the summarized messages are still entries, and the
 	// compaction is one entry of its own naming where the model picks up again.
 	const entryTypes = entriesOf(agent).map((entry) => entry.type);
-	check("the session still holds every message", allMessages(agent).length === 6, JSON.stringify(allMessages(agent).length));
+	check("the session still holds every message", allMessages(agent).length === 9, JSON.stringify(allMessages(agent).length));
 	check("and one compaction entry", entryTypes.filter((type) => type === "compaction").length === 1, JSON.stringify(entryTypes));
 	const kept = entriesOf(agent).find((entry) => entry.type === "message" && entry.message !== undefined && textOf(entry.message) === questions[2]);
 	check("whose first kept entry is the surviving turn", event?.firstKeptEntryId === kept?.id, `${event?.firstKeptEntryId} vs ${kept?.id}`);
 
 	await internalsOf(agent).close(sidOf(agent));
+}
+
+/**
+ * 压缩期间排队中的 steer / followUp 不丢（03 之前的既有行为，票 03 加断言钉住）。
+ *
+ * 摘要调用是一次真实的 provider 调用，所以它也是「运行中」的一个窗口：压缩正在飞时排队的消息，
+ * 压缩完成后照常注入、照常落账一次。第三次 provider 调用就是摘要（前两次是前两问的回答）。
+ */
+async function exerciseCompactionQueue(): Promise<void> {
+	process.stdout.write("queue across compaction\n");
+	const { questions, answers } = compactionFixture();
+	for (const behavior of ["steer", "followUp"] as const) {
+		fake.setResponses([
+			fakeAssistantMessage(answers[0]!),
+			fakeAssistantMessage(answers[1]!),
+			fakeAssistantMessage("compact summary"),
+			fakeAssistantMessage("answer three"),
+			fakeAssistantMessage("answer queued"),
+		]);
+		const { modelPort, gate } = gatedTransport(3);
+		const agent = await openSession({}, { modelPort, models: windowedRows(39_500) });
+		const base = fake.fakeState.callCount;
+		const announced: Extract<AgentSessionEvent, { type: "compaction" }>[] = [];
+		onSessionEvent(agent, (event) => {
+			if (event.type === "compaction") announced.push(event);
+		});
+		// `gate.held` 是累计值（释放后不回落），所以每一问都要等自己那一次调用到达，而不能用
+		// `whenStreaming` 的「至少一次」判据。
+		const waitForHeldCall = async (count: number): Promise<void> => {
+			await until(() => gate.held >= count, 10_000);
+			check(`provider call ${count} is held open`, gate.held === count, String(gate.held));
+		};
+
+		const first = agent.prompt(sidOf(agent), questions[0]!);
+		await waitForHeldCall(1);
+		gate.release();
+		await within("the first run", 10_000, first);
+
+		const second = agent.prompt(sidOf(agent), questions[1]!);
+		await waitForHeldCall(2);
+		gate.release();
+		await within("the second run", 10_000, second);
+
+		const third = agent.prompt(sidOf(agent), questions[2]!);
+		// 第三次调用被闸门拦住的那一刻，压缩正在飞。
+		await waitForHeldCall(3);
+		await agent.prompt(sidOf(agent), "queued while compacting", { behavior });
+		check(
+			`${behavior} is accepted while the summary is in flight`,
+			agent.snapshot(sidOf(agent)).queued.length === (behavior === "followUp" ? 1 : 0),
+			String(agent.snapshot(sidOf(agent)).queued.length),
+		);
+		gate.release();
+		await within("the third run", 10_000, third);
+		await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
+
+		check("one compaction was announced", announced.length === 1, JSON.stringify(announced.length));
+		check(
+			"and its checkpoint still carries the first questions",
+			(announced[0]?.summary ?? "").includes(questions[0]!) && (announced[0]?.summary ?? "").includes(questions[1]!),
+			JSON.stringify(announced[0]?.summary).slice(0, 160),
+		);
+		check(
+			`${behavior} is written exactly once after compaction`,
+			entryIdsFor(agent, "queued while compacting").length === 1,
+			JSON.stringify(entryIdsFor(agent, "queued while compacting")),
+		);
+		const order = orderOf(agent);
+		check(
+			`${behavior} is filed behind the answer compaction kept`,
+			JSON.stringify(order.slice(-2)) === JSON.stringify(["user:queued while compacting", "assistant:answer queued"]),
+			JSON.stringify(order.slice(-4)),
+		);
+		check("and all five scripted calls were used", fake.fakeState.callCount - base === 5, String(fake.fakeState.callCount - base));
+
+		await internalsOf(agent).close(sidOf(agent));
+	}
 }
 
 /** `applyConfig` says what moved and nothing else: unchanged fields stay out of the event. */
@@ -2089,6 +2305,7 @@ try {
 	await exerciseLiveStates();
 	await exerciseEventStream();
 	await exerciseCompactionEvent();
+	await exerciseCompactionQueue();
 	await exerciseCompactionFailure();
 	await exerciseConfigChanged();
 	await exerciseOutputBackstop();

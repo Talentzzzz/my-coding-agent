@@ -177,7 +177,7 @@ try {
 		});
 		check(
 			"prepare 经假端口折叠并带回视图",
-			outcome.compaction?.summary === "canned 摘要正文" && outcome.view !== undefined,
+			outcome.compaction?.summary.includes("canned 摘要正文") === true && outcome.view !== undefined,
 			JSON.stringify(outcome),
 		);
 		check(

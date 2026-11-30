@@ -1547,7 +1547,18 @@ async function exerciseCannedCompaction(): Promise<void> {
 	);
 	check("with the run's default cache retention", firstRequest?.cacheRetention === undefined, String(firstRequest?.cacheRetention));
 	check("and its budget is the row's own cap", firstRequest?.maxTokens === 8_192, String(firstRequest?.maxTokens));
-	check("the compaction is announced with the canned summary", a.announced.length === 1 && a.announced[0]?.type === "compaction" && a.announced[0].summary === "第一版摘要" && a.announced[0].summarized === 2, JSON.stringify(a.announced));
+	// 票 03：事件的 summary 是最终检查点正文（摘要 + 各块），不再是模型正文本身。
+	check(
+		"the compaction is announced with the checkpoint body",
+		a.announced.length === 1 &&
+			a.announced[0]?.type === "compaction" &&
+			a.announced[0].summary.includes("<compaction-summary>") &&
+			a.announced[0].summary.includes("第一版摘要") &&
+			a.announced[0].summary.includes("<user-messages>") &&
+			a.announced[0].summary.includes(u1) &&
+			a.announced[0].summarized === 2,
+		JSON.stringify(a.announced),
+	);
 	check("naming the turn it kept", a.announced[0]?.type === "compaction" && a.announced[0].firstKeptEntryId === secondQuestionId, `${a.announced[0]?.type === "compaction" ? a.announced[0].firstKeptEntryId : ""} vs ${secondQuestionId}`);
 	check("one compaction entry is on the ledger", ledgerLines(a.fixture).filter((line) => line.type === "compaction").length === 1, JSON.stringify(ledgerLines(a.fixture).map((line) => line.type)));
 
@@ -1577,7 +1588,13 @@ async function exerciseCannedCompaction(): Promise<void> {
 	check("two compactions announced, no failure", a.announced.filter((event) => event.type === "compaction").length === 2 && a.announced.every((event) => event.type !== "compaction_failed"), JSON.stringify(a.announced.map((event) => event.type)));
 	check("two entries on the ledger", ledgerLines(a.fixture).filter((line) => line.type === "compaction").length === 2);
 	const reloadedA = fillSession(a.fixture, sessionStore);
-	check("a reload reads the newest checkpoint", compactionSummaryText(reloadedA.messages[0]) === "第二版摘要", String(compactionSummaryText(reloadedA.messages[0])));
+	const announcedA = a.announced.filter((event): event is Extract<AgentSessionEvent, { type: "compaction" }> => event.type === "compaction");
+	check("a reload reads the newest checkpoint", compactionSummaryText(reloadedA.messages[0])?.includes("第二版摘要") === true, String(compactionSummaryText(reloadedA.messages[0])));
+	check(
+		"and its body is exactly what the second event announced",
+		compactionSummaryText(reloadedA.messages[0]) === announcedA[1]?.summary,
+		String(compactionSummaryText(reloadedA.messages[0])).slice(0, 120),
+	);
 	check("and the turn it kept", reloadedA.messages.length === 2 && JSON.stringify(reloadedA.messages[1]).includes("第三问"), JSON.stringify(reloadedA.messages.map((message) => message.role)));
 
 	// 预算的另一分支：行上限比 80% × 16384 大时，预算落在 13107——独立字面量，不是同式重算。
@@ -1638,6 +1655,119 @@ async function exerciseCannedCompaction(): Promise<void> {
 					request.cacheRetention === undefined,
 			),
 		String(fakeC.requests.length),
+	);
+
+	// 四块：被摘要段里有人读过技能与文件时，事件里的 summary 就是最终检查点正文——界面与模型看到
+	// 同一份，块按场景出现（票 03）。
+	const fakeD = createFakeModelPort();
+	fakeD.program([{ stopReason: "stop", text: "四块摘要" }]);
+	const d = await cannedAgent(fakeD, 8_192);
+	const firstAsk = "第一问：把发布流程读一遍 " + "x".repeat(200);
+	const skillBody = "# deploy\n先读发布脚本，再跑两遍。";
+	const deployBody = "export const answer = 42;";
+	sessionManager.appendMessage(d.session, question(firstAsk, 1));
+	for (const exchange of toolExchange("call-skill", "read", "skills/deploy/SKILL.md", skillBody, 2)) {
+		sessionManager.appendMessage(d.session, exchange);
+	}
+	for (const exchange of toolExchange("call-deploy", "read", "scripts/deploy.ts", deployBody, 4)) {
+		sessionManager.appendMessage(d.session, exchange);
+	}
+	sessionManager.appendMessage(d.session, answerMessage("读完两处，按脚本发布 " + "y".repeat(1_200), 5));
+	sessionManager.appendMessage(d.session, question("第二问：开始发布 " + "z".repeat(1_200), 6));
+	await maybeCompact(d.agent, d.id, now, undefined, skeleton);
+	const fourBlockEvent = d.announced.find((event): event is Extract<AgentSessionEvent, { type: "compaction" }> => event.type === "compaction");
+	const fourBlockBody = fourBlockEvent?.summary ?? "";
+	check(
+		"the compaction event carries the summary block",
+		fourBlockBody.includes("<compaction-summary>") && fourBlockBody.includes("四块摘要"),
+		JSON.stringify(fourBlockBody.slice(0, 200)),
+	);
+	check(
+		"and the user's own words, verbatim",
+		fourBlockBody.includes("<user-messages>") && fourBlockBody.includes(firstAsk),
+		JSON.stringify(fourBlockBody.slice(0, 400)),
+	);
+	check(
+		"and the loaded skill's body",
+		fourBlockBody.includes("<loaded-skills>") &&
+			fourBlockBody.includes('<skill name="deploy" path="skills/deploy/SKILL.md">') &&
+			fourBlockBody.includes(skillBody),
+		JSON.stringify(fourBlockBody),
+	);
+	check(
+		"and the recently read file, but the skill is not also a recent read",
+		fourBlockBody.includes("<recent-reads>") &&
+			fourBlockBody.includes('<file path="scripts/deploy.ts">') &&
+			fourBlockBody.includes(deployBody) &&
+			!fourBlockBody.includes('<file path="skills/deploy/SKILL.md">'),
+		JSON.stringify(fourBlockBody),
+	);
+	check("with the messages it stands for", fourBlockEvent?.summarized === 6, JSON.stringify(fourBlockEvent?.summarized));
+	check("one compaction entry on the ledger", ledgerLines(d.fixture).filter((line) => line.type === "compaction").length === 1);
+	const reloadedD = fillSession(d.fixture, sessionStore);
+	check(
+		"and a reload reads the same checkpoint body the event announced",
+		compactionSummaryText(reloadedD.messages[0]) === fourBlockBody,
+		String(compactionSummaryText(reloadedD.messages[0])).slice(0, 200),
+	);
+
+	// 闸门（decisions §3）：摘要长到让「检查点 + 保留段」不再小于压缩前，这次压缩就是白做的——
+	// 不写 entry，以新文本报告，视图与账本原样。
+	const fakeE = createFakeModelPort();
+	fakeE.program([{ stopReason: "stop", text: "x".repeat(30_000) }]);
+	const e = await cannedAgent(fakeE, 8_192);
+	seedOverThreshold(e.session);
+	const viewBeforeFailure = JSON.stringify(fillSession(e.fixture, sessionStore).messages);
+	await maybeCompact(e.agent, e.id, now, undefined, skeleton);
+	const shrinkFailures = e.announced.flatMap((event) => (event.type === "compaction_failed" ? [event.message] : []));
+	check(
+		"a checkpoint that did not shrink fails with both token counts",
+		shrinkFailures.length === 1 &&
+			shrinkFailures[0]?.startsWith("Summarization failed: ") === true &&
+			(shrinkFailures[0]?.match(/\d+ tokens/g) ?? []).length === 2 &&
+			shrinkFailures[0]?.includes("no smaller than") === true,
+		JSON.stringify(shrinkFailures),
+	);
+	check("and no compaction is announced", e.announced.every((event) => event.type !== "compaction"), JSON.stringify(e.announced.map((event) => event.type)));
+	check("and the ledger keeps no compaction entry", ledgerLines(e.fixture).filter((line) => line.type === "compaction").length === 0, JSON.stringify(ledgerLines(e.fixture).map((line) => line.type)));
+	check("and the session view is exactly what it was", JSON.stringify(fillSession(e.fixture, sessionStore).messages) === viewBeforeFailure);
+
+	// 旧检查点兼容：手写一条没有块标签的 compaction entry——切点照旧认得，下一次压缩不合并任何块、
+	// 也不报错（旧会话天然兼容）。
+	const fakeF = createFakeModelPort();
+	fakeF.program([{ stopReason: "stop", text: "接在旧检查点之后的摘要" }]);
+	const f = await cannedAgent(fakeF, 8_192);
+	sessionManager.appendMessage(f.session, question("旧检查点之前的问题 " + "x".repeat(1_000), 1));
+	const oldKept = sessionManager.appendMessage(f.session, answerMessage("旧检查点保留的答 " + "y".repeat(1_000), 2));
+	sessionManager.adoptView(
+		f.session,
+		sessionStore.recordCompaction(f.fixture, {
+			summary: "手写的旧摘要（没有块标签）",
+			firstKeptId: oldKept.id,
+			tokensBefore: 500,
+		}),
+	);
+	sessionManager.appendMessage(f.session, question("旧检查点之后的第一问 " + "z".repeat(1_000), 3));
+	sessionManager.appendMessage(f.session, answerMessage("旧检查点之后的第一答 " + "w".repeat(1_000), 4));
+	const carryingQuestionId = sessionManager.appendMessage(f.session, question("旧检查点之后的第二问 " + "v".repeat(500), 5)).id;
+	await maybeCompact(f.agent, f.id, now, undefined, skeleton);
+	const oldEvents = f.announced.filter((event): event is Extract<AgentSessionEvent, { type: "compaction" }> => event.type === "compaction");
+	check(
+		"an old checkpoint without block tags still yields a cut",
+		oldEvents.length === 1 && oldEvents[0]?.firstKeptEntryId === carryingQuestionId,
+		JSON.stringify(f.announced),
+	);
+	const oldBody = oldEvents[0]?.summary ?? "";
+	check("and nothing is merged from it", !oldBody.includes("<loaded-skills>") && !oldBody.includes("<recent-reads>"), JSON.stringify(oldBody));
+	check(
+		"while the user words of the summarized segment are kept",
+		oldBody.includes("<user-messages>") && oldBody.includes("旧检查点之后的第一问"),
+		JSON.stringify(oldBody),
+	);
+	check(
+		"and two compaction entries are on the ledger",
+		ledgerLines(f.fixture).filter((line) => line.type === "compaction").length === 2,
+		JSON.stringify(ledgerLines(f.fixture).map((line) => line.type)),
 	);
 }
 
