@@ -163,6 +163,20 @@ try {
 		stubOf([deploySkill, { name: "audit", description: "", absPath: join(home, "skills", "audit", "SKILL.md") }]),
 	).skillsForRun(workDir, { role: "user", content: "/deploy /audit 一起做", timestamp: 0 });
 	check("点名按出现顺序作答", JSON.stringify(twoNames.designated) === JSON.stringify(["deploy", "audit"]), JSON.stringify(twoNames.designated));
+	// 未安装的名字不进 designated：强指令要能落到清单里的某一行，否则模型会去读一个不存在的路径。
+	const unknownPrompt: Message = { role: "user", content: "/deploy /nope 一起做", timestamp: 0 };
+	const unknownPromptBefore = JSON.stringify(unknownPrompt);
+	const unknown = await deployManager.skillsForRun(workDir, unknownPrompt);
+	check(
+		"只收已安装的技能名，未安装的 token 留原话、不进 designated",
+		JSON.stringify(unknown.designated) === JSON.stringify(["deploy"]) && JSON.stringify(unknownPrompt) === unknownPromptBefore,
+		JSON.stringify(unknown.designated),
+	);
+	check(
+		"重复点名只留第一次",
+		JSON.stringify((await deployManager.skillsForRun(workDir, { role: "user", content: "/deploy /deploy 再来", timestamp: 0 })).designated)
+			=== JSON.stringify(["deploy"]),
+	);
 	const plainPrompt: Message = { role: "user", content: "没有点名，原样返回", timestamp: 0 };
 	const untouched = await deployManager.skillsForRun(workDir, plainPrompt);
 	check(

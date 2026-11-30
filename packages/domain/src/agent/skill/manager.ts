@@ -64,9 +64,11 @@ export class SkillManager {
 	/**
 	 * 这一次运行要用的技能材料：收集、清单段与点名名字，一次调用拿全（进运行循环之前调一次）。
 	 *
-	 * - **点名**从运行的那条 prompt 摘出（恢复运行没有 prompt，递 `undefined`——没有点名），按出现
-	 *   顺序折成名字数组交回。点名不是装载：正文不进提示词，名字只用来写 system prompt 里那句
-	 *   「先用 `read` 读它的文件再动手」。
+	 * - **点名**从运行的那条 prompt 摘出（恢复运行没有 prompt，递 `undefined`——没有点名），只留
+	 *   **已安装**的技能名、按出现顺序、重复只留第一次。未安装的 token 不进交回的数组：强指令要能
+	 *   落到清单里的某一行，否则模型会去读一个不存在的路径——用户原话里的 token 本身原样不动。
+	 *   点名不是装载：正文不进提示词，名字只用来写 system prompt 里那句「先用 `read` 读它的文件
+	 *   再动手」。
 	 * - **`section`** 是 Skills 清单段的正文，调用方填进 systemMessage；没有技能时 `undefined`，
 	 *   那一段连同标题都不出现。
 	 * - **运行 prompt 一个字节都不改写**：它原样进账本与上下文，正文由模型按清单里的路径用 `read` 取。
@@ -76,9 +78,10 @@ export class SkillManager {
 		prompt: Message | undefined,
 	): Promise<{ section: string | undefined; designated: string[] }> {
 		const skills = await this.repository.collectSkills(cwd);
+		const installed = new Set(skills.map((skill) => skill.name));
 		return {
 			section: this.skillList(skills, cwd),
-			designated: [...this.designatedNamesOf(prompt)],
+			designated: [...this.designatedNamesOf(prompt)].filter((name) => installed.has(name)),
 		};
 	}
 
@@ -115,7 +118,8 @@ export class SkillManager {
 	 * 一条用户消息里点名技能的名字集：**消息开头**的连续 `/名字` token。
 	 *
 	 * 只认开头且连续——「/deploy 帮我部署」是点名，"详见 /deploy 文档"不是。集合由 `skillsForRun`
-	 * 折成有序名字数组，交给 system prompt 那句「先 read 再动手」的强指令；消息本身一个字节都不动。
+	 * 折成有序名字数组（只留已安装的技能），交给 system prompt 那句「先 read 再动手」的强指令；
+	 * 消息本身一个字节都不动。
 	 */
 	private designatedNamesOf(prompt: Message | undefined): ReadonlySet<string> {
 		const names = new Set<string>();
