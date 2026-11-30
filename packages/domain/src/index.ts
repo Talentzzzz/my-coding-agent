@@ -65,6 +65,7 @@ export {
 	createAssistantMessageEventStream,
 	getInitialSystemMessage,
 	getSystemMessageText,
+	toToolDeclaration,
 	type AssistantMessageEvent,
 	type Context,
 } from "./agent/model-wire.ts";
@@ -154,8 +155,9 @@ export type {
 	SpillRequest,
 } from "./agent/types.ts";
 // 压缩决策半的算法层（smoke 测试缝）：触发、估算、折叠准备与摘要产出，供演练直接驱动。
-// 三段摘要 prompt 文本随同一身份转出（spec：模型端口与 context 包收敛，Implementation Decision 6
+// 两段摘要指令文本随同一身份转出（spec：模型端口与 context 包收敛，Implementation Decision 6
 // 的「逐字节不变」pin）：canned 假端口记录到的请求面对同一常量来源断言，避免 smoke 里硬编码副本。
+// 摘要专用的 system prompt 已随票 01 退场——指令就是末尾那条 user 消息。
 export {
 	compact,
 	compactionThresholdFor,
@@ -163,7 +165,6 @@ export {
 	estimateTokens,
 	shouldCompact,
 	SUMMARIZATION_PROMPT,
-	SUMMARIZATION_SYSTEM_PROMPT,
 	UPDATE_SUMMARIZATION_PROMPT,
 } from "./agent/context/compaction.ts";
 // 检查点四块的组成半（票 02，「smoke 测试缝」）：拼装、选取、预算与降级、跨压缩续传的解析。

@@ -11,8 +11,10 @@
 import {
 	createAssistantMessageEventStream,
 	getSystemMessageText,
+	toToolDeclaration,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
+	type CacheRetention,
 	type Context,
 	type ImageContent,
 	type Message,
@@ -22,6 +24,7 @@ import {
 	type ThinkingLevel,
 	type TextContent,
 	type ThinkingContent,
+	type Tool,
 	type ToolCall,
 	type ToolResultMessage,
 	type Usage,
@@ -98,6 +101,17 @@ export interface FakeState {
 	 * 而不是 options 里，所以这是检查能看到"一个请求本来会被要求在什么等级上"的唯一地方。
 	 */
 	thinkingLevels: ThinkingLevel[];
+	/**
+	 * 每个请求的完整消息数组（克隆），按调用顺序。
+	 *
+	 * 压缩请求与普通请求共享前缀，判据是逐条消息相等；只记文本会在 block 类型与
+	 * `toolCallId` 上失明。
+	 */
+	messages: Message[][];
+	/** 每个请求携带的工具，声明化之后（`toToolDeclaration`），与 `messages` 一一对应。 */
+	tools: Tool[][];
+	/** 每个请求的 prompt cache 保留偏好；`undefined` 即实现的缺省（`"short"`）。 */
+	cacheRetention: (CacheRetention | undefined)[];
 }
 
 export type FakeResponseFactory = (
@@ -355,7 +369,7 @@ export function createFakeTransport(fakeTransportOptions: FakeTransportOptions =
 	);
 	const maxTokenSize = Math.max(minTokenSize, fakeTransportOptions.tokenSize?.max ?? DEFAULT_MAX_TOKEN_SIZE);
 	const tokensPerSecond = fakeTransportOptions.tokensPerSecond;
-	const fakeState: FakeState = { callCount: 0, apiKeys: [], thinkingLevels: [] };
+	const fakeState: FakeState = { callCount: 0, apiKeys: [], thinkingLevels: [], messages: [], tools: [], cacheRetention: [] };
 	let pendingFakeResponseStepList: FakeResponseStep[] = [];
 
 	const resolveResponse = async (
@@ -376,6 +390,10 @@ export function createFakeTransport(fakeTransportOptions: FakeTransportOptions =
 		// 所以这是检查能看到"一个请求实际会发送什么"的唯一地方。
 		fakeState.apiKeys.push(model.apiKey);
 		fakeState.thinkingLevels.push(model.thinkingLevel ?? "off");
+		// 请求正文在交给剧本之前记下来（克隆：剧本可能改动它）；工具按 wire 会读的声明形状记。
+		fakeState.messages.push(structuredClone(context.messages));
+		fakeState.tools.push(context.tools.map((tool) => toToolDeclaration(tool)));
+		fakeState.cacheRetention.push(modelPortRequestOptions?.cacheRetention);
 
 		queueMicrotask(async () => {
 			try {

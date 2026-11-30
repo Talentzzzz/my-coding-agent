@@ -68,7 +68,7 @@ import type {
 	UsageTotals,
 	UserContent,
 } from "./types.ts";
-import { DEFAULT_MODE_NAME, SESSION_BASELINE_TAIL_LIMIT, describeToolCall } from "./types.ts";
+import { DEFAULT_MODE_NAME, SESSION_BASELINE_TAIL_LIMIT, describeToolCall, pairLateToolResults } from "./types.ts";
 import type { RetrySettings } from "./model-wire.ts";
 import { ContextManager } from "./context/manager.ts";
 import { estimateTextTokens } from "./context/compaction.ts";
@@ -2039,17 +2039,38 @@ export class Agent {
 		if (context.messages !== session.messages) {
 			throw new Error("the run window is not the ledger projection");
 		}
+		// 请求的骨架先拼出来（票 01）：system 消息与项目指示。值整轮冻结，但量就在用它的这一行
+		// 之前，与压缩的触发线同源（ADR-0051）。压缩也要它——摘要请求原样复用这份骨架，所以骨架必须
+		// 先于压缩存在；压缩之后组装的请求用的是同一份。
+		const systemMessage = context.system;
+		// 入口折叠的 basePrompt 永远非空，system 消息必然在；空串回落只是类型上的兜底。
+		const system = createSystemMessage(systemMessage === undefined ? "" : getSystemMessageText(systemMessage));
+		// 项目指示先于窗口的第一条消息（ADR-0096）：infra 的 wire 装配本来就把相邻的 user 消息折成
+		// 一条（`mergeAdjacentUserMessages`，tool-result 之后跟 steering 文本走的是同一条路），所以它在
+		// 模型那里读起来是「用户提问之前，应用先说了这个项目的规矩」。没有项目指示时请求逐字如旧。
+		const header: Message[] = system === undefined ? [] : [system];
+		if (instructions !== undefined) header.push(contextMessageOf(instructions));
 		// 请求里消息之外的固定开销在这一请求上量：system prompt、工具声明与那条上下文消息整轮冻结，
 		// 但量就在用它的这一行之前，与压缩的触发线同源（ADR-0051）。冻结的只是值，不是量测的住址。
 		const overheadTokens = requestOverheadTokens(
-			context.system === undefined ? "" : getSystemMessageText(context.system),
+			systemMessage === undefined ? "" : getSystemMessageText(systemMessage),
 			context.tools,
 			instructions,
 		);
 		// 一趟决定请求携带什么、以及是否必须摘要：触发器、过期工具结果的清理、摘要读的都是同一袋
 		// 消息（ADR-0035），所以决策与请求不可能对 prompt 有多大各执一词。它量的是整个请求——消息
-		// 加上上面那两处非消息文本（ADR-0051）。
-		const messages = await this.compactFor(sessionState, session, Date.now(), signal, model, overheadTokens);
+		// 加上上面那两处非消息文本（ADR-0051）。骨架与工具声明一起递进去：摘要请求就是这只请求，
+		// 只在末尾多一条指令（票 01）。
+		const messages = await this.compactFor(
+			sessionState,
+			session,
+			Date.now(),
+			signal,
+			model,
+			overheadTokens,
+			header,
+			context.tools,
+		);
 		// 压缩可能换掉投影的那只数组（记录动词经端口重投影、`adoptView` 收下新视图），窗口跟着指向
 		// 它——下一轮与下一次请求都读同一只（ADR-0081）。
 		context.messages = messages;
@@ -2058,17 +2079,9 @@ export class Agent {
 		}
 		// 请求携带的工具结果按重放侧读取（袋的视图已应用账本自己的记录），所以没有按请求对它们的
 		// 另一次遍历：账本里的工具结果已经是喂给模型的那个版本。
-		const systemMessage = context.system;
-		// 入口折叠的 basePrompt 永远非空，system 消息必然在；空串回落只是类型上的兜底。
-		const system = createSystemMessage(systemMessage === undefined ? "" : getSystemMessageText(systemMessage));
 		// 开头的 system 消息是本次请求唯一的那条；其余 system 消息被丢弃——prompt 在本次请求上整体
 		// 重建，第二条会描述一个已经不存在状态。
 		const conversation = pairLateToolResults(messages.filter((message) => message.role !== "system"));
-		// 项目指示先于窗口的第一条消息（ADR-0096）：infra 的 wire 装配本来就把相邻的 user 消息折成
-		// 一条（`mergeAdjacentUserMessages`，tool-result 之后跟 steering 文本走的是同一条路），所以它在
-		// 模型那里读起来是「用户提问之前，应用先说了这个项目的规矩」。没有项目指示时请求逐字如旧。
-		const header: Message[] = system === undefined ? [] : [system];
-		if (instructions !== undefined) header.push(contextMessageOf(instructions));
 		return {
 			messages: [...header, ...conversation],
 			// 本次运行声明过的工具数组，元素是表自己的实例（ADR-0011）。引擎把声明放在请求上
@@ -2230,12 +2243,19 @@ export class Agent {
 		signal: AbortSignal | undefined,
 		model: Model,
 		overheadTokens: number,
+		header: Message[],
+		tools: Tool<any>[],
 	): Promise<Message[]> {
 		const outcome = await this.contextManager.prepare({
 			// 袋与端口交出的会话视图同形（ADR-0035）；prepare 只读它、用新对象作答。
 			view: session,
 			// 还没诞生的会话没有 entry 可写，由 context 自己施加（与 SessionManager.onDisk 同一判据）。
 			absJsonl: this.sessionManager.ledgerPathOf(session),
+			// 这一请求的骨架：打头的 system 消息与（有项目指示时）它那条 user 消息。摘要请求原样
+			// 复用它，前缀才与普通请求逐字节相同（票 01）。
+			header,
+			// 本次请求声明的工具，与普通请求同一个数组、同一个顺序。
+			tools,
 			// 触发线看整个请求，所以非消息那两处由调用方量好递进来——本方法只搬得动消息。
 			overheadTokens,
 			now,
@@ -2264,13 +2284,16 @@ export class Agent {
 	 * 演练修剪阶梯的 smoke 经 `scripts/agent-internals.ts` 的 cast 做的正是这件事。模型值在这里现算：按会话现行的选择从目录解析（ADR-0013）。
 	 *
 	 * 非消息部分按 0 计：这条路不装配请求（没有 prompt、没有这一轮的声明数组），它演练的是阶梯
-	 * 本身；真实运行的触发线还会加上那两处（{@link Agent.prepareRequest}，ADR-0051）。
+	 * 本身；真实运行的触发线还会加上那两处（{@link Agent.prepareRequest}，ADR-0051）。骨架也一样：
+	 * 不传时 `header` 与 `tools` 都为空——摘要请求于是没有 system、没有工具声明，与「这条路不装配
+	 * 请求」同一纪律；冒烟要断言「骨架原样复用」时递一只合成骨架进来。
 	 */
 	private async compact(
 		sessionState: SessionState,
 		session: Session,
 		now: number,
 		signal?: AbortSignal,
+		skeleton: { header: Message[]; tools: Tool<any>[] } = { header: [], tools: [] },
 	): Promise<Message[]> {
 		const resolved = resolveSettings(
 			session,
@@ -2286,6 +2309,8 @@ export class Agent {
 			signal,
 			createModel(resolved.model.config, resolved.model.thinkingLevel),
 			0,
+			skeleton.header,
+			skeleton.tools,
 		);
 	}
 
@@ -3185,63 +3210,6 @@ function pushTerminal(assistantMessageEventStream: AssistantMessageEventStream, 
 		return;
 	}
 	assistantMessageEventStream.push({ type: "done", reason: stopReason, message: assistantMessage });
-}
-
-/**
- * 把每条迟到的工具结果挪回它所回答的调用旁边。
- *
- * 账本只增不改，所以一个结果可能站在它的调用从未见过的消息之后：一次编排层在运行的恢复遍关闭调用
- * 之前写下的 prompt，或闸门已让调用悬空之后运行在末尾 flush 的一条消息。在磁盘上那个顺序是诚实的
- * ——prompt 确实先于答案——但携带它的供应商请求并不合法：wire 要求每个工具结果待在紧随其自身
- * assistant 消息的 user 轮次里，两轮之后才被回答的调用读起来就像从未被回答。
- *
- * 修补是请求的、绝不是文件的：结果迟到，当它的调用被发出、隔着一条非结果消息未获回答、事后才被
- * 回答；每条迟到结果被提升到携带其调用的 assistant 消息之后，按调用发出的顺序。其余一切留在账本
- * 放它的地方。
- */
-function pairLateToolResults(messages: readonly Message[]): Message[] {
-	// 哪些结果迟到：一条非结果消息到达时仍开着的调用，被其后任何东西回答都太晚，因为 wire 已经
-	// 往前走了。
-	const lateIds = new Set<string>();
-	{
-		const open = new Set<string>();
-		for (const message of messages) {
-			if (message.role === "assistant") {
-				for (const block of message.content) {
-					if (block.type === "toolCall") open.add(block.id);
-				}
-			} else if (message.role === "toolResult") {
-				open.delete(message.toolCallId);
-			} else if (open.size > 0) {
-				for (const id of open) lateIds.add(id);
-			}
-		}
-	}
-	if (lateIds.size === 0) return messages as Message[];
-
-	// 迟到的结果，按调用 id 分组，保持账本给出的顺序。
-	const late = new Map<string, Message[]>();
-	for (const message of messages) {
-		if (message.role === "toolResult" && lateIds.has(message.toolCallId)) {
-			const grouped = late.get(message.toolCallId) ?? [];
-			grouped.push(message);
-			late.set(message.toolCallId, grouped);
-		}
-	}
-
-	const messageList: Message[] = [];
-	for (const message of messages) {
-		if (message.role === "toolResult" && lateIds.has(message.toolCallId)) continue;
-		messageList.push(message);
-		if (message.role === "assistant") {
-			for (const block of message.content) {
-				if (block.type !== "toolCall") continue;
-				const grouped = late.get(block.id);
-				if (grouped !== undefined) messageList.push(...grouped);
-			}
-		}
-	}
-	return messageList;
 }
 
 /**

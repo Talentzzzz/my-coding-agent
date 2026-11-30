@@ -1,23 +1,29 @@
 // smoke 驱动的 canned 模型端口（spec：模型端口，Testing Decisions——假件的先例：fake-transport.ts
 // 与 removeGate）：一个从队列里作答而不是从网络作答的 `ModelPort`。它记录收到的请求面
-// （systemPrompt / prompt / maxTokens）、可编程 stopReason（stop / length / error / aborted）与
-// 正文（空、toolCall 妄图），因此摘要的请求字节、失败出口与 abort 折算能在没有 provider key 的
-// 前提下断言。各 smoke 使用：node scripts/smoke-tools.ts / smoke-ledger-view.ts。
+// （systemPrompt / messages / tools / maxTokens / cacheRetention）、可编程 stopReason（stop /
+// length / error / aborted）与正文（空、toolCall 妄图），因此摘要的请求字节、失败出口与 abort
+// 折算能在没有 provider key 的前提下断言。各 smoke 使用：node scripts/smoke-tools.ts /
+// smoke-ledger-view.ts。
 //
 // 票 01（端口统一）之后端口契约是流式的：`request(model, context, options)` 返回事件流，canned
-// 回答以 error / done 事件推完、`end()` 收口。记录面从 `(model, context, options)` 折算成请求值的
-// 同名字段——`ModelRequest` 形状随一次性契约消亡，但 smoke 断言的字段（systemPrompt / prompt /
-// maxTokens）零改形：system prompt 从 `Context.system`、prompt 从第一条 user 消息、预算从
-// `options.maxTokens` 来，与旧实现从同一请求面读到的字节一致。
+// 回答以 error / done 事件推完、`end()` 收口。记录面从 `(model, context, options)` 折算成请求值。
+// 摘要请求不再是「一条序列化对话」：它和引擎请求同形——system 是消息数组开头那条、工具声明原样
+// 随请求——所以记录面记完整 messages、声明化后的 tools 与 cacheRetention（票 01：压缩请求复用
+// 本请求前缀）。system prompt 从 `getInitialSystemMessage(context.messages)` 折出，两条路都不再有
+// `Context.system`。
 import {
 	createAssistantMessageEventStream,
-	contentText,
+	getInitialSystemMessage,
+	getSystemMessageText,
+	toToolDeclaration,
 	type AssistantMessage,
+	type CacheRetention,
 	type Context,
 	type Message,
 	type Model,
 	type ModelPort,
 	type ModelPortRequestOptions,
+	type Tool,
 } from "@my-agent/domain";
 
 /** 一次 canned 补全的剧本步骤：stopReason 与正文都可编程。 */
@@ -37,12 +43,16 @@ export interface RecordedRequest {
 	model: Model;
 	/** 请求被要求的思考强度（骑在模型上）。 */
 	thinkingLevel: Model["thinkingLevel"];
-	/** system prompt 正文（`Context.system` 的文本）。 */
+	/** system prompt 正文：从消息数组开头那条 system 消息折出（与引擎请求同一个位置）。 */
 	systemPrompt: string | undefined;
-	/** user prompt 正文：这一次请求唯一的一条消息。 */
-	prompt: string;
+	/** 完整消息数组的克隆：摘要请求的前缀断言逐条看它。 */
+	messages: Message[];
+	/** 请求携带的工具，声明化之后（`toToolDeclaration`）——`JSON.stringify` 与普通请求可比。 */
+	tools: Tool[];
 	/** 本次请求允许的最大输出 token 数（`options.maxTokens`）。 */
 	maxTokens: number | undefined;
+	/** prompt cache 保留偏好（`options.cacheRetention`）；`undefined` 即实现的缺省。 */
+	cacheRetention: CacheRetention | undefined;
 	/** 取消点（`options.signal`）。 */
 	signal: AbortSignal | undefined;
 }
@@ -65,11 +75,6 @@ const CANNED_USAGE = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-/** 一条 user 文本消息：摘要请求的唯一一条消息。 */
-function userTextMessage(text: string): Message {
-	return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
-}
-
 export function createFakeModelPort(): FakeModelPort {
 	const recordedRequestList: RecordedRequest[] = [];
 	let pendingCannedResponseList: CannedResponse[] = [];
@@ -78,14 +83,18 @@ export function createFakeModelPort(): FakeModelPort {
 		port: {
 			request: (model: Model, context: Context, modelPortRequestOptions?: ModelPortRequestOptions) => {
 				const assistantMessageEventStream = createAssistantMessageEventStream();
+				// system 消息只能是开头那条（两条请求路都把它排在 messages[0]）：折出来的就是
+				// wire 会放进去的 prompt 文本。
+				const initialSystemMessage = getInitialSystemMessage(context.messages);
 				recordedRequestList.push({
 					model,
 					thinkingLevel: model.thinkingLevel,
-					// system 消息的正文就是 prompt（`createSystemMessage` 的产物；文本消息的 content
-					// 是 string，折成文本统一回答）。
-					systemPrompt: context.system === undefined ? undefined : contentText(context.system.content),
-					prompt: (context.messages[0]?.content[0] as { text?: string } | undefined)?.text ?? "",
+					systemPrompt:
+						initialSystemMessage === undefined ? undefined : getSystemMessageText(initialSystemMessage),
+					messages: structuredClone(context.messages),
+					tools: context.tools.map((tool) => toToolDeclaration(tool)),
 					maxTokens: modelPortRequestOptions?.maxTokens,
+					cacheRetention: modelPortRequestOptions?.cacheRetention,
 					signal: modelPortRequestOptions?.signal,
 				});
 				const step = pendingCannedResponseList.shift();

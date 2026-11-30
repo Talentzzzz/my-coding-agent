@@ -13,7 +13,6 @@ import {
 	ContextManager,
 	fillSession,
 	SessionManager,
-	SUMMARIZATION_SYSTEM_PROMPT,
 	type Message,
 	type Session,
 	type SessionAppendResult,
@@ -163,16 +162,18 @@ try {
 		sessionManager.appendMessage(session, userMessage("第一问 " + "x".repeat(300), 1));
 		sessionManager.appendMessage(session, assistantMessage("第一答 " + "y".repeat(300), 2));
 		sessionManager.appendMessage(session, userMessage("第二问 " + "z".repeat(300), 3));
-		// 窗口 100 → 触发线 50：三条小消息已过线，阶梯直落折叠一步。请求面只对同一常量来源断言
-		// （system prompt 是出货的那段、预算是行的上限）；字节的逐字钉住在 smoke-tools。
+		// 窗口 100 → 触发线 50：三条小消息已过线，阶梯直落折叠一步。摘要请求复用递进来的骨架
+		// （票 01）：system 是消息数组开头那条、工具声明原样随请求——它不再自带摘要专用的 system。
+		const skeletonSystemText = "ledger 骨架 system";
+		const skeletonHeader: Message[] = [{ role: "system", content: skeletonSystemText, timestamp: 0 }];
 		const outcome = await contextManager.prepare({
 			view: session,
 			absJsonl: session.sessionFileAbsPath!,
-			contextWindow: 100,
 			overheadTokens: 0,
-			maxTokens: 8_192,
 			now: Date.now(),
 			model: { name: "canned", baseUrl: "http://127.0.0.1:1/v1", apiKey: "unused", id: "canned-model", contextWindow: 100, maxTokens: 8_192 },
+			header: skeletonHeader,
+			tools: [],
 		});
 		check(
 			"prepare 经假端口折叠并带回视图",
@@ -184,7 +185,7 @@ try {
 			fake.requests.length === 1 && fake.requests[0]?.maxTokens === 8_192,
 			String(fake.requests[0]?.maxTokens),
 		);
-		check("收到的 system prompt 是出货的那段", fake.requests[0]?.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT);
+		check("收到的 system prompt 就是递给它的骨架文本", fake.requests[0]?.systemPrompt === skeletonSystemText, String(fake.requests[0]?.systemPrompt));
 		sessionManager.adoptView(session, outcome.view!);
 		{
 			const view = sessionStore.load(session.sessionFileAbsPath!).view;
