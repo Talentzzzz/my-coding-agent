@@ -27,8 +27,8 @@ Blocked by: 01
   `arguments.path`（在 assistant 消息 `content` 的 `toolCall` 块里按 `toolCallId` 配对），用
   `resolveToolPath(cwd, path)` 解析——与工具同一口径；
 - `stopReason === "length"` 的 `failToolCalls` 那条路不触发；挂起/中止不触发（挂起已经 `break`）；
-- 经 `this.instructionsManager.instructionsBelow(cwd, absPaths, new Set(session.loadedInstructions))` 拿条目，
-  逐条 `sessionManager.recordInstructionLoaded(session, entry)`，并
+- 经 `this.instructionsManager.instructionsBelow(cwd, absPaths, session.loadedInstructions)` 拿条目（01 号票
+  落地的第三个实参是 `readonly string[]`，不是 Set），逐条 `sessionManager.recordInstructionLoaded(session, entry)`，并
   `this.emitEvent(sessionId, { type: "instruction_loaded", path: entry.label })`；
 - 写完把 `context.messages = session.messages` 重新指向袋里的数组（ADR-0081 的纪律：写行动词经 `adoptView`
   换掉了那只数组），并沿用 `prepareRequest` 的同一条断言；
