@@ -966,7 +966,7 @@ const MAX_PROJECT_INSTRUCTION_BYTES = 64 * 1024;
 /** 单份 `SKILL.md` 的大小上限：技能是指示，不是数据集。超了静默跳过。 */
 const MAX_SKILL_FILE_BYTES = 64 * 1024;
 
-/** 从文件系统根到 `start` 的各目录，含两端。项目指示按这个顺序拼接（根先、最近的后）。 */
+/** 从文件系统根到 `start` 的各目录，含两端。技能收集按这个顺序（远先近后）走；项目指示只读 `cwd` 一层，不用它。 */
 function ancestorsRootFirst(startInput: string): string[] {
 	const directories: string[] = [];
 	let absCurrent = resolve(startInput);
@@ -1524,17 +1524,17 @@ export class AgentFileStore implements AgentRepository {
 
 	async collect(cwd: string): Promise<ProjectInstructionFile[]> {
 		const projectInstructionFileList: ProjectInstructionFile[] = [];
-		// 认哪些名字由 domain 的 `PROJECT_INSTRUCTION_FILES` 决定；遍历是根先、最近的后——拼装
-		// prompt 时后到的条目盖过先前的。单文件过大或读不出来时静默跳过。
-		for (const absDirectory of ancestorsRootFirst(cwd)) {
-			for (const relativePath of PROJECT_INSTRUCTION_FILES) {
-				const absPath = join(absDirectory, relativePath);
-				const info = await stat(absPath).catch(() => undefined);
-				if (!info?.isFile() || info.size > MAX_PROJECT_INSTRUCTION_BYTES) continue;
-				const content = await readFile(absPath, "utf8").catch(() => undefined);
-				if (content === undefined || content.trim().length === 0) continue;
-				projectInstructionFileList.push({ absPath, content: content.trim() });
-			}
+		// 认哪些名字由 domain 的 `PROJECT_INSTRUCTION_FILES` 决定；**只读 `cwd` 这一层**，不向祖先爬
+		// （刻意的收窄：规则来源可预测，请求开头那条检查点的位置也因此恒定）。同一层内按清单先后取
+		// 相对路径，单文件过大或读不出来时静默跳过。技能不受影响：`collectSkills` 仍按祖先收集。
+		const absDirectory = resolve(cwd);
+		for (const relativePath of PROJECT_INSTRUCTION_FILES) {
+			const absPath = join(absDirectory, relativePath);
+			const info = await stat(absPath).catch(() => undefined);
+			if (!info?.isFile() || info.size > MAX_PROJECT_INSTRUCTION_BYTES) continue;
+			const content = await readFile(absPath, "utf8").catch(() => undefined);
+			if (content === undefined || content.trim().length === 0) continue;
+			projectInstructionFileList.push({ absPath, content: content.trim() });
 		}
 		return projectInstructionFileList;
 	}

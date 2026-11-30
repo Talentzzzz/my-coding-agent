@@ -3,11 +3,11 @@
 // Manager。原 `conventions.ts`（文件约定清单）与 `format.ts`（32k 预算的折段）并进这个文件，与
 // `skill/manager.ts` 的整合同形（ADR-0042）。
 //
-// 与 skill 的分工一字不差：认哪些文件名、怎么折成 prompt 文本住 domain（本文件），逐目录 stat 与向上
-// 遍历、单文件大小上限是存储事实，住 infra 的 `AgentFileStore.collect`（AgentRepository 的
-// `collect` 半，ADR-0036）。与 systemprompt 同级、互不 import（R2）：这一块装进哪条消息的那一次调用
-// 住编排层（`agent.ts` 的 `prepareContext` 与 `prepareRequest`），本包不认识 system prompt 的形状，
-// 也不认识 `Context`。
+// 与 skill 的分工一字不差：认哪些文件名、怎么折成 prompt 文本住 domain（本文件），逐文件 stat、
+// 单文件大小上限、以及「只读工作目录一层」这个范围是存储事实，住 infra 的 `AgentFileStore.collect`
+// （AgentRepository 的 `collect` 半，ADR-0036）。与 systemprompt 同级、互不 import（R2）：这一块装进
+// 哪条消息的那一次调用住编排层（`agent.ts` 的 `prepareContext` 与 `prepareRequest`），本包不认识
+// system prompt 的形状，也不认识 `Context`。
 //
 // 产物不是 system prompt 的一段（2026-11-30，ADR-0096）：项目指示随项目而变，塞进 system prompt 会
 // 让那份本该跨项目共享的前缀跟着每个工作目录各算一份；而它又不是用户说的话。两头都对不上，于是它走
@@ -21,8 +21,12 @@ import type { ProjectInstructionFile } from "../types.ts";
 
 /**
  * 项目指示（project instructions）的文件约定清单：各家的 agent 各认各的固定文件名，我们全认、一家
- * 一条，加一家就是加一行。清单是**文本政策**（认哪些路径、同一目录里的先后），触盘的逐目录查找仍是
- * infra 的事（`AgentFileStore.collect` 从文件系统根向工作目录遍历，每个目录按这份清单取相对路径）。
+ * 一条，加一家就是加一行。清单是**文本政策**（认哪些路径、同一目录里的先后），触盘的逐文件查找仍是
+ * infra 的事（`AgentFileStore.collect` 只读工作目录这一层，按这份清单取相对路径）。
+ *
+ * 范围刻意收窄到**当前工作目录这一层**（2026-11-30）：不再沿祖先目录向上收集仓库根的规则。这样规则
+ * 来源可预测——这个目录有什么指示，只看这个目录；请求开头那条项目指示消息的位置也因此恒定。子目录 /
+ * 路径限定规则（`paths:` 那种按需加载的规则）不在这一层的词汇里。
  *
  * 只收「整份文件就是给 agent 的指示」这一类。`.cursor/rules/*.mdc`、
  * `.github/instructions/*.instructions.md`、`.agents/rules/*.md` 带 frontmatter 与 glob /
@@ -42,7 +46,7 @@ export const PROJECT_INSTRUCTION_FILES = [
 	".github/copilot-instructions.md",
 ] as const;
 
-/** 收集预算：项目指示再多，这一块也不许把窗口吃掉（超了截断，由近及远留下）。 */
+/** 收集预算：项目指示再多，这一块也不许把窗口吃掉（超了截断，清单靠后的先留）。 */
 const MAX_TOTAL_CHARS = 32_000;
 
 /**
@@ -79,9 +83,8 @@ export class InstructionsManager {
 	 * 前置同一条消息。项目指示是工作目录的事实、一次运行里不会变，所以不按请求重读——磁盘上的一次
 	 * 编辑在下一次运行生效。
 	 *
-	 * 标签用相对工作目录的路径（`AGENTS.md`、`packages/web/AGENTS.md`、
-	 * `.github/copilot-instructions.md`），工作目录之外的文件退回绝对路径——模型看到的是「哪一层在
-	 * 说话」，而不是一串盘符。最近的文件放在最后：越近的指示越具体，也最先保住预算。
+	 * 标签用相对工作目录的路径（`AGENTS.md`、`.github/copilot-instructions.md`）：收集只交出这一层
+	 * 的文件，算出来就是清单里的那个相对路径。清单靠后的文件放在最后——它们在折段时最先保住预算。
 	 */
 	async instructionsForRun(cwd: string): Promise<string | undefined> {
 		const files = await this.repository.collect(cwd);
@@ -89,7 +92,7 @@ export class InstructionsManager {
 	}
 
 	/**
-	 * 折段：从最近的文件往回走，超预算的截断、预算见底即停，最后翻回由远及近的顺序，再套上外框。
+	 * 折段：从清单末尾往回走，超预算的截断、预算见底即停，最后翻回清单顺序，再套上外框。
 	 *
 	 * 两句话在框内、不在 system prompt 里：一句说这是上下文（免得模型把它读成一条请求），一句说它是
 	 * 约束（与 system prompt 曾经写的那句同一句话）。标签是 `#` 一级、每份文件是 `###`——模型看到的
@@ -118,9 +121,9 @@ export class InstructionsManager {
 	}
 }
 
-/** 标签用相对工作目录的路径（`AGENTS.md`、`.github/copilot-instructions.md`、上层的
- * `../../AGENTS.md`）；跨盘之类算不出相对路径的，退回绝对路径。Windows 的分隔符折成正斜杠：
- * 标签是给模型看的路径，不是本机的盘符写法。 */
+/** 标签用相对工作目录的路径（`AGENTS.md`、`.github/copilot-instructions.md`）：收集只交出工作目录
+ * 这一层的文件，所以算出来就是清单里那个相对路径；跨盘之类算不出相对路径的（今天走不到）退回绝对
+ * 路径。Windows 的分隔符折成正斜杠：标签是给模型看的路径，不是本机的盘符写法。 */
 function labelOf(absPath: string, cwd: string): string {
 	const rel = relative(cwd, absPath);
 	return rel.length > 0 && !isAbsolute(rel) ? rel.replaceAll("\\", "/") : absPath;
