@@ -17,6 +17,9 @@ import type { ModelPort } from "../model-port.ts";
 // 工具在这里削成 wire 会读的声明形状——引擎在把请求交给端口之前做的是同一件事。不再有摘要专用的
 // system 消息：system 就是骨架里那条。
 import { toToolDeclaration, type Context, type Model } from "../model-wire.ts";
+// 检查点的组成半（票 02 的纯函数，票 03 接进生产路径）：四块拼装、跨压缩续传与预算都在那边，
+// 本文件只递值并执行「没变小就不写」的闸门（decisions §3）。
+import { buildCheckpoint, checkpointBudgetFor } from "./checkpoint.ts";
 
 /**
  * 一次压缩的产物，随时可用 `ContextManager.recordCompaction` 写入。
@@ -25,6 +28,7 @@ import { toToolDeclaration, type Context, type Model } from "../model-wire.ts";
  * 消费它，不再出门面。
  */
 export interface CompactionResult {
+	/** 最终检查点正文：模型摘要 + 各块（逐字的用户原话、技能与文件），界面与模型看到同一份。 */
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
@@ -110,9 +114,9 @@ export function shouldCompact(messages: readonly Message[], threshold: number, o
 /**
  * 决定一次压缩会摘要什么，不调用模型。
  *
- * 没有任何东西被原样保留：每个已结束的 turn 都被折叠，只有进行中的 turn——最新的 turn 起点及其
- * 之后的一切——以消息形式存活，因为那才是下一次请求真正关于的内容。遍历从最新的压缩之后开始，
- * 它的摘要已经代表之前的一切。
+ * 已结束的轮次被折叠成一份检查点：摘要由模型写，用户原话、已加载技能与最近读过的文件由纯函数逐字
+ * 装进四块（票 03）；只有进行中的 turn——最新的 turn 起点及其之后的一切——以消息形式存活，因为那
+ * 才是下一次请求真正关于的内容。遍历从最新的压缩之后开始，它的摘要已经代表之前的一切。
  */
 export function prepareCompaction(messages: readonly Message[]): CompactionPreparation | undefined {
 	const last = messages[messages.length - 1];
@@ -163,8 +167,10 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
  * 所以前缀与普通请求逐字节相同、prompt 缓存照旧命中。模型值（配置行 + 档位）与取消点由编排层解析
  * 成值递入，请求经注入的模型端口（`ModelPort`：`request` 返回事件流，摘要在这里收干）。预算、失败
  * 判别与「不写记录」的纪律逐字节不变；`cacheRetention` 不再传——省略即实现的缺省（`"short"`），
- * 与引擎请求一致。这里什么都不写：调用方把结果交给 `ContextManager.recordCompaction`，这让盘上的
- * 账本成为所发生之事的唯一记录，袋的对齐数组由记录动词返回的视图整体替换（ADR-0035）。
+ * 与引擎请求一致。校验通过之后摘要正文装进检查点（票 02 的四块 + 续传，票 03），并对「没变小」
+ * 设闸门：估算不小于压缩前就抛错，由编排层收成 `compaction_failed`。这里什么都不写：调用方把结果
+ * 交给 `ContextManager.recordCompaction`，这让盘上的账本成为所发生之事的唯一记录，袋的对齐数组由
+ * 记录动词返回的视图整体替换（ADR-0035）。
  */
 export async function compact(
 	messages: readonly Message[],
@@ -214,8 +220,29 @@ export async function compact(
 	const summary = contentText(response.content);
 	if (summary.trim().length === 0) throw new Error("Summarization returned an empty summary");
 
-	return {
+	// 检查点 = 模型摘要 + 三块保留项（票 02 的纯函数）。来源只扫被摘要段（decisions §4）；上一份
+	// 检查点的技能/文件条目由纯函数按标签续传，旧检查点没有标签时读作「没有块」（天然兼容）。
+	const checkpoint = buildCheckpoint({
 		summary,
+		messages: preparation.messagesToSummarize,
+		...(preparation.previousSummary === undefined ? {} : { previous: preparation.previousSummary }),
+		budgetTokens: checkpointBudgetFor(model.contextWindow),
+	});
+
+	// 「没变小就不写」（decisions §3）：检查点加保留段的估算不小于压缩前的估算时，这次压缩是白做
+	// 的。抛错交 `ContextManager.prepare` 收成 `compaction_failed`，账本一个 entry 都不写——部分
+	// 写入比不写更糟。保留段从 `firstKeptEntryId` 那一条起。
+	const keptIndex = messages.findIndex((message) => message.id === preparation.firstKeptEntryId);
+	const keptTokens = estimateTokens(keptIndex < 0 ? [] : messages.slice(keptIndex));
+	const checkpointTokens = estimateTextTokens(checkpoint);
+	if (checkpointTokens + keptTokens >= preparation.tokensBefore) {
+		throw new Error(
+			`Summarization failed: the checkpoint plus the kept messages estimate ${checkpointTokens + keptTokens} tokens, no smaller than the ${preparation.tokensBefore} tokens before compaction`,
+		);
+	}
+
+	return {
+		summary: checkpoint,
 		firstKeptEntryId: preparation.firstKeptEntryId,
 		tokensBefore: preparation.tokensBefore,
 		summarized: preparation.messagesToSummarize.length,
