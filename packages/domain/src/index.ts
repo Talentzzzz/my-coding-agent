@@ -166,6 +166,13 @@ export {
 	SUMMARIZATION_SYSTEM_PROMPT,
 	UPDATE_SUMMARIZATION_PROMPT,
 } from "./agent/context/compaction.ts";
+// 检查点四块的组成半（票 02，「smoke 测试缝」）：拼装、选取、预算与降级、跨压缩续传的解析。
+// 纯函数，不接进 `compact()`——票 03 才把结果递给压缩；这里只让 smoke 能直接驱动它。
+export {
+	buildCheckpoint,
+	checkpointBlocksOf,
+	checkpointBudgetFor,
+} from "./agent/context/checkpoint.ts";
 // 截短与清空的决策半（smoke 测试缝）：不再是子包公开面，经根门面继续可达（spec：模型端口与
 // context 包收敛）。截短的施加半（`ARG_KEEP_CHARS` / `ARG_TRIM_MARKER` 与变换）随 ADR-0035 下沉
 // infra——domain 只留政策常量与决策半；常量留守根 types.ts，infra 经端口词汇共享它们。
