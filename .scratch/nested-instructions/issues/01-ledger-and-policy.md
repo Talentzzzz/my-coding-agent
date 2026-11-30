@@ -1,6 +1,6 @@
 # 01：账本第七种行、视图字段、两个端口动词与懒加载策略
 
-Status: ready-for-agent
+Status: resolved
 
 设计见 `../spec.md`（「边界」「加载什么」「账本：第七种行」「「已加载」是推导量」「端口与服务的形状」「预算」）。
 本票只做**存储脊 + domain 策略**；引擎触发、快照过滤、客户端提示与端到端 smoke 归 02 号票。
@@ -100,3 +100,70 @@ Status: ready-for-agent
 - 收尾把集成分支 tip 合进自己的分支，让 02 号票从绿色起点开工。
 
 ## Comments
+
+### 2026-11-30 完成记录（实现票，分支 `ticket/01-ledger-and-policy`）
+
+**做了什么**（只做「做什么」的五节，`agent.ts` / `SessionManager.recordInstructionLoaded` / `packages/web`
+一行未碰）：
+
+- domain `agent/types.ts`：`NESTED_INSTRUCTIONS_TITLE` 与 `nestedInstructionOf`（`role === "user"`、无
+  `id`、正文以 `<system-reminder>` 开头、含 `\n${TITLE}\n`；与压缩摘要按标题互斥），住
+  `compactionSummaryOf` 旁边；`NestedInstruction { absPath, text, label }`；
+  `SessionLedgerView.loadedInstructions: string[]`（必需）与 `Session.loadedInstructions`；
+  `AgentSessionEvent` 新成员 `{ type: "instruction_loaded"; path: string }`。
+- domain `agent/agent-repository.ts`：端口加 `collectBelow(cwd, absDirectory)` 与
+  `recordInstructionLoaded(absJsonl, { absPath, text })`，注释按本文件密度写清边界、顺序与为什么归端口。
+- domain `instructions/manager.ts`：`instructionsBelow(cwd, absPaths, loaded)` 只做策略（合并且按
+  `absPath` 去重、滤掉已加载、按目录深度升序、逐份套外框并复用 `labelOf`）、
+  `MAX_NESTED_INSTRUCTION_CHARS = 40_000` 单份截断 + 一句指向绝对路径的英文指路；私有 `nestedSection`
+  与 `section` 同外框、同两句说明，只换标题。`instructions/index.ts` 与包 `index.ts` 导出新名字。
+- domain `session/session-manager.ts`：`adoptView` 收 `loadedInstructions`，`fillSession` /
+  `inMemorySession` / `createSession` 三处袋字面量补 `loadedInstructions: []`，`newSession` 重置它。
+- infra `types.ts`：第七种行 `InstructionJson` 进 `SessionJson` 联合，文件头与骨架注释的「六种」改
+  「七种」。
+- infra `agent-repository.ts`：`isInstructionJson`；`jsonToMessages` 把 instruction 行投影成
+  `role: "user"`、单个 text block、**无 `id`** 的消息（`timestamp` 取行的时间）；
+  `projectView` 的 `loadedInstructions` 取 `projectedJsons(chain)` 里 instruction 行的 `absPath`
+  （链序、切口之后），`firstUserText` 循环跳过 `nestedInstructionOf`；
+  `collectBelow` 用 `relative` 判「严格在 `cwd` 之下」+ `absPathKey` 比较走到 `cwd` 止（不含），
+  逐目录按 `PROJECT_INSTRUCTION_FILES` 取、同 `collect` 的上限与空白/读不出跳过；
+  `recordInstructionLoaded` 复用 `recordStateJson`（leaf 推进到该行）。
+- `scripts/smoke-ledger-view.ts`：加「懒加载行的投影与『已加载』推导」一节（8 条断言，含票面 1–5），
+  `checkViewAligned` 顺带对齐 `loadedInstructions`。
+
+**验收证据**（都在本 worktree 里跑，`node` v24.15.0）：
+
+- `npm run check` → exit 0（tsc 五模块 + web、`tokens ok: 137 defined, 111 referenced`、
+  `layering ok`）。
+- `node scripts/smoke-ledger-view.ts` → exit 0，`ledger view ok`；票面五条逐条对应：
+  1. 「记录之后视图里多了一条紧跟 tool result 的 user 消息」「投影形状：role user、没有行 id、正文原样」
+     两条（位置断言用 `findIndex === resultIndex + 1`，正文用整串相等）；
+  2. 「视图的 loadedInstructions 含该文件」「重新 load 之后 loadedInstructions 仍然含它（推导量，不是
+     持久字段）」两条；
+  3. 「adoptView 之后袋的 loadedInstructions 与 messages 一致」+ `checkViewAligned` 的
+     `loadedInstructions` 逐字段对齐；
+  4. 「压缩切掉懒加载行之后，视图里没有那条消息了」「切口之后 loadedInstructions 为空」两条；
+  5. 「nestedInstructionOf 对压缩摘要消息回答 false」（同时另有「懒加载谓词认得这条消息」正向一条）。
+- `node scripts/smoke-tools.ts` → exit 0（`all tool checks passed`）；`node scripts/smoke-session.ts` →
+  exit 0（`session ok`）；`node scripts/smoke-prompt-content.ts` → exit 0（`prompt content ok`）。
+- 集成分支 tip（`a4aea25`，含 03 号票的 ADR 0101 与文档）已 `git merge --no-edit` 进本分支，重跑
+  `npm run check` 与 `node scripts/smoke-ledger-view.ts` 均绿。
+
+**偏差与留给 02 号票的注意**：
+
+1. **ADR 号是 0101，不是 spec 里的「拟 0100」。** 集成分支上 03 号票先落地，定号 0101；本分支合并后把
+   代码注释里的 `ADR-0100` 全改为 `ADR-0101`（单独一个提交）。02 写新注释时用 0101。
+2. `collectBelow` 多一条防御：`absDirectory` 不是目录时回答空表（票面「或不是目录时回答空表」的落地）——
+   多一次 `stat`，对正常路径（文件所在目录）无行为影响。
+3. 去重键在 domain 侧按 `process.platform === "win32"` 折叠大小写（与 infra 的 `absPathKey` 同口径），
+   票面只说「按 `absPath` 去重」；这样 Windows 上 `C:\Foo` 与 `c:\foo` 不会被当成两份。
+4. `MAX_NESTED_INSTRUCTION_CHARS` 与截断指路句**没有从包门面导出**（名字表里没有它们）；02 的
+   `smoke-instructions-nested` 若要在夹具里断言「只有开头 + 指路那一句」，按 40,000 与
+   `[... truncated: use the read tool to read the rest of <absPath>]` 的字面断言，或把常量加进导出面
+   （那会改本票的名字表，建议不加）。
+5. 02 消费口：`InstructionsManager.instructionsBelow(cwd, absPaths, new Set(session.loadedInstructions))`
+   返回 `NestedInstruction[]`（顺序即落账顺序）；`SessionManager.recordInstructionLoaded` 归 02 写；
+   `sessionStore.recordInstructionLoaded(absJsonl, { absPath, text })` 已可用。
+6. 「同一批去重」在本票只保证「同一批里同一目录/同一文件只进一次」（`instructionsBelow` 的 `seen`）；
+   跨批的「已加载」判定仍由 02 把 `session.loadedInstructions` 递进来。
+

@@ -32,7 +32,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { readdir, readFile, rm, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 // 实现消费 domain 声明的端口与词汇（infra → domain 是允许的边）：错误种类、格式版本、路径语义，
 // 以及施加半要用的共享政策与文案（标签对、截短界、清空通知、标题截短），还有项目指示与技能的位置
@@ -50,6 +50,7 @@ import {
 	clearedToolResultText,
 	EMPTY_USAGE_SUMMARY,
 	GLOBAL_SKILLS_DIR,
+	nestedInstructionOf,
 	PROJECT_INSTRUCTION_FILES,
 	PROJECT_SKILLS_DIR,
 	SKILL_FILE_NAME,
@@ -77,6 +78,7 @@ import type {
 	AgentFileStoreOptions,
 	ClearToolResultJson,
 	CompactionJson,
+	InstructionJson,
 	LeafJson,
 	MessageJson,
 	JsonIndex,
@@ -113,6 +115,10 @@ function isLeafJson(sessionJson: SessionJson): sessionJson is LeafJson {
 
 function isUsageJson(sessionJson: SessionJson): sessionJson is UsageJson {
 	return sessionJson.type === "usage";
+}
+
+function isInstructionJson(sessionJson: SessionJson): sessionJson is InstructionJson {
+	return sessionJson.type === "instruction";
 }
 
 /** 解析一行 JSONL，失败返回 null：一行读不了不能让 session 其余部分也读不了。 */
@@ -567,9 +573,9 @@ function projectedJsons(chain: SessionJson[]): SessionJson[] {
  * 把一行被选中的行投影成模型看到的消息。
  *
  * 压缩行代表它替换掉的一切：只有摘要，投影成它所代表的 user turn，并包上 `compactionSummaryOf`
- * 认得的标签——发给 provider 的是 user 消息，所以会话记录用这个形状携带摘要。其他行种类都是
- * 状态而非对话，不贡献任何东西。system prompt 不在其中：它每次请求都从设置和活的工具集重建，所以
- * 没有行需要携带它。
+ * 认得的标签——发给 provider 的是 user 消息，所以会话记录用这个形状携带摘要。懒加载行同理贡献一条
+ * user 消息（正文已带 `<system-reminder>` 外框），也不挂行 id。其他行种类都是纯状态，不贡献任何东西。
+ * system prompt 不在其中：它每次请求都从设置和活的工具集重建，所以没有行需要携带它。
  */
 function jsonToMessages(sessionJson: SessionJson): Message[] {
 	if (isMessageJson(sessionJson)) {
@@ -596,6 +602,16 @@ function jsonToMessages(sessionJson: SessionJson): Message[] {
 					text: `${COMPACTION_SUMMARY_PREFIX}${sessionJson.summary}${COMPACTION_SUMMARY_SUFFIX}`,
 				},
 			],
+			timestamp: new Date(sessionJson.timestamp).getTime(),
+		};
+		return [message];
+	}
+	if (isInstructionJson(sessionJson)) {
+		// 懒加载行（第七种）与压缩行同一先例：它是状态的投影，不是一条消息行——所以正文原样交给
+		// 模型、消息上没有 `id`。外框与标题由 domain 拼好写在 `text` 里，这里不认识 `<system-reminder>`。
+		const message: Message = {
+			role: "user",
+			content: [{ type: "text", text: sessionJson.text }],
 			timestamp: new Date(sessionJson.timestamp).getTime(),
 		};
 		return [message];
@@ -649,7 +665,12 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 
 	const messageList: Message[] = [];
 	const stamps: number[] = [];
+	// 「哪些懒加载指示已经加载过」是推导量（ADR-0101）：它从**施加过投影**的同一批行折出来，链序、
+	// 压缩切口之后。于是分支切走时它自然变短，压缩折掉之后它同样变短，fork 随日志继承，resume 重放
+	// 即恢复——不为它新增任何持久字段。
+	const loadedInstructions: string[] = [];
 	for (const json of projectedJsons(chain)) {
+		if (isInstructionJson(json)) loadedInstructions.push(json.absPath);
 		for (const message of jsonToMessages(json)) {
 			messageList.push(message);
 			stamps.push(Date.parse(json.timestamp));
@@ -674,11 +695,11 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 		}
 	}
 
-	// 标题回落：活跃链第一条「shortenTitle 后非空」的 user 消息原文。压缩检查点按形状是 user
-	// turn，按说话者不是——靠标签而不是靠 role 识别它。
+	// 标题回落：活跃链第一条「shortenTitle 后非空」的 user 消息原文。压缩检查点与懒加载行按形状都是
+	// user turn，按说话者不是——靠标签而不是靠 role 识别它们。
 	let firstUserText: string | undefined;
 	for (const message of messageList) {
-		if (message.role !== "user" || compactionSummaryOf(message) !== undefined) continue;
+		if (message.role !== "user" || compactionSummaryOf(message) !== undefined || nestedInstructionOf(message)) continue;
 		const text = extractTextContent(message);
 		if (text.length > 0 && shortenTitleFallback(text)) {
 			firstUserText = text;
@@ -694,6 +715,7 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 		usage: usageSummary,
 		...(firstUserText === undefined ? {} : { firstUserText }),
 		lastStamp,
+		loadedInstructions,
 	};
 }
 
@@ -1366,6 +1388,19 @@ export class AgentFileStore implements AgentRepository {
 		} satisfies UsageJson));
 	}
 
+	recordInstructionLoaded(absJsonl: string, record: { absPath: string; text: string }): SessionLedgerView {
+		// 第七种状态行（ADR-0101）：挂在当前叶子之下、推进叶子——位置就是行在链上的位置，所以投影
+		// 出来天然落在触发它的工具结果之后。外框已经在 `text` 里，这里不认识那个标签。
+		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
+			type: "instruction",
+			id: jsonId,
+			parentId,
+			timestamp,
+			absPath: record.absPath,
+			text: record.text,
+		} satisfies InstructionJson));
+	}
+
 	/** 状态行的共同写法：生成 id、挂在当前叶子之下、追加、把新行补进这份重放、返回重投影视图。 */
 	private recordStateJson(
 		absJsonl: string,
@@ -1533,6 +1568,42 @@ export class AgentFileStore implements AgentRepository {
 		for (const absDirectory of ancestorsRootFirst(cwd)) {
 			for (const relativePath of PROJECT_INSTRUCTION_FILES) {
 				const absPath = join(absDirectory, relativePath);
+				const info = await stat(absPath).catch(() => undefined);
+				if (!info?.isFile() || info.size > MAX_PROJECT_INSTRUCTION_BYTES) continue;
+				const content = await readFile(absPath, "utf8").catch(() => undefined);
+				if (content === undefined || content.trim().length === 0) continue;
+				projectInstructionFileList.push({ absPath, content: content.trim() });
+			}
+		}
+		return projectInstructionFileList;
+	}
+
+	async collectBelow(cwd: string, absDirectory: string): Promise<ProjectInstructionFile[]> {
+		// 边界先判：严格在 `cwd` 之下（不是它自己、不在它外面、也不是跨盘）。`relative` 在 Windows
+		// 上按不区分大小写的口径算公共前缀，与 `absPathKey` 的方向一致；`..` 开头即「在外面」。
+		const absCwd = resolvePath(cwd);
+		const absStart = resolvePath(absDirectory);
+		const rel = relative(absCwd, absStart);
+		if (rel.length === 0 || rel.startsWith("..") || isAbsolute(rel)) return [];
+		// 不是一个目录也没有「目录链」可走（调用方递的是文件所在目录，这一条是契约的防御半）。
+		const startInfo = await stat(absStart).catch(() => undefined);
+		if (!startInfo?.isDirectory()) return [];
+
+		// 目录链由深到浅：absDirectory 自己、父目录……直到 cwd 之前那一层（不含 cwd，它属于启动集）。
+		const directories: string[] = [];
+		let absCurrent = absStart;
+		while (absPathKey(absCurrent) !== absPathKey(absCwd)) {
+			directories.push(absCurrent);
+			const absParent = dirname(absCurrent);
+			if (absParent === absCurrent) return [];
+			absCurrent = absParent;
+		}
+		directories.reverse();
+
+		const projectInstructionFileList: ProjectInstructionFile[] = [];
+		for (const absEach of directories) {
+			for (const relativePath of PROJECT_INSTRUCTION_FILES) {
+				const absPath = join(absEach, relativePath);
 				const info = await stat(absPath).catch(() => undefined);
 				if (!info?.isFile() || info.size > MAX_PROJECT_INSTRUCTION_BYTES) continue;
 				const content = await readFile(absPath, "utf8").catch(() => undefined);
