@@ -10,7 +10,7 @@ import { MuxClient } from "../packages/web/src/client.ts";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { reduceEnd, initialState, reduce } from "../packages/web/src/state.ts";
 import type { ChannelState, MuxHandlers, MuxOptions, MuxSocket, MuxSocketFactory, MuxTimers, ViewState } from "../packages/web/src/types.ts";
-import type { ServerMessage, SessionPhase, SessionRow, SessionSnapshot } from "@my-agent/domain";
+import { EMPTY_USAGE, type ServerMessage, type SessionPhase, type SessionRow, type SessionSnapshot } from "@my-agent/domain";
 
 let failures = 0;
 
@@ -123,7 +123,7 @@ function snapshot(sessionId: string, sessionPhase: SessionPhase = "idle"): Sessi
 		phase: sessionPhase,
 		queued: [],
 		retryAttempt: 0,
-		usage: { totalTokens: 0, uncachedInput: 0, cacheRead: 0, output: 0, contextTokens: 0, contextWindow: 1000 },
+		usage: { ...EMPTY_USAGE, contextWindow: 1000 },
 		pendingApprovals: [],
 		resumable: false,
 	};

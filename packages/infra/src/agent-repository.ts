@@ -68,6 +68,7 @@ import {
 	type SessionRecord,
 	type Skill,
 	type Usage,
+	type UsageSummary,
 	UnknownSessionError,
 } from "@my-agent/domain";
 // 类型之家（2026-11-29 自本文件拆出）：构造 options 与账本的行词汇都住 ./types.ts，实现这里只
@@ -664,10 +665,10 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 
 	let lastStamp = 0;
 	// 用量按整份文件、文件序在重放里折好（端口契约）：切走的分支、压缩之前、摘要调用与 usage 行都算。
-	let usage = EMPTY_USAGE_SUMMARY;
+	let usageSummary: UsageSummary = { ...EMPTY_USAGE_SUMMARY };
 	for (const json of jsons) {
-		const usageRecord = jsonUsage(json);
-		if (usageRecord) usage = addUsageSummary(usage, usageRecord);
+		const usage = jsonUsage(json);
+		if (usage) usageSummary = addUsageSummary(usageSummary, usage);
 		if (isMessageJson(json) && typeof json.message.timestamp === "number" && json.message.timestamp > lastStamp) {
 			lastStamp = json.message.timestamp;
 		}
@@ -690,7 +691,7 @@ function projectView(jsons: SessionJson[], leafId: string | null): SessionLedger
 		stamps,
 		leafId,
 		...(checkpointJsonId === undefined ? {} : { checkpointRowId: checkpointJsonId }),
-		usage,
+		usage: usageSummary,
 		...(firstUserText === undefined ? {} : { firstUserText }),
 		lastStamp,
 	};

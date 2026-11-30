@@ -46,6 +46,34 @@
    被切走的分支、压缩之前、压缩摘要那次调用、`usage` 行都算。domain 不再遍历；`usage` 行仍支持
    （本构建没有写入方，读者与端口契约还在）。
 
+## 被取代的是什么
+
+- **0035 的视图形状里「usage 事实清单」那一半。** `SessionLedgerView.usageRecords: Usage[]` 与
+  `Session.usageRecords` 一起退场，视图与袋改带一份 `usage: UsageSummary`——它不再是「每条 usage 的
+  事实」，而是「整份文件折好的一笔」。
+- **`sessionUsage` 的求和遍历。** `agent.ts` 里那个把 `usageRecords` 逐项求和、再从活跃分支最后一条
+  assistant 消息补 `contextTokens` 的函数不再遍历明细：折算在 infra 的 `projectView` 重放时完成，
+  domain 只在汇总上补 `contextTokens` / `contextWindow` 两个上下文值。
+- **状态行的本地求和函数。** 窗口不再从明细数组自己求和，`usage` 字段直接可读；它在 `turn_end` 上
+  增量折 assistant 消息、由 `status` 帧对齐的行为不变，变的是数字的来源（线上字段见「后果」）。
+
+## 没有被取代的
+
+- **账本下沉存储（0035 决定 1 / 2）。** 视图仍是重放的产物，记录动词仍返回重投影后的视图，infra 仍是
+  唯一碰文件的一侧。
+- **施加半只有一个家（0035 决定 3）。** 投影、截短 / 清空、压缩切口的施加仍全在 infra 的
+  `projectView` 与记录动词里，domain 没有第二份投影。
+- **视图整体替换袋（0035 决定 4、0013）。** `fillSession` / `adoptView` 仍整体替换，袋仍是每次操作
+  现开的重放。
+- **「usage 记账按整份文件、不按分支」的口径。** 被切走的分支、压缩之前、摘要那次调用与 `usage` 行
+  都算——折成汇总时一个不漏。
+- **盘上 `.jsonl` 的行格式与版本号。** `usageRecords` 是重放的产物，不是存下来的东西；`usage` 行种类、
+  消息行上的 `usage` 原样保留，旧会话照常打开、重放时重新折一遍。
+- **消息级 `Usage` 的字段。** `cost` / `cacheWrite` / `cacheWrite1h` / `reasoning` 仍按 provider 原样
+  存，只是不再进汇总；`addUsageSummary` 读的就是它们。
+- **`SessionRow` 仍然不带 token。** 侧栏行一个用量字段都没有，这次也没有加。
+- **压缩触发仍用字符估算、不看 usage。** `shouldCompact` 的触发线与预算与 `UsageSummary` 无关。
+
 ## 后果
 
 - **线协议换字段。** `SessionSnapshot.usage` 删掉 `input` / `cacheWrite` / `cost`，加上 `uncachedInput` /
