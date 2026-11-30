@@ -123,7 +123,7 @@ function snapshot(sessionId: string, sessionPhase: SessionPhase = "idle"): Sessi
 		phase: sessionPhase,
 		queued: [],
 		retryAttempt: 0,
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, contextWindow: 1000 },
+		usage: { totalTokens: 0, uncachedInput: 0, cacheRead: 0, output: 0, contextTokens: 0, contextWindow: 1000 },
 		pendingApprovals: [],
 		resumable: false,
 	};
