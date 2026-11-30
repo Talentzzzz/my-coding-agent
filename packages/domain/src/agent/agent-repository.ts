@@ -255,14 +255,16 @@ export interface AgentRepository {
 	writeIfAbsent(absPath: string, text: string): boolean;
 
 	// ── 项目指示收集（ADR-0031 端口化、ADR-0032 随 prompt 子包并入、ADR-0038 归 instructions 子包）
-	// ──prompt 装配对磁盘只认这个动词：system prompt 在每次运行开始之前经它收一次项目指示文件。
+	// ── 请求装配对磁盘只认这个动词：每次运行开始之前经它收一次项目指示文件，折成请求开头那条 user
+	// ── 消息（ADR-0096）。
 	/**
 	 * 收集作用于一个工作目录的项目指示文件。
 	 *
 	 * 认哪些名字由 domain 的 `PROJECT_INSTRUCTION_FILES` 决定（AGENTS.md / CLAUDE.md / GEMINI.md /
-	 * .cursorrules / .github/copilot-instructions.md，ADR-0038）——实现按那份清单逐目录找，不自己
-	 * 发明名字。遍历从 `cwd` 向上爬到文件系统根，返回顺序为根先、最近的后——拼装 prompt
-	 * 时后到的条目盖过先前的。单个文件过大或读不出来时静默跳过；内容已 trim，空文件不进结果。
+	 * .cursorrules / .github/copilot-instructions.md，ADR-0038）——实现按那份清单找，不自己发明名字。
+	 * **只读 `cwd` 这一层，不向祖先爬**：这是刻意的收窄（2026-11-30），规则来源可预测，请求开头那条
+	 * 检查点的位置也因此恒定；子目录 / 路径限定规则不在范围内。返回顺序是清单的先后。单个文件过大或
+	 * 读不出来时静默跳过；内容已 trim，空文件不进结果。技能不受影响：`collectSkills` 仍按祖先收集。
 	 */
 	collect(cwd: string): Promise<ProjectInstructionFile[]>;
 
