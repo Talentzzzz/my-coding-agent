@@ -14,6 +14,10 @@
 `sessionState`（147 处），`SessionRecord` 类型的参数叫 `sessionRecord`。`live` 只剩散文里的概念词
 「live 半」。决定 4 的槽名以这条为准。
 
+名字再改（2026-12-01，[0102](0102-event-outlet-renamed.md)）：决定 3 举的 `emitEvent(sessionId, event)` /
+`emitQueueUpdate(sessionId, live)` / `emitConfigChanged(sessionId, changes)` 已改名 `publishEvent` /
+`publishQueueUpdate` / `publishConfigChanged`。决定 3 说的是「哪些方法显式收 id」，不随名字变；其余照旧。
+
 ## 背景
 
 从 0013 起，表里的值是一层壳 `AgentState = { sessionId, live }`：外面那张 `Map` 拿 id 当键，壳里再存

@@ -46,7 +46,7 @@ interface AgentInternals {
 	 * 一批工具调用的执行上下文（ADR-0089）：声明面、cwd、审批映射与事件出口由编排层打包。
 	 *
 	 * 冒烟造一只不进表的 live 半与这次练习的账本，用本方法拿到与生产同形的上下文——事件仍经
-	 * `dispatchEvent` 落账，只是没有一次运行在驱动。
+	 * `handleEvent` 落账，只是没有一次运行在驱动。
 	 */
 	toolBatchOf(
 		sessionState: SessionState,

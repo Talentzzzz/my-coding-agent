@@ -51,9 +51,10 @@ ADR-0082）与项目指示那一块（`string | undefined`，入口在循环之�
 那只数组本身——落账即入窗，压缩由 `prepareRequest` 把窗口指向新视图（ADR-0081）；起点消息由入口
 `startRun` 写与回显，循环不认识任何起点（`RunStart` 的三变体在入口就被兑现，ADR-0079、ADR-0080、ADR-0093）。全部
 是纯数据：没有方法、没有回调。同一条规则往下走一层：循环自己调用的流读取也只收会话状态、账本与
-这次调用的值，事件由它自己调 `this.dispatchEvent`——没有 sink 值在方法之间旅行（ADR-0083）。工具批
-与恢复遍已迁往工具服务（ADR-0089）：循环只把本批的声明面、cwd、审批映射、signal 与事件出口打包成
-一只 `ToolBatchContext` 递过去，`emit` 闭包仍落回 `this.dispatchEvent`，所以账本与扇出没有第二处。
+这次调用的值，事件由它自己调 `this.handleEvent`——没有 sink 值在方法之间旅行（ADR-0083，改名见
+ADR-0102）。工具批与恢复遍已迁往工具服务（ADR-0089）：循环只把本批的声明面、cwd、审批映射、signal
+与事件出口打包成一只 `ToolBatchContext` 递过去，它的 `handleEvent` 仍落回唯一的 `this.handleEvent`，
+所以账本与扇出没有第二处。
 运行要用的服务是 `Agent` 自己；清零、登记、收尾、prompt 折叠、恢复遍的调用点与起点的写和回显都在运行
 入口 `startRun`（ADR-0093），顺序是恢复遍 → prompt 折叠 → 起点消息——只有**请求**才需要的材料最后折
 （ADR-0095）；其余派生由循环开头从 `this` 与会话状态上现取一次、整轮冻结（ADR-0069 语义不变）。

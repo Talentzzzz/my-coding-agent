@@ -8,7 +8,7 @@
 // ——这正是让一个实例服务所有 session 的原因。
 //
 // 批执行同样不持有会话：一次批的声明面、cwd、审批映射、abort 信号与事件出口由引擎打包成
-// `ToolBatchContext` 随调用抵达。事件仍经编排层的 `dispatchEvent` 落账并扇出（ADR-0083），本类
+// `ToolBatchContext` 随调用抵达。事件仍经编排层的 `handleEvent` 落账并扇出（ADR-0083），本类
 // 只决定发什么，不决定发给谁；审批映射也由引擎现读、整批共用。
 
 import type {
@@ -334,7 +334,7 @@ export class ToolManager {
 	// ---------------------------------------------------------------------------- 批执行
 	//
 	// 三个入口收同一只 `ToolBatchContext`：引擎把「这一批用哪份声明面、在哪个 cwd、按哪张审批
-	// 映射、事件往哪发」打包递进来，本类只做工具侧的决定。会话状态、账本与 `dispatchEvent` 都留在
+	// 映射、事件往哪发」打包递进来，本类只做工具侧的决定。会话状态、账本与 `handleEvent` 都留在
 	// 编排层，所以这个类仍然不认会话（ADR-0089）。
 
 	/**
@@ -346,7 +346,7 @@ export class ToolManager {
 	async failToolCalls(toolCalls: readonly ToolCall[], batch: ToolBatchContext): Promise<ExecutedToolCallBatch> {
 		const toolResultMessageList: ToolResultMessage[] = [];
 		for (const toolCall of toolCalls) {
-			await batch.emit({
+			await batch.handleEvent({
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
@@ -362,7 +362,7 @@ export class ToolManager {
 				details: {},
 				isError: true,
 			};
-			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.emit));
+			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.handleEvent));
 		}
 		return { messages: toolResultMessageList };
 	}
@@ -437,7 +437,7 @@ export class ToolManager {
 		const toolResultMessageList: ToolResultMessage[] = [];
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			await batch.emit({
+			await batch.handleEvent({
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
@@ -448,7 +448,7 @@ export class ToolManager {
 				createErrorToolResult(
 					`Tool call "${toolCall.name}" was not executed: another call in the same batch could not run (${failedToolNameList.join(", ")}). Re-issue the batch once the arguments are valid.`,
 				);
-			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.emit));
+			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.handleEvent));
 		}
 		return toolResultMessageList;
 	}
@@ -495,7 +495,7 @@ export class ToolManager {
 
 		// 第一段：被提示的运行整批补上结果（ADR-0094）。它与下面的作废、否决同形：一条都不执行，
 		// 每个调用都得到一句说清它没跑过的话。判定先于答案，因为被提示的运行根本没有答案。
-		if (prompted) return { messages: await this.closeBatchAsUnanswered(dangling, batch.emit) };
+		if (prompted) return { messages: await this.closeBatchAsUnanswered(dangling, batch.handleEvent) };
 
 		// 第二段：否决优先。一条 deny 关掉整批，grant 的也不执行（ADR-0090 决定 4）。
 		const deniedToolCallList = dangling.filter((toolCall) => answers[toolCall.id]?.approved === false);
@@ -508,7 +508,7 @@ export class ToolManager {
 				const text = deniedToolCallIds.has(toolCall.id)
 					? (answers[toolCall.id]?.reason ?? `The user denied permission to run ${toolCall.name}.`)
 					: `Tool call "${toolCall.name}" was not executed: the batch was vetoed because "${deniedToolNameList.join(", ")}" was denied.`;
-				toolResultMessageList.push(await this.synthesizeToolResult(toolCall, text, batch.emit));
+				toolResultMessageList.push(await this.synthesizeToolResult(toolCall, text, batch.handleEvent));
 			}
 			return { messages: toolResultMessageList };
 		}
@@ -519,7 +519,7 @@ export class ToolManager {
 			(toolCall) => gated(toolCall) && answers[toolCall.id] === undefined,
 		);
 		if (!resume && hasUnansweredGatedToolCall) {
-			return { messages: await this.closeBatchAsUnanswered(dangling, batch.emit) };
+			return { messages: await this.closeBatchAsUnanswered(dangling, batch.handleEvent) };
 		}
 
 		// 第四段：纯「继续」仍被闸着——整批重新停驻，与活跃批的停驻同一个出口（ADR-0070）。
@@ -540,14 +540,14 @@ export class ToolManager {
 		const toolResultMessageList: ToolResultMessage[] = [];
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			await batch.emit({
+			await batch.handleEvent({
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
 				args: toolCall.arguments,
 			});
 			const result = await this.executePreparedToolCall(prepared, batch);
-			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.emit));
+			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.handleEvent));
 		}
 		return { messages: toolResultMessageList };
 	}
@@ -560,7 +560,7 @@ export class ToolManager {
 	 */
 	private async closeBatchAsUnanswered(
 		dangling: readonly ToolCall[],
-		emit: ToolBatchContext["emit"],
+		handleEvent: ToolBatchContext["handleEvent"],
 	): Promise<ToolResultMessage[]> {
 		const toolResultMessageList: ToolResultMessage[] = [];
 		for (const toolCall of dangling) {
@@ -568,7 +568,7 @@ export class ToolManager {
 				await this.synthesizeToolResult(
 					toolCall,
 					`Tool call "${toolCall.name}" was left unanswered: the run that issued it ended before a result landed. Issue the call again if it is still needed.`,
-					emit,
+					handleEvent,
 				),
 			);
 		}
@@ -587,7 +587,7 @@ export class ToolManager {
 
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			await batch.emit({
+			await batch.handleEvent({
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
@@ -596,7 +596,7 @@ export class ToolManager {
 
 			const result = await this.executePreparedToolCall(prepared, batch);
 
-			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.emit));
+			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.handleEvent));
 
 			if (batch.signal?.aborted) {
 				break;
@@ -625,7 +625,7 @@ export class ToolManager {
 		const startedToolCallList: PreparedToolCall[] = [];
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			await batch.emit({
+			await batch.handleEvent({
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
@@ -642,7 +642,7 @@ export class ToolManager {
 				const result = batch.signal?.aborted
 					? createErrorToolResult("Operation aborted")
 					: await this.executePreparedToolCall(prepared, batch);
-				await batch.emit({
+				await batch.handleEvent({
 					type: "tool_execution_end",
 					toolCallId: toolCall.id,
 					toolName: toolCall.name,
@@ -655,8 +655,8 @@ export class ToolManager {
 
 		// 3. 按调用顺序补发消息对。
 		for (const toolResultMessage of toolResultMessageList) {
-			await batch.emit({ type: "message_start", message: toolResultMessage });
-			await batch.emit({ type: "message_end", message: toolResultMessage });
+			await batch.handleEvent({ type: "message_start", message: toolResultMessage });
+			await batch.handleEvent({ type: "message_end", message: toolResultMessage });
 		}
 
 		return { messages: toolResultMessageList };
@@ -779,9 +779,9 @@ export class ToolManager {
 	private async emitToolResult(
 		toolCall: ToolCall,
 		result: ToolResult<unknown>,
-		emit: ToolBatchContext["emit"],
+		handleEvent: ToolBatchContext["handleEvent"],
 	): Promise<ToolResultMessage> {
-		await emit({
+		await handleEvent({
 			type: "tool_execution_end",
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
@@ -789,8 +789,8 @@ export class ToolManager {
 			isError: result.isError === true,
 		});
 		const toolResultMessage = createToolResultMessage(toolCall, result);
-		await emit({ type: "message_start", message: toolResultMessage });
-		await emit({ type: "message_end", message: toolResultMessage });
+		await handleEvent({ type: "message_start", message: toolResultMessage });
+		await handleEvent({ type: "message_end", message: toolResultMessage });
 		return toolResultMessage;
 	}
 
@@ -798,15 +798,15 @@ export class ToolManager {
 	private async synthesizeToolResult(
 		toolCall: ToolCall,
 		text: string,
-		emit: ToolBatchContext["emit"],
+		handleEvent: ToolBatchContext["handleEvent"],
 	): Promise<ToolResultMessage> {
-		await emit({
+		await handleEvent({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 			args: toolCall.arguments,
 		});
-		return this.emitToolResult(toolCall, createErrorToolResult(text), emit);
+		return this.emitToolResult(toolCall, createErrorToolResult(text), handleEvent);
 	}
 
 	/**

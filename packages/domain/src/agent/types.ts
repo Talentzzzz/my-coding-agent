@@ -2206,7 +2206,8 @@ export interface ToolManagerOptions {
  *
  * 批的每一项都会随请求或运行变化，所以都随实参抵达，不存进表：声明面是本轮请求的投影（判活的
  * 结果由引擎给定）、cwd 是本会话的执行基准、审批映射由引擎现读一次、signal 是这次运行的
- * abort。`emit` 是引擎的事件出口——工具服务只构造事件，不落账、不扇出，所以它仍然不认会话。
+ * abort。`handleEvent` 是引擎的事件出口，与它最终落到的方法同名（ADR-0102）——工具服务只构造事件，
+ * 不落账、不扇出，所以它仍然不认会话。
  *
  * 审批映射整批共用而不是逐调用重读：它是会话的设置，同一批里不会变；恢复遍也按这个口径一次
  * 读够（原来逐调用重放账本，现在一次）。
@@ -2220,8 +2221,8 @@ export interface ToolBatchContext {
 	approval: Record<string, boolean>;
 	/** 这次运行的 abort signal。 */
 	signal: AbortSignal | undefined;
-	/** 事件出口：引擎的 `dispatchEvent`——落账与扇出仍归编排层（ADR-0083）。 */
-	emit: (agentEvent: AgentEvent) => Promise<void>;
+	/** 事件出口：引擎的 `handleEvent`——落账与扇出仍归编排层（ADR-0083）。 */
+	handleEvent: (agentEvent: AgentEvent) => Promise<void>;
 }
 
 /** 一批调用的产物：落到账本的消息，以及审批是否挂起了这一批。 */

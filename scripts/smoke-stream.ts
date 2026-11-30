@@ -254,7 +254,7 @@ try {
 
 	rig.transport.setResponses([fakeAssistantMessage("never lands")]);
 	check("the prompt was accepted", (await prompt(rig.url, watchedId, "this run will fail")) === 202);
-	// 落盘被破坏 = 报告失败的正常路（合成 assistant 消息的 emit）也断了：编排层的 publishFailure
+	// 落盘被破坏 = 报告失败的正常路（合成 assistant 消息那一步）也断了：编排层的 publishFailure
 	// 直接推一帧给订阅者（ADR-0056）——观看中的流收到它，不需要任何人转述，也没有日志的份。
 	check("the failure was announced on the lane", await until(() => wire.items(watchedId).some((message) => message.type === "error"), 10_000), JSON.stringify(wire.items(watchedId).map((message) => message.type)));
 	check("the lane was told the run was over", await waitSettled(wire, watchedId));

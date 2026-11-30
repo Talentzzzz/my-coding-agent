@@ -383,7 +383,7 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 	// 写事件与结果，只是没有编排层、也没有一次 run。练习只断言落下的结果消息，不观察事件流。
 	const recoverState = internals.sessionStateOf(bagOf(agent));
 	// 恢复遍本身归工具服务（ADR-0089）：声明面、cwd、审批映射与事件出口由编排层的上下文打包，
-	// 探针拿到的 `toolBatchOf` 与生产是同一条路——事件仍经 `dispatchEvent` 落账，只是没有一次 run。
+	// 探针拿到的 `toolBatchOf` 与生产是同一条路——事件仍经 `handleEvent` 落账，只是没有一次 run。
 	type RecoverArgs = Parameters<ToolManager["recoverPendingToolCalls"]>;
 	const recover = (
 		sessionState: SessionState,

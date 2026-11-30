@@ -34,6 +34,13 @@
 存在——工具执行中途没有要转发的东西，`executePreparedToolCall` 只剩一次 `Tool.execute` 与一个 `catch`。
 「出口只有 `this.dispatchEvent`」与「没有第二份落盘/扇出」仍然成立，且现在少了一条要跨边界转发的事件。
 
+注记（2026-12-01，[0102](0102-event-outlet-renamed.md)）：名字改了，决定没变。决定 3 点名的
+`Agent.dispatchEvent`（连同本篇其余各处的 `this.dispatchEvent`）现在叫 **`Agent.handleEvent`**；出口随批
+的那个 `ToolBatchContext.emit` 字段也一并改名 **`ToolBatchContext.handleEvent`**（与落点同名）；
+`emitEvent` / `emitQueueUpdate` / `emitConfigChanged` 改名 `publishEvent` / `publishQueueUpdate` /
+`publishConfigChanged`。**「事件出口只有一个」「没有第二份落盘 / 扇出」仍然成立**——换的是名字，落账、
+扇出与投影一字未动。旧名 → 新名的对照表在 0102。
+
 ## 背景
 
 0082 落地之后，事件出口还剩五处不直接：`runFromStart` 一处、`runLoop` 两处（`streamAssistantResponse`

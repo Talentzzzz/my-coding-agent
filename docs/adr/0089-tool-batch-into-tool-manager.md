@@ -32,6 +32,11 @@
 决定 5 里的 `appendableTextOf`、决定 6 里的 `ToolUpdateSink` 三个名字随工具进度上报一起删除——工具执行
 不再有中途帧。批的三个入口、`ToolBatchContext`、`PreparedToolCall` 与其余私有步骤都不变。
 
+**2026-12-01 注（[0102](0102-event-outlet-renamed.md)）**：决定 2 的形状里 `emit(agentEvent)` 字段改名
+**`handleEvent(agentEvent)`**，它落回的 `Agent.dispatchEvent` 改名 **`Agent.handleEvent`**——字段与落点
+同名，一次跳转就到位；决定 3 里的 `emit` 捕获同此。形状、三个入口、打包住址与「落账、`adoptAppend`、
+扇出都在那里」一字不变。原名见 0102 的改名表。
+
 ## 背景
 
 [0072](0072-tool-chain-retired.md) 把 `ToolChain` 收回 `Agent` 私有方法之后，`agent.ts` 里留下一整段

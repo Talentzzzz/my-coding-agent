@@ -281,7 +281,7 @@ try {
 	toolManager.applyToolDefaults({ bash: { defaultTimeoutMs: 60_000, maxTimeoutMs: 1_000 } });
 	const cappedBatch = await toolManager.executeToolCalls(
 		[{ type: "toolCall", id: "capped", name: "bash", arguments: { command: "echo y", timeout_ms: 1_000_000 } }],
-		{ declaredTools: [tool("bash")], cwd, approval: {}, signal: undefined, emit: async () => {} },
+		{ declaredTools: [tool("bash")], cwd, approval: {}, signal: undefined, handleEvent: async () => {} },
 	);
 	toolManager.applyToolDefaults({ bash: originalBash });
 	const cappedText = cappedBatch.messages
