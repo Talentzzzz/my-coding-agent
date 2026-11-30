@@ -6,7 +6,7 @@
 // 份。这里驱动一个会话走完全部动词（追加、压缩、截短、清空、移叶、fork、state 变更），每一步都对
 // 齐一次；顺带钉住 `load(at)` 的问法（descend 的 tip、未知 id 的两种失败、null 的空视图）与
 // 标题随首条 user 消息落进快照。不需要供应商密钥。Run with: node scripts/smoke-ledger-view.ts
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -77,6 +77,26 @@ function checkViewAligned(label: string, session: Session, sessionLedgerView: Se
 	check(label, mismatches.length === 0, mismatches.join(","));
 }
 
+/**
+ * 票 01（spec「端口契约」第一条）：消息行写盘时，行 JSON 的 `timestamp` 取**消息体自己的**
+ * `timestamp`——实现不再生成第二个时刻。按收据 id 找到那一行，比对到毫秒；夹具给消息手写的是
+ * 小时间戳（1..6），所以断言不依赖真实时钟。
+ */
+async function checkRowTimeFollowsMessage(
+	label: string,
+	absJsonl: string,
+	message: Message,
+	receipt: SessionAppendResult,
+): Promise<void> {
+	const row = (await readFile(absJsonl, "utf8"))
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => JSON.parse(line) as { type: string; id: string; timestamp?: string })
+		.find((json) => json.type === "message" && json.id === receipt.id);
+	const expected = new Date(message.timestamp).toISOString();
+	check(label, row?.timestamp === expected, `行 ${row?.timestamp} vs 消息 ${expected}`);
+}
+
 /** 袋的设置半与快照读半的对齐：`stateOf` 重建的扁平字段就是盘上那份。 */
 function checkStateAligned(label: string, session: Session, sessionRecord: SessionRecord): void {
 	const rebuilt = sessionManager.getState(session);
@@ -86,9 +106,13 @@ function checkStateAligned(label: string, session: Session, sessionRecord: Sessi
 try {
 	process.stdout.write("the bag is the replay\n");
 	const session = sessionManager.createSession(root);
-	const first = sessionManager.appendMessage(session, userMessage("第一问", 1));
-	sessionManager.appendMessage(session, assistantMessage("第一答", 2));
-	const answered = sessionManager.appendMessage(session, {
+	const firstQuestion = userMessage("第一问", 1);
+	const first = sessionManager.appendMessage(session, firstQuestion);
+	await checkRowTimeFollowsMessage("诞生那一行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, firstQuestion, first);
+	const firstAnswer = assistantMessage("第一答", 2);
+	const firstAnswerReceipt = sessionManager.appendMessage(session, firstAnswer);
+	await checkRowTimeFollowsMessage("追加那一行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, firstAnswer, firstAnswerReceipt);
+	const bigCall: Message = {
 		role: "assistant",
 		content: [{ type: "toolCall", id: "call-big", name: "write", arguments: { path: "src/big.ts", content: "x".repeat(3_000) } }],
 		api: "t",
@@ -96,9 +120,15 @@ try {
 		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		stopReason: "toolUse",
 		timestamp: 3,
-	});
-	sessionManager.appendMessage(session, resultMessage("call-big", "write", "Created src/big.ts.", 4));
-	sessionManager.appendMessage(session, userMessage("第二问", 5));
+	};
+	const answered = sessionManager.appendMessage(session, bigCall);
+	await checkRowTimeFollowsMessage("工具调用的行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, bigCall, answered);
+	const bigResult = resultMessage("call-big", "write", "Created src/big.ts.", 4);
+	const bigResultReceipt = sessionManager.appendMessage(session, bigResult);
+	await checkRowTimeFollowsMessage("工具结果的行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, bigResult, bigResultReceipt);
+	const secondQuestion = userMessage("第二问", 5);
+	const secondQuestionReceipt = sessionManager.appendMessage(session, secondQuestion);
+	await checkRowTimeFollowsMessage("第二条 user 的行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, secondQuestion, secondQuestionReceipt);
 
 	{
 		const reopened = sessionManager.open(session.sessionId);

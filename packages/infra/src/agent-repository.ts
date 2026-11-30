@@ -1313,7 +1313,8 @@ export class AgentFileStore implements AgentRepository {
 				// 诞生被角色拒绝的追加不落盘，收据如实报告——调用方的袋照常推进，文件不动。
 				return { id: request.id, branched: false, at: Date.now(), created: false };
 			}
-			const timestamp = new Date().toISOString();
+			// 消息行的行时间取消息体自己的时间：写盘不盖第二个时刻（端口契约的那条二分）。
+			const timestamp = new Date(message.timestamp).toISOString();
 			const messageJson: MessageJson = { type: "message", id: request.id, parentId: null, timestamp, message: storedMessage };
 			this.holdingFileKey(absPathKey(resolved), id, () => {
 				this.createPairFiles(resolved, [messageJson], request.record);
@@ -1328,7 +1329,7 @@ export class AgentFileStore implements AgentRepository {
 			// 分支裁决在追加之前：原始孩子数（leaf 记录也算）说清这次追加是不是一条新的备选。
 			const branched = parentId !== null && (index.childCounts.get(parentId) ?? 0) > 0;
 			const jsonId = index.byId.has(request.id) ? freshJsonId(index.byId) : request.id;
-			const timestamp = new Date().toISOString();
+			const timestamp = new Date(message.timestamp).toISOString();
 			const messageJson: MessageJson = { type: "message", id: jsonId, parentId, timestamp, message: storedMessage };
 			appendFileSync(resolved, `${JSON.stringify(messageJson)}\n`);
 			return { id: messageJson.id, branched, at: Date.parse(timestamp), created: false };
