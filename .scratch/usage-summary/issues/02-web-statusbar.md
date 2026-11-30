@@ -1,7 +1,7 @@
 # 02 窗口：状态行读汇总字段，不再自己求和
 
 Type: task
-Status: ready
+Status: done
 Blocked by: 01
 
 ## 目标（一句话）
@@ -65,4 +65,52 @@ node scripts/smoke-projection.ts
 - 收尾：`Status: done`，`## 结果` 记改动、命令、exit code、与票面的偏差。
 
 ## 结果
+
+改动全部在 `packages/web/src/render/statusbar.ts`（13 insertions / 28 deletions）：
+
+- `:45-50` total 席位：读 `usage.totalTokens`；tooltip 改成 `<uncachedInput> uncached input, <cacheRead> read
+  from cache, <output> output`，`written` 那行删除。
+- `:52,57-63` cache 席位：读 `usage.cacheHitRate`（缺席仍是 `cache —`）；tooltip 分母走 `promptTokens()`，
+  文案 `<cacheRead> read, <uncachedInput> uncached`，`fresh` / `written` 都不再出现。
+- `:65-73` context 席位与 `warn` 阈值：未动。
+- `:77-85` 删 `totalTokens()` / `cacheHitRate()` 两个本地求和函数；保留一行 `promptTokens()`
+  （`uncachedInput + cacheRead`），注释写明它是命中率的分母（票面「改动」第 3 条允许）。类文档补一句
+  「数字由 infra 在重放时折好，这里只格式化，不求和」。
+- `state.ts` / `types.ts` 零改动：`ViewState.usage` / `StatusState.usage` 都是 `UsageTotals`，随 domain
+  自动变；`EMPTY_USAGE`、`addUsage(viewState.usage, usage, contextWindow)` 的导入与调用签名不变；
+  `MessageUsage` / `usageTotal` / `messageUsageOf`（消息级 `Usage`）未动，`state.ts:882` 的
+  `usage.input + …` 属于那一片。
+- grep 自检：`statusbar.ts` 里无 `usage.input` / `usage.cacheWrite` / `cost` / `fresh` / `written`。
+
+命令与 exit code（逐条跑，smoke 未并行）：
+
+| 命令 | exit |
+| --- | --- |
+| `npx tsc -p packages/web/tsconfig.json`（改前，红） | 2 |
+| `npx tsc -p packages/web/tsconfig.json`（改后） | 2（仅票 03 两处） |
+| `npm run check` | 2（根 tsc 绿，停在 web tsc 这一棒） |
+| `node scripts/check-tokens.ts packages/web/src/tokens.css packages/web/src/style.css` | 0（137 defined / 111 referenced） |
+| `node scripts/check-layering.ts` | 0 |
+| `node scripts/smoke-mux.ts` | 0 |
+| `node scripts/smoke-projection.ts` | 1（唯一失败是票前既有那条） |
+
+`statusbar.ts` 现在读的字段：`usage.totalTokens`、`usage.cacheHitRate`、`usage.uncachedInput`、
+`usage.cacheRead`、`usage.output`、`usage.contextTokens`、`usage.contextWindow`。
+
+web tsc 剩余错误（两条，都在票 03 的地盘，未碰）：
+
+- `scripts/smoke-mux-client.ts(126,12): error TS2353: … 'input' does not exist in type 'UsageTotals'.`
+- `scripts/smoke-replay.ts(19,2): error TS2353: … 'input' does not exist in type 'UsageTotals'.`
+
+`npm run check` 的 `&&` 链在 web tsc 短路，token 审计与分层守卫因此单独跑，均 exit 0。
+
+`smoke-projection` 唯一失败：`a new root is named from the message it started with`（票前既有，非回归）。
+
+偏差：
+
+- 票面「改动」1 点名删 `totalTokens` / `cacheHitRate` 两个函数，spec 步骤 7 说三个都删；按票面第 3 条
+  保留了一行 `promptTokens()`——它已改为读 `uncachedInput + cacheRead`，不再是旧的
+  `input + cacheRead + cacheWrite` 求和，tooltip 分母用它。
+- 其余无偏差：未动 `packages/domain/**`、`packages/infra/**`、`scripts/**`、`docs/**`，未加字面颜色或
+  新 `--dsw-*` 名字。
 
