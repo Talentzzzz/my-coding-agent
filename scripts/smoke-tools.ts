@@ -1193,6 +1193,30 @@ function exerciseCheckpointBlocks(): void {
 		hugeSkillBlock,
 	);
 
+	// 技能分类按归一后的完整文件名：`MY_SKILL.md` 是普通文件，不能混进「技能」块（lead-findings 第 4 条）。
+	const lookalikeSkillMessages: Message[] = [
+		...toolExchange("lookalike", "read", "notes/MY_SKILL.md", "a notes file", 46),
+		...toolExchange("real-skill", "read", "skills/review/SKILL.md", "the real skill body", 48),
+	];
+	const lookalikeBody = buildCheckpoint({ summary, messages: lookalikeSkillMessages, budgetTokens: 20_000 });
+	const lookalikeSkills = checkpointBlockOf(lookalikeBody, "loaded-skills");
+	const lookalikeReads = checkpointBlockOf(lookalikeBody, "recent-reads");
+	check(
+		"only a path that is exactly SKILL.md belongs in the skills block",
+		countOccurrences(lookalikeSkills, "<skill ") === 1 &&
+			lookalikeSkills.includes('<skill name="review" path="skills/review/SKILL.md">') &&
+			!lookalikeSkills.includes("MY_SKILL.md"),
+		lookalikeSkills,
+	);
+	check(
+		"while a file merely ending in SKILL.md is an ordinary recent read",
+		countOccurrences(lookalikeReads, "<file ") === 1 &&
+			lookalikeReads.includes('<file path="notes/MY_SKILL.md">') &&
+			lookalikeReads.includes("a notes file") &&
+			!lookalikeReads.includes("skills/review/SKILL.md"),
+		lookalikeReads,
+	);
+
 	const crowdedSkills: Message[] = [
 		...toolExchange("skill-old", "read", "skills/older/SKILL.md", "o".repeat(2_000), 50),
 		...toolExchange("skill-new", "read", "skills/newer/SKILL.md", "n".repeat(2_000), 52),

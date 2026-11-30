@@ -143,7 +143,7 @@ interface RequestPrefix {
 |---|---|---|---|---|---|
 | `<compaction-summary>` | 模型写出的摘要正文 | — | 不截 | — | 不截（截了就是撒谎） |
 | `<user-messages>` | `role === "user"` 且 `compactionSummaryOf(message) === undefined`，`contentText` 取原文，按时间序；上一份检查点里的同名块排在新扫到的前面 | 40 条 | — | 40% | 保头尾、丢中段（至少留 2 条），留 `omitted="N"` |
-| `<loaded-skills>` | `read` / `write` / `edit` 的 `arguments.path` 以 `SKILL.md` 结尾；名字取父目录名（`\` 与 `/` 都算分隔符）。正文**只从 `read` 的结果取** | — | 5_000 token | 35% | 单条超限 → name + path（`truncated="true"`）；`write` / `edit` → name + path + 「改过、需要时重读」（`changed="true"`）；整块超量从最旧的开始降级，**不删条目** |
+| `<loaded-skills>` | `read` / `write` / `edit` 的 `arguments.path` 在**归一后**（`\` → `/`、去掉开头 `./`、合并连续 `/`）恰好是 `SKILL.md` 或以 `/SKILL.md` 结尾；名字取父目录名（裸 `SKILL.md` 回落成路径本身）。正文**只从 `read` 的结果取** | — | 5_000 token | 35% | 单条超限 → name + path（`truncated="true"`）；`write` / `edit` → name + path + 「改过、需要时重读」（`changed="true"`）；整块超量从最旧的开始降级，**不删条目** |
 | `<recent-reads>` | 同三个工具的其他文件路径；按路径字符串归一去重、取最近一次。正文同样只从 `read` 取 | 5 条（按新近度保留最新 5 条） | 4_000 token | 25% | 单条超限 → 路径 + 一行说明（`truncated="true"`）；`write` / `edit` → 路径 + `changed="true"` + 一行说明；整块超量从最旧的开始降级为路径 |
 
 - 选取只扫**被摘要段**（`messagesToSummarize`）＋上一份检查点的续传块；保留段原样还在上下文里，重复

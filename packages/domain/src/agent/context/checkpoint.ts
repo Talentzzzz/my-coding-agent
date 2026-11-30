@@ -38,9 +38,6 @@ const CHANGED_ENTRY_TEXT = "changed in this session; read it again if you need i
 /** 选取只认这三个工具：`grep` / `glob` 不指向单个文件，`bash` 不可解析（decisions §4）。 */
 const CHECKPOINT_TOOL_NAMES: ReadonlySet<string> = new Set(["read", "write", "edit"]);
 
-/** 技能靠路径约定识别：以 `SKILL.md` 结尾（含 `\` 分隔符），名字取父目录名（decisions §4）。 */
-const SKILL_FILE_SUFFIX = "SKILL.md";
-
 /**
  * 拼出检查点正文：模型摘要 + 用户原话 + 已加载技能 + 最近读过的文件。
  *
@@ -240,7 +237,7 @@ function scanExchanges(messages: readonly Message[]): { skills: LoadedSkill[]; r
 	const reads: ReadFile[] = [];
 	for (const exchange of exchangeList) {
 		const degradation = exchange.changed === true ? { changed: true } : { body: exchange.body };
-		if (exchange.path.endsWith(SKILL_FILE_SUFFIX)) {
+		if (isSkillPath(exchange.path)) {
 			skills.push({ name: skillNameOf(exchange.path), path: exchange.path, ...degradation });
 		} else {
 			reads.push({ path: exchange.path, ...degradation });
@@ -250,6 +247,19 @@ function scanExchanges(messages: readonly Message[]): { skills: LoadedSkill[]; r
 		skills: dedupeNewest(skills, (skill) => pathKeyOf(skill.path)),
 		reads: dedupeNewest(reads, (read) => pathKeyOf(read.path)),
 	};
+}
+
+/**
+ * 技能靠路径约定识别：归一后的路径恰好是 `SKILL.md` 或以 `/SKILL.md` 结尾（decisions §4）。
+ *
+ * 不按裸后缀判：`MY_SKILL.md` / `NOTSKILL.md` 只是普通文件，归到 `<loaded-skills>` 会顶着伪造的名字
+ * 混进「技能是指令」那一块。归一先用 {@link pathKeyOf}，所以 `.\skills\deploy\SKILL.md` 与
+ * `skills/deploy/SKILL.md` 判成同一条。裸 `SKILL.md` 也算技能，名字按 {@link skillNameOf} 回落成
+ * 路径本身（与今天一致）。
+ */
+function isSkillPath(path: string): boolean {
+	const key = pathKeyOf(path);
+	return key === "SKILL.md" || key.endsWith("/SKILL.md");
 }
 
 /** 技能名字 = `SKILL.md` 的父目录名；路径没有父目录时退回路径本身。 */
