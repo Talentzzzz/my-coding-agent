@@ -1,6 +1,6 @@
 # 按需加载 cwd 之下的项目指示（nested instructions）
 
-Status: ready-for-agent
+Status: done
 Type: spec
 Date: 2026-11-30
 需求人：用户（会话 cwd 下的 `CLAUDE.md` 不生效，只能在仓库根写一份 32k 的总规）
