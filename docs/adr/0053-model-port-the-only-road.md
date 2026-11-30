@@ -52,6 +52,11 @@ options)`（流式），压缩摘要走 `ModelPort.complete(request)`（一次�
    （ContextManager 摘要时 `await stream.result()`），不是端口的契约。`cacheRetention: "none"`
    从 0052 的「固定在实现内」降为**摘要调用方的实参**。取消经 signal（abort 照旧折成
    `stopReason: "aborted"` 的终局消息）、无重试循环（重试策略归引擎）两条 0052 语义原样保留。
+
+   > **2026-11-30 注记（[0100](0100-compaction-reuses-the-request-prefix.md)）**：这一条的
+   > 「`cacheRetention: "none"` 是摘要调用方的实参」只改了**值**——摘要请求今天不再传这个字段
+   > （省略即实现的缺省 `"short"`，与引擎请求一致），为的是让复用前缀的压缩请求也去读缓存。
+   > 「谁决定」没有变，选项族与本篇其余决定原样有效。
 3. **词汇半归根共享内核**：`Model` 退化为**纯记录**（config 决定的字段 + thinkingLevel + 衍生
    默认值，不持传输引用、没有 stream 方法），与 `createModel`、行 helpers（`rowFor` /
    `rowOrPlaceholder` / `normalizeThinkingLevel` / `DEFAULT_MODEL_NAME` / `ModelChoice`）、

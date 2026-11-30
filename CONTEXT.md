@@ -13,7 +13,8 @@
 编排层只解析设置值递入与事件出口——`Summarize` 摘要回调接缝已随 ADR-0052 退场；
 system prompt 拼装就地串起 `systemprompt` + `instructions` 两个子包（ADR-0038、ADR-0039）；
 项目指示那一块由 `InstructionsManager.instructionsForRun(abs)` 在进入循环之前折好、由 `prepareRequest`
-前置成每个请求的第一条 user 消息（ADR-0048、ADR-0096）。存储经自己声明的端口触达。
+前置成每个请求的第一条 user 消息（ADR-0048、ADR-0096）；它的来源只有**当前工作目录这一层**
+（`collect(cwd)` 不向祖先爬，ADR-0100）。存储经自己声明的端口触达。
 _Avoid_: orchestrator、编排器
 
 **context（上下文策略）**：
@@ -23,15 +24,20 @@ ADR-0031 并入 session）：请求前的阶梯（触发计算、截短、清空
 （阶梯顺序；`recordTrimmedArgs` / `recordClearedResults` / `recordCompaction` 已转类私有，
 落盘经 `AgentRepository` 写 entry、不落盘会话就地施加）组成；模型值与取消点随 `ContextRequest`
 以值旅行（ADR-0050 的「只收值」精神、经 ADR-0052 的字面反转），摘要请求走构造收进的
-`ModelPort` 的 `request`、自己 `await stream.result()` 收干（ADR-0053：端口流式返回，
-`cacheRetention: "none"` 是摘要调用方的实参）；写边界的超大结果归档也归这只服务
+`ModelPort` 的 `request`、自己 `await stream.result()` 收干（ADR-0053：端口流式返回，缓存策略用
+运行默认——省略即 `"short"`，与引擎请求一致）；摘要请求 = 本请求的骨架（`ContextRequest` 的
+`header` 与 `tools`）加末尾一条指令，检查点分四块（摘要 / 用户原话 / 已加载技能 / 最近读过的文件，
+ADR-0100）；写边界的超大结果归档也归这只服务
 （`spillIfOversized`，ADR-0049；`spill.ts` 只剩门槛、路径与折视图的纯机械）——时机不同
 （结果落账前一次 vs 每次请求前），问题相同。公开面恰好是两个作用对应的符号（ADR-0052 的收敛）。
 _Avoid_: 压缩管理器、session 包的压缩半、prompt builder
 
 **压缩的算法半（compaction）**：
-触发计算、候选选择、token 估算与摘要产出，住 domain 的 context 包（`compaction.ts`）。函数收显式
-参数、零持有；折叠的编排（摘要回调、事件）仍是 `Agent` 的私有方法（ADR-0016）。
+触发计算、候选选择、token 估算与摘要产出，住 domain 的 context 包（`compaction.ts` /
+`checkpoint.ts`）。函数收显式参数、零持有；折叠的编排（摘要回调、事件）仍是 `Agent` 的私有方法
+（ADR-0016）。压缩请求复用本请求的骨架与工具声明、只在末尾多一条摘要指令；检查点分四块
+（摘要 / 用户原话 / 已加载技能 / 最近读过的文件），各有预算与总量上限，保留项的选取只从**账本视图**
+扫（不读盘），跨压缩续传由代码按标签合并（ADR-0100）。
 _Avoid_: 压缩管理器、ContextManager（那是阶梯与记录的**服务**名，不是算法半）
 
 **运行入参（`runLoop` 的四个实参）**：
@@ -101,7 +107,15 @@ _Avoid_: 模型回调、summarize seam、ModelRepository（它不仓储）、por
 （同名时近者赢）。认哪些位置、解析 frontmatter 与折进 prompt 的清单住 domain 的 `skill/` 子包
 （ADR-0042）；逐目录遍历与读取住 infra 的 `SkillStore`（端口的 `collectSkills` 唯一动词）。
 system prompt 只放清单（名字 + 一句话描述 + 相对工作目录的文件路径），正文由模型用现成的 `read` 按路径取，不加专用工具。
+用户 `/名字` 点名时也**不展开正文**：只在清单之后补一句「先 `read` 再动手」的强指令（ADR-0100）。
 _Avoid_: 提示词模板、规则（rules 是另一层，带作用域）、`.claude/skills`（不认别家的目录）
+
+**项目指示（project instructions）**：
+工作目录里的 AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules / .github/copilot-instructions.md，
+**只收当前工作目录这一层**，不向祖先爬（ADR-0100；认哪些名字住 domain 的 `instructions` 子包，逐文件
+查找住 infra 的 `collect`）。每运行在进入循环之前收一次、折成请求开头那条 `<system-reminder>` user
+消息：**每请求前置、不进 system prompt、不进账本、不进快照**，所以压缩够不着它，每个请求都重新前置。
+_Avoid_: 把它叫成「系统提示词的一部分」、按目录向上收集、把它折进账本或检查点
 
 **组合根（app / start）**：
 `@my-agent/app` 的 `start(options)`——把 home 路径翻译成 infra 实现的唯一地点（`AgentFileStore`
@@ -115,7 +129,8 @@ _Avoid_: boot、CLI
 **请求窗口的冻结半**：
 请求容器里整轮不变的那一半——`system` 与 `tools`，入口拼一次、运行期间不动。它不是一个独立的入参：
 入参里的窗口就是整只 `Context`（ADR-0081、ADR-0082），冻结的只是这两样；`messages` 随运行增长、压缩时被
-替换。
+替换。它同时是**压缩请求必须逐字节复用的前缀**：摘要请求原样带着同一份 `system` 与工具声明，只在末尾
+多一条指令（ADR-0100）。
 _Avoid_: 把它叫成「上下文」或「上下文策略」、拿它当容器——这条针对的是概念；入参里那个字段名
 `context` 是另一件事（ADR-0080 保留的命名，不违反本条）
 
@@ -123,7 +138,8 @@ _Avoid_: 把它叫成「上下文」或「上下文策略」、拿它当容器�
 一次模型请求的完整输入——`messages`、`system`、`tools`。类型住根 `model-wire.ts` 的词汇内核；编排层的
 `prepareRequest` 是它的装配点，也是压缩改写它的地方，不是它的归属。运行期间它同时是**运行窗口**
 （ADR-0081）：`runLoop` 递的就是整只容器，`messages` 与账本投影是同一只数组，进 `ModelPort.request` 的
-实参由 `prepareRequest` 从它组装。
+实参由 `prepareRequest` 从它组装。压缩请求就是这只容器的骨架原样（同一 `system`、同一 `tools`）加末尾
+一条指令，所以冻结半必须逐字节复用（ADR-0100）。
 _Avoid_: 把 context/ 子包说成它的家；叫它「上下文策略」。
 
 **contextWindow**：
