@@ -16,11 +16,10 @@ function check(label: string, condition: boolean, detail = ""): void {
 }
 
 const USAGE: UsageTotals = {
-	input: 0,
-	output: 0,
+	totalTokens: 0,
+	uncachedInput: 0,
 	cacheRead: 0,
-	cacheWrite: 0,
-	cost: 0,
+	output: 0,
 	contextTokens: 0,
 	contextWindow: 128_000,
 };
