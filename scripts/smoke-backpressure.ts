@@ -110,7 +110,7 @@ function payloadFrame(text: string): ServerFrame {
 	} as unknown as ServerFrame;
 }
 
-const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, contextWindow: 0 };
+const ZERO_USAGE = { totalTokens: 0, uncachedInput: 0, cacheRead: 0, output: 0, contextTokens: 0, contextWindow: 0 };
 
 /** 策略向一帧收取的字节尺寸：它编码后的长度（头 + JSON payload）。 */
 function sizeOf(serverFrame: ServerFrame): number {

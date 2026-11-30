@@ -8,8 +8,10 @@ import { dirname, join } from "node:path";
 // 常量、编排层装配持有者，箭头只朝一个方向流——顶层求值也安全。`AGENT_HOME`/`settingsPath` 已随
 // 端口化迁出 domain（分层重构 §2.3）：存储与设置文件走注入的 AgentRepository（ADR-0036）。
 import {
+	addUsageSummary,
 	compactionSummaryOf,
 	DEFAULT_GLOBAL_SETTINGS,
+	EMPTY_USAGE_SUMMARY,
 	groupSessionsByDirectory,
 	normalizePath,
 	resolvePath,
@@ -206,7 +208,7 @@ export function inMemorySession(cwd: string = process.cwd()): Session {
 		messages: [],
 		stamps: [],
 		leafId: null,
-		usageRecords: [],
+		usage: { ...EMPTY_USAGE_SUMMARY },
 		lastStamp: 0,
 	};
 	newSession(session);
@@ -249,7 +251,7 @@ export function fillSession(absFilePath: string, agentRepository: AgentRepositor
 		...(view.checkpointRowId === undefined ? {} : { checkpointRowId: view.checkpointRowId }),
 		stamps: view.stamps,
 		leafId: view.leafId,
-		usageRecords: view.usageRecords,
+		usage: view.usage,
 		...(view.firstUserText === undefined ? {} : { firstUserText: view.firstUserText }),
 		lastStamp: view.lastStamp,
 	};
@@ -271,7 +273,7 @@ export function newSession(session: Session): string | undefined {
 	session.stamps = [];
 	session.leafId = null;
 	delete session.checkpointRowId;
-	session.usageRecords = [];
+	session.usage = { ...EMPTY_USAGE_SUMMARY };
 	session.lastStamp = 0;
 	session.fileCreated = false;
 
@@ -305,10 +307,10 @@ function adoptAppend(session: Session, message: Message, sessionAppendResult: Se
 	if (typeof message.timestamp === "number" && message.timestamp > session.lastStamp) {
 		session.lastStamp = message.timestamp;
 	}
-	// assistant 消息的 usage 是一份 usage 事实（重放会从行上折出来），追加当场入账让袋与重放一致。
+	// assistant 消息的 usage 是一份 usage 事实（重放会从行上折出来），追加当场折进汇总让袋与重放一致。
 	if (message.role === "assistant") {
 		const usage = (message as { usage?: Usage }).usage;
-		if (usage !== undefined) session.usageRecords = [...session.usageRecords, usage];
+		if (usage !== undefined) session.usage = addUsageSummary(session.usage, usage);
 	}
 	if (session.firstUserText === undefined && message.role === "user" && compactionSummaryOf(message) === undefined) {
 		const text = textOf(message.content);
@@ -388,7 +390,7 @@ export class SessionManager {
 			messages: [],
 			stamps: [],
 			leafId: null,
-			usageRecords: [],
+			usage: { ...EMPTY_USAGE_SUMMARY },
 			lastStamp: 0,
 		};
 		newSession(session);
@@ -549,7 +551,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * 把一次重投影视图收进袋：messages / stamps / leafId / usageRecords / firstUserText / lastStamp
+	 * 把一次重投影视图收进袋：messages / stamps / leafId / usage / firstUserText / lastStamp
 	 * 整体替换——无镜像、无漂移。视图由这一次调用拥有、用完即弃，袋拿走的正是它的形状。
 	 *
 	 * 公开是给编排层的接缝：`ContextManager.prepare` 交回的视图由它收进袋（ADR-0037），上下文
@@ -561,7 +563,7 @@ export class SessionManager {
 		else session.checkpointRowId = sessionLedgerView.checkpointRowId;
 		session.stamps = sessionLedgerView.stamps;
 		session.leafId = sessionLedgerView.leafId;
-		session.usageRecords = sessionLedgerView.usageRecords;
+		session.usage = sessionLedgerView.usage;
 		if (sessionLedgerView.firstUserText === undefined) delete session.firstUserText;
 		else session.firstUserText = sessionLedgerView.firstUserText;
 		session.lastStamp = sessionLedgerView.lastStamp;
@@ -578,7 +580,7 @@ export class SessionManager {
 			this.adoptView(session, this.agentRepository.recordUsage(session.sessionFileAbsPath, { operation, model, usage }));
 			return;
 		}
-		session.usageRecords = [...session.usageRecords, usage];
+		session.usage = addUsageSummary(session.usage, usage);
 	}
 
 	/**

@@ -67,7 +67,7 @@ function checkViewAligned(label: string, session: Session, sessionLedgerView: Se
 	if (JSON.stringify(session.messages) !== JSON.stringify(sessionLedgerView.messages)) mismatches.push("messages");
 	if (JSON.stringify(session.stamps) !== JSON.stringify(sessionLedgerView.stamps)) mismatches.push("stamps");
 	if (session.leafId !== sessionLedgerView.leafId) mismatches.push("leafId");
-	if (JSON.stringify(session.usageRecords) !== JSON.stringify(sessionLedgerView.usageRecords)) mismatches.push("usageRecords");
+	if (JSON.stringify(session.usage) !== JSON.stringify(sessionLedgerView.usage)) mismatches.push("usage");
 	if (session.firstUserText !== sessionLedgerView.firstUserText) mismatches.push("firstUserText");
 	if (session.lastStamp !== sessionLedgerView.lastStamp) mismatches.push("lastStamp");
 	check(label, mismatches.length === 0, mismatches.join(","));
@@ -282,8 +282,40 @@ try {
 	process.stdout.write("usage 事实按文件序跨分支\n");
 	{
 		const view = sessionStore.load(forkParent.sessionFileAbsPath!).view;
-		check("assistant 消息的 usage 进视图", view.usageRecords.length >= 1 && view.usageRecords[0]?.totalTokens === 2);
-		check("袋的 usage 合计与视图一致", JSON.stringify(forkParent.usageRecords) === JSON.stringify(view.usageRecords));
+		check("assistant 消息的 usage 进视图", view.usage.totalTokens >= 2);
+		check("袋的 usage 合计与视图一致", JSON.stringify(forkParent.usage) === JSON.stringify(view.usage));
+
+		// 数字闭合（spec「验证」末尾的自检）：provider 报告 input=100 / cacheWrite=50 / cacheRead=900 /
+		// output=20 时，接口口径给出 uncachedInput=150、cacheRead=900、output=20、totalTokens=1070，
+		// 命中率 900/1050（0–1 原始比值）。
+		const closureSession = sessionManager.createSession(root);
+		sessionManager.appendMessage(closureSession, userMessage("闭合自检", 7));
+		sessionManager.appendMessage(closureSession, {
+			role: "assistant",
+			content: [{ type: "text", text: "闭合" }],
+			api: "t",
+			model: "m",
+			usage: {
+				input: 100,
+				output: 20,
+				cacheRead: 900,
+				cacheWrite: 50,
+				totalTokens: 1_070,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 8,
+		});
+		const closureUsage = sessionStore.load(closureSession.sessionFileAbsPath!).view.usage;
+		check(
+			"usage 汇总按 spec 口径闭合",
+			closureUsage.uncachedInput === 150 &&
+				closureUsage.cacheRead === 900 &&
+				closureUsage.output === 20 &&
+				closureUsage.totalTokens === 1_070 &&
+				Math.abs((closureUsage.cacheHitRate ?? -1) - 900 / 1_050) < 1e-9,
+			JSON.stringify(closureUsage),
+		);
 	}
 } finally {
 	await rm(storeRoot, { recursive: true, force: true });
