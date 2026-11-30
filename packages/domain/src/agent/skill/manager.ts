@@ -76,12 +76,12 @@ export class SkillManager {
 	async skillsForRun(
 		cwd: string,
 		prompt: Message | undefined,
-	): Promise<{ section: string | undefined; designated: string[] }> {
+	): Promise<{ section: string | undefined; designatedNames: string[] }> {
 		const skills = await this.repository.collectSkills(cwd);
 		const installed = new Set(skills.map((skill) => skill.name));
 		return {
 			section: this.skillList(skills, cwd),
-			designated: [...this.designatedNamesOf(prompt)].filter((name) => installed.has(name)),
+			designatedNames: [...this.designatedNamesOf(prompt)].filter((name) => installed.has(name)),
 		};
 	}
 

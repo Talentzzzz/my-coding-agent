@@ -11,7 +11,6 @@
 import {
 	createAssistantMessageEventStream,
 	getSystemMessageText,
-	toToolDeclaration,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
 	type CacheRetention,
@@ -108,7 +107,7 @@ export interface FakeState {
 	 * `toolCallId` 上失明。
 	 */
 	messages: Message[][];
-	/** 每个请求携带的工具，声明化之后（`toToolDeclaration`），与 `messages` 一一对应。 */
+	/** 每个请求携带的工具，原样（`context.tools` 的实例），与 `messages` 一一对应。 */
 	tools: Tool[][];
 	/** 每个请求的 prompt cache 保留偏好；`undefined` 即实现的缺省（`"short"`）。 */
 	cacheRetention: (CacheRetention | undefined)[];
@@ -390,9 +389,9 @@ export function createFakeTransport(fakeTransportOptions: FakeTransportOptions =
 		// 所以这是检查能看到"一个请求实际会发送什么"的唯一地方。
 		fakeState.apiKeys.push(model.apiKey);
 		fakeState.thinkingLevels.push(model.thinkingLevel ?? "off");
-		// 请求正文在交给剧本之前记下来（克隆：剧本可能改动它）；工具按 wire 会读的声明形状记。
+		// 请求正文在交给剧本之前记下来（克隆：剧本可能改动它）；工具原样记实例，wire 自己读声明字段。
 		fakeState.messages.push(structuredClone(context.messages));
-		fakeState.tools.push(context.tools.map((tool) => toToolDeclaration(tool)));
+		fakeState.tools.push([...context.tools]);
 		fakeState.cacheRetention.push(modelPortRequestOptions?.cacheRetention);
 
 		queueMicrotask(async () => {

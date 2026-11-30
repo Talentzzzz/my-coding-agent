@@ -163,7 +163,7 @@ try {
 		sessionManager.appendMessage(session, assistantMessage("第一答 " + "y".repeat(300), 2));
 		sessionManager.appendMessage(session, userMessage("第二问 " + "z".repeat(300), 3));
 		// 窗口 100 → 触发线 50：三条小消息已过线，阶梯直落折叠一步。摘要请求复用递进来的骨架
-		// （票 01）：system 是消息数组开头那条、工具声明原样随请求——它不再自带摘要专用的 system。
+		// （ADR-0100）：system 是消息数组开头那条、工具实例原样随请求——它不再自带摘要专用的 system。
 		const skeletonSystemText = "ledger 骨架 system";
 		const skeletonHeader: Message[] = [{ role: "system", content: skeletonSystemText, timestamp: 0 }];
 		const outcome = await contextManager.prepare({
@@ -172,8 +172,7 @@ try {
 			overheadTokens: 0,
 			now: Date.now(),
 			model: { name: "canned", baseUrl: "http://127.0.0.1:1/v1", apiKey: "unused", id: "canned-model", contextWindow: 100, maxTokens: 8_192 },
-			header: skeletonHeader,
-			tools: [],
+			prefix: { messages: skeletonHeader, tools: [] },
 		});
 		check(
 			"prepare 经假端口折叠并带回视图",

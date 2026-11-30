@@ -528,7 +528,7 @@ export function contentText(content: string | readonly (TextContent | ImageConte
  * 回答；每条迟到结果被提升到携带其调用的 assistant 消息之后，按调用发出的顺序。其余一切留在账本
  * 放它的地方。
  *
- * 与 {@link contentText} 同一层：纯消息变换，引擎与 context 的摘要请求两处消费（票 01：压缩请求
+ * 与 {@link contentText} 同一层：纯消息变换，引擎与 context 的摘要请求两处消费（ADR-0100：压缩请求
  * 复用本请求前缀——摘要请求和普通请求走同一条装配路）。
  */
 export function pairLateToolResults(messages: readonly Message[]): Message[] {
@@ -574,6 +574,19 @@ export function pairLateToolResults(messages: readonly Message[]): Message[] {
 		}
 	}
 	return messageList;
+}
+
+/**
+ * 一次请求的完整消息数组：骨架在前，账本视图（去掉 system）经 {@link pairLateToolResults} 在后。
+ *
+ * 引擎与摘要请求走同一条装配路（ADR-0100）：两处各写一遍的话，压缩请求的前缀与普通请求就可能各
+ * 自成一份。与 `pairLateToolResults` 同一层——纯消息变换，不认识会话。
+ *
+ * 视图里的 system 消息被丢弃：开头的 system 消息是本次请求唯一的那条，其余 system 消息描述的是一个
+ * 已经不存在状态——prompt 每次请求整体重建，不是从对话中间打补丁。
+ */
+export function requestMessagesOf(header: readonly Message[], messages: readonly Message[]): Message[] {
+	return [...header, ...pairLateToolResults(messages.filter((message) => message.role !== "system"))];
 }
 
 // ============================================================================
@@ -1493,6 +1506,20 @@ export interface ContextManagerOptions {
 }
 
 /**
+ * 一次请求的骨架：打头的 system 消息（有项目指示时它那条 user 消息）与本次声明的工具。
+ *
+ * 摘要请求原样复用它（ADR-0100：压缩请求复用本请求前缀）——system 文本逐字节相同、工具是同一个
+ * 数组与同一个顺序，prompt 缓存才命中。骨架由编排层按整轮冻结的值拼一次（ADR-0069、ADR-0096），
+ * context 包只把它排到消息前面，不另造一只 system。
+ */
+export interface RequestPrefix {
+	/** 打头的 system 消息；没有 prompt 时为空数组。 */
+	messages: Message[];
+	/** 本次运行声明过的工具实例，与正常请求同一个数组、同一个顺序。 */
+	tools: Tool<any>[];
+}
+
+/**
  * 一次请求前处理的输入。
  *
  * 视图而非袋：context 包不认识 `Session` 类型（R2），只认识端口交出的会话视图；`absJsonl` 缺席即
@@ -1500,7 +1527,7 @@ export interface ContextManagerOptions {
  *
  * 模型与取消点重新收值（对 ADR-0050 字面的显式反转——当年移出 `Model` 与 `signal` 的理由是「回调
  * 闭包拿着」，Summarize 接缝退场后值必须旅行；0050 的「只收值」精神保留）：收模型纯记录，不收
- * `ChatTransport`（该接口已随端口统一消亡，票 01）。「摘要用哪个模型」照旧由编排层解析成值递入，
+ * `ChatTransport`（该接口已随端口统一消亡，ADR-0053）。「摘要用哪个模型」照旧由编排层解析成值递入，
  * 端口不解析设置（ADR-0013 纪律不变）——递的是运行冻结的那只 `Model`（ADR-0071）：窗口、预算与
  * 档位都在它身上，不必再拆回配置行。
  */
@@ -1509,15 +1536,11 @@ export interface ContextRequest {
 	/** 落盘会话的 `.jsonl` 绝对路径；缺席即纯内存会话。 */
 	absJsonl?: string;
 	/**
-	 * 这一请求的骨架：打头的 system 消息、有项目指示时它那条 user 消息。
+	 * 这一请求的骨架：打头的 system 消息、有项目指示时它那条 user 消息，以及工具实例。
 	 *
-	 * 摘要请求原样复用它（票 01：压缩请求复用本请求前缀）——system 文本逐字节相同，prompt 缓存
-	 * 才命中。骨架由编排层按整轮冻结的值拼一次（ADR-0069、ADR-0096），context 包只把它排到消息
-	 * 前面，不另造一只 system。
+	 * 摘要请求原样复用它（ADR-0100）——前缀才与普通请求逐字节相同。
 	 */
-	header: Message[];
-	/** 本次请求声明的工具，与正常请求同一个数组、同一个顺序（工具声明排在消息之前，少一条整段前缀作废）。 */
-	tools: Tool<any>[];
+	prefix: RequestPrefix;
 	/**
 	 * 消息之外那部分请求的估算：system prompt 与工具声明。
 	 *
@@ -1590,6 +1613,46 @@ export interface ContextOutcome {
 		contextTokens: number;
 	};
 	failure?: string;
+}
+
+/**
+ * 拼装一份检查点的输入：模型正文、本次要折叠的消息、上一份检查点正文与预算。
+ *
+ * 纯函数的入参，不住 context 包：形状按 agent 包「一份限界上下文」的纪律收在这里。
+ */
+export interface CheckpointInput {
+	/** 模型写出的摘要正文。 */
+	summary: string;
+	/** 被摘要段（`messagesToSummarize`），选取只从这里扫。 */
+	messages: readonly Message[];
+	/** 上一份检查点的正文（`compactionSummaryOf(messages[0])`），没有就是 undefined。 */
+	previous?: string;
+	/** 四块合计的 token 预算；`0` 即退回今天的行为——只留模型摘要正文。 */
+	budgetTokens: number;
+}
+
+/** 一条已加载的技能；`body` 缺席即已降级（`truncated="true"` 或 `changed="true"`）。 */
+export interface LoadedSkill {
+	name: string;
+	path: string;
+	body?: string;
+	/** 这条路径来自 `write` / `edit`：正文不是文件当前内容，只留 name + path 与一行说明。 */
+	changed?: boolean;
+}
+
+/** 一个最近读过的文件；`body` 缺席即已降级为路径 + 一行说明。 */
+export interface ReadFile {
+	path: string;
+	body?: string;
+	/** 这条路径来自 `write` / `edit`：正文不是文件当前内容，只留路径与一行说明。 */
+	changed?: boolean;
+}
+
+/** 续传块：下一次压缩从上一份检查点正文里抠出来的用户原话、技能与文件（ADR-0100）。 */
+export interface CarriedBlocks {
+	users: readonly string[];
+	skills: readonly LoadedSkill[];
+	reads: readonly ReadFile[];
 }
 
 // ----------------------------------------------------------------------------

@@ -34,7 +34,6 @@ import {
 	shouldCompact,
 	spillPathFor,
 	SUMMARIZATION_PROMPT,
-	toToolDeclaration,
 	trimmableMessageIds,
 	UPDATE_SUMMARIZATION_PROMPT,
 	fillTools,
@@ -895,7 +894,9 @@ function exerciseCompaction(): void {
 	check("produces a preparation", prepared !== undefined);
 	if (!prepared) return;
 
-	// Nothing is kept verbatim: every finished turn is folded, and only the turn in flight survives.
+	// 记录动词只回答「视图里还剩几条」：每个已结束的轮次都被折进切口，只有进行中的那一轮以消息形式
+	// 存活。**逐字保留不在这里**——用户原话、技能与文件正文活在检查点的文本里（ADR-0100），所以这条
+	// 断言钉的是切点之后的消息条数（检查点 + 保留段 = 3），不是「什么都没留下」。
 	check(
 		"summarizing every finished turn",
 		prepared.messagesToSummarize.length === messages.length - 2,
@@ -952,7 +953,7 @@ function countOccurrences(text: string, needle: string): number {
 }
 
 /**
- * 检查点四块（票 02）：纯函数直调，不跑会话——选取、预算、降级与跨压缩续传都在这里作答。
+ * 检查点四块（ADR-0100）：纯函数直调，不跑会话——选取、预算、降级与跨压缩续传都在这里作答。
  */
 function exerciseCheckpointBlocks(): void {
 	const summary = "the model's summary";
@@ -961,7 +962,12 @@ function exerciseCheckpointBlocks(): void {
 	check("the budget is a tenth of the trigger line", checkpointBudgetFor(128_000) === 9_500, String(checkpointBudgetFor(128_000)));
 	check("a mid-sized window follows the same tenth", checkpointBudgetFor(100_000) === 6_700, String(checkpointBudgetFor(100_000)));
 	check("a window under the reserve keeps the floor", checkpointBudgetFor(32_768) === 2_000, String(checkpointBudgetFor(32_768)));
-	check("a small window keeps the floor too", checkpointBudgetFor(4_096) === 2_000, String(checkpointBudgetFor(4_096)));
+	// 小窗口的地板随触发线缩放：4k 窗口的触发线只有 2_048，固定 2_000 的地板几乎等于整条触发线。
+	check(
+		"a small window scales the floor instead of spending the whole trigger line",
+		checkpointBudgetFor(4_096) === 512 && checkpointBudgetFor(4_096) < compactionThresholdFor(4_096) / 2,
+		String(checkpointBudgetFor(4_096)),
+	);
 	check("a big window is capped", checkpointBudgetFor(300_000) === 20_000, String(checkpointBudgetFor(300_000)));
 
 	// 用户原话：逐字、按时间序。
@@ -1032,6 +1038,38 @@ function exerciseCheckpointBlocks(): void {
 		dedupedBlock,
 	);
 
+	// 去重键按路径字符串归一（`\` → `/`、去掉开头的 `./`、合并连续 `/`）：同一份文件换一种写法不该留两条。
+	const normalizedMessages: Message[] = [
+		...toolExchange("norm-1", "read", "./src/a.ts", "old normalized body", 26),
+		...toolExchange("norm-2", "read", "src//a.ts", "new normalized body", 28),
+		...toolExchange("norm-3", "read", "src\\a.ts", "newest normalized body", 29),
+	];
+	const normalizedBlock = checkpointBlockOf(buildCheckpoint({ summary, messages: normalizedMessages, budgetTokens: 20_000 }), "recent-reads");
+	check(
+		"paths that differ only in separators or a leading ./ are one entry",
+		countOccurrences(normalizedBlock, "<file ") === 1 &&
+			normalizedBlock.includes("newest normalized body") &&
+			!normalizedBlock.includes("old normalized body") &&
+			!normalizedBlock.includes("new normalized body"),
+		normalizedBlock,
+	);
+	const normalizedSkillBlock = checkpointBlockOf(
+		buildCheckpoint({
+			summary,
+			messages: [
+				...toolExchange("norm-skill-1", "read", "./skills/deploy/SKILL.md", "old skill body", 30),
+				...toolExchange("norm-skill-2", "read", "skills/deploy/SKILL.md", "new skill body", 31),
+			],
+			budgetTokens: 20_000,
+		}),
+		"loaded-skills",
+	);
+	check(
+		"and so are skill paths",
+		countOccurrences(normalizedSkillBlock, "<skill ") === 1 && normalizedSkillBlock.includes("new skill body"),
+		normalizedSkillBlock,
+	);
+
 	// 单条超预算：只留路径与一行说明，正文不进检查点。
 	const hugeReadBody = "z".repeat(4_000 * 4 + 400);
 	const bigReadBlock = checkpointBlockOf(
@@ -1065,6 +1103,29 @@ function exerciseCheckpointBlocks(): void {
 		"recent-reads",
 	);
 	check("and one whose body was cleared does the same", clearedBlock.includes('<file path="src/cleared.ts" truncated="true">'), clearedBlock);
+
+	// `write` / `edit` 的结果是「头部 + diff」，不是文件正文：只留路径与一行「改过、需要时重读」的说明，
+	// 不能把 diff 当正文喂回模型（lead-findings 第 1 条）。
+	const changedBlock = checkpointBlockOf(
+		buildCheckpoint({
+			summary,
+			messages: [
+				...toolExchange("changed-write", "write", "src/written.ts", "Successfully wrote 12 bytes\n+diff body for write", 33),
+				...toolExchange("changed-edit", "edit", "src/edited.ts", "Applied 1 edit\n@@ -1 +1 @@\n-diff body for edit", 34),
+			],
+			budgetTokens: 20_000,
+		}),
+		"recent-reads",
+	);
+	check(
+		"a write or edit keeps its path and says it changed, never its diff as file content",
+		changedBlock.includes('<file path="src/written.ts" changed="true">') &&
+			changedBlock.includes('<file path="src/edited.ts" changed="true">') &&
+			changedBlock.includes("changed in this session; read it again if you need its current content") &&
+			!changedBlock.includes("diff body for write") &&
+			!changedBlock.includes("diff body for edit"),
+		changedBlock,
+	);
 
 	// 分块份额：预算 2000 时用户原话 40%（800 token / 3200 字符）、最近读 25%（500 token）。
 	const readShareBlock = checkpointBlockOf(
@@ -1108,11 +1169,12 @@ function exerciseCheckpointBlocks(): void {
 	];
 	const skillBody = checkpointBlockOf(buildCheckpoint({ summary, messages: skillMessages, budgetTokens: 20_000 }), "loaded-skills");
 	check(
-		"a skill loaded twice is one entry holding the newest body, named after its directory",
+		"a skill loaded twice is one entry, and the newer edit keeps only its name and path",
 		countOccurrences(skillBody, "<skill ") === 1 &&
-			skillBody.includes('<skill name="deploy" path="skills/deploy/SKILL.md">') &&
-			skillBody.includes("second deploy body") &&
-			!skillBody.includes("first deploy body"),
+			skillBody.includes('<skill name="deploy" path="skills/deploy/SKILL.md" changed="true">') &&
+			skillBody.includes("changed in this session; read it again if you need its current content") &&
+			!skillBody.includes("first deploy body") &&
+			!skillBody.includes("second deploy body"),
 		skillBody,
 	);
 
@@ -1150,6 +1212,9 @@ function exerciseCheckpointBlocks(): void {
 	const firstCheckpoint = buildCheckpoint({
 		summary: "first checkpoint",
 		messages: [
+			userMessage("the first ask", 55),
+			answerMessage("an answer", 56),
+			userMessage("a mid-way constraint", 57),
 			...toolExchange("carry-read", "read", "src/keep.ts", "old keep body", 60),
 			...toolExchange("carry-skill", "read", "skills/deploy/SKILL.md", "old skill body", 62),
 		],
@@ -1158,6 +1223,7 @@ function exerciseCheckpointBlocks(): void {
 	const secondCheckpoint = buildCheckpoint({
 		summary: "second checkpoint",
 		messages: [
+			userMessage("a later ask", 68),
 			...toolExchange("carry-read-2", "read", "src/keep.ts", "new keep body", 70),
 			...toolExchange("carry-read-new", "read", "src/added.ts", "added body", 72),
 		],
@@ -1166,6 +1232,7 @@ function exerciseCheckpointBlocks(): void {
 	});
 	const carriedReads = checkpointBlockOf(secondCheckpoint, "recent-reads");
 	const carriedSkills = checkpointBlockOf(secondCheckpoint, "loaded-skills");
+	const carriedUsers = checkpointBlockOf(secondCheckpoint, "user-messages");
 	check(
 		"the previous checkpoint's reads carry forward, the same key taking the newer body",
 		carriedReads.includes("new keep body") && !carriedReads.includes("old keep body"),
@@ -1181,10 +1248,40 @@ function exerciseCheckpointBlocks(): void {
 		carriedSkills.includes("old skill body") && carriedSkills.includes('<skill name="deploy"'),
 		carriedSkills,
 	);
+	// 用户原话也跨压缩续传（ADR-0100）：第二份检查点的扫描只看见新一段，第一段的原话必须从上一份
+	// 检查点的 `<user-messages>` 里续上来，且逐字、按时间序（旧的在前）。
+	check(
+		"the user's words from before this segment survive a second compaction verbatim",
+		carriedUsers.includes("<user-message>\nthe first ask\n</user-message>") &&
+			carriedUsers.includes("<user-message>\na mid-way constraint\n</user-message>") &&
+			carriedUsers.includes("<user-message>\na later ask\n</user-message>"),
+		carriedUsers,
+	);
+	check(
+		"and they are not duplicated: carried first, then this segment's",
+		countOccurrences(carriedUsers, "<user-message>") === 3 &&
+			carriedUsers.indexOf("the first ask") < carriedUsers.indexOf("a mid-way constraint") &&
+			carriedUsers.indexOf("a mid-way constraint") < carriedUsers.indexOf("a later ask"),
+		carriedUsers,
+	);
+	const duplicateUserBody = buildCheckpoint({
+		summary: "deduped checkpoint",
+		messages: [userMessage("keep me once", 76)],
+		previous: buildCheckpoint({ summary: "previous", messages: [userMessage("keep me once", 74)], budgetTokens: 20_000 }),
+		budgetTokens: 20_000,
+	});
+	check(
+		"a user message already carried at the same text is not written twice",
+		countOccurrences(checkpointBlockOf(duplicateUserBody, "user-messages"), "<user-message>") === 1,
+		checkpointBlockOf(duplicateUserBody, "user-messages"),
+	);
 
 	// 旧格式（没有这些标签）读作「没有块」，什么也不合并。
 	const oldCheckpointBlocks = checkpointBlocksOf("a summary written before the blocks existed");
-	check("an old checkpoint with no tags reads as no blocks at all", oldCheckpointBlocks.skills.length === 0 && oldCheckpointBlocks.reads.length === 0);
+	check(
+		"an old checkpoint with no tags reads as no blocks at all",
+		oldCheckpointBlocks.users.length === 0 && oldCheckpointBlocks.skills.length === 0 && oldCheckpointBlocks.reads.length === 0,
+	);
 	check(
 		"so nothing is merged from it into the next checkpoint",
 		buildCheckpoint({ summary: "new summary", messages: [], previous: "a summary written before the blocks existed", budgetTokens: 20_000 }) === "new summary",
@@ -1236,6 +1333,7 @@ function exerciseCheckpointBlocks(): void {
 	const roundTripBody = buildCheckpoint({
 		summary,
 		messages: [
+			userMessage("round-trip ask", 89),
 			...toolExchange("rt-read", "read", "src/rt.ts", "round-trip body", 90),
 			...toolExchange("rt-skill", "read", "skills/rt/SKILL.md", "round-trip skill", 92),
 		],
@@ -1244,7 +1342,9 @@ function exerciseCheckpointBlocks(): void {
 	const parsed = checkpointBlocksOf(roundTripBody);
 	check(
 		"parsing a built checkpoint gives back what was written",
-		parsed.reads.length === 1 &&
+		parsed.users.length === 1 &&
+			parsed.users[0] === "round-trip ask" &&
+			parsed.reads.length === 1 &&
 			parsed.reads[0]?.path === "src/rt.ts" &&
 			parsed.reads[0]?.body === "round-trip body" &&
 			parsed.skills.length === 1 &&
@@ -1465,7 +1565,7 @@ async function exercisePruning(): Promise<void> {
  * The canned model port's compaction contract: the summary request's bytes and budget, and every
  * exit a summary can take.
  *
- * 票 01 之后摘要请求不再是「换一份 system、把对话序列化成一段文本」：它就是本请求的骨架（这里的
+ * ADR-0100 之后摘要请求不再是「换一份 system、把对话序列化成一段文本」：它就是本请求的骨架（这里的
  * system 消息与工具声明由探针递进来）+ 账本投影出的消息 + 末尾一条指令。所以这一块钉的是骨架原样
  * 复用、指令换变体、预算取行上限、以及失败分支一个 entry 都不写。
  */
@@ -1482,17 +1582,19 @@ async function exerciseCannedCompaction(): Promise<void> {
 		sessionManager.appendMessage(session, answerMessage(a1, 2));
 		return { secondQuestionId: sessionManager.appendMessage(session, question(u2, 3)).id };
 	};
-	// 探针递进来的一只合成骨架：摘要请求必须原样复用它（system 消息与工具声明），而不是自己另造。
-	// 真实运行的骨架子集由 `prepareRequest` 拼出（system + 项目指示），这条断言钉的是「摘要请求拿
-	// 到的东西与普通请求同形」。
+	// 探针递进来的一只合成骨架（`RequestPrefix`）：摘要请求必须原样复用它（system 消息与工具实例），
+	// 而不是自己另造。真实运行的骨架子集由 `prepareRequest` 拼出（system + 项目指示 + 工具实例），
+	// 这条断言钉的是「摘要请求拿到的东西与普通请求同形」。
 	const skeletonSystemText = "canned 骨架 system prompt";
 	const readTool = toolManager.get("read");
 	if (readTool === undefined) throw new Error("the built-in read tool is missing");
 	const skeleton = {
-		header: [{ role: "system", content: skeletonSystemText, timestamp: 0 } as Message],
+		messages: [{ role: "system", content: skeletonSystemText, timestamp: 0 } as Message],
 		tools: [readTool],
 	};
-	const skeletonDeclarations = JSON.stringify([toToolDeclaration(readTool)]);
+	// 请求携带的工具原样记实例（wire 自己读声明字段，ADR-0100）；两处请求带同一组实例、同一顺序，
+	// 前缀才逐字节相同。
+	const skeletonTools = JSON.stringify([readTool]);
 
 	/** 一只 canned 假端口的编排层：临时 home 种一行模型（窗口 33_500 → 触发线 500），账本落 storeRoot。 */
 	async function cannedAgent(fakeModelPort: FakeModelPort, maxTokens: number): Promise<{
@@ -1536,7 +1638,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 	);
 	check(
 		"and its tool declarations",
-		JSON.stringify(firstRequest?.tools ?? []) === skeletonDeclarations,
+		JSON.stringify(firstRequest?.tools ?? []) === skeletonTools,
 		JSON.stringify(firstRequest?.tools),
 	);
 	check(
@@ -1547,7 +1649,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 	);
 	check("with the run's default cache retention", firstRequest?.cacheRetention === undefined, String(firstRequest?.cacheRetention));
 	check("and its budget is the row's own cap", firstRequest?.maxTokens === 8_192, String(firstRequest?.maxTokens));
-	// 票 03：事件的 summary 是最终检查点正文（摘要 + 各块），不再是模型正文本身。
+	// ADR-0100：事件的 summary 是最终检查点正文（摘要 + 各块），不再是模型正文本身。
 	check(
 		"the compaction is announced with the checkpoint body",
 		a.announced.length === 1 &&
@@ -1580,7 +1682,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 	check(
 		"with the same system text, tools and cache retention",
 		fakeA.requests[1]?.systemPrompt === skeletonSystemText &&
-			JSON.stringify(fakeA.requests[1]?.tools ?? []) === skeletonDeclarations &&
+			JSON.stringify(fakeA.requests[1]?.tools ?? []) === skeletonTools &&
 			fakeA.requests[1]?.cacheRetention === undefined,
 		JSON.stringify(fakeA.requests[1]?.tools),
 	);
@@ -1648,7 +1750,7 @@ async function exerciseCannedCompaction(): Promise<void> {
 			fakeC.requests.every(
 				(request) =>
 					request.systemPrompt === skeletonSystemText &&
-					JSON.stringify(request.tools) === skeletonDeclarations &&
+					JSON.stringify(request.tools) === skeletonTools &&
 					JSON.stringify(request.messages.map(messageText)) ===
 						JSON.stringify([skeletonSystemText, u1, a1, u2, SUMMARIZATION_PROMPT]) &&
 					request.maxTokens === 8_192 &&
@@ -1658,11 +1760,13 @@ async function exerciseCannedCompaction(): Promise<void> {
 	);
 
 	// 四块：被摘要段里有人读过技能与文件时，事件里的 summary 就是最终检查点正文——界面与模型看到
-	// 同一份，块按场景出现（票 03）。
+	// 同一份，块按场景出现（ADR-0100）。
 	const fakeD = createFakeModelPort();
 	fakeD.program([{ stopReason: "stop", text: "四块摘要" }]);
 	const d = await cannedAgent(fakeD, 8_192);
-	const firstAsk = "第一问：把发布流程读一遍 " + "x".repeat(200);
+	// 33_500 窗口的触发线只有 500，检查点预算因此只有 125 token（ADR-0100 的地板公式）：这一问必须
+	// 短，四块的正文才有地方——长答案负责把消息推过触发线，它不进检查点。
+	const firstAsk = "第一问：把发布流程读一遍";
 	const skillBody = "# deploy\n先读发布脚本，再跑两遍。";
 	const deployBody = "export const answer = 42;";
 	sessionManager.appendMessage(d.session, question(firstAsk, 1));

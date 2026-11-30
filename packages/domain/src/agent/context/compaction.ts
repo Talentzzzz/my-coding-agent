@@ -6,20 +6,22 @@
 import {
 	compactionSummaryOf,
 	contentText,
-	pairLateToolResults,
+	requestMessagesOf,
 	type AssistantMessage,
 	type Message,
-	type Tool,
+	type RequestPrefix,
 	type Usage,
 } from "../types.ts";
 import type { ModelPort } from "../model-port.ts";
-// 摘要请求与引擎请求同形（票 01：压缩请求复用本请求前缀）：`Context` 与 `Model` 随词汇半归根共享内核，
-// 工具在这里削成 wire 会读的声明形状——引擎在把请求交给端口之前做的是同一件事。不再有摘要专用的
-// system 消息：system 就是骨架里那条。
-import { toToolDeclaration, type Context, type Model } from "../model-wire.ts";
-// 检查点的组成半（票 02 的纯函数，票 03 接进生产路径）：四块拼装、跨压缩续传与预算都在那边，
-// 本文件只递值并执行「没变小就不写」的闸门（decisions §3）。
-import { buildCheckpoint, checkpointBudgetFor } from "./checkpoint.ts";
+// 摘要请求与引擎请求同形（ADR-0100：压缩请求复用本请求前缀）：`Context` 与 `Model` 随词汇半归根
+// 共享内核；工具以表里的实例随请求旅行，wire 自己读声明字段。不再有摘要专用的 system 消息：system
+// 就是骨架里那条。
+import { type Context, type Model } from "../model-wire.ts";
+// 检查点的组成半（ADR-0100 的纯函数，ADR-0037 的阶梯把它接进生产路径）：四块拼装、跨压缩续传与
+// 预算都在那边，本文件只递值并执行「没变小就不写」的闸门（decisions §3）。纯测量住 `tokens.ts`，
+// 检查点预算住本文件（它读触发线），所以依赖是 compaction → checkpoint → tokens，没有环。
+import { buildCheckpoint } from "./checkpoint.ts";
+import { estimateTextTokens, estimateTokens } from "./tokens.ts";
 
 /**
  * 一次压缩的产物，随时可用 `ContextManager.recordCompaction` 写入。
@@ -48,36 +50,6 @@ interface CompactionPreparation {
 }
 
 /**
- * 一张图在这个估算尺子上的字符数（4800 字符 ≈ 1.2k token）。
- *
- * 图片没有可数的文本，但它在窗口里确实占位：按固定占位计，与 infra 估算里的同名常量同一量级。
- * 忽略它会让塞满图的会话永远估成零、压缩永不触发。
- */
-const ESTIMATED_IMAGE_CHARS = 4800;
-
-/**
- * 粗略 token 估算：约四个字符一个 token。
- *
- * provider 在每次响应后报告精确 usage，但我们在请求之前就需要一个数字来决定是否压缩，对那个用途
- * 来说，一个刻意悲观的近似就够了。
- */
-export function estimateTokens(messages: readonly Message[]): number {
-	let characters = 0;
-	for (const message of messages) characters += messageCharacters(message);
-	return Math.ceil(characters / 4);
-}
-
-/**
- * 一段文本的粗略估算，与 {@link estimateTokens} 同一把尺子（四个字符一个 token）。
- *
- * 请求里有两处不是消息：开头的 system prompt 和工具声明。它们和消息一起占窗口，量它们必须用同一
- * 个除数，否则触发线会把两笔账记成两种单位。
- */
-export function estimateTextTokens(text: string): number {
-	return Math.ceil(text.length / 4);
-}
-
-/**
  * 计算触发条件时从模型窗口扣回的 token 数。
  *
  * 触发条件比较的是**整个请求**：消息 + 调用方量好的非消息部分（system prompt 与工具声明，见
@@ -99,6 +71,24 @@ export function compactionThresholdFor(contextWindow: number): number {
 	return contextWindow - reserve;
 }
 
+/** 检查点四块合计预算的地板上界与上限（token，ADR-0100）。 */
+const CHECKPOINT_BUDGET_FLOOR_TOKENS = 2_000;
+const CHECKPOINT_BUDGET_CEILING_TOKENS = 20_000;
+
+/**
+ * 一个模型窗口上四块合计的预算：触发线的十分之一，夹在「地板」与 20k 之间（ADR-0100）。
+ *
+ * 地板本身随触发线缩放（`min(2_000, 触发线 / 4)`）：4k 窗口的触发线只有 2_048，固定 2k 地板几乎
+ * 必然让检查点过不了「没变小就不写」的闸门。预算里包含模型写的摘要正文——它不截（截了就是撒谎），
+ * 所以摘要越长，留给三块降级的余地越小。
+ */
+export function checkpointBudgetFor(contextWindow: number): number {
+	const threshold = compactionThresholdFor(contextWindow);
+	const floor = Math.min(CHECKPOINT_BUDGET_FLOOR_TOKENS, Math.floor(threshold / 4));
+	const tenth = Math.floor(threshold * 0.1);
+	return Math.max(floor, Math.min(CHECKPOINT_BUDGET_CEILING_TOKENS, tenth));
+}
+
 /**
  * 整个请求大到下一次调用有溢出窗口的风险时为 true。
  *
@@ -115,7 +105,7 @@ export function shouldCompact(messages: readonly Message[], threshold: number, o
  * 决定一次压缩会摘要什么，不调用模型。
  *
  * 已结束的轮次被折叠成一份检查点：摘要由模型写，用户原话、已加载技能与最近读过的文件由纯函数逐字
- * 装进四块（票 03）；只有进行中的 turn——最新的 turn 起点及其之后的一切——以消息形式存活，因为那
+ * 装进四块（ADR-0100）；只有进行中的 turn——最新的 turn 起点及其之后的一切——以消息形式存活，因为那
  * 才是下一次请求真正关于的内容。遍历从最新的压缩之后开始，它的摘要已经代表之前的一切。
  */
 export function prepareCompaction(messages: readonly Message[]): CompactionPreparation | undefined {
@@ -161,21 +151,20 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
 /**
  * 压缩会话记录：摘要一切已结束的内容，报告要保留的 turn。
  *
- * 摘要由 session 正在用的同一个模型生成，所以代价是一次请求——但它不再另起一只请求（票 01）：把这一
+ * 摘要由 session 正在用的同一个模型生成，所以代价是一次请求——但它不再另起一只请求（ADR-0100）：把这一
  * 轮本来要发的那只请求原样发出，只在末尾追加一条「把上面总结成检查点」的 user 指令。骨架（system
- * 消息与项目指示）与工具声明由调用方按整轮冻结的值递进来，消息就是本请求的视图（去掉 system），
- * 所以前缀与普通请求逐字节相同、prompt 缓存照旧命中。模型值（配置行 + 档位）与取消点由编排层解析
- * 成值递入，请求经注入的模型端口（`ModelPort`：`request` 返回事件流，摘要在这里收干）。预算、失败
- * 判别与「不写记录」的纪律逐字节不变；`cacheRetention` 不再传——省略即实现的缺省（`"short"`），
- * 与引擎请求一致。校验通过之后摘要正文装进检查点（票 02 的四块 + 续传，票 03），并对「没变小」
- * 设闸门：估算不小于压缩前就抛错，由编排层收成 `compaction_failed`。这里什么都不写：调用方把结果
- * 交给 `ContextManager.recordCompaction`，这让盘上的账本成为所发生之事的唯一记录，袋的对齐数组由
- * 记录动词返回的视图整体替换（ADR-0035）。
+ * 消息与项目指示）与工具实例由调用方按整轮冻结的值作为一只 `RequestPrefix` 递进来，消息就是本请求的
+ * 视图（去掉 system），所以前缀与普通请求逐字节相同、prompt 缓存照旧命中。模型值（配置行 + 档位）与
+ * 取消点由编排层解析成值递入，请求经注入的模型端口（`ModelPort`：`request` 返回事件流，摘要在这里
+ * 收干）。预算、失败判别与「不写记录」的纪律逐字节不变；`cacheRetention` 不再传——省略即实现的缺省
+ * （`"short"`），与引擎请求一致。校验通过之后摘要正文装进检查点（ADR-0100 的四块 + 续传），并对
+ * 「没变小」设闸门：估算不小于压缩前就抛错，由编排层收成 `compaction_failed`。这里什么都不写：调用方
+ * 把结果交给 `ContextManager.recordCompaction`，这让盘上的账本成为所发生之事的唯一记录，袋的对齐数组
+ * 由记录动词返回的视图整体替换（ADR-0035）。
  */
 export async function compact(
+	prefix: RequestPrefix,
 	messages: readonly Message[],
-	header: readonly Message[],
-	tools: readonly Tool<any>[],
 	model: Model,
 	signal: AbortSignal | undefined,
 	modelPort: ModelPort,
@@ -189,13 +178,10 @@ export async function compact(
 	const context: Context = {
 		// 与引擎的装配同形：骨架在前，账本投影出的消息在后（去掉 system——它已经由骨架带着，且
 		// 开头的 system 消息是唯一的那一条），指令是最后一条 user 消息。
-		messages: [
-			...header,
-			...pairLateToolResults(messages.filter((message) => message.role !== "system")),
-			instructionMessage(preparation),
-		],
-		// 本次运行声明过的工具数组，声明化之后与原请求逐字节可比（引擎在交给端口之前做同一件事）。
-		tools: tools.map((tool) => toToolDeclaration(tool)),
+		messages: [...requestMessagesOf(prefix.messages, messages), instructionMessage(preparation)],
+		// 本次运行声明过的工具数组，原样交给端口（与引擎同形）：wire 从实例上读声明字段，削声明是
+		// infra 侧的事，所以两条请求的字节相同（ADR-0100）。
+		tools: [...prefix.tools],
 	};
 	const response = await modelPort
 		.request(summaryModel, context, {
@@ -203,7 +189,7 @@ export async function compact(
 			// 直接对着端口发——密钥由这里的摘要调用方从模型行抄进 options。
 			apiKey: summaryModel.apiKey,
 			maxTokens: summarizationMaxTokens(model.maxTokens),
-			// `cacheRetention` 不再显式传（票 01）：省略即实现的缺省 `"short"`，与引擎请求完全一致；
+			// `cacheRetention` 不再显式传（ADR-0100）：省略即实现的缺省 `"short"`，与引擎请求完全一致；
 			// 传 `"none"` 会让前缀相同也不读缓存。
 			...(signal === undefined ? {} : { signal }),
 		})
@@ -220,7 +206,7 @@ export async function compact(
 	const summary = contentText(response.content);
 	if (summary.trim().length === 0) throw new Error("Summarization returned an empty summary");
 
-	// 检查点 = 模型摘要 + 三块保留项（票 02 的纯函数）。来源只扫被摘要段（decisions §4）；上一份
+	// 检查点 = 模型摘要 + 三块保留项（ADR-0100 的纯函数）。来源只扫被摘要段（decisions §4）；上一份
 	// 检查点的技能/文件条目由纯函数按标签续传，旧检查点没有标签时读作「没有块」（天然兼容）。
 	const checkpoint = buildCheckpoint({
 		summary,
@@ -277,7 +263,7 @@ function summarizationFailure(assistantMessage: AssistantMessage): string | unde
 }
 
 /**
- * 末尾那条摘要指令：请求的最后一条 user 消息（票 01：指令从 system 位置挪到这里）。
+ * 末尾那条摘要指令：请求的最后一条 user 消息（ADR-0100：指令从 system 位置挪到这里）。
  *
  * 边界说明是必须的：保留段永远从最后一条 user 消息开始（`findCutPoint` 的定义），所以那条消息是
  * 正在进行的请求，不能被回答、也不能被总结。上一份检查点就在消息数组开头（不是嵌进提示词的
@@ -291,7 +277,7 @@ function instructionMessage(compactionPreparation: CompactionPreparation): Messa
 // 两段指令文本出文件（spec：模型端口与 context 包收敛——逐字节不变的 pin，经根门面以「smoke 测试
 // 缝」的身份转出，canned 假端口对同一常量来源断言请求字节；不是子包公开面）。名字保留，形态从
 // 「system prompt + 序列化对话」改成末尾指令：结构化输出格式不变，边界与续传口径写进正文。
-export const SUMMARIZATION_PROMPT = `The messages above are the conversation to summarize. The last user message above is the request in progress — do not answer it or summarize it. Create a structured context checkpoint summary that another LLM will use to continue the work.
+export const SUMMARIZATION_PROMPT = `The messages above are the conversation to summarize. The user request immediately before this instruction is the request in progress — do not answer it or summarize it. Create a structured context checkpoint summary that another LLM will use to continue the work.
 
 Use this EXACT format:
 
@@ -324,7 +310,7 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
-export const UPDATE_SUMMARIZATION_PROMPT = `The checkpoint summary near the start of the conversation above is one you wrote earlier; the rest is new work to fold into it. Refine that checkpoint — build on it instead of starting over. The last user message above is the request in progress — do not answer it or summarize it.
+export const UPDATE_SUMMARIZATION_PROMPT = `The checkpoint summary near the start of the conversation above is one you wrote earlier; the rest is new work to fold into it. Refine that checkpoint — build on it instead of starting over. The user request immediately before this instruction is the request in progress — do not answer it or summarize it.
 
 Update the existing structured summary with new information. RULES:
 - PRESERVE all existing information from the previous summary
@@ -362,23 +348,3 @@ Use this EXACT format:
 - [Preserve important context, add new if needed]
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
-
-function messageCharacters(message: Message): number {
-	const content = (message as { content?: unknown }).content;
-	if (typeof content === "string") return content.length;
-	if (!Array.isArray(content)) return 0;
-
-	let total = 0;
-	for (const block of content) {
-		if (typeof block !== "object" || block === null) continue;
-		const typed = block as { type?: unknown; text?: unknown; thinking?: unknown; arguments?: unknown };
-		if (typed.type === "image") {
-			total += ESTIMATED_IMAGE_CHARS;
-			continue;
-		}
-		if (typeof typed.text === "string") total += typed.text.length;
-		if (typeof typed.thinking === "string") total += typed.thinking.length;
-		if (typed.arguments !== undefined) total += JSON.stringify(typed.arguments).length;
-	}
-	return total;
-}

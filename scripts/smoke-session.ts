@@ -19,7 +19,7 @@ import {
 	SessionManager,
 	narrowToKnown,
 	SUMMARIZATION_PROMPT,
-	toToolDeclaration,
+	UPDATE_SUMMARIZATION_PROMPT,
 	type Agent,
 	type AgentSessionEvent,
 	type SessionEventListener,
@@ -401,23 +401,43 @@ interface SentRequest {
 	/** Tool names that request declared available. */
 	tools: string[];
 	/**
-	 * The tool entries the request carried, as the wire carries them: declarations, one list per
-	 * request. `toToolDeclaration` rebuilds each entry from the instance, so a request's list is the
-	 * one thing about identity it cannot show — the elements are measured where they run.
+	 * 请求携带的工具条目，按端口收到的原样记下来：工具表自己的实例。wire 从实例上读声明字段，所以
+	 * 「两条请求带同一组实例」就是前缀的判据——domain 代码不再另造声明。
 	 */
 	instances: readonly Tool<any>[];
 	/** Every message's text, in the order the provider was handed them. */
 	texts: string[];
 	/** Every message's role, in the same order. */
 	roles: string[];
-	/** The messages the request carried, cloned where they were recorded. */
+	/** 请求携带的消息：记录时做的克隆。 */
 	messages: readonly Message[];
-	/** The tool declarations the request carried, serialized so two requests compare byte for byte. */
-	toolDeclarations: string;
-	/** The prompt-cache retention the request asked for; `undefined` is the implementation default. */
+	/** 请求携带的工具实例序列化后的样子，供两条请求逐字节比较。 */
+	toolEntries: string;
+	/** 请求点名的 prompt cache 保留偏好；`undefined` 即实现的缺省。 */
 	cacheRetention: CacheRetention | undefined;
 	/** The key the request would have authenticated with, as the transport was handed it. */
 	apiKey: string | undefined;
+}
+
+/**
+ * 把端口收到的 `(context, options)` 折成记录下来的请求面（`recordRequests` 与「请求时账本」的
+ * 练习共用）。
+ */
+function recordedRequestOf(context: Context, simpleStreamOptions?: SimpleStreamOptions): SentRequest {
+	return {
+		prompt: context.messages
+			.filter((message) => (message as { role?: string }).role === "system")
+			.map((message) => textOf(message as Message))
+			.join("\n\n"),
+		tools: declaredTools(context),
+		instances: context.tools,
+		texts: context.messages.map((message) => textOf(message as Message)),
+		roles: context.messages.map((message) => String((message as { role?: string }).role ?? "")),
+		messages: structuredClone(context.messages),
+		toolEntries: JSON.stringify(context.tools),
+		cacheRetention: simpleStreamOptions?.cacheRetention,
+		apiKey: simpleStreamOptions?.apiKey,
+	};
 }
 
 /**
@@ -433,20 +453,7 @@ function recordRequests(seen: SentRequest[], responses: AssistantMessage[]): voi
 			context: Context,
 			simpleStreamOptions?: SimpleStreamOptions,
 		) => {
-			seen.push({
-				prompt: context.messages
-					.filter((message) => (message as { role?: string }).role === "system")
-					.map((message) => textOf(message as Message))
-					.join("\n\n"),
-				tools: declaredTools(context),
-				instances: context.tools,
-				texts: context.messages.map((message) => textOf(message as Message)),
-				roles: context.messages.map((message) => String((message as { role?: string }).role ?? "")),
-				messages: structuredClone(context.messages),
-				toolDeclarations: JSON.stringify(context.tools.map((tool) => toToolDeclaration(tool))),
-				cacheRetention: simpleStreamOptions?.cacheRetention,
-				apiKey: simpleStreamOptions?.apiKey,
-			});
+			seen.push(recordedRequestOf(context, simpleStreamOptions));
 			return response;
 		}),
 	);
@@ -860,7 +867,7 @@ function compactionFixture(): { questions: string[]; answers: string[]; summary:
 }
 
 /**
- * 把一段已结束的「读技能 + 读文件」工具轮写进账本（票 03 的夹具）。
+ * 把一段已结束的「读技能 + 读文件」工具轮写进账本（ADR-0100 的夹具）。
  *
  * 检查点的选取只扫账本视图（decisions §4），所以不必真的跑工具：一条带两个 `read` 调用的 assistant
  * 消息加两条结果，就足以让 `<loaded-skills>` / `<recent-reads>` 两块都出现。
@@ -899,11 +906,10 @@ function seedCompactionHistory(agent: Agent, body: { skill: string; file: string
 }
 
 /**
- * Compaction replaces history with a checkpoint, and announces it.
+ * 压缩用检查点替换历史，并宣告它。
  *
- * The summary is one extra provider call, so the scripted responses carry it in the order the requests
- * happen: answer, answer, summary, then the answer to the prompt whose request triggered the
- * compaction. 票 03 之后检查点正文是「模型摘要 + 各块」：用户原话逐字来自账本、技能与文件正文来自
+ * 摘要是一次额外的 provider 调用，所以剧本按请求发生的顺序排回答：答、答、摘要、然后是被触发了压缩
+ * 的那一问的回答。ADR-0100 之后检查点正文是「模型摘要 + 各块」：用户原话逐字来自账本、技能与文件正文来自
  * 账本里的工具结果；项目指示仍打头、且不进账本；事件里的 summary 与模型看到的是同一份。
  */
 async function exerciseCompactionEvent(): Promise<void> {
@@ -940,7 +946,7 @@ async function exerciseCompactionEvent(): Promise<void> {
 	const fileBody = 'export const deployScript = "scripts/deploy.ts";';
 	for (const [index, text] of questions.entries()) {
 		if (index === 2) {
-			// 票 03 的夹具：一段已结束的「读技能 + 读文件」工具轮直接写进账本——四块才有来源
+			// ADR-0100 的夹具：一段已结束的「读技能 + 读文件」工具轮直接写进账本——四块才有来源
 			// （选取只扫账本视图，decisions §4）。
 			seedCompactionHistory(agent, { skill: skillBody, file: fileBody });
 			beforeThirdQuestion.push(...allMessages(agent).map((message) => structuredClone(message)));
@@ -998,18 +1004,16 @@ async function exerciseCompactionEvent(): Promise<void> {
 		(event?.tokensBefore ?? Number.POSITIVE_INFINITY) < compactionThresholdFor(39_500),
 		String(event?.tokensBefore),
 	);
-	// The third prompt is already written when its request is prepared, so the cut lands on that turn
-	// start and the finished turns are what the summary stands for — plus the birth message
-	// `openSession` gave the session (ADR-0021), and the seeded tool round.
-	check("with the messages it stands for", event?.summarized === 8, JSON.stringify(event?.summarized));
-	check("and a live estimate of what is still in context", (event?.contextTokens ?? 0) > 0, JSON.stringify(event?.contextTokens));
+	// 第三问在请求准备之前就写进了账本，所以切口落在它的 turn start，被摘要代表的是那些已结束的轮次
+	// ——再加上 `openSession` 给会话的出生消息（ADR-0021）与预置的那一轮工具调用。
+	check("with the messages it stands for", event?.summarized === 8, JSON.stringify(event?.summarized));	check("and a live estimate of what is still in context", (event?.contextTokens ?? 0) > 0, JSON.stringify(event?.contextTokens));
 	check("four provider calls were made: three answers and one summary", fake.fakeState.callCount - base === 4, String(fake.fakeState.callCount - base));
 	// The summary is a request like any other, so it authenticates like one: the key rides on the model
 	// the summary is made with, which is what makes compaction work on a session whose row has a key and
 	// whose key the loop is not there to copy in — this call never travels through the loop.
 	check("and the summary carried the row's key", sentRequestList[2]?.apiKey === ROW.apiKey, String(sentRequestList[2]?.apiKey));
 
-	// 压缩不再另起一只请求（票 01）：摘要请求就是这一轮本来要发的那只请求，只在末尾追加一条
+	// 压缩不再另起一只请求（ADR-0100）：摘要请求就是这一轮本来要发的那只请求，只在末尾追加一条
 	// 指令。上一条普通请求共享同一份 system、工具声明与账本前缀，是这条前缀的独立参照。
 	const previousRequest = sentRequestList[1];
 	const summaryRequest = sentRequestList[2];
@@ -1021,12 +1025,12 @@ async function exerciseCompactionEvent(): Promise<void> {
 		JSON.stringify(summaryMessageList.map((message) => textOf(message as Message))),
 	);
 	check(
-		"and carries the same system text, tool declarations and cache retention",
+		"and carries the same system text, tool entries and cache retention",
 		summaryRequest?.prompt === previousRequest?.prompt &&
-			summaryRequest?.toolDeclarations === previousRequest?.toolDeclarations &&
+			summaryRequest?.toolEntries === previousRequest?.toolEntries &&
 			summaryRequest?.cacheRetention === undefined &&
 			previousRequest?.cacheRetention === undefined,
-		JSON.stringify([summaryRequest?.prompt, summaryRequest?.toolDeclarations, summaryRequest?.cacheRetention]),
+		JSON.stringify([summaryRequest?.prompt, summaryRequest?.toolEntries, summaryRequest?.cacheRetention]),
 	);
 	// 骨架现在是 system + 项目指示两条（ADR-0096），前缀之后的对话从第 3 条开始。
 	const headerLength = 2;
@@ -1072,8 +1076,7 @@ async function exerciseCompactionEvent(): Promise<void> {
 		JSON.stringify(allMessages(agent).map((message) => textOf(message).slice(0, 24))),
 	);
 
-	// The conversation the provider was sent for the third question is where compaction shows: the user
-	// words come back verbatim in the checkpoint, the answers they replaced are gone.
+	// 第三问的 provider 请求就是压缩显形的地方：用户原话逐字回到检查点里，被替换掉的答案不在了。
 	const last = sentRequestList[3];
 	check(
 		"the next request carries the user's own words again",
@@ -1104,7 +1107,7 @@ async function exerciseCompactionEvent(): Promise<void> {
 }
 
 /**
- * 压缩期间排队中的 steer / followUp 不丢（03 之前的既有行为，票 03 加断言钉住）。
+ * 压缩期间排队中的 steer / followUp 不丢（03 之前的既有行为，ADR-0100 加断言钉住）。
  *
  * 摘要调用是一次真实的 provider 调用，所以它也是「运行中」的一个窗口：压缩正在飞时排队的消息，
  * 压缩完成后照常注入、照常落账一次。第三次 provider 调用就是摘要（前两次是前两问的回答）。
@@ -1487,12 +1490,10 @@ async function exerciseToolManager(): Promise<void> {
 	}
 	check("and so is one that would overwrite a built-in", collision === "Tool already registered: read", collision);
 
-	// The identity ADR-0011 promises is measured per request, and the wire alone cannot show it: a
-	// request carries declarations (`toToolDeclaration` replaces each tool with its four declared
-	// fields, and ADR-0010 §2.5 keeps that), so the transport sees names and schemas, never the
-	// instance. What it can show is that the request built a new list. The instance itself is read
-	// where this request's `Context.tools` element is dereferenced — a probe registered on the same
-	// table records `this` from inside its own `execute`.
+	// ADR-0011 承诺的实例同一性按请求量：请求携带的是工具表自己的实例（wire 从实例上读声明字段，
+	// ADR-0100），所以缝原样记 `context.tools`。每请求新建的数组能证明的是「除了元素以外什么都不共享」。
+	// 实例本身在请求解引用 `Context.tools` 元素的地方被读到——注册在同一张表上的探针在自己的
+	// `execute` 里记下 `this`。
 	const ran: Tool<any>[] = [];
 	const probe: Tool<any> = {
 		name: "probe",
@@ -2294,12 +2295,92 @@ async function exerciseModelSelection(): Promise<void> {
 	await internalsOf(agent).close(sidOf(agent));
 }
 
+/**
+ * 没有触发压缩的会话，请求与今天逐字节相同（ADR-0100）。
+ *
+ * 这条锁的是「形状与字节都没被压缩路径碰过」：每个请求的消息逐条等于这一请求的骨架 + 那一刻的账本
+ * 投影（`structuredClone` 深比较），工具数组逐项是工具表里的同一个实例，`cacheRetention` 仍是
+ * `undefined`，且没有任何一条消息带检查点标签或摘要指令。
+ */
+async function exerciseUncompactedRequest(): Promise<void> {
+	process.stdout.write("uncompacted request\n");
+	const sentRequestList: SentRequest[] = [];
+	const ledgerAtRequest: Message[][] = [];
+	const agent = await openSession({}, { models: windowedRows(128_000) });
+	const announced: AgentSessionEvent[] = [];
+	onSessionEvent(agent, (event) => announced.push(event));
+	// 请求发生的那一刻从盘上重放账本：这就是 `prepareRequest` 组装请求时用的那只投影。
+	const answerList = [fakeAssistantMessage("first answer"), fakeAssistantMessage("second answer")];
+	fake.setResponses(
+		answerList.map((response) => (context: Context, options?: SimpleStreamOptions) => {
+			sentRequestList.push(recordedRequestOf(context, options));
+			ledgerAtRequest.push(structuredClone(bagOf(agent).messages));
+			return response;
+		}),
+	);
+
+	await within("the first turn", 10_000, agent.prompt(sidOf(agent), "a question below the trigger"));
+	await within("the second turn", 10_000, agent.prompt(sidOf(agent), "a follow-up below the trigger"));
+	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
+
+	// 这个会话的工作目录里没有项目指示文件，所以骨架恰好只有开头那条 system 消息；其余逐条来自账本。
+	check(
+		"every request is its header plus the ledger projection as it stood then",
+		sentRequestList.length === 2 &&
+			sentRequestList.every((request, index) =>
+				request.messages[0]?.role === "system" &&
+				JSON.stringify(structuredClone(request.messages.slice(1))) === JSON.stringify(ledgerAtRequest[index]),
+			),
+		JSON.stringify(sentRequestList.map((request) => request.messages.length)),
+	);
+	check(
+		"with no checkpoint tag and no summary instruction anywhere",
+		sentRequestList.every((request) =>
+			request.messages.every((message) => {
+				const text = textOf(message);
+				return (
+					!text.includes("<compaction-summary>") &&
+					!text.includes("<user-messages>") &&
+					!text.includes("<loaded-skills>") &&
+					!text.includes("<recent-reads>") &&
+					!text.includes(SUMMARIZATION_PROMPT) &&
+					!text.includes(UPDATE_SUMMARIZATION_PROMPT)
+				);
+			}),
+		),
+	);
+	check(
+		"the tools array carries the tool table's own instances, the same ones in both requests",
+		sentRequestList.length === 2 &&
+			sentRequestList.every(
+				(request) =>
+					request.tools.length > 0 &&
+					request.instances.every((tool) => internalsOf(agent).toolManager.get(tool.name) === tool),
+			) &&
+			sentRequestList[0]!.instances.length === sentRequestList[1]!.instances.length &&
+			sentRequestList[0]!.instances.every((tool, index) => sentRequestList[1]!.instances[index] === tool),
+		JSON.stringify(sentRequestList.map((request) => request.tools)),
+	);
+	check(
+		"and cache retention is left to the implementation default",
+		sentRequestList.every((request) => request.cacheRetention === undefined),
+		JSON.stringify(sentRequestList.map((request) => request.cacheRetention)),
+	);
+	check(
+		"no compaction was announced",
+		announced.every((event) => event.type !== "compaction" && event.type !== "compaction_failed"),
+		JSON.stringify(announced.map((event) => event.type)),
+	);
+	await internalsOf(agent).close(sidOf(agent));
+}
+
 try {
 	await exerciseModelFromRow();
 	await exerciseModelSelection();
 	await exerciseFollowUp();
 	await exerciseSteerVersusFollowUp();
 	await exerciseAcceptedOrder();
+	await exerciseUncompactedRequest();
 	await exerciseAbortDropsUnconsumed();
 	await exerciseQueueMode();
 	await exerciseLiveStates();

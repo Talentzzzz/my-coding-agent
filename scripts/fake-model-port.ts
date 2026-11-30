@@ -7,15 +7,14 @@
 //
 // 票 01（端口统一）之后端口契约是流式的：`request(model, context, options)` 返回事件流，canned
 // 回答以 error / done 事件推完、`end()` 收口。记录面从 `(model, context, options)` 折算成请求值。
-// 摘要请求不再是「一条序列化对话」：它和引擎请求同形——system 是消息数组开头那条、工具声明原样
-// 随请求——所以记录面记完整 messages、声明化后的 tools 与 cacheRetention（票 01：压缩请求复用
-// 本请求前缀）。system prompt 从 `getInitialSystemMessage(context.messages)` 折出，两条路都不再有
+// 摘要请求不再是「一条序列化对话」：它和引擎请求同形——system 是消息数组开头那条、工具原样随请求
+// ——所以记录面记完整 messages、请求携带的工具实例与 cacheRetention（ADR-0100：压缩请求复用本请求
+// 前缀）。system prompt 从 `getInitialSystemMessage(context.messages)` 折出，两条路都不再有
 // `Context.system`。
 import {
 	createAssistantMessageEventStream,
 	getInitialSystemMessage,
 	getSystemMessageText,
-	toToolDeclaration,
 	type AssistantMessage,
 	type CacheRetention,
 	type Context,
@@ -47,7 +46,7 @@ export interface RecordedRequest {
 	systemPrompt: string | undefined;
 	/** 完整消息数组的克隆：摘要请求的前缀断言逐条看它。 */
 	messages: Message[];
-	/** 请求携带的工具，声明化之后（`toToolDeclaration`）——`JSON.stringify` 与普通请求可比。 */
+	/** 请求携带的工具，原样（`context.tools` 的实例）——`JSON.stringify` 与普通请求可比。 */
 	tools: Tool[];
 	/** 本次请求允许的最大输出 token 数（`options.maxTokens`）。 */
 	maxTokens: number | undefined;
@@ -92,7 +91,7 @@ export function createFakeModelPort(): FakeModelPort {
 					systemPrompt:
 						initialSystemMessage === undefined ? undefined : getSystemMessageText(initialSystemMessage),
 					messages: structuredClone(context.messages),
-					tools: context.tools.map((tool) => toToolDeclaration(tool)),
+					tools: [...context.tools],
 					maxTokens: modelPortRequestOptions?.maxTokens,
 					cacheRetention: modelPortRequestOptions?.cacheRetention,
 					signal: modelPortRequestOptions?.signal,

@@ -65,7 +65,6 @@ export {
 	createAssistantMessageEventStream,
 	getInitialSystemMessage,
 	getSystemMessageText,
-	toToolDeclaration,
 	type AssistantMessageEvent,
 	type Context,
 } from "./agent/model-wire.ts";
@@ -152,28 +151,27 @@ export type {
 	ContextManagerOptions,
 	ContextOutcome,
 	ContextRequest,
+	RequestPrefix,
 	SpillRequest,
 } from "./agent/types.ts";
-// 压缩决策半的算法层（smoke 测试缝）：触发、估算、折叠准备与摘要产出，供演练直接驱动。
+// 压缩决策半的算法层（smoke 测试缝）：触发、折叠准备与摘要产出，供演练直接驱动。
 // 两段摘要指令文本随同一身份转出（spec：模型端口与 context 包收敛，Implementation Decision 6
 // 的「逐字节不变」pin）：canned 假端口记录到的请求面对同一常量来源断言，避免 smoke 里硬编码副本。
-// 摘要专用的 system prompt 已随票 01 退场——指令就是末尾那条 user 消息。
+// 摘要专用的 system prompt 已随 ADR-0100 退场——指令就是末尾那条 user 消息。
 export {
 	compact,
+	checkpointBudgetFor,
 	compactionThresholdFor,
-	estimateTextTokens,
-	estimateTokens,
 	shouldCompact,
 	SUMMARIZATION_PROMPT,
 	UPDATE_SUMMARIZATION_PROMPT,
 } from "./agent/context/compaction.ts";
-// 检查点四块的组成半（票 02，「smoke 测试缝」）：拼装、选取、预算与降级、跨压缩续传的解析。
-// 纯函数，不接进 `compact()`——票 03 才把结果递给压缩；这里只让 smoke 能直接驱动它。
-export {
-	buildCheckpoint,
-	checkpointBlocksOf,
-	checkpointBudgetFor,
-} from "./agent/context/checkpoint.ts";
+// 纯测量住 context 包的叶子 `tokens.ts`（ADR-0100）：决策半与检查点组成半共用同一把尺子，
+// 依赖是 compaction → checkpoint → tokens，没有环；包对外的名字不变。
+export { estimateTextTokens, estimateTokens } from "./agent/context/tokens.ts";
+// 检查点四块的组成半（ADR-0100，「smoke 测试缝」）：拼装、选取、预算与降级、跨压缩续传的解析。
+// 纯函数，不接进 `compact()`——那一步在 `compaction.ts`；这里只让 smoke 能直接驱动它。
+export { buildCheckpoint, checkpointBlocksOf } from "./agent/context/checkpoint.ts";
 // 截短与清空的决策半（smoke 测试缝）：不再是子包公开面，经根门面继续可达（spec：模型端口与
 // context 包收敛）。截短的施加半（`ARG_KEEP_CHARS` / `ARG_TRIM_MARKER` 与变换）随 ADR-0035 下沉
 // infra——domain 只留政策常量与决策半；常量留守根 types.ts，infra 经端口词汇共享它们。

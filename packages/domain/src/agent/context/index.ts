@@ -11,5 +11,5 @@ export type {
 	SpillRequest,
 } from "../types.ts";
 export { ContextManager } from "./manager.ts";
-// 编排层量 overhead 用（ADR-0051 维持）。
-export { estimateTextTokens } from "./compaction.ts";
+// 编排层量 overhead 用（ADR-0051 维持）；纯测量住 `tokens.ts`，checkpoint / compaction 都读它。
+export { estimateTextTokens } from "./tokens.ts";
