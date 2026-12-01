@@ -151,10 +151,15 @@ export interface AgentRepository {
 	 * 造回来，被删的会话无声诈尸成半个会话。其余情况单行追加；叶子就是当前 recorded 的位置——
 	 * 追加在它之下、推进到新行。
 	 *
-	 * 行 JSON 的 `timestamp` 取**消息体自己的** `timestamp`（`new Date(message.timestamp).toISOString()`）：
-	 * 实现不再生成自己的时刻，盘上一行只有一个时间。**消息行读消息体、状态行读行**——这是全仓唯一
-	 * 的二分：压缩摘要 / 懒加载指示 / usage / 截短 / 清空 / leaf 这些记录动词没有消息体可依，行时间仍
-	 * 由实现自己盖。行的其余形状（`id` / `parentId` / 消息体）一个字节不变。
+	 * **写侧**：行 JSON 的 `timestamp` 原样采用**消息体自己的** `timestamp`
+	 * （`new Date(message.timestamp).toISOString()`），实现不再生成自己的时刻，盘上一行只有一个时间。
+	 * 前提是消息自带一个**有限**的 `timestamp`——非有限值（`NaN` / `Infinity`）会让 `toISOString()`
+	 * 抛 `RangeError`，写盘以它拒绝。行的其余形状（`id` / `parentId` / 消息体）一个字节不变。
+	 *
+	 * **读侧**（`load` / `projectView`）：消息行原样交出消息体，时间就是消息自己的 `timestamp`；压缩
+	 * 摘要与懒加载指示这两类状态行没有消息体可依，取**那一行**自己的 `timestamp`。这是全仓唯一保留
+	 * 「读行时间」的地方。`usage` / 截短 / 清空 / leaf 这些记录动词从不投影成消息，它们的行时间只
+	 * 属于行自己，读侧不需要它。
 	 *
 	 * 行 id 默认取 `request.id`（domain 的候选）；与文件里任何一行撞车时 infra 重发自己的——
 	 * **收据 id 为准**，调用方的袋以收据更新。`branched` 在追加前按当前叶子已有的孩子数（含 leaf

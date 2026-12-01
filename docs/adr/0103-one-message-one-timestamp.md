@@ -1,9 +1,13 @@
 # 0103：一条消息一个时间戳——账本行原样采用，不再维护平行的时间数组
 
-日期：2026-12-01 · 状态：已接受，已落地（同日；`npm run check` 绿——本机 `node_modules/.bin` 垫片缺失、
-`npm run check` 找不到 `tsc`，用等价脚本 `check.ps1` 跑的是同样四步：两次 tsc、token 审计
-`137 defined, 111 referenced`、分层守卫 `ok`；smoke 全 exit 0：`smoke-ledger-view` 与
-`smoke-instructions-nested` 本票实跑，`smoke-tools` / `smoke-session` / `smoke-replay` /
+日期：2026-12-01 · 状态：已接受，已落地（同日；四步检查全绿、exit 0：
+`node node_modules/typescript/bin/tsc -p tsconfig.json`、
+`node node_modules/typescript/bin/tsc -p packages/web/tsconfig.json`、
+`node scripts/check-tokens.ts packages/web/src/tokens.css packages/web/src/style.css`（`137 defined, 111
+referenced`）、`node scripts/check-layering.ts`（`ok`）。本机的 `npm run check` 因 `node_modules/.bin`
+垫片缺失（依赖由 `scripts/install-deps.ts` 解包，不走 `npm install`）跑不起来，与本次改动无关；
+上面四条就是它包着的四步。smoke 全 exit 0：`smoke-ledger-view` 与 `smoke-instructions-nested` 本票
+实跑，票 05 在集成 tip 上复跑全套十一条，`smoke-tools` / `smoke-session` / `smoke-replay` /
 `smoke-sessions` 由实现票 01–03 在同一集成分支上实跑）
 
 取代：[0035](0035-ledger-sinks-below-port.md) 里会话视图的「`messages` + 与它逐位对齐的 `stamps`」这条
