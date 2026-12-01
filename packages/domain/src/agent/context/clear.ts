@@ -33,15 +33,15 @@ const KEPT_TOOL_RESULTS = 5;
  *
  * 计时用的是最新的 assistant 消息——最后一次 provider 调用——而不是最新的任何东西：用户刚输入的
  * 消息只有几秒新，它对之前的 prompt 是否仍被缓存什么也说明不了，从它算起这个判定永远不会触发。
- * 每条消息的落账时间与它对齐（袋的 `stamps`，ADR-0035）；落不出时间的戳被跳过，与解析不出行的
- * 文件读到的那一半同一读法。
+ * 消息自己的 `timestamp` 就是那次调用的时刻（响应开始那一刻），所以判定不再需要一条与 `messages`
+ * 对齐的平行时间数组。落不出时间的戳被跳过，与解析不出行的文件读到的那一半同一读法。
  */
-export function isCacheProbablyExpired(messages: readonly Message[], stamps: readonly number[], now: number): boolean {
+export function isCacheProbablyExpired(messages: readonly Message[], now: number): boolean {
 	let lastCall: number | undefined;
-	for (let index = 0; index < messages.length; index++) {
-		if (messages[index]!.role !== "assistant") continue;
-		const at = stamps[index];
-		if (at !== undefined && Number.isFinite(at)) lastCall = at;
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		const at = message.timestamp;
+		if (Number.isFinite(at)) lastCall = at;
 	}
 	return lastCall !== undefined && now - lastCall >= CACHE_EXPIRY_MS;
 }

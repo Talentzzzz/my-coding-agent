@@ -290,8 +290,9 @@ process.stdout.write("\nsession-view：脚注跟着轮与运行走，不跟着 t
 	const at = Date.now() - 100;
 	const question = said("u1", "user", at, "问题", false);
 	const first = said("a1", "assistant", at + 500, "第一段回答", false);
-	// A stamp far past the watched run, so the two durations cannot be confused: the observed one is
-	// "now minus the user message", about 0.1s, while the stamps would read five seconds.
+	// An item time far past the watched run, so the two durations cannot be confused: the observed
+	// one is "now minus the user message", about 0.1s, while the item's own timestamp would read
+	// five seconds.
 	const second = said("a2", "assistant", at + 5_000, "第二段回答", true);
 	const settledSecond = { ...second, streaming: false };
 
@@ -308,7 +309,7 @@ process.stdout.write("\nsession-view：脚注跟着轮与运行走，不跟着 t
 
 	// `message_end` settles the item while the loop is still flagged streaming, and `agent_end` later
 	// flips only that flag — no item changes on that frame at all. The settled footer has to be drawn
-	// from the observation recorded on it, not from the persisted stamps.
+	// from the observation recorded on it, not from the message's own timestamp.
 	const finished = [question, first, settledSecond];
 	sessionView.render(finished, true);
 	sessionView.render(finished, false);
@@ -318,7 +319,7 @@ process.stdout.write("\nsession-view：脚注跟着轮与运行走，不跟着 t
 	check("计时行随运行结束退场", nodesOfClass(fakeNode, "runtime").length === 0);
 
 	// The observed run happened just now, so the chip reads a fraction of a second rather than the
-	// five seconds the persisted stamps would claim.
+	// five seconds the answer's own timestamp would claim.
 	check("用时读的是观察值", /用时 \d\.\ds/.test(textOf(settled)), textOf(settled));
 
 	// A snapshot that arrives mid-run — a reconnect, or a window opened onto a session that is

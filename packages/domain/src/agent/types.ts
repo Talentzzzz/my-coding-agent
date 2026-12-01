@@ -798,23 +798,24 @@ export function uuidv7(timestampMs?: number): string {
 // 不再分家。
 
 /**
- * 一次 `load` 交给 domain 的全部事实（ADR-0035）：活跃链投影后的消息、与它对齐的落账戳、
- * 叶子位置、整份文件的 usage 事实、标题回落与时间戳下限。domain 的袋就是这个形状——记录动词返回
- * 同一份视图，袋的数组整体替换，无镜像、无漂移。
+ * 一次 `load` 交给 domain 的全部事实（ADR-0035）：活跃链投影后的消息、叶子位置、整份文件的 usage
+ * 事实、标题回落与时间戳下限。domain 的袋就是这个形状——记录动词返回同一份视图，袋的数组整体替换，
+ * 无镜像、无漂移。
+ *
+ * 每条消息带着自己的 `timestamp`：消息行的时间就是消息体自己的时间，投影原样交出（状态行没有消息体
+ * 可依，取那一行的时间）。所以视图上没有与 `messages` 对齐的第二条时间数组。
  *
  * 行地址骑在消息自己身上（`Message.id`）：压缩检查点投影出的摘要消息没有消息行，所以它的 `id`
  * 缺席；那一条行的地址由 {@link SessionLedgerView.checkpointRowId} 单独持有。
  */
 export interface SessionLedgerView {
-	/** 活跃链投影后的消息：压缩切口、截短与清空都已应用，就是发给模型的那份。 */
+	/** 活跃链投影后的消息：压缩切口、截短与清空都已应用，就是发给模型的那份；每条带自己的时间。 */
 	readonly messages: Message[];
 	/**
 	 * 活跃链上最新压缩检查点行的 id；视图里没有切口时缺席。摘要消息自己没有 `id`，这个字段是它
 	 * 背后的真实行地址——历史分页的游标兜底（见 `Session.checkpointRowId`）。
 	 */
 	readonly checkpointRowId?: string;
-	/** 与 `messages` 对齐的行落账时间（ms），缓存过期判定用。 */
-	readonly stamps: number[];
 	/** 对话此刻所在的位置：一个行 id，null 即「第一条之前」。 */
 	readonly leafId: string | null;
 	/** 整份文件、文件序的用量汇总：assistant 消息、压缩记录与 usage 行三处来源，重放时由 infra 折好。 */
@@ -2018,17 +2019,17 @@ function newestActivity(sessionGroup: SessionGroup): number {
 }
 
 /**
- * 一次追加的收据：行 id 以它为准（撞车时 infra 重发自己的），`branched` 说这次追加是否发生在已有
- * 后继的消息处——新的备选分支，发布半据此发 `branch_changed`；`created` 说这次追加是否让文件对
- * 诞生，袋上的 `fileCreated` 由它翻转。
+ * 一次追加的收据：`{ id, branched, created }`。行 id 以它为准（撞车时 infra 重发自己的），`branched`
+ * 说这次追加是否发生在已有后继的消息处——新的备选分支，发布半据此发 `branch_changed`；`created`
+ * 说这次追加是否让文件对诞生，袋上的 `fileCreated` 由它翻转。
+ *
+ * 时间不在收据上：消息的时间就是消息自己的 `timestamp`，写盘原样采用，收据没有第二个时刻要交。
  */
 export interface SessionAppendResult {
 	/** 落账的行 id。 */
 	readonly id: string;
 	/** 追加发生在已有后继的消息处（含 leaf 记录）：一条新的备选分支。 */
 	readonly branched: boolean;
-	/** 行落账时间（ms）。 */
-	readonly at: number;
 	/** 这次追加让文件对诞生（两文件 `wx`、快照最后写）。 */
 	readonly created: boolean;
 }
@@ -2043,8 +2044,9 @@ export interface SessionAppendResult {
  * 这些字段是两个文件重放进去的内容。身份是袋自己的——id、创建时间戳、两个文件路径——
  * `settings` 字段持有 `.json` 快照的当前选择，在内存里重新组合：盘上文件保持扁平，load 路径
  * 和 `stateOf`（session-manager.ts）是仅有的翻译点。消息半是账本的活跃链投影（ADR-0035）：
- * `messages` 是发给模型的那份、每条带着自己那一行的 `id`，`stamps` 与它逐位对齐，`leafId` 是
- * 对话此刻所在的位置，`usage` 是整份文件、文件序的用量汇总（重放时由 infra 折好）。分支与压缩施加半都不在袋
+ * `messages` 是发给模型的那份、每条带着自己那一行的 `id` 与自己的 `timestamp`（一条消息一个时间，
+ * 没有与它逐位对齐的第二条时间数组），`leafId` 是对话此刻所在的位置，`usage` 是整份文件、文件序的
+ * 用量汇总（重放时由 infra 折好）。分支与压缩施加半都不在袋
  * 上——`branch` 与记录动词经端口改文件、用返回的视图整体替换这些数组；不落盘的会话
  * （`persist: false`）由 domain 自己维护同一些字段。
  */
@@ -2110,8 +2112,6 @@ export interface Session {
 	 * `before`，翻页沿它继续往链根走。
 	 */
 	checkpointRowId?: string;
-	/** 与 `messages` 对齐的行落账时间（ms），缓存过期判定用。 */
-	stamps: number[];
 	/** 对话此刻所在的位置：一个行 id，null 即「第一条之前」。 */
 	leafId: string | null;
 	/** 整份文件、文件序的用量汇总（assistant 消息 + 压缩记录 + usage 行三处来源，重放时折好）。 */

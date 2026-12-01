@@ -114,7 +114,7 @@ export class ContextManager {
 		}
 
 		// 2. 清空：只在供应商大概已丢弃缓存时值得失效它。
-		if (isCacheProbablyExpired(view.messages, view.stamps, contextRequest.now)) {
+		if (isCacheProbablyExpired(view.messages, contextRequest.now)) {
 			const clearable = clearableToolResultIds(view.messages);
 			if (clearable.length > 0) {
 				const tokensBefore = estimateTokens(view.messages);
@@ -266,7 +266,6 @@ export class ContextManager {
 		return {
 			...sessionLedgerView,
 			messages: messageList,
-			stamps: [at, ...sessionLedgerView.stamps.slice(keepFrom)],
 			leafId: uuidv7(),
 			usage:
 				compactionResult.usage === undefined

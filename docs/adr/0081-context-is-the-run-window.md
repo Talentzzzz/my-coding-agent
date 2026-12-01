@@ -27,6 +27,12 @@
 [0085](0085-agent-end-carries-nothing.md) 取代——清单与返回值一起退场，`agent_end` 不再带载荷；决定 3
 的「循环只读写窗口」本身不变。
 
+注记（2026-12-01）：决定 4 与「被否决的选项」里「阶梯要 `messageIds` / `stamps`，那两样只在袋上」这句
+的两个字段都已不在视图上——`messageIds` 由 [0097](0097-message-carries-its-entry-id.md) 收进
+`Message.id`，`stamps` 由 [0103](0103-one-message-one-timestamp.md) 删掉，阶梯现在只从视图读
+`messages`（每条带自己的 `id` 与 `timestamp`）。决定 4 的「阶梯从窗口出发、压缩结果写回窗口」与其余
+决定不变。
+
 ## 背景
 
 0080 把消息赶出了入参：`RunInput.context` 只剩 `system` + `tools`，`messages` 每轮由 `prepareRequest`

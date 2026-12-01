@@ -6,7 +6,7 @@
 // 份。这里驱动一个会话走完全部动词（追加、压缩、截短、清空、移叶、fork、state 变更），每一步都对
 // 齐一次；顺带钉住 `load(at)` 的问法（descend 的 tip、未知 id 的两种失败、null 的空视图）与
 // 标题随首条 user 消息落进快照。不需要供应商密钥。Run with: node scripts/smoke-ledger-view.ts
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -66,7 +66,6 @@ function resultMessage(callId: string, toolName: string, text: string, at: numbe
 function checkViewAligned(label: string, session: Session, sessionLedgerView: SessionLedgerView): void {
 	const mismatches: string[] = [];
 	if (JSON.stringify(session.messages) !== JSON.stringify(sessionLedgerView.messages)) mismatches.push("messages");
-	if (JSON.stringify(session.stamps) !== JSON.stringify(sessionLedgerView.stamps)) mismatches.push("stamps");
 	if (session.leafId !== sessionLedgerView.leafId) mismatches.push("leafId");
 	if (JSON.stringify(session.usage) !== JSON.stringify(sessionLedgerView.usage)) mismatches.push("usage");
 	if (session.firstUserText !== sessionLedgerView.firstUserText) mismatches.push("firstUserText");
@@ -75,6 +74,30 @@ function checkViewAligned(label: string, session: Session, sessionLedgerView: Se
 		mismatches.push("loadedInstructions");
 	}
 	check(label, mismatches.length === 0, mismatches.join(","));
+}
+
+/** 盘上的行，文件序。断言读它们而不是读袋，才证明得了「盘上写下了什么」。 */
+async function rowsOf(absJsonl: string): Promise<Array<{ type: string; id: string; timestamp: string; absPath?: string; message?: Message }>> {
+	return (await readFile(absJsonl, "utf8"))
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => JSON.parse(line) as { type: string; id: string; timestamp: string; absPath?: string; message?: Message });
+}
+
+/**
+ * 票 01（spec「端口契约」第一条）：消息行写盘时，行 JSON 的 `timestamp` 取**消息体自己的**
+ * `timestamp`——实现不再生成第二个时刻。按收据 id 找到那一行，比对到毫秒；夹具给消息手写的是
+ * 小时间戳（1..6），所以断言不依赖真实时钟。
+ */
+async function checkRowTimeFollowsMessage(
+	label: string,
+	absJsonl: string,
+	message: Message,
+	receipt: SessionAppendResult,
+): Promise<void> {
+	const row = (await rowsOf(absJsonl)).find((json) => json.type === "message" && json.id === receipt.id);
+	const expected = new Date(message.timestamp).toISOString();
+	check(label, row?.timestamp === expected, `行 ${row?.timestamp} vs 消息 ${expected}`);
 }
 
 /** 袋的设置半与快照读半的对齐：`stateOf` 重建的扁平字段就是盘上那份。 */
@@ -86,9 +109,13 @@ function checkStateAligned(label: string, session: Session, sessionRecord: Sessi
 try {
 	process.stdout.write("the bag is the replay\n");
 	const session = sessionManager.createSession(root);
-	const first = sessionManager.appendMessage(session, userMessage("第一问", 1));
-	sessionManager.appendMessage(session, assistantMessage("第一答", 2));
-	const answered = sessionManager.appendMessage(session, {
+	const firstQuestion = userMessage("第一问", 1);
+	const firstQuestionReceipt = sessionManager.appendMessage(session, firstQuestion);
+	await checkRowTimeFollowsMessage("诞生那一行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, firstQuestion, firstQuestionReceipt);
+	const firstAnswer = assistantMessage("第一答", 2);
+	const firstAnswerReceipt = sessionManager.appendMessage(session, firstAnswer);
+	await checkRowTimeFollowsMessage("追加那一行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, firstAnswer, firstAnswerReceipt);
+	const bigCall: Message = {
 		role: "assistant",
 		content: [{ type: "toolCall", id: "call-big", name: "write", arguments: { path: "src/big.ts", content: "x".repeat(3_000) } }],
 		api: "t",
@@ -96,14 +123,32 @@ try {
 		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		stopReason: "toolUse",
 		timestamp: 3,
-	});
-	sessionManager.appendMessage(session, resultMessage("call-big", "write", "Created src/big.ts.", 4));
-	sessionManager.appendMessage(session, userMessage("第二问", 5));
+	};
+	const answered = sessionManager.appendMessage(session, bigCall);
+	await checkRowTimeFollowsMessage("工具调用的行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, bigCall, answered);
+	const bigResult = resultMessage("call-big", "write", "Created src/big.ts.", 4);
+	const bigResultReceipt = sessionManager.appendMessage(session, bigResult);
+	await checkRowTimeFollowsMessage("工具结果的行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, bigResult, bigResultReceipt);
+	const secondQuestion = userMessage("第二问", 5);
+	const secondQuestionReceipt = sessionManager.appendMessage(session, secondQuestion);
+	await checkRowTimeFollowsMessage("第二条 user 的行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, secondQuestion, secondQuestionReceipt);
 
 	{
 		const reopened = sessionManager.open(session.sessionId);
-		checkViewAligned("append 之后，重放与袋逐字段一致", reopened, sessionStore.load(reopened.sessionFileAbsPath!).view);
+		const replayedView = sessionStore.load(reopened.sessionFileAbsPath!).view;
+		checkViewAligned("append 之后，重放与袋逐字段一致", reopened, replayedView);
 		checkStateAligned("append 之后，快照与袋的设置半一致", reopened, sessionStore.readSnapshot(reopened.sessionFileAbsPath!));
+		// 接缝 1 的重放断言（spec Testing Decisions）：消息时间逐条等于追加时给的值。夹具的 1..5 是
+		// 只差一毫秒的相邻值——0 或毫秒丢失会立刻显形。
+		check(
+			"open(id) 重放逐条拿回追加时给的消息时间（含只差一毫秒的相邻值）",
+			JSON.stringify(reopened.messages.map((message) => message.timestamp)) === JSON.stringify([1, 2, 3, 4, 5]),
+			JSON.stringify(reopened.messages.map((message) => message.timestamp)),
+		);
+		// 票 03 的删形状断言：`stamps` 与收据的 `at` 都不再存在。断言缺席而不是钉死键集——视图加一个
+		// 字段不该让本脚本变红（ADR-0103 的后果：不再有第二条等长数组要同步）。
+		check("重放视图不再带 stamps（一条消息一个时间戳）", !("stamps" in replayedView));
+		check("追加收据不再带 at（时间不在收据上）", !("at" in firstQuestionReceipt));
 	}
 
 	// 记录动词的返回视图就是重放：截短 → 清空 → 检查点，每步都对齐一次。
@@ -131,11 +176,26 @@ try {
 		checkViewAligned("压缩之后，重放与袋逐字段一致", session, view);
 		check("切口已施加于视图（检查点领跑，第一问折进摘要）", view.messages.length === 2 && JSON.stringify(view.messages[0]).includes("两轮问答的摘要"));
 		check("检查点投影的摘要消息没有自己的行 id", view.messages[0]?.id === undefined);
+		// 状态行没有消息体可依，投影时读它自己那一行的时间（spec「投影」）。
+		const summaryRow = (await rowsOf(session.sessionFileAbsPath!)).filter((row) => row.type === "compaction").at(-1);
+		check(
+			"压缩摘要消息的时间就是它那一行的时间",
+			view.messages[0] !== undefined && summaryRow !== undefined && view.messages[0].timestamp === Date.parse(summaryRow.timestamp),
+			`${view.messages[0]?.timestamp} vs 行 ${summaryRow?.timestamp}`,
+		);
 	}
 
 	// 叶子移动：移叶是「记录 + 视图」，袋跟着返回的视图走。目标取视图里第一个带行 id 的消息
 	//（检查点投影出的摘要消息没有自己的行）。
-	sessionManager.appendMessage(session, userMessage("分支上的第三问", 6));
+	// 压缩之后追加：叶子是检查点行，行时间同样取消息体自己的时间（票 05 的五个追加点都在首段）。
+	const thirdQuestion = userMessage("分支上的第三问", 6);
+	const thirdQuestionReceipt = sessionManager.appendMessage(session, thirdQuestion);
+	await checkRowTimeFollowsMessage(
+		"压缩之后追加的行：行的 timestamp 等于消息体的 timestamp",
+		session.sessionFileAbsPath!,
+		thirdQuestion,
+		thirdQuestionReceipt,
+	);
 	const rewindTarget = session.messages.find((message) => message.id !== undefined)?.id ?? "";
 	const branchedLeaf = sessionManager.branch(session, rewindTarget, true);
 	{
@@ -148,6 +208,18 @@ try {
 			JSON.stringify(sessionStore.branchGraph(session.sessionFileAbsPath!)) === JSON.stringify(sessionManager.getBranchGraph(openBag)),
 		);
 	}
+	// 分支路径：先把叶子移回分支点（不带 descend——那会走到 tip），再追加。分支点已有一个孩子，
+	// 收据因此报 branched=true——这是 `appendMessage` 里那条裁决的唯一覆盖点。
+	sessionManager.branch(session, rewindTarget, false);
+	const branchQuestion = userMessage("分支上的第四问", 7);
+	const branchQuestionReceipt = sessionManager.appendMessage(session, branchQuestion);
+	check("在已有孩子的行下追加，收据报 branched=true", branchQuestionReceipt.branched === true, String(branchQuestionReceipt.branched));
+	await checkRowTimeFollowsMessage(
+		"分支追加的行：行的 timestamp 等于消息体的 timestamp",
+		session.sessionFileAbsPath!,
+		branchQuestion,
+		branchQuestionReceipt,
+	);
 	sessionManager.resetLeaf(session);
 	{
 		const view = sessionStore.load(session.sessionFileAbsPath!).view;
@@ -250,6 +322,37 @@ try {
 		check("侧栏行直接用快照标题与文件时间", row !== undefined && row.title === "q1" && typeof row.modifyTime === "number" && row.modifyTime > 0, JSON.stringify(row));
 	}
 
+	process.stdout.write("旧文件：行时间与消息时间不一致时读消息的时间\n");
+	{
+		// 旧版本给行和消息各盖一个时刻，两者可以分叉（spec「旧文件」）。手写一行这样的文件：读法只认
+		// 消息体自己的时间——不迁移、不重写、不存在「看情况」的兼容分支（故事 19）。
+		const oldSession = sessionManager.createSession(root);
+		sessionManager.appendMessage(oldSession, userMessage("旧文件里的问题", 1_000));
+		const oldRow = JSON.parse((await readFile(oldSession.sessionFileAbsPath!, "utf8")).trim()) as {
+			type: string;
+			id: string;
+			parentId: string | null;
+			timestamp: string;
+			message: Message;
+		};
+		oldRow.timestamp = new Date(2_000).toISOString();
+		const oldBytes = `${JSON.stringify(oldRow)}\n`;
+		await writeFile(oldSession.sessionFileAbsPath!, oldBytes, "utf8");
+
+		const oldView = sessionStore.load(oldSession.sessionFileAbsPath!).view;
+		check(
+			"旧文件里行时间 ≠ 消息时间时，读法是消息的时间",
+			oldView.messages.length === 1 &&
+				oldView.messages[0]?.timestamp === 1_000 &&
+				oldView.messages[0]?.timestamp !== Date.parse(oldRow.timestamp),
+			`${oldView.messages[0]?.timestamp} vs 行 ${oldRow.timestamp}`,
+		);
+		check(
+			"打开旧文件不改写它（不迁移、不重写、不升版本）",
+			(await readFile(oldSession.sessionFileAbsPath!, "utf8")) === oldBytes,
+		);
+	}
+
 	process.stdout.write("fork 复制的行就是源的前缀\n");
 	const forkParent = sessionManager.createSession(root);
 	const f1 = sessionManager.appendMessage(forkParent, userMessage("fork 前缀", 1)).id;
@@ -262,6 +365,12 @@ try {
 		const forked = fillSession(forkTarget, sessionStore);
 		check("fork 的视图是源在 fork 点上的前缀", forked.messages.length === 1 && forked.messages[0]?.id === f1);
 		checkViewAligned("fork 的袋与它的重放一致", forked, sessionStore.load(forkTarget).view);
+		// fork 复制行也复制消息自己的时间：transcript 看起来就是被复制的那一段（spec 故事 10）。
+		check(
+			"fork 逐条继承原会话的消息时间",
+			JSON.stringify(forked.messages.map((message) => message.timestamp)) === JSON.stringify([1]),
+			JSON.stringify(forked.messages.map((message) => message.timestamp)),
+		);
 		// 未知 fork 点沿老回落：指名不到的 id 读作「从最后一行走」，复制整份日志——报错文案只为
 		// 空源保留（配对在法律上不可能有空流，这是对损坏文件的防御）。目标必须是正常的 `.jsonl`
 		// 地址：文件对按 stem 配对，`<stem>.jsonl` 与 `<stem>.json` 才是一对。
@@ -269,6 +378,11 @@ try {
 		sessionStore.forkLedger(forkParent.sessionFileAbsPath!, againTarget, "no-such-row", forkState);
 		const whole = fillSession(againTarget, sessionStore);
 		check("未知 fork 点沿老回落复制整份日志", whole.messages.length === forkParent.messages.length);
+		check(
+			"整份日志的 fork 也逐条继承消息时间",
+			JSON.stringify(whole.messages.map((message) => message.timestamp)) === JSON.stringify([1, 2]),
+			JSON.stringify(whole.messages.map((message) => message.timestamp)),
+		);
 	}
 	{
 		// 空源的报错文案：手写一个配对齐全但流为空的文件（扫描会清掉它，fork 直接读流）。
@@ -372,6 +486,13 @@ try {
 			JSON.stringify(nestedMessage),
 		);
 		check("懒加载谓词认得这条消息", nestedMessage !== undefined && nestedInstructionOf(nestedMessage));
+		// 懒加载指示是状态行，没有消息体可依：投影读它自己那一行的时间（spec「投影」）。
+		const instructionRow = (await rowsOf(bag.sessionFileAbsPath!)).filter((row) => row.type === "instruction").at(-1);
+		check(
+			"懒加载指示消息的时间就是它那一行的时间",
+			nestedMessage !== undefined && instructionRow !== undefined && nestedMessage.timestamp === Date.parse(instructionRow.timestamp),
+			`${nestedMessage?.timestamp} vs 行 ${instructionRow?.timestamp}`,
+		);
 		check(
 			"视图的 loadedInstructions 含该文件",
 			nestedView.loadedInstructions.length === 1 && nestedView.loadedInstructions[0] === absInstruction,
@@ -386,7 +507,6 @@ try {
 		check(
 			"记录动词返回的视图就是重放",
 			JSON.stringify(nestedView.messages) === JSON.stringify(reloaded.messages) &&
-				JSON.stringify(nestedView.stamps) === JSON.stringify(reloaded.stamps) &&
 				nestedView.leafId === reloaded.leafId &&
 				JSON.stringify(nestedView.loadedInstructions) === JSON.stringify(reloaded.loadedInstructions),
 		);
@@ -400,7 +520,14 @@ try {
 
 		// 压缩把该行切掉：切口之前的懒加载行跟着消失，「已加载」是推导量，于是它同一刻变空——
 		// 那个目录重新算「没加载」，下次再被碰到会重新读盘。
-		const after = sessionManager.appendMessage(bag, userMessage("压缩之后的新问题", 5));
+		const afterQuestion = userMessage("压缩之后的新问题", 5);
+		const after = sessionManager.appendMessage(bag, afterQuestion);
+		await checkRowTimeFollowsMessage(
+			"懒加载会话里的追加：行的 timestamp 等于消息体的 timestamp",
+			bag.sessionFileAbsPath!,
+			afterQuestion,
+			after,
+		);
 		const compacted = sessionStore.recordCompaction(bag.sessionFileAbsPath!, { summary: "摘要", firstKeptId: after.id, tokensBefore: 10 });
 		sessionManager.adoptView(bag, compacted);
 		check(

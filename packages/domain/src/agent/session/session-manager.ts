@@ -207,7 +207,6 @@ export function inMemorySession(cwd: string = process.cwd()): Session {
 		fileCreated: false,
 		settings: { cwd: resolvePath(cwd), resumable: false },
 		messages: [],
-		stamps: [],
 		leafId: null,
 		usage: { ...EMPTY_USAGE_SUMMARY },
 		lastStamp: 0,
@@ -251,7 +250,6 @@ export function fillSession(absFilePath: string, agentRepository: AgentRepositor
 		settings: sessionSettingOf(record),
 		messages: view.messages,
 		...(view.checkpointRowId === undefined ? {} : { checkpointRowId: view.checkpointRowId }),
-		stamps: view.stamps,
 		leafId: view.leafId,
 		usage: view.usage,
 		...(view.firstUserText === undefined ? {} : { firstUserText: view.firstUserText }),
@@ -273,7 +271,6 @@ export function newSession(session: Session): string | undefined {
 		resumable: false,
 	};
 	session.messages = [];
-	session.stamps = [];
 	session.leafId = null;
 	delete session.checkpointRowId;
 	session.usage = { ...EMPTY_USAGE_SUMMARY };
@@ -307,7 +304,6 @@ function adoptAppend(session: Session, message: Message, sessionAppendResult: Se
 	// （撞车时 infra 重发自己的）。
 	message.id = sessionAppendResult.id;
 	session.messages.push(message);
-	session.stamps.push(sessionAppendResult.at);
 	if (typeof message.timestamp === "number" && message.timestamp > session.lastStamp) {
 		session.lastStamp = message.timestamp;
 	}
@@ -392,7 +388,6 @@ export class SessionManager {
 						}),
 			},
 			messages: [],
-			stamps: [],
 			leafId: null,
 			usage: { ...EMPTY_USAGE_SUMMARY },
 			lastStamp: 0,
@@ -462,7 +457,7 @@ export class SessionManager {
 			adoptAppend(session, message, receipt);
 			return receipt;
 		}
-		const sessionAppendResult: SessionAppendResult = { id: generateId(session), branched: false, at: Date.now(), created: false };
+		const sessionAppendResult: SessionAppendResult = { id: generateId(session), branched: false, created: false };
 		adoptAppend(session, message, sessionAppendResult);
 		return sessionAppendResult;
 	}
@@ -556,7 +551,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * 把一次重投影视图收进袋：messages / stamps / leafId / usage / firstUserText / lastStamp /
+	 * 把一次重投影视图收进袋：messages / leafId / usage / firstUserText / lastStamp /
 	 * loadedInstructions 整体替换——无镜像、无漂移。视图由这一次调用拥有、用完即弃，袋拿走的正是
 	 * 它的形状。
 	 *
@@ -567,7 +562,6 @@ export class SessionManager {
 		session.messages = sessionLedgerView.messages;
 		if (sessionLedgerView.checkpointRowId === undefined) delete session.checkpointRowId;
 		else session.checkpointRowId = sessionLedgerView.checkpointRowId;
-		session.stamps = sessionLedgerView.stamps;
 		session.leafId = sessionLedgerView.leafId;
 		session.usage = sessionLedgerView.usage;
 		if (sessionLedgerView.firstUserText === undefined) delete session.firstUserText;
@@ -596,9 +590,9 @@ export class SessionManager {
 	 *
 	 * 有账本的会话走端口的 `recordInstructionLoaded`：一行第七种状态行挂在当前叶子之下，重投影把它
 	 * 变成窗口里的一条 user 消息——没有行 id，与压缩摘要同一先例（它是状态的投影，不是一条消息行）。
-	 * 袋经 `adoptView` 整体收下新视图，`messages` 与 `stamps` 仍逐位对齐。不落盘的会话没有 entry 可
-	 * 写，合成的同形消息直接推进袋：同样没有 id、同样推进 `lastStamp` 与「已加载」列表，语义一致，
-	 * 只是不落盘。
+	 * 袋经 `adoptView` 整体收下新视图，`messages` 每条带着自己的时间（状态行取那一行的时间）。
+	 * 不落盘的会话没有 entry 可写，合成的同形消息直接推进袋：同样没有 id、同样自带 `timestamp`、
+	 * 同样推进 `lastStamp` 与「已加载」列表，语义一致，只是不落盘。
 	 */
 	recordInstructionLoaded(session: Session, record: { absPath: string; text: string }): void {
 		if (SessionManager.onDisk(session)) {
@@ -607,7 +601,6 @@ export class SessionManager {
 		}
 		const timestamp = Date.now();
 		session.messages.push({ role: "user", content: [{ type: "text", text: record.text }], timestamp });
-		session.stamps.push(timestamp);
 		if (timestamp > session.lastStamp) session.lastStamp = timestamp;
 		session.loadedInstructions.push(record.absPath);
 	}
