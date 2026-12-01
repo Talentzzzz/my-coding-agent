@@ -585,8 +585,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * 记录一条懒加载的项目指示（ADR-0101）。写侧（`instructions/manager.ts` 的 `instructionsBelow`）
-	 * 把已经套好外框的正文交进来，本方法只决定它落在哪里。
+	 * 记录一条懒加载的项目指示（ADR-0101）。写侧（`Agent.loadNestedInstructions` 经
+	 * `InstructionsManager.instructionAt` 折好外框）把正文交进来，本方法只决定它落在哪里。
 	 *
 	 * 有账本的会话走端口的 `recordInstructionLoaded`：一行第七种状态行挂在当前叶子之下，重投影把它
 	 * 变成窗口里的一条 user 消息——没有行 id，与压缩摘要同一先例（它是状态的投影，不是一条消息行）。

@@ -1,4 +1,4 @@
-import { resolve as resolvePath } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 // 重试分类/退避泵、ContextOverflow 判别与工具参数校验是编排层骑在机械上的三件工具：定义随票 02
 // 的搬家从 model 子包收拢到 agent 根（消费者只有编排层，R2 不辖 agent 根文件）；传输机械本体已搬
 // packages/infra/src/llm/。
@@ -91,7 +91,7 @@ import { resolveToolPath } from "./tool/workdir.ts";
 // import（R2），而「收项目指示与技能清单 → 各自折成段落 / 清单 → 塞进 system prompt」正好跨三个包。
 // 接起来的这一行没有状态、没有策略，就是几次调用的顺序，所以它住在唯一的调用方里，不单占一个文件。
 import { buildSystemPrompt } from "./systemprompt/index.ts";
-import { InstructionsManager } from "./instructions/index.ts";
+import { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./instructions/index.ts";
 import { SkillManager } from "./skill/index.ts";
 import { ModelManager } from "./model/index.ts";
 import { createSessionState } from "./session-state.ts";
@@ -125,6 +125,34 @@ const DELETE_SETTLE_MAX_ROUNDS = 10;
  * 两种批都不触发。
  */
 const NESTED_INSTRUCTION_TOOL_NAMES: ReadonlySet<string> = new Set(["read", "write", "edit"]);
+
+/**
+ * 这一批碰过的文件所在的目录链，去掉 `cwd` 自己那一层、跨路径去重，按深度升序（`cwd` 之下最浅的
+ * 一层在前，最后一份最具体——与启动集「根先、最近的后」同向）。
+ *
+ * 「严格在 `cwd` 之下」用 `relative` 的答案判：空串是 `cwd` 自己（属于启动集）、`..` 开头或绝对
+ * 路径是在外面（跨盘也算），三种都不收。排序先于读取，所以同一批里两个调用指向同一目录、或同一条链
+ * 上的不同深度时，落账顺序只有一种。
+ */
+function instructionDirectoriesOf(cwd: string, absPaths: readonly string[]): string[] {
+	const byDepth = new Map<string, { directory: string; depth: number }>();
+	for (const absPath of absPaths) {
+		for (let absDirectory = dirname(absPath); ; absDirectory = dirname(absDirectory)) {
+			const rel = relative(cwd, absDirectory);
+			if (rel.length === 0 || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) break;
+			const depth = rel.split(/[\\/]/).length;
+			const key = instructionKeyOf(absDirectory);
+			if (!byDepth.has(key)) byDepth.set(key, { directory: absDirectory, depth });
+			if (dirname(absDirectory) === absDirectory) break;
+		}
+	}
+	return [...byDepth.values()].sort((a, b) => a.depth - b.depth).map((entry) => entry.directory);
+}
+
+/** 懒加载项目的去重键：绝对路径；文件系统不区分大小写的地方同样折叠（与 infra 的 `absPathKey` 同一口径）。 */
+function instructionKeyOf(absPath: string): string {
+	return process.platform === "win32" ? absPath.toLowerCase() : absPath;
+}
 
 /**
  * 一条会话订阅的私有记录：订阅元素本身、它是否还欠着一份 baseline、以及欠着期间到达的一切。
@@ -1718,8 +1746,8 @@ export class Agent {
 	 * 从递进来的账本上现读。每个事件经 `this.handleEvent`——它落盘并扇出——每轮的填充是
 	 * {@link Agent.prepareRequest}，两个取走点排空的都是本会话自己的队列。工具批本身归 `ToolManager`
 	 * （ADR-0089）：循环只把本批的声明面、cwd、审批映射与事件出口打包成一只上下文递过去，事件仍旧从
-	 * 这里出门；一个响应之后的那一批（执行、挂起位）在 {@link Agent.executeToolCalls}，`turn_end` 与
-	 * 取走点仍排在循环里，要不要再要一个响应也在这里判。
+	 * 这里出门；一个响应之后的那一批（执行、挂起位、项目指示的懒加载）在
+	 * {@link Agent.executeToolCalls}，`turn_end` 与取走点仍排在循环里，要不要再要一个响应也在这里判。
 	 * 跨过栈的是 live 半自己的槽位，供中途读 delta 的快照用。
 	 *
 	 * 循环不认识任何起点消息：起点消息由入口（{@link Agent.startRun}）在循环之前写进账本、也由
@@ -1799,12 +1827,12 @@ export class Agent {
 				// 这一批有工具调用就再要一个响应；没有，这条链就到此为止（排队的消息仍能把它叫起来）。
 				const toolCallList = message.content.filter((block): block is ToolCall => block.type === "toolCall");
 				hasMoreToolCalls = toolCallList.length > 0;
-				// "length" 停止意味着输出被 token 上限截断，消息里的每个工具调用都可能带着被截断的
-				// 参数。全部判失败，而不是执行可能已损坏的调用。
+				// "length" 停止意味着输出被 token 上限截断：整批判失败，参数按定义也是断的、不能当
+				// 路径用（ADR-0101）。
 				const truncated = message.stopReason === "length";
 
-				// 有调用才进 {@link Agent.executeToolCalls}——两条路（执行 / 判失败）与挂起位都在那里；
-				// 没有时连批的上下文都不打包，`turn_end` 仍要带着空结果落一次。
+				// 有调用才进 {@link Agent.executeToolCalls}——两条路（执行 / 判失败）、挂起位与项目
+				// 指示的懒加载都在那里；没有时连批的上下文都不打包，`turn_end` 仍要带着空结果落一次。
 				const executedToolBatch: ExecutedToolCallBatch = hasMoreToolCalls
 					? await this.executeToolCalls(sessionState, session, toolCallList, truncated, context, signal)
 					: { messages: [] };
@@ -1816,23 +1844,6 @@ export class Agent {
 				// ——被接受的等在队列上、由调用方的运行末尾清扫写出，而对挂起调用的答案从任何运行
 				// 之外抵达、启动下一次运行。
 				if (suspended) break;
-
-				// 批之后、取走点之前（ADR-0101）：这一批工具调用指名的目录链上，还没加载过的项目指示
-				// 折进账本，下一个请求就带着它们。触发只看 tool call 本身——执行失败也算碰过（模型已经
-				// 进入到那个目录了）。挂起的批已在上面结束；`length` 截断的批参数按定义是断的，同样不
-				// 触发。
-				if (message.stopReason !== "length") {
-					const absPaths = toolCallList.flatMap((toolCall) => {
-						if (!NESTED_INSTRUCTION_TOOL_NAMES.has(toolCall.name)) return [];
-						const pathArgument = toolCall.arguments.path;
-						if (typeof pathArgument !== "string" || pathArgument.length === 0) return [];
-						return [resolveToolPath(session.settings.cwd, pathArgument)];
-					});
-					await this.loadNestedInstructions(session, absPaths);
-					// 写行动词经 `adoptView` 整体替换了袋里的数组（ADR-0081 的同一只数组纪律）——窗口
-					// 跟着指向它，下一次请求才发得对。
-					context.messages = session.messages;
-				}
 
 				pendingMessageList = await this.drainTranscribed(sessionState.steeringQueue, session);
 			}
@@ -1857,11 +1868,15 @@ export class Agent {
 
 	/**
 	 * 执行一个响应里带的那一批工具调用：`length` 截断的批改判失败（参数可能已损坏，不执行），否则
-	 * 交给 `ToolManager`。批的上下文打包一次，两条路共用。
+	 * 交给 `ToolManager`；批跑完之后，把这一批指名的目录链上还没加载过的项目指示折进账本
+	 * （ADR-0101）。批的上下文打包一次，两条路共用。
 	 *
 	 * 只做执行：`turn_end` 与「要不要再要一个响应」不是它的事——前者要 assistant 消息本身，后者的
 	 * 判据在循环里（{@link Agent.runLoop}）。收的是**非空**的一批：「这一批有没有调用」由调用点的
 	 * `hasMoreToolCalls` 判过，空批值不得打包执行上下文。
+	 *
+	 * 懒加载有两道门：停驻的批一个工具都没跑过（置位后立刻交回），`length` 截断的批参数按定义是
+	 * 断的、不能当路径用。
 	 */
 	private async executeToolCalls(
 		sessionState: SessionState,
@@ -1890,32 +1905,68 @@ export class Agent {
 			sessionState.suspended = true;
 			return executedToolBatch;
 		}
+		// 批之后、取走点之前（ADR-0101）：这一批调用指名的目录链上，还没加载过的项目指示折进账本，
+		// 下一个请求就带着它们。触发只看 tool call 本身——执行失败也算碰过（模型已经进入到那个
+		// 目录了）；`length` 截断的批参数按定义是断的，不触发。
+		if (!truncated) await this.loadNestedInstructionsForBatch(session, toolCallList, context);
 		return executedToolBatch;
+	}
+
+	/**
+	 * 批之后、取走点之前（ADR-0101）：这一批调用指名的目录链上还没加载过的项目指示折进账本，并把
+	 * 窗口重新指回袋里的数组——逐条落账经 `adoptView` 整体替换了它（ADR-0081 的同一只数组纪律），
+	 * 下一次请求才发得对。
+	 *
+	 * 触发只看 tool call 本身：执行失败也算碰过（模型已经进入到那个目录了）。认哪三个工具、取
+	 * `arguments.path`、按 `cwd` 解析在这里，收取与落账归 {@link Agent.loadNestedInstructions}。
+	 * 停驻的批与 `length` 截断的批由调用点（{@link Agent.executeToolCalls}）挡在外面。
+	 */
+	private async loadNestedInstructionsForBatch(
+		session: Session,
+		toolCallList: readonly ToolCall[],
+		context: Context,
+	): Promise<void> {
+		const absPaths = toolCallList.flatMap((toolCall) => {
+			if (!NESTED_INSTRUCTION_TOOL_NAMES.has(toolCall.name)) return [];
+			const pathArgument = toolCall.arguments.path;
+			if (typeof pathArgument !== "string" || pathArgument.length === 0) return [];
+			return [resolveToolPath(session.settings.cwd, pathArgument)];
+		});
+		await this.loadNestedInstructions(session, absPaths);
+		context.messages = session.messages;
 	}
 
 	/**
 	 * 把这一批已经解析过的路径所触达的目录链上、还没加载过的项目指示写进账本（ADR-0101 的懒加载半）。
 	 *
 	 * 收的是**绝对路径**：认哪三个工具、取 `arguments.path`、按 `cwd` 解析，都是调用点
-	 * （{@link Agent.runLoop} 批之后那一段）的事；这里只做「拿这批路径去收、往账本写」。`cwd` 与
-	 * 「已加载」从 session 现读——与 `InstructionsManager.instructionsBelow` 同一份来源，一次运行
-	 * 里不会变。
+	 * （{@link Agent.loadNestedInstructionsForBatch}）的事。这里做的是**策略**：从每条路径走出它
+	 * `cwd` 之下的目录链（浅的先来，`cwd` 自己那一层属于启动集、不在其内），按 `PROJECT_INSTRUCTION_FILES`
+	 * 的顺序逐目录点名候选文件，滤掉本会话已经加载过的与这一批里重复的，再逐个问
+	 * {@link InstructionsManager.instructionAt}「这个文件里是什么」。
 	 *
-	 * 策略（目录链、去重、顺序、外框与截断）归 `InstructionsManager.instructionsBelow`。每条记录经
-	 * {@link SessionManager.recordInstructionLoaded} 落账（有文件的会话走端口并换掉袋里的那只数组），
-	 * 并宣布 `instruction_loaded`。
+	 * 取哪一份、什么顺序、写过没有，都靠 `cwd` 与 `session.loadedInstructions`——那两样只有编排层有，
+	 * 所以它们不归 `InstructionsManager`。每条记录经 {@link SessionManager.recordInstructionLoaded}
+	 * 落账（有文件的会话走端口并换掉袋里的那只数组），并宣布 `instruction_loaded`——事件带的是显示用
+	 * 的相对路径（{@link InstructionsManager.labelOf}，ADR-0101 决定 6），账本正文里的标题才是绝对路径。
 	 */
 	private async loadNestedInstructions(session: Session, absPaths: readonly string[]): Promise<void> {
 		if (absPaths.length === 0) return;
-		const nestedInstructionList = await this.instructionsManager.instructionsBelow(
-			session.settings.cwd,
-			absPaths,
-			session.loadedInstructions,
-		);
-		if (nestedInstructionList.length === 0) return;
-		for (const nestedInstruction of nestedInstructionList) {
-			this.sessionManager.recordInstructionLoaded(session, nestedInstruction);
-			this.publishEvent(session.sessionId, { type: "instruction_loaded", path: nestedInstruction.label });
+		const seen = new Set(session.loadedInstructions.map(instructionKeyOf));
+		for (const directory of instructionDirectoriesOf(session.settings.cwd, absPaths)) {
+			for (const fileName of PROJECT_INSTRUCTION_FILES) {
+				const absPath = join(directory, fileName);
+				const key = instructionKeyOf(absPath);
+				if (seen.has(key)) continue;
+				const text = await this.instructionsManager.instructionAt(absPath);
+				if (text === undefined) continue;
+				seen.add(key);
+				this.sessionManager.recordInstructionLoaded(session, { absPath, text });
+				this.publishEvent(session.sessionId, {
+					type: "instruction_loaded",
+					path: this.instructionsManager.labelOf(absPath, session.settings.cwd),
+				});
+			}
 		}
 	}
 

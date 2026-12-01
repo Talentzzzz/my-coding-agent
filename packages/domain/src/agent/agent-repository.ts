@@ -279,25 +279,20 @@ export interface AgentRepository {
 	collect(cwd: string): Promise<ProjectInstructionFile[]>;
 
 	/**
-	 * 收集 `cwd` **之下**、`absDirectory` 自己及以上每一层命中的项目指示文件（懒加载的存储半，
-	 * ADR-0101）。
+	 * 读一份项目指示文件的正文（懒加载的存储半，ADR-0101）。
 	 *
-	 * 与 {@link collect} 是同一条清单、同一个单文件上限，方向相反：从 `absDirectory` 沿父目录往上
-	 * 走到 `cwd` 为止（**不含** `cwd`——那一层属于启动集，两条通路在路径上不重叠），返回顺序由浅到
-	 * 深，最后一份最具体。`cwd` 之外、正好是 `cwd`、或不是一个目录时回答空表：绝对路径指向别的仓库
-	 * 不该把那里的规矩带进来。
-	 *
-	 * 为什么归端口：判定「严格在 `cwd` 之下」要路径算术与逐目录 stat，都是存储事实（ADR-0036）；
-	 * domain 的 `InstructionsManager` 只做排序、去重、套外框与截断。
+	 * 只认一个绝对路径：不查清单、不走目录链、也不判断它在不在 `cwd` 之下——那三样都是编排层的决定
+	 * （2026-12-01：`collectBelow` 退出端口，「碰过哪个目录、按什么顺序读」回编排层，端口只剩读）。
+	 * 文件不在、不是普通文件、超过懒加载的单文件字节上限或正文为空时回答 `undefined`；内容已 trim。
 	 */
-	collectBelow(cwd: string, absDirectory: string): Promise<ProjectInstructionFile[]>;
+	readInstruction(absPath: string): Promise<string | undefined>;
 
 	/**
 	 * 写一行懒加载的项目指示记录（账本的第七种行），返回重投影后的视图。
 	 *
 	 * `absPath` 是去重键，`text` 是已经带好 `<system-reminder>` 外框的正文——外框由 domain 的
-	 * `instructionsBelow` 拼好，实现不认识那个标签，只把 `text` 变成一条没有行 id 的 user 消息。行
-	 * 挂在当前叶子之下并推进叶子，与其余状态行同形；投影之后它落在触发它的工具结果之后。
+	 * `InstructionsManager.instructionAt` 拼好，实现不认识那个标签，只把 `text` 变成一条没有行 id 的
+	 * user 消息。行挂在当前叶子之下并推进叶子，与其余状态行同形；投影之后它落在触发它的工具结果之后。
 	 */
 	recordInstructionLoaded(absJsonl: string, record: { absPath: string; text: string }): SessionLedgerView;
 

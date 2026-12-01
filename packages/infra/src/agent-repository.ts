@@ -32,7 +32,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { readdir, readFile, rm, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 // 实现消费 domain 声明的端口与词汇（infra → domain 是允许的边）：错误种类、格式版本、路径语义，
 // 以及施加半要用的共享政策与文案（标签对、截短界、清空通知、标题截短），还有项目指示与技能的位置
@@ -991,7 +991,7 @@ function summaryOf(body: string): string {
 const MAX_PROJECT_INSTRUCTION_BYTES = 64 * 1024;
 
 /**
- * 单份**懒加载**指示（`collectBelow`）的字节上限：与 `collect` 的 64 KiB 不同源，因为这一条通路的
+ * 单份**懒加载**指示（`readInstruction`）的字节上限：与 `collect` 的 64 KiB 不同源，因为这一条通路的
  * 真正约束是 domain 的 40,000 **字符**政策（ADR-0101）——一个字符最多 4 字节（UTF-8），所以
  * 4 × 40,000 字节保证任何落在字符政策之内的文件都读得进来，包括一份 25,000 个 CJK 字符、约 75 KB
  * 的指示；只有再大的病态文件才静默跳过，字节上限因此不会先于 40k 字符截断咬掉一份合法文件。
@@ -1572,8 +1572,9 @@ export class AgentFileStore implements AgentRepository {
 	// ---------------------------------------------------------------- 项目指示收集
 
 	/**
-	 * 一个目录里命中的项目指示文件，按 `PROJECT_INSTRUCTION_FILES` 的顺序；两处收集（启动集的
-	 * `collect` 与懒加载的 `collectBelow`）共用这一遍 stat → 上限 → read → trim。
+	 * 一个目录里命中的项目指示文件，按 `PROJECT_INSTRUCTION_FILES` 的顺序；启动集那条通路（`collect`）
+	 * 独用这一遍 stat → 上限 → read → trim。懒加载那条走 {@link readInstruction}：它由编排层点名文件，
+	 * 这里不再替它决定读哪一层。
 	 *
 	 * `maxBytes` 是调用方自己那一档单文件上限（两条通路的上限不同源，见两个常量的注释）。文件不存在、
 	 * 超过上限、读不出来或正文为空时静默跳过。
@@ -1595,39 +1596,17 @@ export class AgentFileStore implements AgentRepository {
 		// 认哪些名字由 domain 的 `PROJECT_INSTRUCTION_FILES` 决定；**只读 `cwd` 这一层**，不向祖先爬
 		// （刻意的收窄，ADR-0100：规则来源可预测，请求开头那条检查点的位置也因此恒定）。同一层内按
 		// 清单先后取相对路径，单文件过大或读不出来时静默跳过。技能不受影响：`collectSkills` 仍按祖先
-		// 收集；`cwd` 之下那几层归 `collectBelow` 按需回答（ADR-0101），两条通路不相交。
+		// 收集；`cwd` 之下那几层归 `readInstruction` 按需回答（ADR-0101），两条通路不相交。
 		return this.collectInDirectory(resolve(cwd), MAX_PROJECT_INSTRUCTION_BYTES);
 	}
 
-	async collectBelow(cwd: string, absDirectory: string): Promise<ProjectInstructionFile[]> {
-		// 边界先判：严格在 `cwd` 之下（不是它自己、不在它外面、也不是跨盘）。`relative` 在 Windows
-		// 上按不区分大小写的口径算公共前缀，与 `absPathKey` 的方向一致；`..` 开头即「在外面」。
-		const absCwd = resolvePath(cwd);
-		const absStart = resolvePath(absDirectory);
-		const rel = relative(absCwd, absStart);
-		if (rel.length === 0 || rel.startsWith("..") || isAbsolute(rel)) return [];
-		// 不是一个目录也没有「目录链」可走（调用方递的是文件所在目录，这一条是契约的防御半）。
-		const startInfo = await stat(absStart).catch(() => undefined);
-		if (!startInfo?.isDirectory()) return [];
-
-		// 目录链由深到浅：absDirectory 自己、父目录……直到 cwd 之前那一层（不含 cwd，它属于启动集）。
-		const directories: string[] = [];
-		let absCurrent = absStart;
-		while (absPathKey(absCurrent) !== absPathKey(absCwd)) {
-			directories.push(absCurrent);
-			const absParent = dirname(absCurrent);
-			if (absParent === absCurrent) return [];
-			absCurrent = absParent;
-		}
-		directories.reverse();
-
-		const projectInstructionFileList: ProjectInstructionFile[] = [];
-		for (const absEach of directories) {
-			// 这一条通路的单文件上限是 `MAX_NESTED_INSTRUCTION_BYTES`：40,000 字符的政策属 domain，
-			// 这里的字节上限只挡病态文件，不能先于它咬掉一份合法的指示。
-			projectInstructionFileList.push(...(await this.collectInDirectory(absEach, MAX_NESTED_INSTRUCTION_BYTES)));
-		}
-		return projectInstructionFileList;
+	async readInstruction(absPath: string): Promise<string | undefined> {
+		// 单文件读：清单、目录链与 `cwd` 边界都由编排层决定，这里只回答「这个文件里是什么」。
+		const info = await stat(absPath).catch(() => undefined);
+		if (!info?.isFile() || info.size > MAX_NESTED_INSTRUCTION_BYTES) return undefined;
+		const content = await readFile(absPath, "utf8").catch(() => undefined);
+		if (content === undefined || content.trim().length === 0) return undefined;
+		return content.trim();
 	}
 
 	// ---------------------------------------------------------------- 技能收集（ADR-0042）

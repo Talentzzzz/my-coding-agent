@@ -311,7 +311,7 @@ try {
 			texts.length === 1 && texts[0]?.includes("TOOLS-RULE") === true && instructionLines(absJsonlOf(id)).length === 1,
 			JSON.stringify(texts.map((text) => text.slice(0, 40))),
 		);
-		check("write / edit 也触发加载", texts[0]?.includes("### packages/tools/CLAUDE.md") === true, JSON.stringify(texts.map((text) => text.slice(0, 40))));
+		check("write / edit 也触发加载", texts[0]?.includes(`### ${join(root, "packages", "tools", "CLAUDE.md")}`) === true, JSON.stringify(texts.map((text) => text.slice(0, 40))));
 	}
 
 	// ------------------------------------------------------------------ 7. grep / glob / bash：不触发
@@ -452,7 +452,7 @@ try {
 			"再碰同目录：重读盘，新内容进来且只有一份",
 			texts.some((text) => text.includes("NEW-WEB-RULE")) &&
 				texts.join("\n").includes("WEB-PACKAGE-RULE") === false &&
-				texts.filter((text) => text.includes("### packages/web/CLAUDE.md")).length === 1,
+				texts.filter((text) => text.includes(`### ${join(root, "packages", "web", "CLAUDE.md")}`)).length === 1,
 			JSON.stringify(texts.map((text) => text.slice(0, 40))),
 		);
 		check(
@@ -495,7 +495,7 @@ try {
 	{
 		const memorySession = inMemorySession(root);
 		const absInstruction = join(root, "packages", "web", "CLAUDE.md");
-		const text = "<system-reminder>\n# Loaded project instructions\n\n### packages/web/CLAUDE.md\nWEB-PACKAGE-RULE\n</system-reminder>";
+		const text = `<system-reminder>\n# Loaded project instructions\n\n### ${absInstruction}\nWEB-PACKAGE-RULE\n</system-reminder>`;
 		sessionManager.recordInstructionLoaded(memorySession, { absPath: absInstruction, text });
 		const message = memorySession.messages[0];
 		check(

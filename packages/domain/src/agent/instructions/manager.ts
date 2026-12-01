@@ -15,9 +15,9 @@
 // 形状，这条 wire 上「应用注入的上下文」的既有写法。
 //
 // 本包零触盘（R3）：收集经构造注入的端口，domain 不知道「真实的工作目录之外」还有什么。
-import { dirname, isAbsolute, relative } from "node:path";
+import { isAbsolute, relative } from "node:path";
 import type { AgentRepository } from "../agent-repository.ts";
-import { NESTED_INSTRUCTIONS_TITLE, type NestedInstruction, type ProjectInstructionFile } from "../types.ts";
+import { NESTED_INSTRUCTIONS_TITLE, type ProjectInstructionFile } from "../types.ts";
 
 /**
  * 项目指示（project instructions）的文件约定清单：各家的 agent 各认各的固定文件名，我们全认、一家
@@ -70,12 +70,13 @@ const REMINDER_CLOSE = "</system-reminder>";
  * 运行循环之前**调一次，与 `SkillManager.skillsForRun` 同一个时刻；折好的这一块随循环里每次请求前置
  * 成第一条 user 消息（ADR-0096），一次运行之内固定。
  *
- * **`instructionsBelow(cwd, absPaths, loaded)`**——懒加载的那一条（ADR-0101）：`read` / `write` /
- * `edit` 碰过 `cwd` 之下的文件之后（不论执行成败），把它目录链上还没加载过的指示折成可落账的条目。
- * 它只做策略，收集经端口的 `collectBelow`，落账与投影归账本的第七种行。
+ * **`instructionAt(absPath)`**——懒加载的那一份（ADR-0101）：只读一个绝对路径、折成可落账的一段。
+ * 「这一批碰过哪些目录、按什么顺序、哪些已经加载过」不在这里——那是编排层的决定（它才认识 `cwd` 与
+ * 账本），本类只回答「这个文件里是什么、折成什么形状」。
  *
  * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。本类**没有静态动词**——包括只碰
- * 参数的折段（私有的 `section` / `nestedSection`）：要用它就得先有一只 `InstructionsManager`。
+ * 参数的折段（私有的 `section` / `nestedSection`）与只碰参数的标签（对外的 `labelOf`）：要用它们就得
+ * 先有一只 `InstructionsManager`，包级不导出任何函数。
  */
 export class InstructionsManager {
 	/** domain 对存储的唯一端口（ADR-0036）：收集转发它的 `collect`（infra 的 `AgentFileStore` 实现）。 */
@@ -102,43 +103,25 @@ export class InstructionsManager {
 	}
 
 	/**
-	 * 这一次工具批碰过的目录链上、**还没加载过**的项目指示（懒加载半，ADR-0101）：只做策略、不碰盘。
+	 * 一份懒加载的项目指示：读这一个绝对路径，折成可落账的一段（带 `<system-reminder>` 外框与标题）。
 	 *
-	 * `absPaths` 是这一批碰过的文件的绝对路径（`read` / `write` / `edit` 的实参经
-	 * `resolveToolPath` 解析过，与工具本身同一口径；执行成败不影响收不收），`loaded` 是本会话已经
-	 * 加载过的绝对路径。对每个文件所在的目录问一次端口的 {@link AgentRepository.collectBelow}，
-	 * 合并之后按绝对路径去重（同一批里两个调用指向同一个目录也只加载一次）、滤掉 `loaded` 里的、
-	 * 按目录深度升序排（浅的先来，最后一份最具体——与启动集「根先、最近的后」同向），逐份套外框。
+	 * 只认路径，不认会话：`cwd` 是谁、这一份加过没有、该按什么顺序读，都是编排层的事——它拿这一份
+	 * 去落账（账本行的第七种）并宣布 `instruction_loaded`。读不到（不在盘上、空文件、超字节上限）时
+	 * 回答 `undefined`，编排层当作「这个目录没有这一份」。
 	 *
-	 * 交回的条目就是落账顺序，空表即什么都不做。`cwd` 自己那一层不在这里：它属于启动集，端口对
-	 * 「正好是 `cwd`」回答空表，两条通路因此不可能重叠。
+	 * 标签就是这个绝对路径：本方法不认识 `cwd`，算不出相对路径，而正文里得有个能指回文件的标题。
 	 */
-	async instructionsBelow(
-		cwd: string,
-		absPaths: readonly string[],
-		loaded: readonly string[],
-	): Promise<NestedInstruction[]> {
-		const seen = new Set<string>(loaded.map(dedupeKeyOf));
-		const byPath = new Map<string, ProjectInstructionFile>();
-		for (const absPath of absPaths) {
-			for (const file of await this.repository.collectBelow(cwd, dirname(absPath))) {
-				const key = dedupeKeyOf(file.absPath);
-				if (seen.has(key)) continue;
-				seen.add(key);
-				byPath.set(key, file);
-			}
-		}
-		const ordered = [...byPath.values()].sort((a, b) => depthBelow(a.absPath, cwd) - depthBelow(b.absPath, cwd));
-		return ordered.map((file) => {
-			const label = labelOf(file.absPath, cwd);
-			return { absPath: file.absPath, text: this.nestedSection(file, label), label };
-		});
+	async instructionAt(absPath: string): Promise<string | undefined> {
+		const content = await this.repository.readInstruction(absPath);
+		return content === undefined ? undefined : this.nestedSection(absPath, content);
 	}
 
 	/**
 	 * 一条 `<system-reminder>` 上下文消息的正文：外框、两句英文与标题对两条通路一字不差，只有标题与
-	 * 正文由调用方给（ADR-0096、ADR-0101）。抽成一处，改措辞就只有一处要改——懒加载那条通路的读侧
-	 * 谓词（`nestedInstructionOf`）认的正是这里拼出来的标题。
+	 * 正文由调用方给（ADR-0096、ADR-0101）。
+	 *
+	 * 它是这一类文件的成品形状——`readInstruction` 读回来的是正文，这里折成可落账的那一段。
+	 * 懒加载那条通路的读侧谓词（`nestedInstructionOf`）认的正是这里拼出来的标题。
 	 */
 	private reminder(title: string, body: string): string {
 		return [
@@ -157,12 +140,26 @@ export class InstructionsManager {
 	 * {@link NESTED_INSTRUCTIONS_TITLE}，一次只装一份。超单份上限时只送开头，接一句英文指路（含该
 	 * 文件的绝对路径）——模型知道自己被截断了，也拿得到取余下正文的办法。
 	 */
-	private nestedSection(file: ProjectInstructionFile, label: string): string {
-		const content =
-			file.content.length > MAX_NESTED_INSTRUCTION_CHARS
-				? `${file.content.slice(0, MAX_NESTED_INSTRUCTION_CHARS)}\n[... truncated: use the read tool to read the rest of ${file.absPath}]`
-				: file.content;
-		return this.reminder(NESTED_INSTRUCTIONS_TITLE, `### ${label}\n${content}`);
+	private nestedSection(absPath: string, content: string): string {
+		const bounded =
+			content.length > MAX_NESTED_INSTRUCTION_CHARS
+				? `${content.slice(0, MAX_NESTED_INSTRUCTION_CHARS)}\n[... truncated: use the read tool to read the rest of ${absPath}]`
+				: content;
+		return this.reminder(NESTED_INSTRUCTIONS_TITLE, `### ${absPath}\n${bounded}`);
+	}
+
+	/**
+	 * 一份指示文件的**标签**：相对工作目录的路径、Windows 分隔符折成正斜杠（`AGENTS.md`、
+	 * `.github/copilot-instructions.md`）；跨盘之类算不出相对路径的（今天走不到）退回绝对路径。
+	 *
+	 * 标签规则是这一包的政策，两个消费者都从这里取：启动集折段时写进 `###` 标题（{@link section}），
+	 * 编排层在落账之后宣布 `instruction_loaded` 时给窗口一个显示用路径（ADR-0101 决定 6）。懒加载那一份
+	 * 的**账本正文**用的是绝对路径（`instructionAt` 不认识 `cwd`）——那是正文里的标题，不是给窗口看的
+	 * 显示路径，两件事共用的是「相对 cwd、正斜杠」这条规则，取的是同一个方法。
+	 */
+	labelOf(absPath: string, cwd: string): string {
+		const rel = relative(cwd, absPath);
+		return rel.length > 0 && !isAbsolute(rel) ? rel.replaceAll("\\", "/") : absPath;
 	}
 
 	/**
@@ -177,7 +174,7 @@ export class InstructionsManager {
 		let budget = MAX_TOTAL_CHARS;
 		const sections: string[] = [];
 		for (const file of files.toReversed()) {
-			const label = labelOf(file.absPath, cwd);
+			const label = this.labelOf(file.absPath, cwd);
 			const content = file.content.length > budget ? `${file.content.slice(0, budget)}\n[... truncated ...]` : file.content;
 			budget -= content.length;
 			sections.push(`### ${label}\n${content}`);
@@ -185,24 +182,4 @@ export class InstructionsManager {
 		}
 		return this.reminder("# Project instructions", sections.reverse().join("\n\n"));
 	}
-}
-
-/** 标签用相对工作目录的路径（`AGENTS.md`、`.github/copilot-instructions.md`）：收集只交出工作目录
- * 这一层的文件，所以算出来就是清单里那个相对路径；跨盘之类算不出相对路径的（今天走不到）退回绝对
- * 路径。Windows 的分隔符折成正斜杠：标签是给模型看的路径，不是本机的盘符写法。 */
-function labelOf(absPath: string, cwd: string): string {
-	const rel = relative(cwd, absPath);
-	return rel.length > 0 && !isAbsolute(rel) ? rel.replaceAll("\\", "/") : absPath;
-}
-
-/** 去重键：绝对路径；文件系统不区分大小写的地方同样折叠（与 infra 的 `absPathKey` 同一口径）。 */
-function dedupeKeyOf(absPath: string): string {
-	return process.platform === "win32" ? absPath.toLowerCase() : absPath;
-}
-
-/** 一份文件落在 `cwd` 之下的第几层目录：数字越小越浅。`cwd` 之外按最浅算（端口本就不给）。 */
-function depthBelow(absPath: string, cwd: string): number {
-	const rel = relative(cwd, absPath);
-	if (rel.length === 0 || isAbsolute(rel)) return 0;
-	return rel.split(/[\\/]/).length - 1;
 }

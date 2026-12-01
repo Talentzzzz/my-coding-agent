@@ -690,10 +690,14 @@ export function compactionSummaryOf(message: Message): string | undefined {
 
 /**
  * 懒加载的项目指示块的标题。`cwd` 之下的指示文件被工具碰过之后，按需落成一条账本行（第七种），
- * 投影成一条 user 消息——它与启动集那条 `<system-reminder>` 共用外框与标签规则（ADR-0096），但标题
- * 不同：读侧靠标题分辨这两种注入的正文。
+ * 投影成一条 user 消息——它与启动集那条 `<system-reminder>` 共用外框（ADR-0096），但标题不同：读侧
+ * 靠标题分辨这两种注入的正文。
  *
- * 写侧住 `instructions/manager.ts`（`instructionsBelow` 逐份套外框），读侧是
+ * 两条通路的 `###` 行也不同源：启动集写的是相对 `cwd` 的标签（`instructions/manager.ts` 的 `labelOf`），
+ * 懒加载写的是**绝对路径**——折段的那一侧不认识 `cwd`。窗口看到的 `instruction_loaded.path` 仍是相对
+ * 路径，与启动集同一口径（ADR-0101 决定 6）。
+ *
+ * 写侧住 `instructions/manager.ts`（`instructionAt` 逐份套外框），读侧是
  * {@link nestedInstructionOf}——与 `COMPACTION_SUMMARY_PREFIX` / `compactionSummaryOf` 同址同形的
  * 一对，所以它住在共享内核而不是某一个子包（重放、快照过滤、标题派生都要认它）。
  */
@@ -1761,23 +1765,6 @@ export interface ProjectInstructionFile {
 	absPath: string;
 	/** 已 trim 的正文；空文件不进清单。 */
 	content: string;
-}
-
-/**
- * 一条可以落账的懒加载项目指示：`InstructionsManager.instructionsBelow` 的返回形状，也是端口
- * `recordInstructionLoaded` 的进件（逐字段原样落成账本行的第七种）。
- *
- * 与 {@link ProjectInstructionFile} 差的正是两件事：`text` 已经套好 `<system-reminder>` 外框（infra
- * 不认识这个标签，它只把 `text` 变成一条消息），`absPath` 是去重键。所以这不是「又一份文件读法」，
- * 是读完之后的那一份成品。
- */
-export interface NestedInstruction {
-	/** 文件的绝对路径：会话里「哪些目录已经加载过」的判定键就是它。 */
-	absPath: string;
-	/** 已带外框的正文，落账原样——重放不重新拼外框（标签政策只在 domain 一处）。 */
-	text: string;
-	/** 显示用路径：相对工作目录、正斜杠，与启动集 `labelOf` 同一口径。 */
-	label: string;
 }
 
 // ----------------------------------------------------------------------------

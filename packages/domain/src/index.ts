@@ -122,7 +122,7 @@ export type { ModelPortRequestOptions } from "./agent/model-wire.ts";
 // 随 2026-11-24 的合并从 instructions 子包迁入，ADR-0038）；`PROJECT_INSTRUCTION_FILES` 是认哪些文件名的政策，infra 的收集实现按它走
 // ——加一家约定只改这一行。`InstructionsManager` 是这一段文本的唯一生产者：收取（转发端口的
 // `collect`）与折段（32k 预算）都在它身上，与 `SkillManager` 同形（ADR-0048）。
-export type { ProjectInstructionFile, NestedInstruction } from "./agent/types.ts";
+export type { ProjectInstructionFile } from "./agent/types.ts";
 export { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./agent/instructions/index.ts";
 // 懒加载项目指示（ADR-0101）：标题常量与谓词是注入身的「读写两侧共用一份定义」——write 侧在
 // instructions 子包套外框，读侧（快照过滤、标题派生、窗口之外的一切消费者）靠谓词认它，与
