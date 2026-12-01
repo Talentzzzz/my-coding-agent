@@ -34,6 +34,7 @@ import type {
 	AssistantMessage,
 	ConfigPatch,
 	CreateSessionAgentOptions,
+	ExecutedToolCallBatch,
 	GlobalSettings,
 	SessionState,
 	Message,
@@ -58,11 +59,9 @@ import type {
 	SnapshotInput,
 	ThinkingLevel,
 	Tool,
-	ToolBatchContext,
 	ToolCall,
 	ToolCallAnswer,
 	ToolResultContent,
-	ToolResultMessage,
 	RunRecoveryOptions,
 	RunStart,
 	Usage,
@@ -192,14 +191,13 @@ interface SubscriptionSink {
 /**
  * 本进程跑的每一段对话共有的编排服务。
  *
- * 这是无状态架构的编排层（ADR-0005 §1）：四个域是无状态单例，而跨域的顺序——应用输入框的选择、
+ * 这是一个无状态架构的编排层（ADR-0005 §1）：四个域是无状态单例，而跨域的顺序——应用输入框的选择、
  * 按 id 解析会话、写下消息、跑引擎、再报告动了什么——住在这里、别无他处，因为它不属于任何单个域。
  *
  * 一次运行的机械大部分是这个类自己的私有方法（ADR-0016）：引擎（`runLoop`）、按请求的填充链、
  * 压缩阶梯与重试泵，读的接缝是 `this` 上的服务与每次运行自己的局部变量。工具批的三步（准备、审批、
- * 执行）与恢复遍随 ADR-0089 归 `ToolManager`：这里只把
- * 本批的声明面、cwd、审批映射、signal 与事件出口打包成 {@link ToolBatchContext} 递过去（见
- * {@link Agent.toolBatchOf}），判活与挂起位的置位仍在这里。三个
+ * 执行）与恢复遍随 ADR-0089 归 `ToolManager`：这里只把本批的声明面、cwd、审批映射、signal 与事件
+ * 出口一样一个实参递过去，判活与挂起位的置位仍在这里。三个
  * 运行入口都从 `startRun` 进去：清零、登记、每运行一次的准备、**起点兑现**（恢复遍 + 写起点消息）与
  * 收尾都在入口完成，入口只把会话状态与整只请求窗口（{@link Context}）递给 {@link Agent.runLoop}，
  * 循环只消费（ADR-0069、ADR-0079、ADR-0080、ADR-0082、ADR-0093）。
@@ -1550,12 +1548,20 @@ export class Agent {
 			// 输入进的是队列，不是账本。
 			const dangling = danglingToolCallsOf(session.messages);
 			if (dangling.length > 0) {
-				// 恢复遍收这次运行的起点与一批的执行上下文：声明面、cwd、审批映射与事件出口都由这里打包
-				// 递进工具服务（ADR-0082、ADR-0083、ADR-0089），恢复机件本身不再认会话。
+				// 恢复遍收这次运行的起点与那几样事实：声明面、cwd、审批映射、signal 与事件出口都由这里
+				// 一样一个实参递进工具服务（ADR-0082、ADR-0083、ADR-0089），恢复机件本身不再认会话。
 				const recovered = await this.toolManager.recoverPendingToolCalls(
 					dangling,
 					recovery,
-					this.toolBatchOf(sessionState, session, toolFace.declared, signal),
+					toolFace.declared,
+					session.settings.cwd,
+					this.approvalsOf(this.sessionManager.open(session.sessionId)),
+					signal,
+					sessionState,
+					session,
+					// 事件出口就是 `this.handleEvent` 本身：它是类字段上的箭头函数，`this` 在构造时
+					// 已绑定，工具服务裸调用也不会丢接收者（ADR-0083）。
+					this.handleEvent,
 				);
 				// 恢复出的工具结果在 `handleEvent` 的 `message_end` 里写进账本，`adoptAppend` 那一下也
 				// 推进了账本投影；稍后折出的窗口读的就是这一只数组（ADR-0081），所以这里不收集它们——
@@ -1712,7 +1718,9 @@ export class Agent {
 	 * 从递进来的账本上现读。每个事件经 `this.handleEvent`——它落盘并扇出——每轮的填充是
 	 * {@link Agent.prepareRequest}，两个取走点排空的都是本会话自己的队列。工具批本身归 `ToolManager`
 	 * （ADR-0089）：循环只把本批的声明面、cwd、审批映射与事件出口打包成一只上下文递过去，事件仍旧从
-	 * 这里出门。跨过栈的是 live 半自己的槽位，供中途读 delta 的快照用。
+	 * 这里出门；一个响应之后的那一批（执行、挂起位）在 {@link Agent.executeToolCalls}，`turn_end` 与
+	 * 取走点仍排在循环里，要不要再要一个响应也在这里判。
+	 * 跨过栈的是 live 半自己的槽位，供中途读 delta 的快照用。
 	 *
 	 * 循环不认识任何起点消息：起点消息由入口（{@link Agent.startRun}）在循环之前写进账本、也由
 	 * 入口回显（ADR-0080、ADR-0093），所以循环只认识队列与请求——它在取走点回显的，是
@@ -1736,7 +1744,7 @@ export class Agent {
 		}
 		const signal = activeRun.abortController.signal;
 		// 账本是这次运行的写目标（ADR-0084）：循环只把它当写目标，消息一律从窗口 `context` 读写。会话 id
-		// 只在这里取一次，供队列帧用；cwd 由 {@link Agent.toolBatchOf} 从同一本账上现读（ADR-0082、ADR-0083）。
+		// 只在这里取一次，供队列帧用；cwd 由调用点按会话现读（ADR-0082、ADR-0083）。
 		const sessionId = session.sessionId;
 		// 窗口就是这一只（ADR-0081）：消息数组与账本投影是同一只，落账即入窗；`prepareRequest` 只在
 		// 压缩之后把 `context.messages` 重新指向新视图。循环不另记一份「这次产出了什么」——那份清单
@@ -1788,25 +1796,21 @@ export class Agent {
 					return;
 				}
 
-				const toolCalls = message.content.filter((block): block is ToolCall => block.type === "toolCall");
-
-				const toolResultMessageList: ToolResultMessage[] = [];
 				// 这一批有工具调用就再要一个响应；没有，这条链就到此为止（排队的消息仍能把它叫起来）。
-				hasMoreToolCalls = toolCalls.length > 0;
-				if (hasMoreToolCalls) {
-					// "length" 停止意味着输出被 token 上限截断，消息里的每个工具调用都可能带着被截断
-					// 的参数。全部判失败，而不是执行可能已损坏的调用。批的上下文一次打包，两条路共用。
-					const batch = this.toolBatchOf(sessionState, session, context.tools, signal);
-					const executedToolBatch =
-						message.stopReason === "length"
-							? await this.toolManager.failToolCalls(toolCalls, batch)
-							: await this.toolManager.executeToolCalls(toolCalls, batch);
-					toolResultMessageList.push(...executedToolBatch.messages);
-					suspended = executedToolBatch.suspended === true;
-					if (suspended) sessionState.suspended = true;
-				}
+				const toolCallList = message.content.filter((block): block is ToolCall => block.type === "toolCall");
+				hasMoreToolCalls = toolCallList.length > 0;
+				// "length" 停止意味着输出被 token 上限截断，消息里的每个工具调用都可能带着被截断的
+				// 参数。全部判失败，而不是执行可能已损坏的调用。
+				const truncated = message.stopReason === "length";
 
-				await this.handleEvent(sessionState, session, { type: "turn_end", message, toolResults: toolResultMessageList });
+				// 有调用才进 {@link Agent.executeToolCalls}——两条路（执行 / 判失败）与挂起位都在那里；
+				// 没有时连批的上下文都不打包，`turn_end` 仍要带着空结果落一次。
+				const executedToolBatch: ExecutedToolCallBatch = hasMoreToolCalls
+					? await this.executeToolCalls(sessionState, session, toolCallList, truncated, context, signal)
+					: { messages: [] };
+				suspended = executedToolBatch.suspended === true;
+
+				await this.handleEvent(sessionState, session, { type: "turn_end", message, toolResults: executedToolBatch.messages });
 
 				// 被挂起的批在此结束运行：取走点被跳过，所以没有任何新东西被取进闸门已经停下的运行
 				// ——被接受的等在队列上、由调用方的运行末尾清扫写出，而对挂起调用的答案从任何运行
@@ -1818,7 +1822,7 @@ export class Agent {
 				// 进入到那个目录了）。挂起的批已在上面结束；`length` 截断的批参数按定义是断的，同样不
 				// 触发。
 				if (message.stopReason !== "length") {
-					const absPaths = toolCalls.flatMap((toolCall) => {
+					const absPaths = toolCallList.flatMap((toolCall) => {
 						if (!NESTED_INSTRUCTION_TOOL_NAMES.has(toolCall.name)) return [];
 						const pathArgument = toolCall.arguments.path;
 						if (typeof pathArgument !== "string" || pathArgument.length === 0) return [];
@@ -1849,6 +1853,44 @@ export class Agent {
 		}
 
 		await this.handleEvent(sessionState, session, { type: "agent_end" });
+	}
+
+	/**
+	 * 执行一个响应里带的那一批工具调用：`length` 截断的批改判失败（参数可能已损坏，不执行），否则
+	 * 交给 `ToolManager`。批的上下文打包一次，两条路共用。
+	 *
+	 * 只做执行：`turn_end` 与「要不要再要一个响应」不是它的事——前者要 assistant 消息本身，后者的
+	 * 判据在循环里（{@link Agent.runLoop}）。收的是**非空**的一批：「这一批有没有调用」由调用点的
+	 * `hasMoreToolCalls` 判过，空批值不得打包执行上下文。
+	 */
+	private async executeToolCalls(
+		sessionState: SessionState,
+		session: Session,
+		toolCallList: readonly ToolCall[],
+		truncated: boolean,
+		context: Context,
+		signal: AbortSignal | undefined,
+	): Promise<ExecutedToolCallBatch> {
+		// 事件出口与审批映射在调用点现取/现读：前者就是 `this.handleEvent`（类字段箭头函数，`this`
+		// 已绑定，可直接递出去），后者每批重放账本一次、整批共用（ADR-0089）。会话状态与账本随参数
+		// 一起递——工具服务不读它们，只把它们转给那只出口。
+		const executedToolBatch = truncated
+			? await this.toolManager.failToolCalls(toolCallList, sessionState, session, this.handleEvent)
+			: await this.toolManager.executeToolCalls(
+					toolCallList,
+					context.tools,
+					session.settings.cwd,
+					this.approvalsOf(this.sessionManager.open(session.sessionId)),
+					signal,
+					sessionState,
+					session,
+					this.handleEvent,
+				);
+		if (executedToolBatch.suspended === true) {
+			sessionState.suspended = true;
+			return executedToolBatch;
+		}
+		return executedToolBatch;
 	}
 
 	/**
@@ -2052,32 +2094,6 @@ export class Agent {
 		if (hasRow) this.sessionManager.setModel(reopenedSession, modelConfig.name, modelConfig.id);
 		this.sessionManager.setThinkingLevel(reopenedSession, level);
 		this.sessionManager.flushState(reopenedSession);
-	}
-
-	// —— 工具批的执行上下文（ADR-0089：批归 ToolManager，会话与事件出口留在这里）——
-
-	/**
-	 * 把一批工具调用打包成工具服务的执行上下文。
-	 *
-	 * 批会变化的一切都随这只值抵达：本轮声明面、cwd、审批映射、signal 与事件出口。会话状态与账本
-	 * 不出现在值里——它的 `handleEvent` 闭包捕获它们，把事件交回 {@link Agent.handleEvent}（ADR-0083，
-	 * 字段与落点同名，ADR-0102），所以
-	 * `ToolManager` 仍然不认会话。审批映射每批现读一次（重放账本、补上工具簇默认）、整批共用：同一
-	 * 批里它不会变，跨批仍是现读——与改动前逐批读的口径相同，只是恢复遍从逐调用变成了逐批。
-	 */
-	private toolBatchOf(
-		sessionState: SessionState,
-		session: Session,
-		declaredTools: readonly Tool<any>[],
-		signal: AbortSignal | undefined,
-	): ToolBatchContext {
-		return {
-			declaredTools,
-			cwd: session.settings.cwd,
-			approval: this.approvalsOf(this.sessionManager.open(session.sessionId)),
-			signal,
-			handleEvent: (agentEvent) => this.handleEvent(sessionState, session, agentEvent),
-		};
 	}
 
 	/**
@@ -2919,8 +2935,15 @@ export class Agent {
 	 * ——它们是同一份窗口契约的两半，两个实现者分居两文件就会漂移。这是
 	 * 运行唯一的监听者——loop await 它，这正是运行只在写入落地之后才算安顿的原因——运行的瞬态
 	 * 是这个处理器的闭包，而不是会话上的任何东西。它也是引擎不需要自己的监听者注册表的原因。
+	 * **它是类字段上的箭头函数，不是原型方法**：工具服务把它当事件出口原样收下、以裸函数调用，
+	 * 所以 `this` 必须在构造时就绑定好，调用点才递得出去 `this.handleEvent` 本身而不必再 `bind`
+	 * （ADR-0083）。
 	 */
-	private async handleEvent(sessionState: SessionState, session: Session, agentEvent: AgentEvent): Promise<void> {
+	private readonly handleEvent = async (
+		sessionState: SessionState,
+		session: Session,
+		agentEvent: AgentEvent,
+	): Promise<void> => {
 		if (agentEvent.type === "message_update") {
 			// 热路径：每个供应商 delta 一个事件。留住运行中的消息，供必须把错过的文本交给中途挂上来的
 			// 用户的 baseline 使用；只发布自上一帧以来动了的部分。这里什么都不写——消息结束时才落盘。
@@ -2952,7 +2975,7 @@ export class Agent {
 		if (agentEvent.type === "message_start" || agentEvent.type === "message_end" || agentEvent.type === "turn_end") {
 			this.publishState(sessionState, session);
 		}
-	}
+	};
 }
 
 // ---------------------------------------------------------------------------- 写边界：一条工具结果落账前的最后一道长度闸

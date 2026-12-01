@@ -6,6 +6,7 @@
 // 耦合点：测试缝只有一个地方需要跟着改。
 import type {
 	Agent,
+	AgentEvent,
 	RequestPrefix,
 	SessionState,
 	Message,
@@ -13,8 +14,6 @@ import type {
 	Session,
 	SessionManager,
 	SessionRow,
-	Tool,
-	ToolBatchContext,
 	ToolManager,
 } from "@my-agent/domain";
 
@@ -43,17 +42,12 @@ interface AgentInternals {
 	/** 本进程的工具表（ADR-0011）：恢复遍随 ADR-0089 迁到它身上，冒烟直接驱动那里。 */
 	toolManager: ToolManager;
 	/**
-	 * 一批工具调用的执行上下文（ADR-0089）：声明面、cwd、审批映射与事件出口由编排层打包。
+	 * 事件出口（ADR-0083、ADR-0102）：把一只引擎事件按生产路径落账并扇出。
 	 *
-	 * 冒烟造一只不进表的 live 半与这次练习的账本，用本方法拿到与生产同形的上下文——事件仍经
-	 * `handleEvent` 落账，只是没有一次运行在驱动。
+	 * 冒烟造一只不进表的 live 半与这次练习的账本，用它与 `approvalsOf`、会话的 cwd 拼出工具服务要的
+	 * 那几样实参——事件仍经 `handleEvent` 落账，只是没有一次运行在驱动。
 	 */
-	toolBatchOf(
-		sessionState: SessionState,
-		session: Session,
-		declaredTools: readonly Tool<any>[],
-		signal: AbortSignal | undefined,
-	): ToolBatchContext;
+	handleEvent(sessionState: SessionState, session: Session, agentEvent: AgentEvent): Promise<void>;
 }
 
 export function internalsOf(agent: Agent): AgentInternals {

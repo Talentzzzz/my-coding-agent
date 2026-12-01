@@ -298,7 +298,6 @@ export {
 	type BashSettings,
 	type ExecutedToolCallBatch,
 	type ModeSettings,
-	type ToolBatchContext,
 	createToolManager,
 	fillTools,
 	narrowToKnown,

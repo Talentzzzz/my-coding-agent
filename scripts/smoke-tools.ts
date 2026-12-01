@@ -285,7 +285,14 @@ try {
 	toolManager.applyToolDefaults({ bash: { defaultTimeoutMs: 60_000, maxTimeoutMs: 1_000 } });
 	const cappedBatch = await toolManager.executeToolCalls(
 		[{ type: "toolCall", id: "capped", name: "bash", arguments: { command: "echo y", timeout_ms: 1_000_000 } }],
-		{ declaredTools: [tool("bash")], cwd, approval: {}, signal: undefined, handleEvent: async () => {} },
+		[tool("bash")],
+		cwd,
+		{},
+		undefined,
+		// 这一批不落账：事件出口是空操作，两样只会被转发的会话值因此没有意义。
+		undefined as never,
+		undefined as never,
+		async () => {},
 	);
 	toolManager.applyToolDefaults({ bash: originalBash });
 	const cappedText = cappedBatch.messages

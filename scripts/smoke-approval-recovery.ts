@@ -382,8 +382,9 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 	// 账本上现取，所以探针自己造一只不进表的 live 半，把这次练习的账本作为实参递进来——恢复遍照生产
 	// 写事件与结果，只是没有编排层、也没有一次 run。练习只断言落下的结果消息，不观察事件流。
 	const recoverState = internals.sessionStateOf(bagOf(agent));
-	// 恢复遍本身归工具服务（ADR-0089）：声明面、cwd、审批映射与事件出口由编排层的上下文打包，
-	// 探针拿到的 `toolBatchOf` 与生产是同一条路——事件仍经 `handleEvent` 落账，只是没有一次 run。
+	// 恢复遍本身归工具服务（ADR-0089）：声明面、cwd、审批映射、signal、会话状态与账本，再加
+	// `handleEvent` 本身，都由探针就地拼出来——与生产调用点同一组实参。事件仍经 `handleEvent`
+	// 落账，只是没有一次 run。
 	type RecoverArgs = Parameters<ToolManager["recoverPendingToolCalls"]>;
 	const recover = (
 		sessionState: SessionState,
@@ -393,7 +394,17 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 		tools: readonly Tool<any>[],
 		signal: AbortSignal | undefined,
 	) =>
-		toolManager.recoverPendingToolCalls(dangling, recovery, internals.toolBatchOf(sessionState, session, tools, signal));
+		toolManager.recoverPendingToolCalls(
+			dangling,
+			recovery,
+			tools,
+			session.settings.cwd,
+			internals.approvalsOf(session),
+			signal,
+			sessionState,
+			session,
+			internals.handleEvent,
+		);
 
 	// 一次 run 会声明的工具面：这里只有那两个 fixture——解析对着本请求声明过的数组按名查
 	// （ADR-0016），调用只能落到声明过的名字上。所以每个用例供给自己的声明面，而不是一张表加

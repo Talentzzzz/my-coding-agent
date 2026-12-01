@@ -121,9 +121,9 @@ export function transformMessages<TApi extends Api>(
 			const assistantMsg = msg as AssistantMessage;
 			if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") continue;
 
-			const toolCalls = assistantMsg.content.filter((b) => b.type === "toolCall") as ToolCall[];
-			if (toolCalls.length > 0) {
-				pendingToolCallList = toolCalls;
+			const toolCallList = assistantMsg.content.filter((b) => b.type === "toolCall") as ToolCall[];
+			if (toolCallList.length > 0) {
+				pendingToolCallList = toolCallList;
 				existingToolResultIds = new Set();
 			}
 

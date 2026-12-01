@@ -2314,30 +2314,6 @@ export interface ToolManagerOptions {
 	agentRepository: AgentRepository;
 }
 
-/**
- * 一批工具调用交给工具服务的执行上下文（ADR-0089）。
- *
- * 批的每一项都会随请求或运行变化，所以都随实参抵达，不存进表：声明面是本轮请求的投影（判活的
- * 结果由引擎给定）、cwd 是本会话的执行基准、审批映射由引擎现读一次、signal 是这次运行的
- * abort。`handleEvent` 是引擎的事件出口，与它最终落到的方法同名（ADR-0102）——工具服务只构造事件，
- * 不落账、不扇出，所以它仍然不认会话。
- *
- * 审批映射整批共用而不是逐调用重读：它是会话的设置，同一批里不会变；恢复遍也按这个口径一次
- * 读够（原来逐调用重放账本，现在一次）。
- */
-export interface ToolBatchContext {
-	/** 本轮请求声明过的实例数组：判活归引擎，工具服务只按它解析名字。 */
-	declaredTools: readonly Tool<any>[];
-	/** 本批所属会话的工作目录：工具 `execute` 的第三个实参。 */
-	cwd: string;
-	/** 本会话当前生效的审批映射：整批共用，引擎现读一次。 */
-	approval: Record<string, boolean>;
-	/** 这次运行的 abort signal。 */
-	signal: AbortSignal | undefined;
-	/** 事件出口：引擎的 `handleEvent`——落账与扇出仍归编排层（ADR-0083）。 */
-	handleEvent: (agentEvent: AgentEvent) => Promise<void>;
-}
-
 /** 一批调用的产物：落到账本的消息，以及审批是否挂起了这一批。 */
 export interface ExecutedToolCallBatch {
 	messages: ToolResultMessage[];

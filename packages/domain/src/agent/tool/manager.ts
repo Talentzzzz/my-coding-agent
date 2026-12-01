@@ -7,15 +7,17 @@
 // 现读、现切、作为 `execute` 的第四个实参递进去（工具只声明 `needsConfig`，见 `configOf`）
 // ——这正是让一个实例服务所有 session 的原因。
 //
-// 批执行同样不持有会话：一次批的声明面、cwd、审批映射、abort 信号与事件出口由引擎打包成
-// `ToolBatchContext` 随调用抵达。事件仍经编排层的 `handleEvent` 落账并扇出（ADR-0083），本类
-// 只决定发什么，不决定发给谁；审批映射也由引擎现读、整批共用。
+// 批执行同样不持有会话：一次批的声明面、cwd、审批映射、abort 信号与事件出口都是实参，一样一个，
+// 没有打包袋——每个方法与私有步骤只收它真正读的那几样。事件仍经编排层的 `handleEvent` 落账并扇出
+// （ADR-0083），本类只决定发什么，不决定发给谁；审批映射也由引擎现读、整批共用。
 
 import type {
+	AgentEvent,
 	ExecutedToolCallBatch,
 	RunRecoveryOptions,
+	Session,
+	SessionState,
 	Tool,
-	ToolBatchContext,
 	ToolCall,
 	ToolResult,
 	ToolResultMessage,
@@ -36,6 +38,15 @@ import { createReadTool } from "./read.ts";
 import { createWriteTool } from "./write.ts";
 import { createErrorToolResult, createToolResultMessage, messageOf } from "./result.ts";
 import { validateToolArguments } from "./validation.ts";
+
+/**
+ * 一次批的事件出口：编排层的 `Agent.handleEvent` 原样递进来，连同它要落账的那次运行（会话状态与
+ * 账本）（ADR-0083、ADR-0102）。
+ *
+ * 工具服务只发事件、不读这两样：它们和出口一起只是被转发给同一个方法，所以「落账与扇出归编排层」没有
+ * 变——变的只是这里不再为它现造一只闭包。
+ */
+type ToolEventOutlet = (sessionState: SessionState, session: Session, agentEvent: AgentEvent) => Promise<void>;
 
 // ---------------------------------------------------------------------------- 工具簇设置
 
@@ -244,10 +255,10 @@ const builtIns: readonly (() => Tool<any, any, any>)[] = [
  * 把本轮名单投影成实例、{@link ToolManager.validateCall} 解析并校验一个调用、
  * {@link ToolManager.executePreparedToolCall} 把准备好的调用交给指名的实例。批编排的三个入口——
  * {@link ToolManager.executeToolCalls}、{@link ToolManager.failToolCalls} 与
- * {@link ToolManager.recoverPendingToolCalls}，以及它们共用的
- * 准备与执行步骤——收同一只 {@link ToolBatchContext}：声明面、cwd、审批映射、信号与事件出口都由引擎
- * 打包递进来，所以「手里有一份名单的调用方，把一个 tool call 变成一次执行不需要别的」仍成立。行为
- * 留在实例上；本类不认会话、不读盘上的会话设置，事件经上下文里的出口离开（ADR-0083、ADR-0089）。
+ * {@link ToolManager.recoverPendingToolCalls}，以及它们共用的准备与执行步骤——收的是这次运行的那几样
+ * 事实：声明面、cwd、审批映射、signal 与事件出口，一样一个实参，谁读谁收。所以「手里有一份名单的
+ * 调用方，把一个 tool call 变成一次执行不需要别的」仍成立。行为留在实例上；本类不认会话、不读盘上的
+ * 会话设置，事件经递进来的出口离开（ADR-0083、ADR-0089）。
  *
  * 在实例表之上，这个类还是工具簇设置的持有者（设置归属重构 §5）：默认工具集、模式表、审批与 bash
  * 超时住在 `<agent home>/tools.json`，经 {@link ToolManager.toolDefaults} 与
@@ -333,9 +344,9 @@ export class ToolManager {
 
 	// ---------------------------------------------------------------------------- 批执行
 	//
-	// 三个入口收同一只 `ToolBatchContext`：引擎把「这一批用哪份声明面、在哪个 cwd、按哪张审批
-	// 映射、事件往哪发」打包递进来，本类只做工具侧的决定。会话状态、账本与 `handleEvent` 都留在
-	// 编排层，所以这个类仍然不认会话（ADR-0089）。
+	// 三个入口收的是引擎的同一组事实：这一批用哪份声明面（`declaredTools`）、在哪个 cwd、按哪张
+	// 审批映射、这次运行的 signal、事件往哪发（`handleEvent`）——一样一个实参，谁用谁收。会话状态、
+	// 账本与 `handleEvent` 都留在编排层，所以这个类仍然不认会话（ADR-0089）。
 
 	/**
 	 * 判一条被输出 token 上限截断的 assistant 消息里所有工具调用失败。
@@ -343,10 +354,15 @@ export class ToolManager {
 	 * 流式工具调用参数由尽力而为的 JSON 抢救解析器定稿，所以被截断的消息可能给出参数能解析、能过
 	 * 校验、但暗中不完整的工具调用。它们没有一个可以安全执行；逐个报错，让模型重新发出。
 	 */
-	async failToolCalls(toolCalls: readonly ToolCall[], batch: ToolBatchContext): Promise<ExecutedToolCallBatch> {
+	async failToolCalls(
+		toolCallList: readonly ToolCall[],
+		sessionState: SessionState,
+		session: Session,
+		handleEvent: ToolEventOutlet,
+	): Promise<ExecutedToolCallBatch> {
 		const toolResultMessageList: ToolResultMessage[] = [];
-		for (const toolCall of toolCalls) {
-			await batch.handleEvent({
+		for (const toolCall of toolCallList) {
+			await handleEvent(sessionState, session, {
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
@@ -362,7 +378,17 @@ export class ToolManager {
 				details: {},
 				isError: true,
 			};
-			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.handleEvent));
+			await handleEvent(sessionState, session, {
+				type: "tool_execution_end",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				result,
+				isError: result.isError === true,
+			});
+			const toolResultMessage = createToolResultMessage(toolCall, result);
+			await handleEvent(sessionState, session, { type: "message_start", message: toolResultMessage });
+			await handleEvent(sessionState, session, { type: "message_end", message: toolResultMessage });
+			toolResultMessageList.push(toolResultMessage);
 		}
 		return { messages: toolResultMessageList };
 	}
@@ -390,33 +416,50 @@ export class ToolManager {
 	 * 串行/并行的判断只看本请求声明过的实例：一个调用的行为是工具的属性，而实例是本请求声明过的
 	 * 东西（ADR-0016 的解析不变量）。不在声明面上的名字在准备那一步就让批作废，轮不到它参与调度。
 	 */
-	async executeToolCalls(toolCalls: readonly ToolCall[], batch: ToolBatchContext): Promise<ExecutedToolCallBatch> {
+	async executeToolCalls(
+		toolCallList: readonly ToolCall[],
+		declaredTools: readonly Tool<any>[],
+		cwd: string,
+		approval: Record<string, boolean>,
+		signal: AbortSignal | undefined,
+		sessionState: SessionState,
+		session: Session,
+		handleEvent: ToolEventOutlet,
+	): Promise<ExecutedToolCallBatch> {
 		// 第一段：整批准备。中止之后不再准备余下的调用——它们保持悬空，由下一次运行的恢复遍接手。
 		const preparedToolCallList: PreparedToolCall[] = [];
-		for (const toolCall of toolCalls) {
-			if (batch.signal?.aborted) break;
-			preparedToolCallList.push(this.prepareToolCall(batch.declaredTools, toolCall, batch.signal));
+		for (const toolCall of toolCallList) {
+			if (signal?.aborted) break;
+			preparedToolCallList.push(this.prepareToolCall(declaredTools, toolCall, signal));
 		}
 		// 中止既不作废也不停驻：一条结果都不写、一个批状态都不留（ADR-0090 的边界 E1）。
-		if (batch.signal?.aborted) return { messages: [] };
+		if (signal?.aborted) return { messages: [] };
 
 		// 第二段：判定。准备失败是作废（不弹卡片、运行继续），有受闸调用是停驻（不写结果、整批悬空）。
 		// 批里没有答案表：这些调用是模型刚发出的，只在恢复遍里才有 grant 可言（ADR-0079）。
 		const failedToolCallList = preparedToolCallList.filter((prepared) => prepared.failure !== undefined);
 		if (failedToolCallList.length > 0) {
-			return { messages: await this.abortToolCallBatch(preparedToolCallList, failedToolCallList, batch) };
+			return {
+				messages: await this.abortToolCallBatch(
+					preparedToolCallList,
+					failedToolCallList,
+					sessionState,
+					session,
+					handleEvent,
+				),
+			};
 		}
-		const awaitingApprovalToolCallIds = this.toolCallIdsAwaitingApproval(batch.approval, preparedToolCallList);
+		const awaitingApprovalToolCallIds = this.toolCallIdsAwaitingApproval(approval, preparedToolCallList);
 		if (awaitingApprovalToolCallIds.size > 0) return { messages: [], suspended: true };
 
 		// 第三段：整批全跑——能走到这里，每个调用都已经准备好、也没有一个要问人。
-		const hasSequentialToolCall = toolCalls.some(
-			(toolCall) => batch.declaredTools.find((tool) => tool.name === toolCall.name)?.executionMode === "sequential",
+		const hasSequentialToolCall = toolCallList.some(
+			(toolCall) => declaredTools.find((tool) => tool.name === toolCall.name)?.executionMode === "sequential",
 		);
 		if (hasSequentialToolCall) {
-			return this.executeToolCallsSequential(preparedToolCallList, batch);
+			return this.executeToolCallsSequential(preparedToolCallList, cwd, signal, sessionState, session, handleEvent);
 		}
-		return this.executeToolCallsParallel(preparedToolCallList, batch);
+		return this.executeToolCallsParallel(preparedToolCallList, cwd, signal, sessionState, session, handleEvent);
 	}
 
 	/**
@@ -430,14 +473,16 @@ export class ToolManager {
 	private async abortToolCallBatch(
 		preparedToolCallList: readonly PreparedToolCall[],
 		failedToolCallList: readonly PreparedToolCall[],
-		batch: ToolBatchContext,
+		sessionState: SessionState,
+		session: Session,
+		handleEvent: ToolEventOutlet,
 	): Promise<ToolResultMessage[]> {
 		// 失败的名字按调用顺序、去重：同名的两次坏参数只点名一次。
 		const failedToolNameList = [...new Set(failedToolCallList.map((prepared) => prepared.toolCall.name))];
 		const toolResultMessageList: ToolResultMessage[] = [];
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			await batch.handleEvent({
+			await handleEvent(sessionState, session, {
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
@@ -448,7 +493,17 @@ export class ToolManager {
 				createErrorToolResult(
 					`Tool call "${toolCall.name}" was not executed: another call in the same batch could not run (${failedToolNameList.join(", ")}). Re-issue the batch once the arguments are valid.`,
 				);
-			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.handleEvent));
+			await handleEvent(sessionState, session, {
+				type: "tool_execution_end",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				result,
+				isError: result.isError === true,
+			});
+			const toolResultMessage = createToolResultMessage(toolCall, result);
+			await handleEvent(sessionState, session, { type: "message_start", message: toolResultMessage });
+			await handleEvent(sessionState, session, { type: "message_end", message: toolResultMessage });
+			toolResultMessageList.push(toolResultMessage);
 		}
 		return toolResultMessageList;
 	}
@@ -480,22 +535,29 @@ export class ToolManager {
 	 * 每个被关闭或执行的调用发出活跃批中的对应者会发出的事件，所以窗口与 store 获知它的方式与其他
 	 * 工具结果一样；恢复的调用与模型刚发出的无从区分。
 	 *
-	 * 入参是这次运行的起点（{@link RunRecoveryOptions}）与一批的执行上下文：声明面、cwd、审批映射与
-	 * 事件出口都由调用方给定，所以本方法不读账本、也不认会话（ADR-0082、ADR-0083、ADR-0089）。
+	 * 入参是这次运行的起点（{@link RunRecoveryOptions}）与这次运行的那几样事实：声明面、cwd、审批
+	 * 映射、signal 与事件出口都由调用方给定，所以本方法不读账本、也不认会话（ADR-0082、ADR-0083、
+	 * ADR-0089）。
 	 */
 	async recoverPendingToolCalls(
 		dangling: readonly ToolCall[],
 		recovery: RunRecoveryOptions,
-		batch: ToolBatchContext,
+		declaredTools: readonly Tool<any>[],
+		cwd: string,
+		approval: Record<string, boolean>,
+		signal: AbortSignal | undefined,
+		sessionState: SessionState,
+		session: Session,
+		handleEvent: ToolEventOutlet,
 	): Promise<ExecutedToolCallBatch> {
 		const answers = recovery.answers ?? {};
 		const resume = recovery.resume === true;
 		const prompted = recovery.prompted === true;
-		const gated = (toolCall: ToolCall): boolean => batch.approval[toolCall.name] === true;
+		const gated = (toolCall: ToolCall): boolean => approval[toolCall.name] === true;
 
 		// 第一段：被提示的运行整批补上结果（ADR-0094）。它与下面的作废、否决同形：一条都不执行，
 		// 每个调用都得到一句说清它没跑过的话。判定先于答案，因为被提示的运行根本没有答案。
-		if (prompted) return { messages: await this.closeBatchAsUnanswered(dangling, batch.handleEvent) };
+		if (prompted) return { messages: await this.closeBatchAsUnanswered(dangling, sessionState, session, handleEvent) };
 
 		// 第二段：否决优先。一条 deny 关掉整批，grant 的也不执行（ADR-0090 决定 4）。
 		const deniedToolCallList = dangling.filter((toolCall) => answers[toolCall.id]?.approved === false);
@@ -508,7 +570,7 @@ export class ToolManager {
 				const text = deniedToolCallIds.has(toolCall.id)
 					? (answers[toolCall.id]?.reason ?? `The user denied permission to run ${toolCall.name}.`)
 					: `Tool call "${toolCall.name}" was not executed: the batch was vetoed because "${deniedToolNameList.join(", ")}" was denied.`;
-				toolResultMessageList.push(await this.synthesizeToolResult(toolCall, text, batch.handleEvent));
+				toolResultMessageList.push(await this.synthesizeToolResult(toolCall, text, sessionState, session, handleEvent));
 			}
 			return { messages: toolResultMessageList };
 		}
@@ -519,7 +581,7 @@ export class ToolManager {
 			(toolCall) => gated(toolCall) && answers[toolCall.id] === undefined,
 		);
 		if (!resume && hasUnansweredGatedToolCall) {
-			return { messages: await this.closeBatchAsUnanswered(dangling, batch.handleEvent) };
+			return { messages: await this.closeBatchAsUnanswered(dangling, sessionState, session, handleEvent) };
 		}
 
 		// 第四段：纯「继续」仍被闸着——整批重新停驻，与活跃批的停驻同一个出口（ADR-0070）。
@@ -529,25 +591,43 @@ export class ToolManager {
 
 		// 第五段：整批准备。任一失败 → 整批作废，合成文本与活跃批共用那一处（E5）。
 		const preparedToolCallList = dangling.map((toolCall) =>
-			this.prepareToolCall(batch.declaredTools, toolCall, batch.signal),
+			this.prepareToolCall(declaredTools, toolCall, signal),
 		);
 		const failedToolCallList = preparedToolCallList.filter((prepared) => prepared.failure !== undefined);
 		if (failedToolCallList.length > 0) {
-			return { messages: await this.abortToolCallBatch(preparedToolCallList, failedToolCallList, batch) };
+			return {
+				messages: await this.abortToolCallBatch(
+					preparedToolCallList,
+					failedToolCallList,
+					sessionState,
+					session,
+					handleEvent,
+				),
+			};
 		}
 
 		// 第六段：整批执行——非受闸的悬空调用在这里自动放行，受闸而 grant 的照跑。
 		const toolResultMessageList: ToolResultMessage[] = [];
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			await batch.handleEvent({
+			await handleEvent(sessionState, session, {
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
 				args: toolCall.arguments,
 			});
-			const result = await this.executePreparedToolCall(prepared, batch);
-			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.handleEvent));
+			const result = await this.executePreparedToolCall(prepared, cwd, signal);
+			await handleEvent(sessionState, session, {
+				type: "tool_execution_end",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				result,
+				isError: result.isError === true,
+			});
+			const toolResultMessage = createToolResultMessage(toolCall, result);
+			await handleEvent(sessionState, session, { type: "message_start", message: toolResultMessage });
+			await handleEvent(sessionState, session, { type: "message_end", message: toolResultMessage });
+			toolResultMessageList.push(toolResultMessage);
 		}
 		return { messages: toolResultMessageList };
 	}
@@ -560,7 +640,9 @@ export class ToolManager {
 	 */
 	private async closeBatchAsUnanswered(
 		dangling: readonly ToolCall[],
-		handleEvent: ToolBatchContext["handleEvent"],
+		sessionState: SessionState,
+		session: Session,
+		handleEvent: ToolEventOutlet,
 	): Promise<ToolResultMessage[]> {
 		const toolResultMessageList: ToolResultMessage[] = [];
 		for (const toolCall of dangling) {
@@ -568,6 +650,8 @@ export class ToolManager {
 				await this.synthesizeToolResult(
 					toolCall,
 					`Tool call "${toolCall.name}" was left unanswered: the run that issued it ended before a result landed. Issue the call again if it is still needed.`,
+					sessionState,
+					session,
 					handleEvent,
 				),
 			);
@@ -581,24 +665,38 @@ export class ToolManager {
 	 */
 	private async executeToolCallsSequential(
 		preparedToolCallList: readonly PreparedToolCall[],
-		batch: ToolBatchContext,
+		cwd: string,
+		signal: AbortSignal | undefined,
+		sessionState: SessionState,
+		session: Session,
+		handleEvent: ToolEventOutlet,
 	): Promise<ExecutedToolCallBatch> {
 		const toolResultMessageList: ToolResultMessage[] = [];
 
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			await batch.handleEvent({
+			await handleEvent(sessionState, session, {
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
 				args: toolCall.arguments,
 			});
 
-			const result = await this.executePreparedToolCall(prepared, batch);
+			const result = await this.executePreparedToolCall(prepared, cwd, signal);
 
-			toolResultMessageList.push(await this.emitToolResult(toolCall, result, batch.handleEvent));
+			await handleEvent(sessionState, session, {
+				type: "tool_execution_end",
+				toolCallId: toolCall.id,
+				toolName: toolCall.name,
+				result,
+				isError: result.isError === true,
+			});
+			const toolResultMessage = createToolResultMessage(toolCall, result);
+			await handleEvent(sessionState, session, { type: "message_start", message: toolResultMessage });
+			await handleEvent(sessionState, session, { type: "message_end", message: toolResultMessage });
+			toolResultMessageList.push(toolResultMessage);
 
-			if (batch.signal?.aborted) {
+			if (signal?.aborted) {
 				break;
 			}
 		}
@@ -619,30 +717,34 @@ export class ToolManager {
 	 */
 	private async executeToolCallsParallel(
 		preparedToolCallList: readonly PreparedToolCall[],
-		batch: ToolBatchContext,
+		cwd: string,
+		signal: AbortSignal | undefined,
+		sessionState: SessionState,
+		session: Session,
+		handleEvent: ToolEventOutlet,
 	): Promise<ExecutedToolCallBatch> {
 		// 1. 先发完 start；中止落在这一拍就不再点下一张卡，后面的调用保持悬空。
 		const startedToolCallList: PreparedToolCall[] = [];
 		for (const prepared of preparedToolCallList) {
 			const toolCall = prepared.toolCall;
-			await batch.handleEvent({
+			await handleEvent(sessionState, session, {
 				type: "tool_execution_start",
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
 				args: toolCall.arguments,
 			});
 			startedToolCallList.push(prepared);
-			if (batch.signal?.aborted) break;
+			if (signal?.aborted) break;
 		}
 
 		// 2. 一起跑：跑完立刻发 end，消息交回来先攒着。
 		const toolResultMessageList = await Promise.all(
 			startedToolCallList.map(async (prepared) => {
 				const toolCall = prepared.toolCall;
-				const result = batch.signal?.aborted
+				const result = signal?.aborted
 					? createErrorToolResult("Operation aborted")
-					: await this.executePreparedToolCall(prepared, batch);
-				await batch.handleEvent({
+					: await this.executePreparedToolCall(prepared, cwd, signal);
+				await handleEvent(sessionState, session, {
 					type: "tool_execution_end",
 					toolCallId: toolCall.id,
 					toolName: toolCall.name,
@@ -655,8 +757,8 @@ export class ToolManager {
 
 		// 3. 按调用顺序补发消息对。
 		for (const toolResultMessage of toolResultMessageList) {
-			await batch.handleEvent({ type: "message_start", message: toolResultMessage });
-			await batch.handleEvent({ type: "message_end", message: toolResultMessage });
+			await handleEvent(sessionState, session, { type: "message_start", message: toolResultMessage });
+			await handleEvent(sessionState, session, { type: "message_end", message: toolResultMessage });
 		}
 
 		return { messages: toolResultMessageList };
@@ -747,7 +849,7 @@ export class ToolManager {
 	 *
 	 * 名字在这里解析、不随 `prepared` 携带，所以生产代码里唯一的 `Tool.execute` 调用就是这里
 	 * （ADR-0011）：本方法拥有的是围绕一次调用的编排——查表、配置切片（{@link ToolManager.configOf}）、
-	 * abort signal，以及把一次抛出变成模型可读的错误结果。cwd 与 signal 从上下文上取（ADR-0082），
+	 * abort signal，以及把一次抛出变成模型可读的错误结果。cwd 与 signal 是实参（ADR-0082），
 	 * 不落进会话。此时仍未知的名字是上游的 bug（准备先解析），落在同一个 catch 里、同样以错误结果
 	 * 收场。
 	 *
@@ -756,32 +858,36 @@ export class ToolManager {
 	 */
 	private async executePreparedToolCall(
 		preparedToolCall: PreparedToolCall,
-		batch: ToolBatchContext,
+		cwd: string,
+		signal: AbortSignal | undefined,
 	): Promise<ToolResult<unknown>> {
 		const toolCall = preparedToolCall.toolCall;
 		try {
 			const tool = this.get(toolCall.name);
 			if (tool === undefined) throw new Error(`Tool not found: ${toolCall.name}`);
 			const config = this.configOf(tool);
-			return await tool.execute(toolCall.id, toolCall.arguments as never, batch.cwd, config, batch.signal);
+			return await tool.execute(toolCall.id, toolCall.arguments as never, cwd, config, signal);
 		} catch (error) {
 			return createErrorToolResult(messageOf(error));
 		}
 	}
 
-	/**
-	 * 用一个结果关闭一个调用：发 `tool_execution_end`，再发结果消息的 start / end，交回那条消息。
-	 *
-	 * 串行、作废、恢复、合成的否决都经这里，所以它们的 end 与消息对只有一种形状。并行路径不走
-	 * 这里：它要把 end 与消息对拆开（end 立刻发、消息整批后按序发），两半各自发生在那个方法里
-	 * （ADR-0090）。
-	 */
-	private async emitToolResult(
+	/** 用合成的错误结果关闭一个未答调用，带上活跃批会带的事件（start → end → message_start → message_end）。 */
+	private async synthesizeToolResult(
 		toolCall: ToolCall,
-		result: ToolResult<unknown>,
-		handleEvent: ToolBatchContext["handleEvent"],
+		text: string,
+		sessionState: SessionState,
+		session: Session,
+		handleEvent: ToolEventOutlet,
 	): Promise<ToolResultMessage> {
-		await handleEvent({
+		await handleEvent(sessionState, session, {
+			type: "tool_execution_start",
+			toolCallId: toolCall.id,
+			toolName: toolCall.name,
+			args: toolCall.arguments,
+		});
+		const result = createErrorToolResult(text);
+		await handleEvent(sessionState, session, {
 			type: "tool_execution_end",
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
@@ -789,24 +895,9 @@ export class ToolManager {
 			isError: result.isError === true,
 		});
 		const toolResultMessage = createToolResultMessage(toolCall, result);
-		await handleEvent({ type: "message_start", message: toolResultMessage });
-		await handleEvent({ type: "message_end", message: toolResultMessage });
+		await handleEvent(sessionState, session, { type: "message_start", message: toolResultMessage });
+		await handleEvent(sessionState, session, { type: "message_end", message: toolResultMessage });
 		return toolResultMessage;
-	}
-
-	/** 用合成的错误结果关闭一个未答调用，带上活跃批会带的事件。 */
-	private async synthesizeToolResult(
-		toolCall: ToolCall,
-		text: string,
-		handleEvent: ToolBatchContext["handleEvent"],
-	): Promise<ToolResultMessage> {
-		await handleEvent({
-			type: "tool_execution_start",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			args: toolCall.arguments,
-		});
-		return this.emitToolResult(toolCall, createErrorToolResult(text), handleEvent);
 	}
 
 	/**
@@ -921,8 +1012,8 @@ export function createToolManager(toolManagerOptions: ToolManagerOptions): ToolM
 
 // ---------------------------------------------------------------------------- 批的形状
 //
-// 只在本文件的批执行方法之间传递，所以不导出：`ExecutedToolCallBatch` / `ToolBatchContext` 是
-// 引擎要消费的两只，住 agent 根 types.ts 的工具簇一节。
+// 只在本文件的批执行方法之间传递，所以不导出：`ExecutedToolCallBatch` 是引擎要消费的那一只，
+// 住 agent 根 types.ts 的工具簇一节。
 
 /**
  * 一个调用被执行之前的样子：工具解析过、参数校验过。

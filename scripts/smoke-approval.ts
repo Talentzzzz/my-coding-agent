@@ -1229,7 +1229,13 @@ try {
 	preAbortedController.abort();
 	const preAborted = await internals.toolManager.executeToolCalls(
 		[fakeToolCall("abort_fixture", { path: "first" }, { id: "call_pre_aborted" })],
-		internals.toolBatchOf(sessionState, abortedBatchRig.session, [fixture], preAbortedController.signal),
+		[fixture],
+		abortedBatchRig.session.settings.cwd,
+		internals.approvalsOf(abortedBatchRig.session),
+		preAbortedController.signal,
+		sessionState,
+		abortedBatchRig.session,
+		internals.handleEvent,
 	);
 	check(
 		"a batch entered with an aborted signal writes nothing",
@@ -1252,7 +1258,13 @@ try {
 			fakeToolCall("abort_fixture", abortingArguments, { id: "call_aborted_first" }),
 			fakeToolCall("abort_fixture", { path: "second" }, { id: "call_aborted_second" }),
 		],
-		internals.toolBatchOf(sessionState, abortedBatchRig.session, [fixture], midPrepController.signal),
+		[fixture],
+		abortedBatchRig.session.settings.cwd,
+		internals.approvalsOf(abortedBatchRig.session),
+		midPrepController.signal,
+		sessionState,
+		abortedBatchRig.session,
+		internals.handleEvent,
 	);
 	check(
 		"an abort landing during preparation writes nothing either",
