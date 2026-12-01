@@ -29,6 +29,17 @@ tool call 本身」——`read` / `write` / `edit` **不论执行成功与否**�
 不能当路径用）。代码侧是 `Agent.loadNestedInstructions(session, absPaths)`——调用点在 `runLoop` 里把
 tool call 解析成绝对路径，成功集合不再参与。
 
+**2026-12-01 口径变更之二（[0104](0104-flat-batch-args-and-loader-policy.md)）**：决定 4 的策略住址、
+决定 6 的账本标题口径与决定 1 表里的**时机**由 0104 取代——端口 `collectBelow(cwd, absDirectory)` 换成
+`readInstruction(absPath)`（只读一份，不查清单、不走目录链、不判 `cwd` 边界），管理器
+`instructionsBelow(cwd, absPaths, loaded)` 换成 `instructionAt(absPath)`（只读一份、套外框与 40k 截断），
+目录链 / 去重 / 深度顺序 / 候选文件名单回编排层（`Agent.loadNestedInstructions` 与它的两个文件级
+helper）；`NestedInstruction` 删除；懒加载从 `turn_end` **之后**挪到**之前**（在
+`Agent.executeToolCalls` 里、停驻 early-return 之后）；账本正文的 `###` 标题改成**绝对路径**（折段那一侧
+不认识 `cwd`）。`instruction_loaded.path` 仍是相对 `cwd` 的显示路径——决定 6 的那半不变，规则由公开的
+`InstructionsManager.labelOf` 提供。行种类、触发口径（只看 tool call、不看成败）、40,000 字符上限、投影
+形状与「已加载是推导量」全部不变。
+
 ## 背景
 
 项目指示今天只有一条通路：会话的 `cwd` 加上它的每一层祖先，按 `PROJECT_INSTRUCTION_FILES`

@@ -15,7 +15,7 @@ system prompt 拼装就地串起 `systemprompt` + `instructions` 两个子包（
 项目指示那一块由 `InstructionsManager.instructionsForRun(abs)` 在进入循环之前折好、由 `prepareRequest`
 前置成每个请求的第一条 user 消息（ADR-0048、ADR-0096）；它的来源只有**当前工作目录这一层**
 （`collect(cwd)` 不向祖先爬，ADR-0100），`cwd` 之下按需的那几份走第二条通路、由引擎在工具批之后写成
-账本行（`instructionsBelow`，ADR-0101）。存储经自己声明的端口触达。
+账本行（`instructionAt(absPath)` 只读一份、目录链与去重归引擎，ADR-0101）。存储经自己声明的端口触达。
 _Avoid_: orchestrator、编排器
 
 **context（上下文策略）**：
@@ -54,9 +54,9 @@ ADR-0082）与项目指示那一块（`string | undefined`，入口在循环之�
 `startRun` 写与回显，循环不认识任何起点（`RunStart` 的三变体在入口就被兑现，ADR-0079、ADR-0080、ADR-0093）。全部
 是纯数据：没有方法、没有回调。同一条规则往下走一层：循环自己调用的流读取也只收会话状态、账本与
 这次调用的值，事件由它自己调 `this.handleEvent`——没有 sink 值在方法之间旅行（ADR-0083，改名见
-ADR-0102）。工具批与恢复遍已迁往工具服务（ADR-0089）：循环只把本批的声明面、cwd、审批映射、signal
-与事件出口打包成一只 `ToolBatchContext` 递过去，它的 `handleEvent` 仍落回唯一的 `this.handleEvent`，
-所以账本与扇出没有第二处。
+ADR-0102）。工具批与恢复遍已迁往工具服务（ADR-0089）：调用点把本批的声明面、cwd、审批映射、signal
+与会话状态、账本、`this.handleEvent` 一样一个实参递过去（没有聚合袋），事件仍落回唯一的
+`this.handleEvent`，所以账本与扇出没有第二处。
 运行要用的服务是 `Agent` 自己；清零、登记、收尾、prompt 折叠、恢复遍的调用点与起点的写和回显都在运行
 入口 `startRun`（ADR-0093），顺序是恢复遍 → prompt 折叠 → 起点消息——只有**请求**才需要的材料最后折
 （ADR-0095）；其余派生由循环开头从 `this` 与会话状态上现取一次、整轮冻结（ADR-0069 语义不变）。
@@ -122,8 +122,9 @@ _Avoid_: 提示词模板、规则（rules 是另一层，带作用域）、`.cla
 **启动集**只收 `cwd` 这一层（`collect` 不向祖先爬，ADR-0100），进入运行循环之前收一次、折成请求开头
 那条 `<system-reminder>` user 消息——运行级，不进账本，每个请求都重新前置（ADR-0096）；`cwd` **之下**
 的那些按需加载，跟着工具结果写进账本——会话级，压缩即消失、fork 继承、resume 复原（ADR-0101）。两条
-通路共用同一个外框与同一份标签规则（相对 `cwd` 的正斜杠路径），收文件都是只读端口（`collect` /
-`collectBelow`）。
+通路共用同一个外框与同一份标题规则，收文件都是只读端口（`collect` 收一层、`readInstruction` 读一个
+绝对路径）；两条通路的区别只有标签：启动集那一块用相对 `cwd` 的正斜杠路径，懒加载那一份的头是绝对
+路径（管理器不认识 `cwd`）。
 _Avoid_: 把它说成 system prompt 的一段（ADR-0096 起不在 system prompt 里）、规则（rules 是另一层）、
 按目录向祖先收集、把两条通路说成「同一份清单的两次收集」
 

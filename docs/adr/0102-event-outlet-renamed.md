@@ -14,6 +14,14 @@ smoke 全绿，既有红同色——逐条见「验证」）
 [0075](0075-live-half-carries-no-id.md) 的「需要 id 的方法显式收它」；[0090](0090-atomic-tool-batch.md) /
 [0094](0094-prompted-run-closes-dangling-calls.md) 的批与审批语义。一个字都不动。
 
+**2026-12-01 注（[0104](0104-flat-batch-args-and-loader-policy.md)）**：决定 6 的「保留 `emitToolResult`」
+由 0104 取代——它在五处结果收尾各写一遍（`tool_execution_end` → `createToolResultMessage` →
+`message_start` / `message_end`），那个私有方法删除；`synthesizeToolResult` 保留、内部同样摊开。另外
+`ToolBatchContext` 本身也随 0104 撤掉，所以本篇改名表里 `ToolBatchContext.emit` → `handleEvent` 那一行
+的**字段已经不存在**：新形状是「`handleEvent` 与会话状态、账本一起直接递进工具服务」，不再有那只值。
+**改名本身没有被推翻**——`Agent.handleEvent` / `publishEvent` / `publish*` 与唯一出口一字不动，本篇其余
+决定继续有效。
+
 ## 背景
 
 这一篇改的**不是行为**（界面、帧、账本、审批都不变），改的是读代码与排障的人要背的那张对照表。同一条

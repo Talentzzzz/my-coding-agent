@@ -28,6 +28,13 @@
 取代——三步变成「准备 → 判定（作废 / 停驻 / 全跑）」：准备失败即整批作废，有受闸调用即整批停驻，两条
 短路都不发生才执行，进入即全跑。住址、`ToolBatchContext`、`emit` 出口与恢复遍的配对续跑不变。
 
+**2026-12-01 注（[0104](0104-flat-batch-args-and-loader-policy.md)）**：决定 2、决定 3 的 `toolBatchOf`
+打包点、决定 6 的类型导出与决定 7 的探针形状由 0104 取代——`ToolBatchContext` 撤掉，三个入口改收平铺
+实参，事件出口是 `Agent.handleEvent` 本身（类字段箭头函数）与会话状态、账本一起直接递进去。**决定 1 的
+批住址与决定 4 的「审批映射每批现读一次」不变。** 代价照 0104 记：`ToolManager` 现在收
+`SessionState` / `Session`——它一个字都不读，只为转交给出口，所以本篇决定 2 的「不 import
+`SessionState` / `Session`」字面失效，边界从「不认识会话」退成「不读会话」。
+
 **2026-11-29 注（[0091](0091-tool-progress-updates-retired.md)）**：决定 1 里的 `toolUpdateSinkOf`、
 决定 5 里的 `appendableTextOf`、决定 6 里的 `ToolUpdateSink` 三个名字随工具进度上报一起删除——工具执行
 不再有中途帧。批的三个入口、`ToolBatchContext`、`PreparedToolCall` 与其余私有步骤都不变。
