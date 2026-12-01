@@ -22,6 +22,13 @@
    形状是 user、按说话者不是」同一条判据，住 `context/compaction.ts`）。本篇「行没有消息 id」的决定
    不变，改的是读它的那一处。
 
+**2026-12-01 口径变更（触发不看成败）**：决定 3 的「只认 `isError === false` 的结果」改为「只看
+tool call 本身」——`read` / `write` / `edit` **不论执行成功与否**都触发：模型指名碰过那个目录，就已经
+进入了那里；读不到、写被拒也一样算。不变的三条：`grep` / `glob` / `bash` 不触发；挂起（审批）的批不
+触发（它在批之后那一步之前就结束了运行）；`stopReason === "length"` 的批不触发（参数按定义是截断的，
+不能当路径用）。代码侧是 `Agent.loadNestedInstructions(session, absPaths)`——调用点在 `runLoop` 里把
+tool call 解析成绝对路径，成功集合不再参与。
+
 ## 背景
 
 项目指示今天只有一条通路：会话的 `cwd` 加上它的每一层祖先，按 `PROJECT_INSTRUCTION_FILES`

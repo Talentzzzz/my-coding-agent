@@ -121,8 +121,9 @@ const DELETE_SETTLE_MAX_ROUNDS = 10;
  * 会触发懒加载的项目指示的三个文件工具（ADR-0101）。
  *
  * 口径刻意只有这三个名字：`grep` / `glob` / `bash` 扫过或跑过的目录一律不算「碰过」——Claude Code
- * 的「bash 读类命令」清单要按平台分 sh/cmd，第一版不做，宁可口径小、行为可预期。只认成功结果
- * （`ToolResultMessage.isError === false`）：「length」截断的整批失败与挂起的批都不触发。
+ * 的「bash 读类命令」清单要按平台分 sh/cmd，第一版不做，宁可口径小、行为可预期。触发只看调用本身
+ * （2026-12-01 起）：执行失败也算碰过；`length` 截断的批参数按定义是断的、挂起的批还没执行，
+ * 两种批都不触发。
  */
 const NESTED_INSTRUCTION_TOOL_NAMES: ReadonlySet<string> = new Set(["read", "write", "edit"]);
 
@@ -1812,10 +1813,22 @@ export class Agent {
 				// 之外抵达、启动下一次运行。
 				if (suspended) break;
 
-				// 批之后、取走点之前（ADR-0101）：这一批成功碰过的目录链上，还没加载过的项目指示
-				// 折进账本，下一个请求就带着它们。挂起的批已经在上面结束，`length` 截断的批全是
-				// 错误结果——两条路都不会在这里带出任何东西。
-				await this.loadNestedInstructions(session, context, message, toolResultMessageList);
+				// 批之后、取走点之前（ADR-0101）：这一批工具调用指名的目录链上，还没加载过的项目指示
+				// 折进账本，下一个请求就带着它们。触发只看 tool call 本身——执行失败也算碰过（模型已经
+				// 进入到那个目录了）。挂起的批已在上面结束；`length` 截断的批参数按定义是断的，同样不
+				// 触发。
+				if (message.stopReason !== "length") {
+					const absPaths = toolCalls.flatMap((toolCall) => {
+						if (!NESTED_INSTRUCTION_TOOL_NAMES.has(toolCall.name)) return [];
+						const pathArgument = toolCall.arguments.path;
+						if (typeof pathArgument !== "string" || pathArgument.length === 0) return [];
+						return [resolveToolPath(session.settings.cwd, pathArgument)];
+					});
+					await this.loadNestedInstructions(session, absPaths);
+					// 写行动词经 `adoptView` 整体替换了袋里的数组（ADR-0081 的同一只数组纪律）——窗口
+					// 跟着指向它，下一次请求才发得对。
+					context.messages = session.messages;
+				}
 
 				pendingMessageList = await this.drainTranscribed(sessionState.steeringQueue, session);
 			}
@@ -1839,38 +1852,18 @@ export class Agent {
 	}
 
 	/**
-	 * 把这一批成功碰过的目录链上、还没加载过的项目指示写进账本（ADR-0101 的懒加载半）。
+	 * 把这一批已经解析过的路径所触达的目录链上、还没加载过的项目指示写进账本（ADR-0101 的懒加载半）。
 	 *
-	 * 触发口径与工具本身同一口径：只认 `read` / `write` / `edit` 的成功结果
-	 * （`ToolResultMessage.isError === false`），路径取原调用的 `arguments.path`、经
-	 * {@link resolveToolPath} 解析；`cwd` 从账本现读，与 {@link Agent.toolBatchOf} 同源。一条都没
-	 * 命中时一次端口调用都不发。策略（目录链、去重、顺序、外框与截断）归
-	 * `InstructionsManager.instructionsBelow`，这里只做「哪一批、哪些调用、往哪写」。
+	 * 收的是**绝对路径**：认哪三个工具、取 `arguments.path`、按 `cwd` 解析，都是调用点
+	 * （{@link Agent.runLoop} 批之后那一段）的事；这里只做「拿这批路径去收、往账本写」。`cwd` 与
+	 * 「已加载」从 session 现读——与 `InstructionsManager.instructionsBelow` 同一份来源，一次运行
+	 * 里不会变。
 	 *
-	 * 每条记录经 {@link SessionManager.recordInstructionLoaded} 落账（有文件的会话走端口并换掉袋里
-	 * 的那只数组），并宣布 `instruction_loaded`。写完把窗口重新指向袋里的数组：写行动词经
-	 * `adoptView` 整体替换了它（ADR-0081 的同一只数组纪律），漏掉这一步，下一次请求发出的还是旧
-	 * 数组——{@link Agent.prepareRequest} 的同一条断言会在那里接住它。
+	 * 策略（目录链、去重、顺序、外框与截断）归 `InstructionsManager.instructionsBelow`。每条记录经
+	 * {@link SessionManager.recordInstructionLoaded} 落账（有文件的会话走端口并换掉袋里的那只数组），
+	 * 并宣布 `instruction_loaded`。
 	 */
-	private async loadNestedInstructions(
-		session: Session,
-		context: Context,
-		assistantMessage: AssistantMessage,
-		toolResultMessageList: readonly ToolResultMessage[],
-	): Promise<void> {
-		if (toolResultMessageList.length === 0) return;
-		const succeededCallIds = new Set(
-			toolResultMessageList.filter((message) => !message.isError).map((message) => message.toolCallId),
-		);
-		const absPaths: string[] = [];
-		for (const block of assistantMessage.content) {
-			if (block.type !== "toolCall") continue;
-			if (!NESTED_INSTRUCTION_TOOL_NAMES.has(block.name)) continue;
-			if (!succeededCallIds.has(block.id)) continue;
-			const pathArgument = block.arguments.path;
-			if (typeof pathArgument !== "string" || pathArgument.length === 0) continue;
-			absPaths.push(resolveToolPath(session.settings.cwd, pathArgument));
-		}
+	private async loadNestedInstructions(session: Session, absPaths: readonly string[]): Promise<void> {
 		if (absPaths.length === 0) return;
 		const nestedInstructionList = await this.instructionsManager.instructionsBelow(
 			session.settings.cwd,
@@ -1882,10 +1875,6 @@ export class Agent {
 			this.sessionManager.recordInstructionLoaded(session, nestedInstruction);
 			this.publishEvent(session.sessionId, { type: "instruction_loaded", path: nestedInstruction.label });
 		}
-		// 写完把窗口重新指向袋里的数组：写行动词经 `adoptView` 整体替换了它（ADR-0081 的同一只数组
-		// 纪律），漏掉这一步，下一次请求发出的还是旧数组。真正的对账点是 `prepareRequest` 里的同一条
-		// 断言——那里比对的是两只不同的数组，这里赋值之后没有可比的第二只。
-		context.messages = session.messages;
 	}
 
 	/**

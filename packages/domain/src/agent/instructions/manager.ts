@@ -70,9 +70,9 @@ const REMINDER_CLOSE = "</system-reminder>";
  * 运行循环之前**调一次，与 `SkillManager.skillsForRun` 同一个时刻；折好的这一块随循环里每次请求前置
  * 成第一条 user 消息（ADR-0096），一次运行之内固定。
  *
- * **`instructionsBelow(cwd, absPaths, loaded)`**——懒加载的那一条（ADR-0101）：工具成功碰过 `cwd`
- * 之下的文件之后，把它目录链上还没加载过的指示折成可落账的条目。它只做策略，收集经端口的
- * `collectBelow`，落账与投影归账本的第七种行。
+ * **`instructionsBelow(cwd, absPaths, loaded)`**——懒加载的那一条（ADR-0101）：`read` / `write` /
+ * `edit` 碰过 `cwd` 之下的文件之后（不论执行成败），把它目录链上还没加载过的指示折成可落账的条目。
+ * 它只做策略，收集经端口的 `collectBelow`，落账与投影归账本的第七种行。
  *
  * 无属性服务（ADR-0006）：构造只收端口（ADR-0036），每次调用收视图。本类**没有静态动词**——包括只碰
  * 参数的折段（私有的 `section` / `nestedSection`）：要用它就得先有一只 `InstructionsManager`。
@@ -104,11 +104,11 @@ export class InstructionsManager {
 	/**
 	 * 这一次工具批碰过的目录链上、**还没加载过**的项目指示（懒加载半，ADR-0101）：只做策略、不碰盘。
 	 *
-	 * `absPaths` 是这一批成功碰过的文件的绝对路径（`read` / `write` / `edit` 的实参经
-	 * `resolveToolPath` 解析过，与工具本身同一口径），`loaded` 是本会话已经加载过的绝对路径。对每个
-	 * 文件所在的目录问一次端口的 {@link AgentRepository.collectBelow}，合并之后按绝对路径去重（同一
-	 * 批里两个调用指向同一个目录也只加载一次）、滤掉 `loaded` 里的、按目录深度升序排（浅的先来，最后
-	 * 一份最具体——与启动集「根先、最近的后」同向），逐份套外框。
+	 * `absPaths` 是这一批碰过的文件的绝对路径（`read` / `write` / `edit` 的实参经
+	 * `resolveToolPath` 解析过，与工具本身同一口径；执行成败不影响收不收），`loaded` 是本会话已经
+	 * 加载过的绝对路径。对每个文件所在的目录问一次端口的 {@link AgentRepository.collectBelow}，
+	 * 合并之后按绝对路径去重（同一批里两个调用指向同一个目录也只加载一次）、滤掉 `loaded` 里的、
+	 * 按目录深度升序排（浅的先来，最后一份最具体——与启动集「根先、最近的后」同向），逐份套外框。
 	 *
 	 * 交回的条目就是落账顺序，空表即什么都不做。`cwd` 自己那一层不在这里：它属于启动集，端口对
 	 * 「正好是 `cwd`」回答空表，两条通路因此不可能重叠。

@@ -311,7 +311,7 @@ try {
 			texts.length === 1 && texts[0]?.includes("TOOLS-RULE") === true && instructionLines(absJsonlOf(id)).length === 1,
 			JSON.stringify(texts.map((text) => text.slice(0, 40))),
 		);
-		check("write / edit 的成功结果也触发加载", texts[0]?.includes("### packages/tools/CLAUDE.md") === true, JSON.stringify(texts.map((text) => text.slice(0, 40))));
+		check("write / edit 也触发加载", texts[0]?.includes("### packages/tools/CLAUDE.md") === true, JSON.stringify(texts.map((text) => text.slice(0, 40))));
 	}
 
 	// ------------------------------------------------------------------ 7. grep / glob / bash：不触发
@@ -333,8 +333,8 @@ try {
 		);
 	}
 
-	// ------------------------------------------------------------------ 8. 失败的工具调用：不触发
-	process.stdout.write("失败的工具调用：不加载\n");
+	// ------------------------------------------------------------------ 8. 失败的工具调用：照样触发
+	process.stdout.write("失败的工具调用：照样加载（模型已经指到那个目录）\n");
 	{
 		const id = await birth();
 		await prompt(id, [
@@ -345,9 +345,16 @@ try {
 			(message) => message.role === "toolResult" && message.toolCallId === "call-h",
 		);
 		check(
-			"工具失败（isError）不触发懒加载",
-			result?.role === "toolResult" && result.isError === true && nestedOf(sentContexts.at(-1)).length === 0 && instructionLines(absJsonlOf(id)).length === 0,
-			JSON.stringify(nestedTexts(sentContexts.at(-1)).map((text) => text.slice(0, 40))),
+			"工具失败（isError）也触发懒加载：模型已经进入到那个目录",
+			result?.role === "toolResult" &&
+				result.isError === true &&
+				nestedTexts(sentContexts.at(-1)).some((text) => text.includes("WEB-PACKAGE-RULE")) &&
+				instructionLines(absJsonlOf(id)).length === 1,
+			JSON.stringify({
+				isError: result?.role === "toolResult" ? result.isError : undefined,
+				nested: nestedTexts(sentContexts.at(-1)).map((text) => text.slice(0, 40)),
+				lines: instructionLines(absJsonlOf(id)).length,
+			}),
 		);
 	}
 
