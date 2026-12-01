@@ -110,8 +110,8 @@ try {
 	process.stdout.write("the bag is the replay\n");
 	const session = sessionManager.createSession(root);
 	const firstQuestion = userMessage("第一问", 1);
-	const first = sessionManager.appendMessage(session, firstQuestion);
-	await checkRowTimeFollowsMessage("诞生那一行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, firstQuestion, first);
+	const firstQuestionReceipt = sessionManager.appendMessage(session, firstQuestion);
+	await checkRowTimeFollowsMessage("诞生那一行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, firstQuestion, firstQuestionReceipt);
 	const firstAnswer = assistantMessage("第一答", 2);
 	const firstAnswerReceipt = sessionManager.appendMessage(session, firstAnswer);
 	await checkRowTimeFollowsMessage("追加那一行：行的 timestamp 等于消息体的 timestamp", session.sessionFileAbsPath!, firstAnswer, firstAnswerReceipt);
@@ -145,17 +145,10 @@ try {
 			JSON.stringify(reopened.messages.map((message) => message.timestamp)) === JSON.stringify([1, 2, 3, 4, 5]),
 			JSON.stringify(reopened.messages.map((message) => message.timestamp)),
 		);
-		// 票 03 的删形状断言：端口视图只剩消息半那几项，追加收据只剩 { id, branched, created }。
-		check(
-			"重放视图只有消息半的那几个字段",
-			Object.keys(replayedView).sort().join(",") === "firstUserText,lastStamp,leafId,loadedInstructions,messages,usage",
-			Object.keys(replayedView).join(","),
-		);
-		check(
-			"追加收据是 { id, branched, created }",
-			Object.keys(first).sort().join(",") === "branched,created,id",
-			Object.keys(first).join(","),
-		);
+		// 票 03 的删形状断言：`stamps` 与收据的 `at` 都不再存在。断言缺席而不是钉死键集——视图加一个
+		// 字段不该让本脚本变红（ADR-0103 的后果：不再有第二条等长数组要同步）。
+		check("重放视图不再带 stamps（一条消息一个时间戳）", !("stamps" in replayedView));
+		check("追加收据不再带 at（时间不在收据上）", !("at" in firstQuestionReceipt));
 	}
 
 	// 记录动词的返回视图就是重放：截短 → 清空 → 检查点，每步都对齐一次。
@@ -194,7 +187,15 @@ try {
 
 	// 叶子移动：移叶是「记录 + 视图」，袋跟着返回的视图走。目标取视图里第一个带行 id 的消息
 	//（检查点投影出的摘要消息没有自己的行）。
-	sessionManager.appendMessage(session, userMessage("分支上的第三问", 6));
+	// 压缩之后追加：叶子是检查点行，行时间同样取消息体自己的时间（票 05 的五个追加点都在首段）。
+	const thirdQuestion = userMessage("分支上的第三问", 6);
+	const thirdQuestionReceipt = sessionManager.appendMessage(session, thirdQuestion);
+	await checkRowTimeFollowsMessage(
+		"压缩之后追加的行：行的 timestamp 等于消息体的 timestamp",
+		session.sessionFileAbsPath!,
+		thirdQuestion,
+		thirdQuestionReceipt,
+	);
 	const rewindTarget = session.messages.find((message) => message.id !== undefined)?.id ?? "";
 	const branchedLeaf = sessionManager.branch(session, rewindTarget, true);
 	{
@@ -207,6 +208,18 @@ try {
 			JSON.stringify(sessionStore.branchGraph(session.sessionFileAbsPath!)) === JSON.stringify(sessionManager.getBranchGraph(openBag)),
 		);
 	}
+	// 分支路径：先把叶子移回分支点（不带 descend——那会走到 tip），再追加。分支点已有一个孩子，
+	// 收据因此报 branched=true——这是 `appendMessage` 里那条裁决的唯一覆盖点。
+	sessionManager.branch(session, rewindTarget, false);
+	const branchQuestion = userMessage("分支上的第四问", 7);
+	const branchQuestionReceipt = sessionManager.appendMessage(session, branchQuestion);
+	check("在已有孩子的行下追加，收据报 branched=true", branchQuestionReceipt.branched === true, String(branchQuestionReceipt.branched));
+	await checkRowTimeFollowsMessage(
+		"分支追加的行：行的 timestamp 等于消息体的 timestamp",
+		session.sessionFileAbsPath!,
+		branchQuestion,
+		branchQuestionReceipt,
+	);
 	sessionManager.resetLeaf(session);
 	{
 		const view = sessionStore.load(session.sessionFileAbsPath!).view;
@@ -507,7 +520,14 @@ try {
 
 		// 压缩把该行切掉：切口之前的懒加载行跟着消失，「已加载」是推导量，于是它同一刻变空——
 		// 那个目录重新算「没加载」，下次再被碰到会重新读盘。
-		const after = sessionManager.appendMessage(bag, userMessage("压缩之后的新问题", 5));
+		const afterQuestion = userMessage("压缩之后的新问题", 5);
+		const after = sessionManager.appendMessage(bag, afterQuestion);
+		await checkRowTimeFollowsMessage(
+			"懒加载会话里的追加：行的 timestamp 等于消息体的 timestamp",
+			bag.sessionFileAbsPath!,
+			afterQuestion,
+			after,
+		);
 		const compacted = sessionStore.recordCompaction(bag.sessionFileAbsPath!, { summary: "摘要", firstKeptId: after.id, tokensBefore: 10 });
 		sessionManager.adoptView(bag, compacted);
 		check(

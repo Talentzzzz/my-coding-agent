@@ -1524,7 +1524,7 @@ async function writeIdleSession(storeDir: string, workDir: string, sourceFile: s
 	for (const line of ledgerLines(sourceFile)) {
 		clock += 1_000;
 		// 「闲置两小时」必须落在**消息自己的**时间上：缓存过期判定读的是消息体的 `timestamp`，行时间
-		// 是盘上同一条记录的另一个字段（ADR-0035 之后两者本就同源，各写一次只是让夹具不依赖这一点）。
+		// 是盘上同一条记录的另一个字段（ADR-0103 之后两者本就同源，各写一次只是让夹具不依赖这一点）。
 		// 状态行（压缩、懒加载）没有消息体，仍只有行时间。
 		const message = line.type === "message" && line.message ? { ...line.message, timestamp: clock } : undefined;
 		lines.push(JSON.stringify({ ...line, timestamp: new Date(clock).toISOString(), ...(message === undefined ? {} : { message }) }));
