@@ -761,11 +761,13 @@ async function main(): Promise<void> {
 			fail(`forking the session to branch answered ${fork.status}`);
 		} else {
 			const sessions = await request("GET", "/api/sessions");
+			// fork 出来的会话与普通会话没有区别：没有出身字段，每行就是它自己的标题（`SessionRow` 的前提）。
 			const listed = (sessions.payload as { sessions: { id: string; parentId?: string }[] }).sessions.find(
 				(session) => session.id === forkedId,
 			);
-			if (listed?.parentId !== treeId) fail(`the fork lists parentId=${String(listed?.parentId)}, expected ${treeId}`);
-			else pass("the listing gives a fork its parent by id, which is what the tree is drawn from");
+			if (listed === undefined) fail(`the listing does not name the fork ${forkedId}`);
+			else if (listed.parentId !== undefined) fail(`the fork lists an origin field parentId=${String(listed.parentId)}`);
+			else pass("the listing names a fork as a row of its own, with no origin field");
 
 			// 改名与删除，走行菜单用的同一张面。改名创建一个条目——201——并以它存储的名字作答；
 			// 空名在文件听说之前就被拒绝。删除改否决式（票 03）：202 应答先到，真正的删除分离在
@@ -781,12 +783,9 @@ async function main(): Promise<void> {
 			const removed = await request("DELETE", `/api/sessions/${encodeURIComponent(forkedId)}`);
 			if (removed.status !== 202) fail(`a delete answered ${removed.status}, expected 202`);
 			else pass("a delete is accepted (202)");
-			const goneRead = await request("GET", `/api/sessions/${encodeURIComponent(forkedId)}/history?before=any`);
-			if (goneRead.status !== 404) fail(`the deleted session answered ${goneRead.status}, expected 404`);
-			else pass("and the deleted session is a 404 ever after");
-			// 否决序分离在后台跑完，第二次删除之前等删除真正完成：列表不再指名这个 id 意味着一次扫描
-			// 已扫过、盘上再无配对——紧随 202 的那个 404 可能只是闸内拒绝（文件还在），等不得这里。
-			// 轮询可观察条件而不是 sleep 赌调度（spec Testing Decisions）。
+			// 否决序分离在后台跑完，所以「已删除」要等一个可观察条件：列表不再指名这个 id 意味着一次
+			// 扫描已扫过、盘上再无配对。不能紧跟 202 就读——闸内窗口里文件还在，历史游标在一个半删的
+			// 会话上会回答 400（未知 entry）而不是 404。轮询，而不是 sleep 赌调度（spec Testing Decisions）。
 			const dropped = await (async () => {
 				const deadline = Date.now() + 15_000;
 				for (;;) {
@@ -797,6 +796,9 @@ async function main(): Promise<void> {
 				}
 			})();
 			check("the deletion completes: the listing no longer names the session", dropped);
+			const goneRead = await request("GET", `/api/sessions/${encodeURIComponent(forkedId)}/history?before=any`);
+			if (goneRead.status !== 404) fail(`the deleted session answered ${goneRead.status}, expected 404`);
+			else pass("and the deleted session is a 404 ever after");
 			const again = await request("DELETE", `/api/sessions/${encodeURIComponent(forkedId)}`);
 			if (again.status !== 404) fail(`a second delete answered ${again.status}, expected 404`);
 			else pass("a second delete is a 404, not a silent no-op");
