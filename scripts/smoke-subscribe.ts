@@ -21,7 +21,7 @@ import { sessionListeners } from "@my-agent/trigger";
 import type { SocketLike } from "@my-agent/trigger";
 import { SessionRows } from "../packages/web/src/rows.ts";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall, type FakeTransport } from "./fake-transport.ts";
-import { internalsOf } from "./agent-internals.ts";
+import { internalsOf, messagesOf } from "./agent-internals.ts";
 
 let failures = 0;
 
@@ -455,11 +455,11 @@ try {
 	view.open(branchId);
 	await until(() => view.frames(branchId).some((frame) => "item" in frame && frame.item.type === "baseline"));
 	const branchSnapshot = await rig.agent.snapshotOf(branchId);
-	const branchEntryId = branchSnapshot.messages.find((message) => typeof message.id === "string")?.id;
+	const branchEntryId = messagesOf(branchSnapshot).find((message) => typeof message.id === "string")?.id;
 	check(
 		"前置：会话里有一个 entry 可以挪到",
 		branchEntryId !== undefined,
-		JSON.stringify(branchSnapshot.messages.map((message) => message.id)),
+		JSON.stringify(messagesOf(branchSnapshot).map((message) => message.id)),
 	);
 	const branchBaselinesBefore = view.frames(branchId).filter((frame) => "item" in frame && frame.item.type === "baseline").length;
 	const newLeaf = rig.agent.branchTo(branchId, branchEntryId as string, false);
@@ -468,7 +468,8 @@ try {
 		await until(() => {
 			const baselines = view.frames(branchId).filter((frame) => "item" in frame && frame.item.type === "baseline");
 			const last = baselines.at(-1);
-			return baselines.length === branchBaselinesBefore + 1 && last !== undefined && "item" in last && last.item.type === "baseline" && last.item.session.leafId === newLeaf;
+			// 新位置由这份 baseline 自己的链尾说出（ADR-0112）：事件不再重复它。
+			return baselines.length === branchBaselinesBefore + 1 && last !== undefined && "item" in last && last.item.type === "baseline" && messagesOf(last.item.session).at(-1)?.id === newLeaf;
 		}),
 		JSON.stringify(view.frames(branchId)),
 	);

@@ -1,4 +1,4 @@
-import { groupSessionsByDirectory, type SessionRow, type SessionGroup } from "@my-agent/domain";
+import type { SessionRow } from "@my-agent/domain";
 
 /**
  * 侧栏的行，保存在连接层。
@@ -88,18 +88,17 @@ export class SessionRows {
 	}
 
 	/**
-	 * 接收一份 REST 列表，作为通道未启用时的回退。
+	 * 接收一份按名单要回的行表，作为通道未启用时的回退。
 	 *
-	 * 通道为 `live` 时被拒绝，这正是这条规则的意义所在：此时通道是这些行的权威，从文件算出的列表
-	 * 会把一个正在运行的会话的行覆盖成空闲。返回是否被采纳，让调用者能区分"刷新了"和"通道现在
-	 * 拥有这些行"。
+	 * 名单来自工作区登记（`workspace.json` / `archive.json` 的 `sessionIds`），所以这次读取不扫
+	 * 目录、也不分组——组由登记构造（`groups.ts`），行只按 id 落进表里。通道为 `live` 时被拒绝，
+	 * 这正是这条规则的意义所在：此时通道是这些行的权威，从文件算出的列表会把一个正在运行的会话
+	 * 的行覆盖成空闲。返回是否被采纳，让调用者能区分"刷新了"和"通道现在拥有这些行"。
 	 */
-	loadFrom(groups: readonly SessionGroup[], channelIsLive: boolean): boolean {
+	loadFrom(sessionRows: readonly SessionRow[], channelIsLive: boolean): boolean {
 		if (channelIsLive) return false;
 		this.sessionRowMap.clear();
-		for (const group of groups) {
-			for (const sessionRow of group.sessions) this.sessionRowMap.set(sessionRow.id, sessionRow);
-		}
+		for (const sessionRow of sessionRows) this.sessionRowMap.set(sessionRow.id, sessionRow);
 		this.version += 1;
 		return true;
 	}
@@ -113,17 +112,6 @@ export class SessionRows {
 	getSessionRowList(): SessionRow[] {
 		return [...this.sessionRowMap.values()].sort((a, b) => (b.modifyTime ?? 0) - (a.modifyTime ?? 0));
 	}
-
-	/**
-	 * 以侧栏分组的形式返回行，每组按自己的最新行排序。
-	 *
-	 * 规则不在这个文件里：`groupSessionsByDirectory` 就是服务端分组用的那一份（`@my-agent/domain`）。
-	 * 窗口之所以还要自己调一次，是因为通道一帧只到达一行——组结构没人送过来，只能就地表算；而算法
-	 * 与 REST 回退、与服务端投影完全相同，所以两条路给出的是同一张侧栏。
-	 */
-	getSessionGroupList(): SessionGroup[] {
-		return groupSessionsByDirectory(this.getSessionRowList());
-	}
 }
 
 /**
@@ -135,7 +123,6 @@ export class SessionRows {
 function isCompleteRow(sessionRow: SessionRow): boolean {
 	return (
 		sessionRow.cwd !== undefined &&
-		sessionRow.createTime !== undefined &&
 		sessionRow.title !== undefined &&
 		sessionRow.modifyTime !== undefined &&
 		sessionRow.phase !== undefined

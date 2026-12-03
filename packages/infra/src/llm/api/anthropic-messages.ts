@@ -30,8 +30,8 @@ import type {
 	Context,
 	TextContent,
 	ThinkingContent,
-	Tool,
 	ToolCall,
+	ToolDefinition,
 	ToolResultMessage,
 } from "../types.ts";
 import { AssistantMessageEventStream, getInitialSystemMessage, getSystemMessageText } from "@my-agent/domain";
@@ -140,6 +140,7 @@ function getAnthropicCompat(model: Model<"anthropic-messages">) {
 		supportsCacheControlOnTools: model.compat?.supportsCacheControlOnTools ?? true,
 		allowEmptySignature: model.compat?.allowEmptySignature ?? false,
 		supportsStrictTools: model.compat?.supportsStrictTools ?? false,
+		supportsSystemMessages: model.compat?.supportsSystemMessages ?? false,
 	};
 }
 
@@ -750,11 +751,31 @@ function buildParams(
 ): MessageCreateParamsStreaming {
 	const { cacheControl } = getCacheControl(model, options?.cacheRetention, options?.env);
 	const compat = getAnthropicCompat(model);
-	const initialSystemMessage = context.system ?? getInitialSystemMessage(context.messages);
+	// 窗口的第一个元素是 system prompt（ADR-0108）：它上请求顶层的 `system` 字段，不进对话。
+	const initialSystemMessage = getInitialSystemMessage(context.messages);
 	const initialSystemText = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
-	const conversationMessages = initialSystemMessage ? transformedMessages.slice(1) : transformedMessages;
-	const messages = convertMessages(conversationMessages, cacheControl, compat.allowEmptySignature);
+	const conversationSource = initialSystemMessage ? context.messages.slice(1) : context.messages;
+	// 对话中段的 system 消息：模型支持这个位置就原样发出去；不支持就并进开头那条 system 文本，并从
+	// 对话里删掉——这正是「domain 不感知、infra 判断」的那一半（ADR-0108）。
+	const extraSystemTextList: string[] = [];
+	const conversationMessages = compat.supportsSystemMessages
+		? conversationSource
+		: conversationSource.filter((message) => {
+				if (message.role !== "system") return true;
+				const text = getSystemMessageText(message);
+				if (text.length > 0) extraSystemTextList.push(text);
+				return false;
+			});
+	const systemText = [initialSystemText, ...extraSystemTextList]
+		.filter((text) => text.trim().length > 0)
+		.join("\n\n");
+	const transformedMessages = transformMessages(conversationMessages, model, normalizeToolCallId);
+	const messages = convertMessages(
+		transformedMessages,
+		cacheControl,
+		compat.allowEmptySignature,
+		compat.supportsSystemMessages,
+	);
 	const betaFeatures = getBetaFeatures(model, context, options);
 	const messageCreateParamsStreaming: MessageCreateParamsStreaming = {
 		model: model.id,
@@ -764,11 +785,11 @@ function buildParams(
 		...(betaFeatures.length > 0 ? { betas: betaFeatures } : {}),
 	};
 
-	if (initialSystemText) {
+	if (systemText.length > 0) {
 		messageCreateParamsStreaming.system = [
 			{
 				type: "text",
-				text: sanitizeSurrogates(initialSystemText),
+				text: sanitizeSurrogates(systemText),
 				...(cacheControl ? { cache_control: cacheControl } : {}),
 			},
 		];
@@ -784,8 +805,8 @@ function buildParams(
 
 	const toolCacheControl = compat.supportsCacheControlOnTools ? cacheControl : undefined;
 	// 每次请求都携带完整的当前工具列表，所以 session 中途开启的工具在下一次请求就到达模型，
-	// 不需要在会话记录里记录任何东西。
-	const tools = context.tools;
+	// 不需要在会话记录里记录任何东西。请求只带声明半（ADR-0108）。
+	const tools = context.toolDefinitions;
 	if (tools.length > 0) {
 		messageCreateParamsStreaming.tools = convertTools(
 			tools,
@@ -845,15 +866,22 @@ function convertMessages(
 	transformedMessages: Message[],
 	cacheControl?: CacheControlEphemeral,
 	allowEmptySignature = false,
+	supportsSystemMessages = false,
 ): MessageParam[] {
 	const messageParamList: MessageParam[] = [];
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
 
-		// system 消息只能是开头那条，且 `buildParams` 在这里运行之前已经把它提升为请求顶层的
-		// `system` 字段。其余的原地跳过而不是转发：Anthropic 在这里没有放它的位置。
+		// 开头的 system 消息在 `buildParams` 里已经提升为请求顶层的 `system` 字段；剩下的都是对话中段
+		// 的 system 消息。模型支持这个位置就原样发一条 `role: "system"`——这是 provider 的扩展，SDK
+		// 的 `MessageParam` 还不认它；不支持时 `buildParams` 已经把它们并进开头那条、不会走到这里
+		// （ADR-0108）。
 		if (msg.role === "system") {
+			if (!supportsSystemMessages) continue;
+			const text = getSystemMessageText(msg);
+			if (text.trim().length === 0) continue;
+			messageParamList.push({ role: "system", content: sanitizeSurrogates(text) } as unknown as MessageParam);
 			continue;
 		}
 		if (msg.role === "user") {
@@ -1029,7 +1057,7 @@ function shouldUseFineGrainedToolStreamingBeta(
 	model: Model<"anthropic-messages">,
 	context: Context,
 ): boolean {
-	return context.tools.length > 0 && !getAnthropicCompat(model).supportsEagerToolInputStreaming;
+	return context.toolDefinitions.length > 0 && !getAnthropicCompat(model).supportsEagerToolInputStreaming;
 }
 
 // Anthropic 严格工具模式会用 400 拒绝整个请求的关键字。
@@ -1068,7 +1096,7 @@ const isAnthropicStrictUnsupportedKeyword: UnsupportedStrictSchemaKeywordCheck =
 };
 
 function convertTools(
-	tools: Tool[],
+	tools: ToolDefinition[],
 	supportsEagerToolInputStreaming: boolean,
 	supportsStrictTools: boolean,
 	cacheControl?: CacheControlEphemeral,

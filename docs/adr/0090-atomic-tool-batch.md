@@ -69,6 +69,11 @@ wire / mux 帧、逐条允许 / 拒绝的卡片，以及恢复遍按 `toolCallId
 3. **有受闸调用 = 批停驻（suspend）。** 任一调用受本批有效审批映射管辖 → 整批不执行，**一个结果都不
    写**，全部调用留作悬空，`ExecutedToolCallBatch.suspended: true`，运行结束等答案。短路点与上一条
    同一条路径、紧接其后：审批那一步回答完「哪些要问人」，只要非空就停。
+
+   **2026-12-01 注（[0104](0104-flat-batch-args-and-loader-policy.md) 的第二次形状调整）**：判定与
+   副作用分家——`ToolManager.beforeExecuteToolCalls` 只回答 `hasArgumentError` / `suspended`，作废的「逐个写
+   错误结果」由执行段的 `ToolManager.abortToolCallBatch` 产生，停驻的收尾由引擎按 `suspended` 直接
+   暂停。判定顺序与三条短路不变；「批是一个决定」仍是判定 + 执行两步合起来的意思。
 4. **任一 deny = 批作废。** 答案里只要有一条 `approved: false`，整批关闭：被拒的写它自己的理由，其余
    写「同批被否决」，**已 grant 的也不执行**。短路点在 `ToolManager.recoverPendingToolCalls` 的开头，
    先于「崩溃留下的半套答案」与「纯『继续』重新过闸」两条判定。

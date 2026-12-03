@@ -16,10 +16,11 @@
 //   4. a parked approval — it outlives its host: the reap closes the host once the last hold lets
 //      go, and the question survives unanswered and undenied until someone answers it or the process
 //      ends (issue 04); an abort only stops (ADR-0070) — the call stays in the ledger and the
-//      snapshot's `resumable` marker follows the tail through its endings;
-//   5. a restart — the cold overview offers continue from the snapshot marker; approval belongs to
-//      the live process, so the new process shows a continue banner, and resuming re-runs the pass
-//      so the call goes through the gate again before the question appears (ADR-0070).
+//      ledger's tail stays resumable through its endings;
+//   5. a restart — the cold overview leaves the session idle and the ledger tail resumable (the
+//      window derives "continue" from the messages, ADR-0113); approval belongs to the live process,
+//      so the new process shows a continue banner, and resuming re-runs the pass so the call goes
+//      through the gate again before the question appears (ADR-0070).
 //
 // Two things pinned by `docs/notes.md` §一 and §二 are load-bearing here. The first section's
 // `createSessionAgent(...)` names the composition root's storage port: that section
@@ -27,7 +28,7 @@
 // may hold a session open through a *subscription*:
 // a subscription takes no hold, so wherever a check needs the host to outlive a request it takes a
 // hold of its own (the bench hold), exactly as `smoke-stream` and `smoke-mux` do.
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as createTcpServer } from "node:net";
@@ -35,7 +36,7 @@ import { spawn } from "node:child_process";
 import { start } from "@my-agent/app";
 import { muxUpgrade, sessionListeners } from "@my-agent/trigger";
 import { createMuxServer, MuxController, type MuxServer } from "@my-agent/trigger";
-import { createSessionAgent } from "@my-agent/domain";
+import { createSessionAgent, resumableOf } from "@my-agent/domain";
 import { SessionController, SystemController } from "@my-agent/trigger";
 import { createRoutes } from "@my-agent/trigger";
 import { Router } from "@my-agent/trigger";
@@ -44,9 +45,9 @@ import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-
 import { mountSession } from "./mount-session.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
 import type { AgentSessionEvent, PendingApproval, ServerFrame, ServerMessage, SessionPhase, SessionRow, Tool, ToolResultMessage } from "@my-agent/domain";
-import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session, type SessionRecord } from "@my-agent/domain";
-import { AgentFileStore, sessionRecordPath } from "@my-agent/infra";
-import { internalsOf } from "./agent-internals.ts";
+import { type Agent, createToolManager, type ModelConfig, ModelManager, type Session } from "@my-agent/domain";
+import { AgentFileStore } from "@my-agent/infra";
+import { internalsOf, messagesOf } from "./agent-internals.ts";
 
 let failures = 0;
 
@@ -140,13 +141,6 @@ function waitForNewApprovalCount(
 	return waitForNewStatus(wireClient, sessionId, (message) => message.pendingApprovals.length === wanted, ms);
 }
 
-/** The `.json` snapshot a session id names, read straight off the store — the marker's disk half. */
-async function readState(id: string): Promise<SessionRecord> {
-	const jsonl = sharedStore.locate(id);
-	if (jsonl === undefined) throw new Error(`no session file for ${id}`);
-	return JSON.parse(await readFile(sessionRecordPath(jsonl), "utf8")) as SessionRecord;
-}
-
 // The row every rig's session runs on. Each hub below is given a scratch agent home of its own and
 // these rows, so nothing here depends on — or writes to — what the person running it has configured.
 const modelConfigList: ModelConfig[] = [
@@ -190,13 +184,11 @@ process.stdout.write("\na run parked at the gate is announced on the wire and an
 
 const roundTripWatchdog = deadline("the approval round trip", 60_000);
 
-const root = await mkdtemp(join(tmpdir(), "my-agent-approval-"));
-const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval--store-"));
 // 单端口注入（ADR-0036）：hub 只认一只 AgentRepository，home/storeDir → AgentFileStore 的翻译
 // 在每个注入点就地做——各 rig 的 settings home 互不相同，不能共用一只。rigPorts 每次递一只新
-// 店：会话文件对仍指向共享的 storeRoot，settings 半区随该 rig 的临时 home 落点。sharedStore 只
-// 剩 readState 的 locate 一个用途（会话半区仍在 storeRoot），它的 settings 半区不参与任何注入。
-const sharedStore = new AgentFileStore({ home: root, storeDir: storeRoot });
+// 店：会话文件对仍指向共享的 storeRoot，settings 半区随该 rig 的临时 home 落点。
+const root = await mkdtemp(join(tmpdir(), "my-agent-approval-"));
+const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval--store-"));
 const rigPorts = (settingsHome: string) => new AgentFileStore({ home: settingsHome, storeDir: storeRoot });
 const fake = createFakeTransport();
 // One response per call: a tool call, then the text that ends the run. Both are assistant messages —
@@ -314,8 +306,8 @@ try {
 	);
 	// The run continues, so the answer really did reach the waiting tool call.
 	const sessionView = agent.snapshot(sessionId);
-	check("the tool ran and its result is in the session", JSON.stringify(sessionView.messages).includes("notes.txt"));
-	check("the model's closing answer is in the session", JSON.stringify(sessionView.messages).includes("done"));
+	check("the tool ran and its result is in the session", JSON.stringify(messagesOf(sessionView)).includes("notes.txt"));
+	check("the model's closing answer is in the session", JSON.stringify(messagesOf(sessionView)).includes("done"));
 
 	await wire.close();
 } finally {
@@ -501,7 +493,7 @@ try {
 	);
 	check(
 		"and its ledger keeps the call as a resumable tail",
-		second.agent.snapshot(second.id).resumable === true,
+		resumableOf(messagesOf(second.agent.snapshot(second.id))) === true,
 		JSON.stringify(second.agent.snapshot(second.id).pendingApprovals),
 	);
 
@@ -516,10 +508,10 @@ try {
 //
 // The phase this covers: a parked bag stays in the orchestrator's table, and with it the queues a
 // recovery run must drain — so the question survives as the ledger's, to be answered later or
-// carried to the next process. The sidebar row is part of that survival: the hub keeps the
-// `resumable` bit lit from the bag while it stands. The snapshot's `resumable` marker is the disk
-// half of the same survival: a park or an abort writes it, the answer's recovery run clears it, and
-// a fork carries it to a session nobody has opened.
+// carried to the next process. The sidebar row is part of that survival: it keeps reporting the
+// question while the bag stands. The ledger's resumable tail is the disk half of the same survival
+// (ADR-0113: derived, not stored): a park or an abort leaves it, the answer's recovery run closes
+// it, and a fork copies it to a session nobody has opened.
 // ---------------------------------------------------------------------------------------------------
 
 process.stdout.write("\na parked approval outlives its host, unanswered and undenied\n");
@@ -533,8 +525,13 @@ try {
 		const { wire } = await driveToApproval(patient);
 		const parked = patient.sessionId;
 		check("the run parked at the approval", patient.agent.snapshot(parked).pendingApprovals.length > 0);
-		const parkedMeta = await readState(parked);
-		check("and the snapshot carries the resumable marker", parkedMeta.resumable === true, JSON.stringify(parkedMeta));
+		// 磁盘上的标记退场了（ADR-0113）：同一件事现在从账本尾部现算——与客户端画「继续」用的是
+		// 同一个派生。
+		check(
+			"and its ledger tail is resumable",
+			resumableOf(messagesOf(patient.agent.snapshot(parked))) === true,
+			JSON.stringify(patient.agent.snapshot(parked).phase),
+		);
 
 		// The viewer switches away. Nothing marks the session as "in use" any more — the parked state
 		// stays on its own, and the question stays.
@@ -609,11 +606,10 @@ try {
 			"and the recovery run it started finished",
 			await until(() => !busy(patient.agent.snapshot(parked).phase), 8_000),
 		);
-		const recoveredMeta = await readState(parked);
 		check(
-			"the marker is gone once the recovery run closed the call",
-			recoveredMeta.resumable === undefined,
-			JSON.stringify(recoveredMeta),
+			"the tail is no longer resumable once the recovery run closed the call",
+			resumableOf(messagesOf(patient.agent.snapshot(parked))) === false,
+			JSON.stringify(patient.agent.snapshot(parked).phase),
 		);
 		check(
 			"the row goes quiet on the wire once the answer lands",
@@ -675,15 +671,14 @@ try {
 		const { wire } = await driveToApproval(aborted);
 		const parked = aborted.sessionId;
 		check("the run parked at the approval", aborted.agent.snapshot(parked).pendingApprovals.length > 0);
-		check("the snapshot carries the resumable marker", (await readState(parked)).resumable === true);
+		check("the tail is resumable", resumableOf(messagesOf(aborted.agent.snapshot(parked))) === true);
 
 		const stopped = await request(aborted.url, "POST", `/api/sessions/${parked}/abort`);
 		check("the abort was accepted", stopped.status === 200, String(stopped.status));
-		const sweptMeta = await readState(parked);
 		check(
 			"the stop leaves the tail resumable instead of denying it",
-			sweptMeta.resumable === true,
-			JSON.stringify(sweptMeta),
+			resumableOf(messagesOf(aborted.agent.snapshot(parked))) === true,
+			JSON.stringify(aborted.agent.snapshot(parked).phase),
 		);
 		check("and it dispersed the state with it", await until(() => !internalsOf(aborted.agent).hasSessionState(parked), 8_000), String(internalsOf(aborted.agent).hasSessionState(parked)));
 		await wire.close().catch(() => {});
@@ -708,16 +703,20 @@ try {
 		const forkId = ((created.payload ?? {}) as { sessionId?: string }).sessionId ?? "";
 		check("the fork was created", created.status === 201 && forkId.length > 0, String(created.status));
 		if (forkId.length === 0) throw new Error("the fork was not created, so the rest of this rig cannot run");
-		const forkState = await readState(forkId);
-		check("the fork's snapshot carries the marker", forkState.resumable === true, JSON.stringify(forkState));
+		const forkSnapshot = forked.agent.snapshot(forkId);
+		check(
+			"the fork's ledger tail is resumable",
+			resumableOf(messagesOf(forkSnapshot)) === true,
+			JSON.stringify(forkSnapshot.phase),
+		);
 		const forkRowFrame = await sidebar.waitForConnection(
 			(envelope) => envelope.item?.type === "session_row" && (envelope.item.session as SessionRow).id === forkId,
 			8_000,
 		);
 		const forkRow = forkRowFrame?.item?.session as SessionRow | undefined;
 		check(
-			"the fork's row offers continue untouched",
-			forkRow?.phase === "idle" && forkRow?.resumable === true,
+			"the fork's row is idle, untouched by any host",
+			forkRow?.phase === "idle",
 			JSON.stringify(forkRow),
 		);
 		await sidebar.close().catch(() => {});
@@ -730,16 +729,16 @@ try {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// 5. A restart: the cold overview offers continue, and the question survives resumable.
+// 5. A restart: the question survives, and so does the resumable tail.
 //
 // The property this pins under the end-restart architecture (ADR-0005 §5, ADR-0070): the session file
 // is the only state, so the dangling call survives the restart — but approval belongs to the live
 // process, so the new process shows a *continue* banner rather than an approval card. Resuming
 // re-runs the pass, the call goes through the gate again, and only then does the question appear.
-// The sidebar does not pay the ledger pairing on startup: the snapshot's `resumable` marker lights
-// the row in the cold overview, before anything opens the session. What must NOT survive is a
-// memory-resident promise: the child is a real `serve.ts` over the same agent home and working
-// directory, so it can only see what the first one left on disk.
+// The sidebar row says nothing about continuing (ADR-0113): the window derives it from the messages
+// once it has the baseline, and the cold overview is left saying the session is idle. What must NOT
+// survive is a memory-resident promise: the child is a real `serve.ts` over the same agent home and
+// working directory, so it can only see what the first one left on disk.
 // (The answer itself is not exercised: the child speaks to real providers.)
 //
 // The rig's one subtlety is the store: the in-process halves used to point their own store root
@@ -784,8 +783,15 @@ try {
 		fakeAssistantMessage("done"),
 	]);
 	check("the prompt was accepted", (await prompt(first.url, restartSessionId, "read the notes")) === 202);
-	const parked = await until(() => first.agent.snapshot(restartSessionId).resumable, 15_000);
-	check("the run left a resumable tail", parked && first.agent.snapshot(restartSessionId).resumable === true, JSON.stringify(first.agent.snapshot(restartSessionId).phase));
+	// 停驻要等运行真的结束：账本尾部的「可继续」在运行在飞时也成立（最后一条是 user），所以判据是
+	// 阶段落到「本进程内停在闸门上」。窗口画「继续」时同样隔着 `streaming`（ADR-0113）。
+	const parked = await until(() => first.agent.snapshot(restartSessionId).phase === "awaiting_approval", 15_000);
+	check("the run parked on the gate", parked, JSON.stringify(first.agent.snapshot(restartSessionId).phase));
+	check(
+		"and the ledger tail is resumable",
+		resumableOf(messagesOf(first.agent.snapshot(restartSessionId))) === true,
+		JSON.stringify(first.agent.snapshot(restartSessionId).phase),
+	);
 } finally {
 	await first.close();
 }
@@ -832,8 +838,8 @@ try {
 		const overview = await sidebar.waitForConnection((envelope) => envelope.item?.type === "sessions", 8_000);
 		const coldRow = ((overview?.item?.sessions ?? []) as SessionRow[]).find((row) => row.id === restartSessionId);
 		check(
-			"the cold overview offers continue on the parked session",
-			coldRow?.phase === "idle" && coldRow?.resumable === true,
+			"the cold overview leaves the parked session idle",
+			coldRow?.phase === "idle",
 			JSON.stringify(coldRow),
 		);
 		check(
@@ -847,13 +853,13 @@ try {
 		const baseline = await wire.open(restartSessionId);
 		check(
 			"the new process offers continue rather than an approval",
-			baseline.pendingApprovals.length === 0 && baseline.resumable === true,
-			JSON.stringify({ pending: baseline.pendingApprovals, resumable: baseline.resumable }),
+			baseline.pendingApprovals.length === 0 && resumableOf(messagesOf(baseline)) === true,
+			JSON.stringify({ pending: baseline.pendingApprovals, resumable: resumableOf(messagesOf(baseline)) }),
 		);
 		check(
 			"and the session still holds the call that was parked",
-			JSON.stringify(baseline.messages).includes("notes.txt"),
-			String(JSON.stringify(baseline.messages).length),
+			JSON.stringify(messagesOf(baseline)).includes("notes.txt"),
+			String(JSON.stringify(messagesOf(baseline)).length),
 		);
 		// 「继续」重新过闸门：审批这时才出现，因为它是本进程内运行停在闸门上这件事。
 		const resumed = await request(childBase, "POST", `/api/sessions/${restartSessionId}/resume`);
@@ -927,7 +933,7 @@ try {
 	const batchEnd = Date.now() + 10_000;
 	let messages = "";
 	for (;;) {
-		messages = JSON.stringify(batchRig.agent.snapshot(batchRig.sessionId).messages);
+		messages = JSON.stringify(messagesOf(batchRig.agent.snapshot(batchRig.sessionId)));
 		if (messages.includes("all three closed") || Date.now() > batchEnd) break;
 		await sleep(50);
 	}
@@ -971,7 +977,7 @@ try {
 	);
 
 	// 停在闸门上那一刻的账本：整批一条结果都没有。兄弟调用不是「先跑了」，而是与受闸那条一起悬着。
-	const parked = suspendedRig.agent.snapshot(suspendedRig.sessionId).messages;
+	const parked = messagesOf(suspendedRig.agent.snapshot(suspendedRig.sessionId));
 	const parkedResults = parked.filter((message) => message.role === "toolResult");
 	check(
 		"and nothing in the batch has a result while it is parked",
@@ -988,11 +994,11 @@ try {
 	const closedEnd = Date.now() + 10_000;
 	let closed = "";
 	for (;;) {
-		closed = JSON.stringify(suspendedRig.agent.snapshot(suspendedRig.sessionId).messages);
+		closed = JSON.stringify(messagesOf(suspendedRig.agent.snapshot(suspendedRig.sessionId)));
 		if (closed.includes("the suspended batch closed") || Date.now() > closedEnd) break;
 		await sleep(50);
 	}
-	const afterAnswer = suspendedRig.agent.snapshot(suspendedRig.sessionId).messages.filter(
+	const afterAnswer = messagesOf(suspendedRig.agent.snapshot(suspendedRig.sessionId)).filter(
 		(message): message is ToolResultMessage => message.role === "toolResult",
 	);
 	check(
@@ -1050,7 +1056,7 @@ try {
 	);
 
 	// 前提（上一节已断言，这里保留一句）：停驻时整批一个结果都没有。
-	const parkedResults = vetoRig.agent.snapshot(vetoRig.sessionId).messages.filter((message) => message.role === "toolResult");
+	const parkedResults = messagesOf(vetoRig.agent.snapshot(vetoRig.sessionId)).filter((message) => message.role === "toolResult");
 	check(
 		"and nothing in the batch has a result while it is parked",
 		parkedResults.length === 0,
@@ -1066,11 +1072,11 @@ try {
 	const vetoEnd = Date.now() + 10_000;
 	let vetoMessages = "";
 	for (;;) {
-		vetoMessages = JSON.stringify(vetoRig.agent.snapshot(vetoRig.sessionId).messages);
+		vetoMessages = JSON.stringify(messagesOf(vetoRig.agent.snapshot(vetoRig.sessionId)));
 		if (vetoMessages.includes("the suspended batch closed") || Date.now() > vetoEnd) break;
 		await sleep(50);
 	}
-	const vetoResults = vetoRig.agent.snapshot(vetoRig.sessionId).messages.filter(
+	const vetoResults = messagesOf(vetoRig.agent.snapshot(vetoRig.sessionId)).filter(
 		(message): message is ToolResultMessage => message.role === "toolResult",
 	);
 	const vetoTextOf = (message: ToolResultMessage): string => JSON.stringify(message.content);
@@ -1140,7 +1146,7 @@ try {
 	const runEnd = Date.now() + 10_000;
 	let messages = "";
 	for (;;) {
-		messages = JSON.stringify(badArgsRig.agent.snapshot(badArgsRig.sessionId).messages);
+		messages = JSON.stringify(messagesOf(badArgsRig.agent.snapshot(badArgsRig.sessionId)));
 		if (messages.includes("the mixed batch closed") || Date.now() > runEnd) break;
 		await sleep(50);
 	}
@@ -1162,7 +1168,7 @@ try {
 		JSON.stringify(badArgsRig.agent.snapshot(badArgsRig.sessionId).pendingApprovals),
 	);
 
-	const results = badArgsRig.agent.snapshot(badArgsRig.sessionId).messages.filter(
+	const results = messagesOf(badArgsRig.agent.snapshot(badArgsRig.sessionId)).filter(
 		(message): message is ToolResultMessage => message.role === "toolResult",
 	);
 	const textOfResult = (message: ToolResultMessage): string => JSON.stringify(message.content);
@@ -1224,14 +1230,25 @@ try {
 	abortedBatchRig.agent.subscribe({}, abortedBatchRig.sessionId, { event: (event) => eventList.push(event) });
 	const sessionState = internals.sessionStateOf(abortedBatchRig.session);
 
-	// (a) 已经中止的 signal 进入：一件都不准备。
+	// (a) 已经中止的 signal 进入：一件都不准备，判定段两个标志都是假。
 	const preAbortedController = new AbortController();
 	preAbortedController.abort();
-	const preAborted = await internals.toolManager.executeToolCalls(
-		[fakeToolCall("abort_fixture", { path: "first" }, { id: "call_pre_aborted" })],
+	const preAbortedToolCallList = [fakeToolCall("abort_fixture", { path: "first" }, { id: "call_pre_aborted" })];
+	const preAborted = await internals.toolManager.beforeExecuteToolCalls(
+		preAbortedToolCallList,
 		[fixture],
-		abortedBatchRig.session.settings.cwd,
 		internals.approvalsOf(abortedBatchRig.session),
+		preAbortedController.signal,
+	);
+	check(
+		"a batch entered with an aborted signal is neither suspended nor failed",
+		!preAborted.suspended && !preAborted.hasArgumentError,
+		JSON.stringify(preAborted),
+	);
+	const preAbortedRun = await internals.toolManager.executeToolCalls(
+		preAbortedToolCallList,
+		[fixture],
+		abortedBatchRig.session.cwd,
 		preAbortedController.signal,
 		sessionState,
 		abortedBatchRig.session,
@@ -1239,8 +1256,8 @@ try {
 	);
 	check(
 		"a batch entered with an aborted signal writes nothing",
-		preAborted.messages.length === 0 && preAborted.suspended !== true,
-		JSON.stringify({ messages: preAborted.messages, suspended: preAborted.suspended }),
+		preAbortedRun.messages.length === 0,
+		JSON.stringify(preAbortedRun.messages),
 	);
 
 	// (b) 中止落在准备中：第一件的参数读取触发中止，第二件根本没被准备。
@@ -1253,28 +1270,39 @@ try {
 			return "first";
 		},
 	});
-	const midPrep = await internals.toolManager.executeToolCalls(
-		[
-			fakeToolCall("abort_fixture", abortingArguments, { id: "call_aborted_first" }),
-			fakeToolCall("abort_fixture", { path: "second" }, { id: "call_aborted_second" }),
-		],
+	const midPrepToolCallList = [
+		fakeToolCall("abort_fixture", abortingArguments, { id: "call_aborted_first" }),
+		fakeToolCall("abort_fixture", { path: "second" }, { id: "call_aborted_second" }),
+	];
+	const midPrep = await internals.toolManager.beforeExecuteToolCalls(
+		midPrepToolCallList,
 		[fixture],
-		abortedBatchRig.session.settings.cwd,
 		internals.approvalsOf(abortedBatchRig.session),
+		midPrepController.signal,
+	);
+	check(
+		"an abort landing during preparation is reported as an argument error",
+		midPrep.hasArgumentError,
+		JSON.stringify(midPrep),
+	);
+	const midPrepRun = await internals.toolManager.abortToolCallBatch(
+		midPrepToolCallList,
+		[fixture],
 		midPrepController.signal,
 		sessionState,
 		abortedBatchRig.session,
 		internals.handleEvent,
 	);
+	const midPrepMessageList = midPrepRun.messages;
 	check(
 		"an abort landing during preparation writes nothing either",
-		midPrep.messages.length === 0,
-		JSON.stringify(midPrep.messages.map((message) => ({ toolName: message.toolName, content: message.content }))),
+		midPrepMessageList.length === 0,
+		JSON.stringify(midPrepMessageList.map((message) => ({ toolName: message.toolName, content: message.content }))),
 	);
 	check(
 		"so the prepared call is not closed as 'Operation aborted'",
-		!JSON.stringify(midPrep.messages).includes("Operation aborted"),
-		JSON.stringify(midPrep.messages.map((message) => message.content)),
+		!JSON.stringify(midPrepMessageList).includes("Operation aborted"),
+		JSON.stringify(midPrepMessageList.map((message) => message.content)),
 	);
 	check(
 		"no tool execution was announced",
@@ -1284,11 +1312,10 @@ try {
 	check("the fixture was never entered", fixtureRuns === 0, String(fixtureRuns));
 	check(
 		"and the ledger gained no tool result",
-		abortedBatchRig.agent.snapshot(abortedBatchRig.sessionId).messages.every((message) => message.role !== "toolResult"),
+		messagesOf(abortedBatchRig.agent.snapshot(abortedBatchRig.sessionId)).every((message) => message.role !== "toolResult"),
 		JSON.stringify(
-			abortedBatchRig.agent
-				.snapshot(abortedBatchRig.sessionId)
-				.messages.filter((message) => message.role === "toolResult"),
+			messagesOf(abortedBatchRig.agent
+				.snapshot(abortedBatchRig.sessionId)).filter((message) => message.role === "toolResult"),
 		),
 	);
 } finally {
@@ -1328,9 +1355,8 @@ try {
 		askedList.length === 1 && askedList[0]?.toolName === "read",
 		JSON.stringify(askedList),
 	);
-	const parkedResults = ungatedResumeRig.agent
-		.snapshot(ungatedResumeRig.sessionId)
-		.messages.filter((message) => message.role === "toolResult");
+	const parkedResults = messagesOf(ungatedResumeRig.agent
+		.snapshot(ungatedResumeRig.sessionId)).filter((message) => message.role === "toolResult");
 	check(
 		"and nothing in the batch has a result while it is parked",
 		parkedResults.length === 0,
@@ -1350,7 +1376,7 @@ try {
 		JSON.stringify(ungated.pendingApprovals),
 	);
 	check("and the phase is back to idle", ungated.phase === "idle", ungated.phase);
-	check("and the tail is still resumable", ungated.resumable === true, String(ungated.resumable));
+	check("and the tail is still resumable", resumableOf(messagesOf(ungated)) === true, String(resumableOf(messagesOf(ungated))));
 
 	const lateAnswer = await request(ungatedResumeRig.url, "POST", `/api/sessions/${ungatedResumeRig.sessionId}/approvals`, {
 		answers: askedList.map((question) => ({ toolCallId: question.toolCallId, approved: true })),
@@ -1365,13 +1391,12 @@ try {
 	const settledEnd = Date.now() + 10_000;
 	let closedLedger = "";
 	for (;;) {
-		closedLedger = JSON.stringify(ungatedResumeRig.agent.snapshot(ungatedResumeRig.sessionId).messages);
+		closedLedger = JSON.stringify(messagesOf(ungatedResumeRig.agent.snapshot(ungatedResumeRig.sessionId)));
 		if (closedLedger.includes("the suspended batch closed") || Date.now() > settledEnd) break;
 		await sleep(50);
 	}
-	const resumedResults = ungatedResumeRig.agent
-		.snapshot(ungatedResumeRig.sessionId)
-		.messages.filter((message): message is ToolResultMessage => message.role === "toolResult");
+	const resumedResults = messagesOf(ungatedResumeRig.agent
+		.snapshot(ungatedResumeRig.sessionId)).filter((message): message is ToolResultMessage => message.role === "toolResult");
 	check(
 		"the resumed pass closed all three calls",
 		resumedResults.length === 3,

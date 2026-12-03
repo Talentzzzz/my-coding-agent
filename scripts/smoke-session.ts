@@ -12,10 +12,12 @@ import {
 	CURRENT_SESSION_VERSION,
 	createToolManager,
 	fillSession,
+	estimateTokens,
 	MAX_TOOL_RESULT_BYTES,
 	ModelManager,
 	openAgent,
 	isBusyPhase,
+	leafIdOf,
 	SessionManager,
 	narrowToKnown,
 	SUMMARIZATION_PROMPT,
@@ -24,6 +26,7 @@ import {
 	type AgentSessionEvent,
 	type SessionEventListener,
 	type Tool,
+	type ToolDefinition,
 	type FileDiff,
 	type Message,
 	type GlobalSettings,
@@ -34,11 +37,12 @@ import {
 	type CacheRetention,
 	type ModelPort,
 	type Context,
+	type SessionLedgerView,
 	type ToolResultMessage,
 } from "@my-agent/domain";
-import { AgentFileStore } from "@my-agent/infra";
+import { AgentFileStore, sessionTranscriptPath } from "@my-agent/infra";
 import type { SimpleStreamOptions } from "@my-agent/infra/llm";
-import { approvalsOf, internalsOf } from "./agent-internals.ts";
+import { approvalsOf, internalsOf, messagesOf } from "./agent-internals.ts";
 
 // 单端口构造（ADR-0036）：一只 AgentFileStore 满足全部六份存储声明，账本操作与设置种入同住一
 // 个对象，各消费方各取自己用到的那几行。
@@ -269,6 +273,11 @@ function bagOf(agent: Agent): Session {
 	return internalsOf(agent).sessionManager.open(opened.get(agent)!.id);
 }
 
+/** A bag's projection (ADR-0106): messages, usage and the loaded-instruction list are computed from the ledger. */
+function viewOf(agent: Agent): SessionLedgerView {
+	return internalsOf(agent).sessionManager.viewOf(bagOf(agent));
+}
+
 /** The temp home each opened session's holders read, keyed by that agent. */
 function homeOf(agent: Agent): string {
 	return opened.get(agent)!.home;
@@ -339,7 +348,7 @@ async function openSession(
 }
 
 function textsOf(agent: Agent): string[] {
-	return agent.snapshot(sidOf(agent)).messages
+	return messagesOf(agent.snapshot(sidOf(agent)))
 		.filter((message) => message.role === "user" && textOf(message) !== BIRTH_TEXT)
 		.map((message) => textOf(message));
 }
@@ -347,13 +356,14 @@ function textsOf(agent: Agent): string[] {
 /**
  * The ledger's raw lines, birth aside, including branches the session is no longer on.
  *
- * ADR-0035 之后行词汇是 infra 的私有实现，所以行级断言直接读盘上的 JSONL：每行按原样解析，带 id
- * 与 kind（消息行另带 message）。The birth message is filtered out: the exercises below speak of the
- * messages *they* sent, and the one `openSession` wrote to make the session exist is not theirs.
+ * ADR-0106 之后行词汇是 domain 的（`Session.entries`），但行级断言仍直接读盘上的 JSONL：要钉的
+ * 正是「盘上的行原样」，每行按原样解析，带 id 与 kind（消息行另带 message）。The birth message is
+ * filtered out: the exercises below speak of the messages *they* sent, and the one `openSession` wrote
+ * to make the session exist is not theirs.
  */
 function entriesOf(agent: Agent): { id: string; type: string; message?: Message }[] {
 	const birth = opened.get(agent)!.birthEntryId;
-	const file = agent.fileAbsPathOf(sidOf(agent)) ?? "";
+	const file = sessionTranscriptPath(sidOf(agent), storeRoot);
 	return readFileSync(file, "utf8")
 		.split("\n")
 		.filter((line) => line.trim().length > 0)
@@ -401,17 +411,16 @@ interface SentRequest {
 	/** Tool names that request declared available. */
 	tools: string[];
 	/**
-	 * 请求携带的工具条目，按端口收到的原样记下来：工具表自己的实例。wire 从实例上读声明字段，所以
-	 * 「两条请求带同一组实例」就是前缀的判据——domain 代码不再另造声明。
+	 * 请求携带的工具定义，按端口收到的原样记下来：请求只带声明半（ADR-0108），执行按名字回表解析。
 	 */
-	instances: readonly Tool<any>[];
+	definitions: readonly ToolDefinition[];
 	/** Every message's text, in the order the provider was handed them. */
 	texts: string[];
 	/** Every message's role, in the same order. */
 	roles: string[];
 	/** 请求携带的消息：记录时做的克隆。 */
 	messages: readonly Message[];
-	/** 请求携带的工具实例序列化后的样子，供两条请求逐字节比较。 */
+	/** 请求携带的工具定义序列化后的样子，供两条请求逐字节比较。 */
 	toolEntries: string;
 	/** 请求点名的 prompt cache 保留偏好；`undefined` 即实现的缺省。 */
 	cacheRetention: CacheRetention | undefined;
@@ -430,11 +439,11 @@ function recordedRequestOf(context: Context, simpleStreamOptions?: SimpleStreamO
 			.map((message) => textOf(message as Message))
 			.join("\n\n"),
 		tools: declaredTools(context),
-		instances: context.tools,
+		definitions: context.toolDefinitions,
 		texts: context.messages.map((message) => textOf(message as Message)),
 		roles: context.messages.map((message) => String((message as { role?: string }).role ?? "")),
 		messages: structuredClone(context.messages),
-		toolEntries: JSON.stringify(context.tools),
+		toolEntries: JSON.stringify(context.toolDefinitions),
 		cacheRetention: simpleStreamOptions?.cacheRetention,
 		apiKey: simpleStreamOptions?.apiKey,
 	};
@@ -460,8 +469,8 @@ function recordRequests(seen: SentRequest[], responses: AssistantMessage[]): voi
 }
 
 /** Tool names the request declares. They travel on the context, not inside a message. */
-function declaredTools(context: { tools?: readonly { name?: string }[] }): string[] {
-	return (context.tools ?? []).map((tool) => String(tool.name));
+function declaredTools(context: { toolDefinitions?: readonly { name?: string }[] }): string[] {
+	return (context.toolDefinitions ?? []).map((tool) => String(tool.name));
 }
 
 /** The tools line of the prompt, which is the part of it the active set decides. */
@@ -998,10 +1007,17 @@ async function exerciseCompactionEvent(): Promise<void> {
 			!quotedUserMessages.includes(questions[2]!),
 		JSON.stringify(quotedUserMessages.map((text) => text.slice(0, 24))),
 	);
-	// 对话本身还在触发线下：越线的是整份请求——prompt、工具声明与项目指示也跟着进来了（ADR-0051）。
+	// 对话本身还在触发线下：越线的是整份请求——system prompt（ADR-0108 起它在窗口里）、工具声明与项目
+	// 指示也跟着进来了（ADR-0051）。所以先把 system 消息从窗口估算里去掉，剩下的对话仍在线下。
 	check(
-		"the messages alone were still under the trigger",
-		(event?.tokensBefore ?? Number.POSITIVE_INFINITY) < compactionThresholdFor(39_500),
+		"the conversation alone was still under the trigger",
+		estimateTokens(beforeThirdQuestion.filter((message) => message.role !== "system")) <
+			compactionThresholdFor(39_500),
+		String(estimateTokens(beforeThirdQuestion.filter((message) => message.role !== "system"))),
+	);
+	check(
+		"while the window including the prompt crossed it",
+		(event?.tokensBefore ?? 0) >= compactionThresholdFor(39_500),
 		String(event?.tokensBefore),
 	);
 	// 第三问在请求准备之前就写进了账本，所以切口落在它的 turn start，被摘要代表的是那些已结束的轮次
@@ -1412,7 +1428,7 @@ async function exerciseApprovalDenial(): Promise<void> {
 	);
 	// The suspend ends the run without another request: the model is not shown the gate and cannot
 	// re-issue the call into it.
-	check("the run never reached the scripted answer", !gated.snapshot(sidOf(gated)).messages.some((message) => message.role === "assistant" && textOf(message) === "done"));
+	check("the run never reached the scripted answer", !messagesOf(gated.snapshot(sidOf(gated))).some((message) => message.role === "assistant" && textOf(message) === "done"));
 
 	// Denied: the answer starts the recovery run, the pass pairs it with the dangling call, and the
 	// model is shown the denial and carries on.
@@ -1428,7 +1444,7 @@ async function exerciseApprovalDenial(): Promise<void> {
 		JSON.stringify(deniedResults),
 	);
 	check("the answered call is no longer waiting", !gated.hasPendingApproval(sidOf(gated), callId));
-	check("and the model answered the denial", gated.snapshot(sidOf(gated)).messages.some((message) => message.role === "assistant" && textOf(message) === "done"));
+	check("and the model answered the denial", messagesOf(gated.snapshot(sidOf(gated))).some((message) => message.role === "assistant" && textOf(message) === "done"));
 
 	await internalsOf(gated).close(sidOf(gated));
 
@@ -1445,7 +1461,7 @@ async function exerciseApprovalDenial(): Promise<void> {
 	check("a grant is one-shot: the effective map still follows the baseline", approvalsOf(granted, sidOf(granted)).read === true);
 	check("the granted call ran and its result is in the session", toolResultTexts(granted).some((text) => text.includes("notes.txt")), JSON.stringify(toolResultTexts(granted)));
 	check("the answered call is no longer waiting", !granted.hasPendingApproval(sidOf(granted), grantedId));
-	check("and the model carried on after the granted call", granted.snapshot(sidOf(granted)).messages.some((message) => message.role === "assistant" && textOf(message) === "done"));
+	check("and the model carried on after the granted call", messagesOf(granted.snapshot(sidOf(granted))).some((message) => message.role === "assistant" && textOf(message) === "done"));
 
 	await internalsOf(granted).close(sidOf(granted));
 }
@@ -1485,8 +1501,8 @@ async function exerciseToolChangeResend(): Promise<void> {
 	);
 	check(
 		"and no system message was recorded for the change",
-		agent.snapshot(sidOf(agent)).messages.every((message) => message.role !== "system"),
-		JSON.stringify(agent.snapshot(sidOf(agent)).messages.map((message) => message.role)),
+		messagesOf(agent.snapshot(sidOf(agent))).every((message) => message.role !== "system"),
+		JSON.stringify(messagesOf(agent.snapshot(sidOf(agent))).map((message) => message.role)),
 	);
 
 	await internalsOf(agent).close(sidOf(agent));
@@ -1541,9 +1557,8 @@ async function exerciseToolManager(): Promise<void> {
 	}
 	check("and so is one that would overwrite a built-in", collision === "Tool already registered: read", collision);
 
-	// ADR-0011 承诺的实例同一性按请求量：请求携带的是工具表自己的实例（wire 从实例上读声明字段，
-	// ADR-0100），所以缝原样记 `context.tools`。每请求新建的数组能证明的是「除了元素以外什么都不共享」。
-	// 实例本身在请求解引用 `Context.tools` 元素的地方被读到——注册在同一张表上的探针在自己的
+	// 执行仍然落在工具表自己的实例上（ADR-0011）：请求只携带声明半（ADR-0108），`ToolManager` 按名字
+	// 回表解析实例。每请求新建的声明数组能证明的是「除了名字以外什么都不共享」；实例本身在
 	// `execute` 里记下 `this`。
 	const ran: Tool<any>[] = [];
 	const probe: Tool<any> = {
@@ -1575,7 +1590,7 @@ async function exerciseToolManager(): Promise<void> {
 
 	check("the request ran the table's own instance", ran[0] === toolManager.get("probe"));
 	check("and the next request ran that same one", ran[0] === ran[1]);
-	check("while the request's tool list itself is new per request", sentRequestList[0]?.instances !== sentRequestList[1]?.instances);
+	check("while the request's tool list itself is new per request", sentRequestList[0]?.definitions !== sentRequestList[1]?.definitions);
 	check(
 		"the choice, not the table, decides what a request declares",
 		JSON.stringify(sentRequestList[2]?.tools) === JSON.stringify(["read", "probe"]) && sentRequestList[2]?.tools.includes("noop") === false,
@@ -1666,7 +1681,7 @@ async function exerciseDeactivatedToolCall(): Promise<void> {
 		allMessages(agent).some((message) => (message as { role?: string; isError?: boolean }).role === "toolResult" && (message as { isError?: boolean }).isError === true),
 		JSON.stringify(allMessages(agent).map((message) => message.role)),
 	);
-	check("the run carried on to an answer", agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "done"));
+	check("the run carried on to an answer", messagesOf(agent.snapshot(sidOf(agent))).some((message) => message.role === "assistant" && textOf(message) === "done"));
 
 	// The refusal is the list's, not the table's: the same call, the same table, the tool switched
 	// back on — and it writes. A refusal that came from `get` finding nothing could not be undone
@@ -1792,7 +1807,7 @@ async function exerciseUnknownTool(): Promise<void> {
 	const run = await within("the run", 10_000, agent.prompt(sidOf(agent), "still working?"));
 	check("the session still runs after the refusal", run.ok);
 	await within("settle()", 10_000, internalsOf(agent).settle(sidOf(agent)));
-	check("and answers", agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "still here"));
+	check("and answers", messagesOf(agent.snapshot(sidOf(agent))).some((message) => message.role === "assistant" && textOf(message) === "still here"));
 
 	await internalsOf(agent).close(sidOf(agent));
 }
@@ -1815,7 +1830,7 @@ async function exerciseEmptyToolSet(): Promise<void> {
 	check("the model was told there are none", availableTools(sentRequestList[0]?.prompt ?? "") === "none.", JSON.stringify(availableTools(sentRequestList[0]?.prompt ?? "")));
 	check("and was offered no declarations at all", JSON.stringify(sentRequestList[0]?.tools) === "[]", JSON.stringify(sentRequestList[0]?.tools));
 	check("the question is in the session", textsOf(agent).includes("hello without tools"), JSON.stringify(textsOf(agent)));
-	check("and so is the answer", agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "a conversation it is"));
+	check("and so is the answer", messagesOf(agent.snapshot(sidOf(agent))).some((message) => message.role === "assistant" && textOf(message) === "a conversation it is"));
 
 	await internalsOf(agent).close(sidOf(agent));
 }
@@ -1911,7 +1926,7 @@ async function exerciseRetry(): Promise<void> {
 		JSON.stringify(textsOf(agent)) === JSON.stringify(["retry question"]),
 		JSON.stringify(textsOf(agent)),
 	);
-	const assistants = agent.snapshot(sidOf(agent)).messages.filter((message) => message.role === "assistant");
+	const assistants = messagesOf(agent.snapshot(sidOf(agent))).filter((message) => message.role === "assistant");
 	check(
 		"and one assistant message, the answer that came back",
 		assistants.length === 1 && textOf(assistants[0]!) === "recovered",
@@ -1977,12 +1992,12 @@ async function exerciseNonRetryableError(): Promise<void> {
 	check("nothing was retried", trace.length === 0, JSON.stringify(trace));
 	check(
 		"the error is what the run ends on",
-		agent.snapshot(sidOf(agent)).messages.some(
+		messagesOf(agent.snapshot(sidOf(agent))).some(
 			(message) =>
 				message.role === "assistant" &&
 				`${(message as { errorMessage?: string }).errorMessage ?? ""}`.includes("insufficient_quota"),
 		),
-		JSON.stringify(agent.snapshot(sidOf(agent)).messages.map((message) => [message.role, textOf(message)])),
+		JSON.stringify(messagesOf(agent.snapshot(sidOf(agent))).map((message) => [message.role, textOf(message)])),
 	);
 	check(
 		"and nothing claims to be retrying",
@@ -2031,10 +2046,10 @@ async function exerciseRetryExhaustion(): Promise<void> {
 	);
 	check(
 		"the last error is the one the session shows",
-		agent.snapshot(sidOf(agent)).messages.some(
+		messagesOf(agent.snapshot(sidOf(agent))).some(
 			(message) => message.role === "assistant" && (message as { errorMessage?: string }).errorMessage === "503 third",
 		),
-		JSON.stringify(agent.snapshot(sidOf(agent)).messages.map((message) => [message.role, textOf(message)])),
+		JSON.stringify(messagesOf(agent.snapshot(sidOf(agent))).map((message) => [message.role, textOf(message)])),
 	);
 	check(
 		"and the session stopped retrying",
@@ -2111,12 +2126,12 @@ async function exerciseRetryDisabled(): Promise<void> {
 	check("no retry was announced", trace.length === 0, JSON.stringify(trace));
 	check(
 		"the error ends the run, as before",
-		agent.snapshot(sidOf(agent)).messages.some(
+		messagesOf(agent.snapshot(sidOf(agent))).some(
 			(message) =>
 				message.role === "assistant" &&
 				(message as { errorMessage?: string }).errorMessage === "503 no retries for me",
 		),
-		JSON.stringify(agent.snapshot(sidOf(agent)).messages.map((message) => [message.role, textOf(message)])),
+		JSON.stringify(messagesOf(agent.snapshot(sidOf(agent))).map((message) => [message.role, textOf(message)])),
 	);
 
 	fake.setResponses([fakeAssistantMessage("plain answer")]);
@@ -2125,8 +2140,8 @@ async function exerciseRetryDisabled(): Promise<void> {
 
 	check(
 		"a healthy call still streams through untouched",
-		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "plain answer"),
-		JSON.stringify(agent.snapshot(sidOf(agent)).messages.map((message) => [message.role, textOf(message)])),
+		messagesOf(agent.snapshot(sidOf(agent))).some((message) => message.role === "assistant" && textOf(message) === "plain answer"),
+		JSON.stringify(messagesOf(agent.snapshot(sidOf(agent))).map((message) => [message.role, textOf(message)])),
 	);
 	check(
 		"and the snapshot never claims to be retrying",
@@ -2166,12 +2181,12 @@ async function exerciseContextOverflow(): Promise<void> {
 	check("no retry was scheduled for it", trace.length === 0, JSON.stringify(trace));
 	check(
 		"and the overflow is what the run ends on",
-		agent.snapshot(sidOf(agent)).messages.some(
+		messagesOf(agent.snapshot(sidOf(agent))).some(
 			(message) =>
 				message.role === "assistant" &&
 				`${(message as { errorMessage?: string }).errorMessage ?? ""}`.includes("prompt is too long"),
 		),
-		JSON.stringify(agent.snapshot(sidOf(agent)).messages.map((message) => [message.role, textOf(message)])),
+		JSON.stringify(messagesOf(agent.snapshot(sidOf(agent))).map((message) => [message.role, textOf(message)])),
 	);
 	check(
 		"with nothing left retrying",
@@ -2228,7 +2243,7 @@ async function exerciseCompactionFailure(): Promise<void> {
 			(sentRequestList[3]?.texts ?? []).some((text) => text.includes("answer one")),
 		JSON.stringify(sentRequestList[3]?.texts),
 	);
-	check("and the run carried on to an answer", agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "answer three"));
+	check("and the run carried on to an answer", messagesOf(agent.snapshot(sidOf(agent))).some((message) => message.role === "assistant" && textOf(message) === "answer three"));
 
 	await internalsOf(agent).close(sidOf(agent));
 }
@@ -2365,7 +2380,7 @@ async function exerciseUncompactedRequest(): Promise<void> {
 	fake.setResponses(
 		answerList.map((response) => (context: Context, options?: SimpleStreamOptions) => {
 			sentRequestList.push(recordedRequestOf(context, options));
-			ledgerAtRequest.push(structuredClone(bagOf(agent).messages));
+			ledgerAtRequest.push(structuredClone(viewOf(agent).messages));
 			return response;
 		}),
 	);
@@ -2401,15 +2416,17 @@ async function exerciseUncompactedRequest(): Promise<void> {
 		),
 	);
 	check(
-		"the tools array carries the tool table's own instances, the same ones in both requests",
+		"the request carries the tool table's declarations, the same definitions in both requests",
 		sentRequestList.length === 2 &&
 			sentRequestList.every(
 				(request) =>
 					request.tools.length > 0 &&
-					request.instances.every((tool) => internalsOf(agent).toolManager.get(tool.name) === tool),
+					request.definitions.every((definition) => {
+						const tool = internalsOf(agent).toolManager.get(definition.name);
+						return tool !== undefined && tool.description === definition.description;
+					}),
 			) &&
-			sentRequestList[0]!.instances.length === sentRequestList[1]!.instances.length &&
-			sentRequestList[0]!.instances.every((tool, index) => sentRequestList[1]!.instances[index] === tool),
+			JSON.stringify(sentRequestList[0]!.definitions) === JSON.stringify(sentRequestList[1]!.definitions),
 		JSON.stringify(sentRequestList.map((request) => request.tools)),
 	);
 	check(
@@ -2528,10 +2545,11 @@ async function exerciseBranching(): Promise<void> {
 	await within("the first turn", 15_000, agent.prompt(sidOf(agent), "question one"));
 	const firstId = entryIdsFor(agent, "question one")[0] ?? "";
 	await within("the second turn", 15_000, agent.prompt(sidOf(agent), "question two"));
+	const openingGraph = agent.getBranchGraph(sidOf(agent));
 	check(
 		"a message the conversation carried on from one way is not a branch point",
-		agent.snapshot(sidOf(agent)).branchGraph.branches.length === 0,
-		JSON.stringify(agent.snapshot(sidOf(agent)).branchGraph),
+		openingGraph.branches.length === 0,
+		JSON.stringify(openingGraph),
 	);
 
 	const agentSessionEventList: AgentSessionEvent[] = [];
@@ -2542,9 +2560,11 @@ async function exerciseBranching(): Promise<void> {
 	check("rewinding lands on the entry itself", landed === firstId, `${landed} vs ${firstId}`);
 	check("and the session is the chain through it", textsOf(agent).join(",") === "question one", textsOf(agent).join(","));
 	check("while the abandoned turn stays in the store", allMessages(agent).some((message) => textOf(message) === "question two"));
+	// 事件不再自带落点（ADR-0112）：位置在随后那条链上，`branchTo` 的返回值与 `textsOf` 已经
+	// 把它钉住，这里只断言「收到了一次移动」。
 	check(
-		"the move is announced with the leaf it landed on",
-		agentSessionEventList.some((event) => event.type === "branch_changed" && event.leafId === firstId),
+		"the move is announced as a change to the tree",
+		agentSessionEventList.some((event) => event.type === "branch_changed"),
 		JSON.stringify(agentSessionEventList.map((event) => event.type)),
 	);
 
@@ -2558,7 +2578,7 @@ async function exerciseBranching(): Promise<void> {
 		JSON.stringify(agentSessionEventList.filter((event) => event.type === "branch_changed")),
 	);
 
-	const graph = agent.snapshot(sidOf(agent)).branchGraph;
+	const graph = agent.getBranchGraph(sidOf(agent));
 	const main = graph.main.map((node) => node.preview);
 	check("the first message forked into the main line and one way", graph.branches.length === 1 && graph.branches[0]?.attachTo === firstId, JSON.stringify(graph));
 	// 主链头上还有出生的那条消息（ADR-0021），所以比对链尾。
@@ -2585,11 +2605,11 @@ async function exerciseBranching(): Promise<void> {
 	const resumed = (sentRequestList[3]?.texts ?? []).join("|");
 	check("and the request continues on that branch", resumed.includes("question four") && resumed.includes("second answer"), JSON.stringify(sentRequestList[3]?.texts));
 	check("without the alternative that was left", resumed.includes("question three") === false && resumed.includes("third answer") === false, JSON.stringify(sentRequestList[3]?.texts));
+	const settledGraph = agent.getBranchGraph(sidOf(agent));
 	check(
 		"both alternatives are still one fork",
-		agent.snapshot(sidOf(agent)).branchGraph.branches.length === 1 &&
-			agent.snapshot(sidOf(agent)).branchGraph.branches[0]?.nodes[0]?.preview === "question three",
-		JSON.stringify(agent.snapshot(sidOf(agent)).branchGraph),
+		settledGraph.branches.length === 1 && settledGraph.branches[0]?.nodes[0]?.preview === "question three",
+		JSON.stringify(settledGraph),
 	);
 	check(
 		"nothing was deleted on the way",
@@ -2621,7 +2641,8 @@ async function exerciseBranching(): Promise<void> {
 	gate.release();
 	await within("the held turn", 15_000, running);
 	await within("settle()", 10_000, internalsOf(busy).settle(sidOf(busy)));
-	check("the refused move left the leaf where the turn put it", busy.snapshot(sidOf(busy)).branchGraph.branches.length === 0, JSON.stringify(busy.snapshot(sidOf(busy)).branchGraph));
+	const refusedGraph = busy.getBranchGraph(sidOf(busy));
+	check("the refused move left the leaf where the turn put it", refusedGraph.branches.length === 0, JSON.stringify(refusedGraph));
 	await internalsOf(busy).close(sidOf(busy));
 }
 
@@ -2693,7 +2714,7 @@ async function exerciseBranchToolConfig(): Promise<void> {
 	await internalsOf(agent).close(sidOf(agent));
 
 	// --- The choice is on the snapshot, so the reopen answers with it ----------------------------
-	const reopened = fillSession(bagOf(agent).sessionFileAbsPath ?? "", sessionStore);
+	const reopened = fillSession(bagOf(agent).sessionId, sessionStore);
 	check("the reopen restores the session's mode pointer", sessionManager.getRecordedToolConfig(reopened).mode === "narrow", sessionManager.getRecordedToolConfig(reopened).mode);
 }
 
@@ -2724,17 +2745,18 @@ async function exerciseLeafDurability(): Promise<void> {
 	agent.branchTo(sidOf(agent), firstId, false);
 	check("moving to the position already held writes nothing", entriesOf(agent).length === entriesBefore + 1, String(entriesOf(agent).length - entriesBefore));
 
-	const file = bagOf(agent).sessionFileAbsPath ?? "";
+	const durableId = bagOf(agent).sessionId;
 	await internalsOf(agent).close(sidOf(agent));
 
 	// --- The move is where the file says it is, not where the file ends --------------------------
-	const reopened = fillSession(file, sessionStore);
-	check("the move survived close", reopened.leafId === firstId, `${reopened.leafId} vs ${firstId}`);
+	const reopened = fillSession(durableId, sessionStore);
+	const reopenedView = sessionManager.viewOf(reopened);
+	check("the move survived close", leafIdOf(reopened) === firstId, `${leafIdOf(reopened)} vs ${firstId}`);
 	check(
 		"and the reopened context is the branch through it, the record reaching no message",
-		JSON.stringify(reopened.messages.map(textOf).filter((text) => text !== BIRTH_TEXT)) ===
+		JSON.stringify(reopenedView.messages.map(textOf).filter((text) => text !== BIRTH_TEXT)) ===
 			JSON.stringify(["durable question one"]),
-		JSON.stringify(reopened.messages.map(textOf)),
+		JSON.stringify(reopenedView.messages.map(textOf)),
 	);
 
 	// The next append is a child of the recorded position, which is what turns it into a fork.
@@ -2751,14 +2773,14 @@ async function exerciseLeafDurability(): Promise<void> {
 
 	// --- "Before the first entry" is a position like any other ----------------------------------
 	sessionManager.resetLeaf(reopened);
-	check("resetLeaf moved the leaf before the first entry", reopened.leafId === null, String(reopened.leafId));
-	const rereopened = fillSession(file, sessionStore);
-	check("and that position survived the reopen too", rereopened.leafId === null, String(rereopened.leafId));
+	check("resetLeaf moved the leaf before the first entry", leafIdOf(reopened) === null, String(leafIdOf(reopened)));
+	const rereopened = fillSession(durableId, sessionStore);
+	check("and that position survived the reopen too", leafIdOf(rereopened) === null, String(leafIdOf(rereopened)));
 
 	// --- A session with no leaf record reads as it always did: the last entry is the position -------
 	// Handwritten as a bare pair, because no branch was ever taken in it — the leaf record is what a
 	// move writes, and a session that never moved has none.
-	const fixtureStem = join(root, "fixture-no-leaf");
+	const fixtureStem = join(storeRoot, "fixture-no-leaf");
 	const fixtureStamp = new Date().toISOString();
 	const fixtureMeta = { version: CURRENT_SESSION_VERSION, id: "fixture-no-leaf", timestamp: fixtureStamp, cwd: root };
 	const fixtureLines = [
@@ -2768,8 +2790,8 @@ async function exerciseLeafDurability(): Promise<void> {
 	];
 	await writeFile(`${fixtureStem}.json`, `${JSON.stringify(fixtureMeta, null, "\t")}\n`);
 	await writeFile(`${fixtureStem}.jsonl`, fixtureLines.map((line) => `${JSON.stringify(line)}\n`).join(""));
-	const legacy = fillSession(`${fixtureStem}.jsonl`, sessionStore);
-	check("a file without a leaf record reads its last entry", legacy.leafId === "fx-u2", String(legacy.leafId));
+	const legacy = fillSession("fixture-no-leaf", sessionStore);
+	check("a file without a leaf record reads its last entry", leafIdOf(legacy) === "fx-u2", String(leafIdOf(legacy)));
 	check(
 		"and its tree is read whole: the second child on the main line, the first one off it",
 		(() => {

@@ -22,6 +22,7 @@ import {
 import { AgentFileStore } from "@my-agent/infra";
 import { birthRequest, promptRequest } from "../packages/trigger/src/controllers/requests.ts";
 import { createFakeTransport, fakeAssistantMessage } from "./fake-transport.ts";
+import { messagesOf } from "./agent-internals.ts";
 
 let failures = 0;
 
@@ -85,7 +86,7 @@ const textOfMessage = (message: Message): string =>
 		? message.content
 		: message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
 
-/** 模型收到的 system 文本：引擎把 system 拼成请求的第一条消息（`Context.system` 缺席）。 */
+/** 模型收到的 system 文本：窗口第一条消息就是它（`Context` 自 ADR-0108 起只有 messages 与 toolDefinitions）。 */
 const systemTextOf = (context: Context | undefined): string =>
 	(context?.messages ?? []).filter((message) => message.role === "system").map(textOfMessage).join("\n\n");
 
@@ -117,7 +118,7 @@ try {
 		JSON.stringify(sentBirth.map((block) => block.type)),
 	);
 	const snapshot = agent.snapshot(id);
-	const stored = blocksOf(snapshot.messages.find((message) => message.role === "user"));
+	const stored = blocksOf(messagesOf(snapshot).find((message) => message.role === "user"));
 	check(
 		"账本里也是同一对块（图片的 base64 原样在）",
 		stored[0]?.type === "text" && stored[1]?.type === "image" && stored[1].data === PNG_BASE64,
@@ -127,24 +128,24 @@ try {
 
 	process.stdout.write("\nprompt：只带图不带字也是合法的一条，空内容两条路各自的老语义\n");
 
-	const beforeCount = agent.snapshot(id).messages.length;
+	const beforeCount = messagesOf(agent.snapshot(id)).length;
 	answerNext();
 	await agent.prompt(id, [imageOf()]);
 	const sentImageOnly = blocksOf(lastUserOf(sentContextList[1]));
 	check("图片单独成条也进得了请求", sentImageOnly.length === 1 && sentImageOnly[0]?.type === "image");
 	const afterImageOnly = agent.snapshot(id);
-	const storedImageOnly = blocksOf(afterImageOnly.messages.filter((message) => message.role === "user").at(-1));
+	const storedImageOnly = blocksOf(messagesOf(afterImageOnly).filter((message) => message.role === "user").at(-1));
 	check(
 		"账本里多了一条只有图片的消息",
-		afterImageOnly.messages.length > beforeCount && storedImageOnly.length === 1 && storedImageOnly[0]?.type === "image",
+		messagesOf(afterImageOnly).length > beforeCount && storedImageOnly.length === 1 && storedImageOnly[0]?.type === "image",
 		JSON.stringify(storedImageOnly.map((block) => block.type)),
 	);
 	check("之后的消息不改名", afterImageOnly.title === "look at this", afterImageOnly.title);
 
 	await agent.prompt(id, "   ");
-	check("空白文本不写任何东西", agent.snapshot(id).messages.length === afterImageOnly.messages.length);
+	check("空白文本不写任何东西", messagesOf(agent.snapshot(id)).length === messagesOf(afterImageOnly).length);
 	await agent.prompt(id, []);
-	check("空数组也不写任何东西", agent.snapshot(id).messages.length === afterImageOnly.messages.length);
+	check("空数组也不写任何东西", messagesOf(agent.snapshot(id)).length === messagesOf(afterImageOnly).length);
 
 	let birthRefused = false;
 	try {
@@ -154,7 +155,7 @@ try {
 	}
 	check("空的出生请求被拒绝", birthRefused);
 
-	process.stdout.write("\n技能点名：user 消息逐字保留，system prompt 里只给「先 read」的强指令\n");
+	process.stdout.write("\n技能点名：user 消息逐字保留，system prompt 在出生时冻结（ADR-0108）\n");
 
 	const skillDir = join(home, "skills", "deploy");
 	await mkdir(skillDir, { recursive: true });
@@ -174,8 +175,8 @@ try {
 	check("图片块留在原位", sentSkill[1]?.type === "image");
 	const skillSystem = systemTextOf(sentContextList[2]);
 	check(
-		"system prompt 里出现「先 read」强指令与技能名",
-		skillSystem.includes("deploy") && skillSystem.includes("Before acting"),
+		"system prompt 在出生时冻结：之后安装的技能与点名都不改写它",
+		skillSystem === systemTextOf(sentContextList[0]) && !skillSystem.includes("Before acting"),
 		skillSystem.slice(-400),
 	);
 	check(
@@ -210,7 +211,7 @@ try {
 	);
 	check(
 		"账本里没有那一条（它只活在请求里）",
-		!agent.snapshot(id).messages.some((message) => typeof message.content === "string" && message.content.includes("Always run the tests before you report.")),
+		!messagesOf(agent.snapshot(id)).some((message) => typeof message.content === "string" && message.content.includes("Always run the tests before you report.")),
 	);
 
 	process.stdout.write("\n项目指示：只认当前工作目录这一层，不向祖先爬\n");

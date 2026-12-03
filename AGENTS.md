@@ -40,6 +40,7 @@
 - **skill**——一份 `SKILL.md`（frontmatter + 正文），全局与项目级两级；prompt 只放清单与路径，正文用 `read` 取。
 - **tool**——`Tool` 的声明与执行两半同型；`ToolManager` 一张实例表，生产代码唯一 `Tool.execute` 调用点。
 - **session**——会话就是 `.json` 快照 + 同 stem 的 `.jsonl` 日志；进程里没有副本，随第一条消息出生。
+  袋（`Session`）只有链、`usage` 与快照的扁平值：叶子 = 链尾（`leafIdOf` 现算），分支图打开时才读。
 - **phase**——`idle` / `running` / `retrying` / `awaiting_approval`，由 live 半现算，客户端不推导。
 - **settings**——应用级三簇各一份文件（`tools.json` / `sessions.json` / `models.json`）；会话级只存选择；运行面每个运行读一次、整轮冻结。
 - **model**——`models.json` 一行 = 端点 + 密钥 + 模型事实；会话只存选择，行的事实每次运行现查。

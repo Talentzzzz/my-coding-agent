@@ -5,9 +5,10 @@ export {
 	AgentFileStore,
 	isValidSkillName,
 	parseSkillFile,
-	sessionPath,
-	sessionRecordPath,
+	sessionMetaPath,
+	sessionTranscriptPath,
 	setRemoveGate,
 } from "./agent-repository.ts";
-// 构造 options 的声明半住 ./types.ts：接口集中一份，公开面从这里转发。
-export type { AgentFileStoreOptions } from "./types.ts";
+// 两个文件那一对的词汇（transcript / meta）与构造 options 的声明半住 ./types.ts：接口集中一份，
+// 公开面从这里转发。
+export type { AgentFileStoreOptions, SessionMeta, SessionTranscript } from "./types.ts";

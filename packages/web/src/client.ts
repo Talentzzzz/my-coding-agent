@@ -706,14 +706,13 @@ export class MuxClient {
 /**
  * 由此服务端服务的页面的通道位置。同源，一条固定路径。
  *
- * 页面自己的 `?cwd=` 原样带去握手的 query：服务端按它过滤首部与行增量。没有它就由服务器
- * 落回自己的目录——浏览器直接打开 dev 页面时就是这种情况。
+ * `?scope=all` 是工作区视图：首部与行增量都是整台机器的，不按目录收窄（ADR-0114）。窗口不再
+ * 只看一个项目——侧栏列出登记里的每个工作区——所以握手也不再带 `?cwd=`；服务端的 scope 优先于
+ * 任何 cwd 过滤，两者同时出现时以 scope 为准。
  */
-export function muxUrl(location: { protocol: string; host: string; search?: string }): string {
+export function muxUrl(location: { protocol: string; host: string }): string {
 	const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-	const cwd = new URLSearchParams(location.search ?? "").get("cwd")?.trim();
-	const query = cwd === undefined || cwd === "" ? "" : `?cwd=${encodeURIComponent(cwd)}`;
-	return `${scheme}//${location.host}/mux${query}`;
+	return `${scheme}//${location.host}/mux?scope=all`;
 }
 
 /** 建立在浏览器自带 `WebSocket` 之上的 socket 工厂。 */

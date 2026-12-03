@@ -110,7 +110,6 @@ export function status(streamId: string, sessionSnapshot: SessionSnapshot): Serv
 			queued: sessionSnapshot.queued,
 			retryAttempt: sessionSnapshot.retryAttempt,
 			pendingApprovals: sessionSnapshot.pendingApprovals,
-			resumable: sessionSnapshot.resumable,
 		},
 	};
 }

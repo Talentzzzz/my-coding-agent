@@ -59,8 +59,8 @@ function defaultWorkDir() {
 /**
  * 页面地址带上窗口的项目目录。
  *
- * 客户端从 `?cwd=` 知道"这个窗口在看哪个项目"，并把它带给 REST 与 `/mux`；不写的话两边只能
- * 各自落回服务器默认值，切换过项目的窗口就会退回启动目录。
+ * 客户端从 `?cwd=` 拿到「还没有别的答案时新会话落在哪」；列表本身是整台机器的（`/mux?scope=all`，
+ * ADR-0114），不再按这个目录收窄。不写的话新会话的回落只能是服务器默认值。
  */
 function pageUrl(base, cwd) {
 	const url = new URL(base);

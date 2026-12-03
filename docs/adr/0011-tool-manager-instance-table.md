@@ -12,6 +12,10 @@
 [0013](0013-table-holds-live-half-only.md)（部分——「会话状态表不注入、私有」判据的**通用性**：判据对
 会话表仍然成立，但它不再是一条通用判据——工具表正是注入的，见下文）、[0010](0010-llm-folded-into-core.md)（部分——*后果* 里「`prepareRequest` 建它
 （`tools` 就是活跃的可执行集合）、引擎用它」这句现状陈述）
+取代者：[0108](0108-two-field-context-and-persisted-system-message.md)（部分，2026-12-02——决定 5 的
+「`Context.tools` 是必填的声明载体、元素是表里的实例引用」：请求现在携带 `toolDefinitions`（只有
+name / description / parameters），批次按名字回表解析实例；实例表、唯一 `Tool.execute` 调用点与
+「模型被告知什么与它可以执行什么」不变量全部成立）
 取代者：[0012](0012-agent-facade.md)（部分，2026-11-07——决定 7 的「hub 冷热两条路共用
 **自己那只**」那一半：表仍全进程只装配一只、单写者与只增键不动，但它由
 `createSessionAgent()` 造、住编排层手里，hub 不再持表；决定 1–6 与表的形态一字不动）

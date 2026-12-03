@@ -23,9 +23,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { start } from "@my-agent/app";
-import { createAssistantMessageEventStream, isBusyPhase, type Agent, type ModelPort, type SessionPhase } from "@my-agent/domain";
+import { createAssistantMessageEventStream, isBusyPhase, type Agent, type ModelPort, type SessionPhase, type SessionSnapshot } from "@my-agent/domain";
 import { setRemoveGate } from "@my-agent/infra";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
+import { messagesOf } from "./agent-internals.ts";
 
 const target = new URL(process.env.MY_AGENT_URL ?? "http://127.0.0.1:8080");
 const base = target.origin;
@@ -73,12 +74,13 @@ async function request(method: string, path: string, body?: unknown): Promise<{ 
 /** 本脚本自己起的服务器都种着这一行（`seedModelRow`）。 */
 const LOCAL_SELECTION = { model: "scripted", modelId: "scripted-model" };
 
-/** 出生必须点名模型；外部服务器上的行从 `/api/models` 现取第一行（`GET /api/models` 答裸数组）。 */
+/** 出生必须点名模型；外部服务器上的行从 `/api/models` 现取第一行（应答是 `{ models }`）。 */
 let targetSelection: { model: string; modelId: string } | undefined;
 async function birthSelection(): Promise<{ model: string; modelId: string }> {
 	if (targetSelection !== undefined) return targetSelection;
 	const list = await request("GET", "/api/models");
-	const rows = Array.isArray(list.payload) ? (list.payload as { name?: string; id?: string }[]) : [];
+	const models = (list.payload as { models?: { name?: string; id?: string }[] } | undefined)?.models;
+	const rows = Array.isArray(models) ? models : [];
 	const row = rows.find((candidate) => candidate.name !== undefined && candidate.id !== undefined);
 	if (row?.name === undefined || row.id === undefined) {
 		throw new Error("the target server has no model row to birth on");
@@ -266,13 +268,10 @@ function holdGate(): {
 	};
 }
 
-/** 这些检查会读的快照部分。 */
-interface TreeSession {
-	leafId: string | null;
-	phase: SessionPhase;
-	messages: { id?: string }[];
-	branchGraph: { main: { entryId: string; preview: string }[]; branches: { attachTo: string; nodes: { entryId: string; preview: string }[] }[] };
-}
+/**
+ * 这些检查会读的快照部分：活跃链的一页**行**（ADR-0113：投影由读者做，`messagesOf` 是那份投影）。
+ */
+type TreeSession = SessionSnapshot;
 
 /**
  * 经 mux 打开一次会话、取回它的 baseline，随即取消订阅。
@@ -303,10 +302,10 @@ async function handleItem(id: string, item: { type: string; [key: string]: unkno
 			thinkingLevel: string;
 			phase: SessionPhase;
 			pendingApprovals: { toolCallId: string }[];
-			messages: unknown[];
+			entries: unknown[];
 		};
 		pass(
-			`\nbaseline ${session.id}\n  cwd=${session.cwd}\n  model=${session.model}\n  thinking=${session.thinkingLevel}\n  phase=${session.phase}\n  approvals=${session.pendingApprovals.length}\n  messages=${session.messages.length}`,
+			`\nbaseline ${session.id}\n  cwd=${session.cwd}\n  model=${session.model}\n  thinking=${session.thinkingLevel}\n  phase=${session.phase}\n  approvals=${session.pendingApprovals.length}\n  entries=${session.entries.length}`,
 		);
 
 		// 第二条流正是要点：服务器指名了一个 session，本脚本像标签页那样经 mux 挂到它上面。
@@ -631,7 +630,7 @@ async function main(): Promise<void> {
 	// 一行的名字就是它的身份，所以列表端点是唯一能在撞名抵达磁盘之前抓住它的地方：两行同名会让
 		// 每一份指名该名字的会话变得含混。这个名字被刻意取得不会与运行本脚本的人导入的任何
 	// 东西相撞。结尾的检查把它找到的放回去，因为这是这里唯一会持久化的请求。
-	const existing = Array.isArray(models.payload) ? (models.payload as unknown[]) : [];
+	const existing = (models.payload as { models?: unknown[] } | undefined)?.models ?? [];
 	const probe = `smoke-api-${Date.now()}`;
 	const row = { name: probe, baseUrl: "http://127.0.0.1:1/v1", id: "smoke-api-model" };
 	const saved = await request("PUT", "/api/models", { models: [...existing, row] });
@@ -684,7 +683,7 @@ async function main(): Promise<void> {
 	if (!(await settleRun(treeId))) fail("the run never settled, so the branch could not be checked");
 
 	const before = await openSnapshot(treeId);
-	const entry = before?.messages.find((message) => typeof message.id === "string")?.id;
+	const entry = before === undefined ? undefined : messagesOf(before).find((message) => typeof message.id === "string")?.id;
 	if (before === undefined) {
 		fail("the session to branch at has no baseline");
 	} else if (entry === undefined) {
@@ -693,13 +692,20 @@ async function main(): Promise<void> {
 		const moved = await request("POST", `/api/sessions/${encodeURIComponent(treeId)}/branch`, { entryId: entry, descend: false });
 		const after = (moved.payload as { session?: TreeSession }).session;
 		if (moved.status !== 200) fail(`a branch move answered ${moved.status}, expected 200`);
-		else if (after?.leafId !== entry) fail(`the branch landed on ${String(after?.leafId)}, expected ${entry}`);
+		// 位置不再单独出现在快照上（ADR-0112）：落点就是这份快照那一页行的链尾。
+		else if (messagesOf(after!).at(-1)?.id !== entry) fail(`the branch landed on ${String(messagesOf(after!).at(-1)?.id)}, expected ${entry}`);
 		else pass("branch move accepted (200), and the leaf is the entry it named");
 
-		const graph = after?.branchGraph;
-		if (graph === undefined || !Array.isArray(graph.main)) fail("the snapshot carried no branch graph");
+		// 图上不在快照里（ADR-0113）：它有自己的端点，要一份就单独问一次。
+		const graphAnswer = await request("GET", `/api/sessions/${encodeURIComponent(treeId)}/branch-graph`);
+		const graph = (graphAnswer.payload as { branchGraph?: { main: { entryId: string }[]; branches: { attachTo: string }[] } }).branchGraph;
+		if (graphAnswer.status !== 200 || graph === undefined || !Array.isArray(graph.main)) fail(`the branch-graph endpoint answered ${graphAnswer.status} with no graph`);
 		else if (graph.branches.length > 0) fail(`one chain reported ${graph.branches.length} branch way(s)`);
-		else pass("a snapshot reports the branch graph it has, one straight line for one chain");
+		else pass("the branch-graph endpoint answers the graph: one straight line for one chain");
+
+		const unknownGraph = await request("GET", "/api/sessions/does-not-exist/branch-graph");
+		if (unknownGraph.status !== 404) fail(`an unknown session's branch graph answered ${unknownGraph.status}, expected 404`);
+		else pass("an unknown session has no branch graph (404)");
 
 		// 没有任何东西挂着，所以没有任何东西持有这个 session：移动自己的请求是最后一个 hold，
 		// host 一落定就关闭——毫秒级，那里不再有宽限期（SSE 流服务过的那个随它们一起走了）。
@@ -707,11 +713,12 @@ async function main(): Promise<void> {
 		// 任何东西。
 		await sleep(2_000);
 
-		// 冷读从文件作答，它报告的 leafId 就是移动后的 entry——"因为 leaf 被持久化了"由此变成
+		// 冷读从文件作答，它的链尾就是移动后的 entry——"因为 leaf 被持久化了"由此变成
 		// 可观察的：移动活在文件里，不在某个常驻 Agent 里。若 leaf 只在内存里，被 reap 的 session
 		// 会以它文件的最后一条 entry 作答——leaf 记录本身，而不是它指名的 entry。
-		const coldLeaf = (await openSnapshot(treeId))?.leafId;
-		if (coldLeaf !== entry) fail(`the cold read reports leafId ${String(coldLeaf)}, expected the moved ${entry}`);
+		const coldSnapshot = await openSnapshot(treeId);
+		const coldLeaf = coldSnapshot === undefined ? undefined : messagesOf(coldSnapshot).at(-1)?.id;
+		if (coldLeaf !== entry) fail(`the cold read reports leaf ${String(coldLeaf)}, expected the moved ${entry}`);
 		else pass("the move survived the reap: a cold read reports the leaf the file recorded");
 
 		// 下一次 prompt 由一个全新的 host 从文件组装，它从记录的位置继续：它写的消息是移动后
@@ -720,7 +727,8 @@ async function main(): Promise<void> {
 		if (again.status !== 202) fail(`the second prompt answered ${again.status}, expected 202`);
 		if (!(await settleRun(treeId))) fail("the second run never settled");
 
-		const forked = (await openSnapshot(treeId))?.branchGraph;
+		const forkedAnswer = await request("GET", `/api/sessions/${encodeURIComponent(treeId)}/branch-graph`);
+		const forked = (forkedAnswer.payload as { branchGraph?: { main: { preview: string }[]; branches: { attachTo: string; nodes: { preview: string }[] }[] } }).branchGraph;
 		const way = forked?.branches.find((candidate) => candidate.attachTo === entry);
 		if (forked === undefined || forked.branches.length !== 1 || way === undefined) fail(`the entry became ${forked?.branches.length} branch way(s), not one`);
 		else if (way.nodes.length !== 1) fail(`the branch way has ${way.nodes.length} nodes, expected 1`);
@@ -730,7 +738,8 @@ async function main(): Promise<void> {
 		// 的"回到开头"——fork 仍然被报告。链相对的报告在这里会丢掉它，这正是 branch 页面在一次
 		// 倒回后只显示半棵树的原因。
 		const rewound = await request("POST", `/api/sessions/${encodeURIComponent(treeId)}/branch`, { entryId: entry, descend: false });
-		const rewoundGraph = (rewound.payload as { session?: TreeSession }).session?.branchGraph;
+		const rewoundAnswer = await request("GET", `/api/sessions/${encodeURIComponent(treeId)}/branch-graph`);
+		const rewoundGraph = (rewoundAnswer.payload as { branchGraph?: { branches: { attachTo: string; nodes: unknown[] }[] } }).branchGraph;
 		const kept = rewoundGraph?.branches.find((candidate) => candidate.attachTo === entry);
 		if (kept === undefined || kept.nodes.length !== 1) {
 			fail(`after a rewind the way off ${entry} is ${kept === undefined ? "gone" : `down to ${kept.nodes.length} nodes`}`);

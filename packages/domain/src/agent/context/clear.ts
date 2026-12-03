@@ -1,8 +1,7 @@
 // 清空的决策半（2026-11-22 自 session 包拆回 context 包，ADR-0037；ADR-0031 曾把它并进 session）：
-// 哪些 result 可清、缓存是否已过期。施加半（一条 result 清空之后长什么样）随账本下沉 infra——
-// 记录动词返回重投影后的视图（落盘会话经 AgentRepository，不落盘会话的唯一内存镜像住
-// ContextManager）；被清空的 result 的通知文案（`clearedToolResultText`）两个半都要用，住根
-// types.ts 共享内核（§2.3）。
+// 哪些 result 可清、缓存是否已过期。施加半（一条 result 清空之后长什么样）住 session/ledger.ts
+// （ADR-0106）：本包只构造「清空了哪些行」那一行，经 `prepare` 的回调交回编排层落账；被清空的 result
+// 的通知文案（`clearedToolResultText`）决策半与施加半都要用，住根 types.ts 共享内核（§2.3）。
 import { clearedToolResultText, type Message, type ToolResultMessage } from "../types.ts";
 
 /**

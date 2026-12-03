@@ -6,7 +6,7 @@
 // 运行：node scripts/smoke-replay.ts
 import { initialState, reduce } from "../packages/web/src/state.ts";
 import type { Item, ViewState } from "../packages/web/src/types.ts";
-import { EMPTY_USAGE, type ServerMessage, type SessionSnapshot, type UsageTotals } from "@my-agent/domain";
+import { EMPTY_USAGE, type Message, type ServerMessage, type SessionEntry, type SessionSnapshot, type UsageTotals } from "@my-agent/domain";
 
 let failures = 0;
 
@@ -17,28 +17,33 @@ function check(label: string, condition: boolean, detail = ""): void {
 
 const USAGE: UsageTotals = { ...EMPTY_USAGE, contextWindow: 128_000 };
 
-/** 只携带这些消息的快照，形状与 `buildSessionContext` 产出的相同；行地址挂在消息自己身上。 */
+/**
+ * 只携带这些消息的快照：每一条是一条消息行（ADR-0113：快照以行交付，投影由窗口做），行地址挂在
+ * 行上、由投影挂回消息。
+ */
 function snapshotWith(
 	messages: unknown[],
 	overrides: Partial<SessionSnapshot> = {},
 ): SessionSnapshot {
-	const identified = messages.map((message, index) => ({ ...(message as object), id: `entry-${index}` }));
+	const entries: SessionEntry[] = messages.map((message, index) => ({
+		type: "message",
+		id: `entry-${index}`,
+		parentId: index === 0 ? null : `entry-${index - 1}`,
+		timestamp: new Date(0).toISOString(),
+		message: message as Message,
+	}));
 	return {
 		id: "smoke-replay",
 		cwd: "/tmp/smoke-replay",
-		createTime: 1,
 		title: "重放",
 		model: "faux",
 		thinkingLevel: "off",
-		messages: identified as SessionSnapshot["messages"],
-		branchGraph: { main: [], branches: [] },
-		leafId: `entry-${messages.length - 1}`,
+		entries,
 		phase: "idle",
 		queued: [],
 		retryAttempt: 0,
 		usage: USAGE,
 		pendingApprovals: [],
-		resumable: false,
 		...overrides,
 	};
 }

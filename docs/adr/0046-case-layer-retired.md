@@ -2,6 +2,10 @@
 
 日期：2026-11-23 · 状态：已接受，**已落地**。决定 2、3 由 [0047](0047-subscriptions-into-agent.md) 取代（订阅与行折算改住 `Agent`，`SessionEvents` 退场）——本文件保留当时的判断与两处被否决的备选。
 
+注记（2026-12-02）：正文里 `remove` 判存在性的那个 `fileAbsPathOf` 由
+[0110](0110-session-address-belongs-to-the-implementation.md) 换成 `hasSession(id)`；两条不变量
+（盘上没有 或 删除正跨闸 → 404）原样。
+
 ## 背景
 
 `packages/case`（[ADR-0030](0030-five-module-layering.md) 的五模块之一）里装了三样东西：

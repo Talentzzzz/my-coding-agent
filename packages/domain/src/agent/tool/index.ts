@@ -9,11 +9,12 @@ export {
 	narrowToKnown,
 	ToolManager,
 } from "./manager.ts";
-// 工具自用的形状（ToolState / ToolFillContext / ToolManagerOptions）与批执行的产物
-// （ExecutedToolCallBatch）住 agent 根的 types.ts（ADR-0055 的唯一类型之家；
-// 2026-11-24 自 tool 子包的 types.ts 并入）；包对外的名字不变。
+// 工具自用的形状（ToolState / ToolFillContext / ToolManagerOptions）与批执行的形状
+// （BeforeToolCallResult：判定段的结论；ExecutedToolCallBatch：执行段的产物）住 agent 根的 types.ts
+// （ADR-0055 的唯一类型之家；2026-11-24 自 tool 子包的 types.ts 并入）；包对外的名字不变。
 export type {
 	ExecutedToolCallBatch,
+	BeforeToolCallResult,
 	ToolFillContext,
 	ToolManagerOptions,
 	ToolState,

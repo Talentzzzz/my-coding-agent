@@ -51,6 +51,43 @@ export function birthRequest(body: Record<string, unknown>): BirthRequest {
 	};
 }
 
+/**
+ * 按登记名单批量要行：`{ sessionIds: string[] }`。
+ *
+ * 名单只收非空字符串；重复项在 controller 侧按顺序去重不重要（行表以 id 键控），所以这里只拒绝
+ * 形状错误。空名单是合法请求——回答空数组，让「工作区全是空的」不必成为一种错误。
+ */
+export function sessionIdsRequest(body: Record<string, unknown>): string[] {
+	const raw = body.sessionIds;
+	if (!Array.isArray(raw)) throw httpStatus.badRequest("`sessionIds` must be an array");
+	const sessionIds: string[] = [];
+	for (const value of raw) {
+		if (typeof value !== "string" || value.length === 0) {
+			throw httpStatus.badRequest("`sessionIds` must contain non-empty strings");
+		}
+		sessionIds.push(value);
+	}
+	return sessionIds;
+}
+
+/** 登记或改名工作区时要的那一个字段：路径 / 显示名。 */
+export function workspacePathRequest(body: Record<string, unknown>): string {
+	const path = body.path;
+	if (typeof path !== "string" || path.trim().length === 0) {
+		throw httpStatus.badRequest("`path` must be a non-empty string");
+	}
+	return path;
+}
+
+/** 改名请求：`{ title }`，与模板里的两个 `title` 端点同一条规则。 */
+export function workspaceTitleRequest(body: Record<string, unknown>): string {
+	const title = body.title;
+	if (typeof title !== "string" || title.trim().length === 0) {
+		throw httpStatus.badRequest("`title` must be a non-empty string");
+	}
+	return title;
+}
+
 /** 一条 prompt：内容、运行中怎么排、以及 composer 随消息带来的模型选择。 */
 export function promptRequest(body: Record<string, unknown>): PromptRequest {
 	const content = userContentOf(body);

@@ -14,7 +14,6 @@ import { join, relative } from "node:path";
 import {
 	compactionSummaryOf,
 	createToolManager,
-	inMemorySession,
 	ModelManager,
 	nestedInstructionOf,
 	openAgent,
@@ -25,8 +24,8 @@ import {
 	type ModelConfig,
 	type ToolCall,
 } from "@my-agent/domain";
-import { AgentFileStore } from "@my-agent/infra";
-import { maybeCompact } from "./agent-internals.ts";
+import { AgentFileStore, sessionTranscriptPath } from "@my-agent/infra";
+import { maybeCompact, messagesOf } from "./agent-internals.ts";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall, type FakeResponseStep } from "./fake-transport.ts";
 
 let failures = 0;
@@ -107,8 +106,42 @@ fake.setResponses([]);
 /** 每个请求的 context，按发出顺序；`capture` 把「这一次回答之前模型看到的形状」留下来。 */
 const sentContexts: Context[] = [];
 
+/**
+ * 正在跑的那一次请求属于哪个会话——窗口断言的比对对象（`prompt` / `birth` 在发起运行之前设好）。
+ *
+ * 它只是这台脚本的记账，不进生产路径：窗口不在 live 半上，外部拿不到它，所以断言只能从端口收到的
+ * 那一份里抓（ADR-0107 的不变量）。
+ */
+let assertSessionId: string | undefined;
+let assertLabel = "";
+
+/**
+ * 步骤 05 的不变量（ADR-0107）：端口收到的那一份的**窗口段** == 同一会话文件此刻的重放投影，逐字段。
+ *
+ * 骨架是开头两条——system prompt 与启动集那条项目指示（这台夹具的 cwd 有 `AGENTS.md`，所以它一定
+ * 在）——窗口从第三条起。system prompt 同时也是账本的第一行（ADR-0108），所以重放投影的开头要
+ * 先摘掉它再与请求里的窗口段比。比对逐字段：`id`、`timestamp`、`arguments` 都在 JSON 里。
+ */
+function checkWindowMatchesReplay(context: Context): void {
+	if (assertSessionId === undefined) return;
+	const replayed = sessionManager.viewOf(sessionManager.open(assertSessionId)).messages;
+	const replayedMessages = replayed[0]?.role === "system" ? replayed.slice(1) : replayed;
+	const received = context.messages;
+	const startup = received[1];
+	const hasStartup =
+		startup !== undefined &&
+		startup.role === "user" &&
+		firstTextOf(startup).includes("ROOT-INSTRUCTION-MARKER");
+	check(
+		`窗口 == 重放投影（${assertLabel}）`,
+		received[0]?.role === "system" && hasStartup && JSON.stringify(received.slice(2)) === JSON.stringify(replayedMessages),
+		JSON.stringify({ received: received.length - 2, replayed: replayedMessages.length }),
+	);
+}
+
 const capture = (message: ReturnType<typeof fakeAssistantMessage>): FakeResponseStep => {
 	return (context) => {
+		checkWindowMatchesReplay(context);
 		sentContexts.push(context);
 		return message;
 	};
@@ -150,18 +183,20 @@ function instructionLines(absJsonl: string): LedgerLine[] {
 		.filter((line) => line.type === "instruction");
 }
 
-const absJsonlOf = (id: string): string => {
-	const abs = agent.fileAbsPathOf(id);
-	if (abs === undefined) throw new Error("the session has no ledger file");
-	return abs;
-};
+const absJsonlOf = (id: string): string => sessionTranscriptPath(id, storeRoot);
 
-const loadedOf = (id: string): string[] => sessionManager.open(id).loadedInstructions;
+const loadedOf = (id: string): string[] => sessionManager.viewOf(sessionManager.open(id)).loadedInstructions;
 
 /** 出生一个会话（只有一次普通回答），随后的事件订阅与 prompt 都针对它。 */
 async function birth(): Promise<string> {
 	fake.setResponses([fakeAssistantMessage("ready")]);
-	return agent.createAndPrompt(root, "会话出生", undefined, SELECTION);
+	// 出生的那条回答是普通消息（不是 `capture` 步），所以这一趟没有可断言的请求；先清掉上一场的记账，
+	// 免得将来把出生也改成 `capture` 时拿着上一条会话的文件去比。
+	assertSessionId = undefined;
+	const id = await agent.createAndPrompt(root, "会话出生", undefined, SELECTION);
+	assertSessionId = id;
+	assertLabel = "会话出生";
+	return id;
 }
 
 async function prompt(
@@ -171,6 +206,8 @@ async function prompt(
 	options: { model?: string; modelId?: string } = {},
 ): Promise<void> {
 	fake.setResponses(responses);
+	assertSessionId = id;
+	assertLabel = text;
 	await agent.prompt(id, text, options);
 }
 
@@ -209,7 +246,7 @@ try {
 			resultIndex >= 0 && reminderIndexes[0] === resultIndex + 1,
 			`result ${resultIndex}, reminders ${JSON.stringify(reminderIndexes)}`,
 		);
-		check("快照 messages 里看不到这条懒加载消息", !agent.snapshot(id).messages.some(nestedInstructionOf));
+		check("快照 messages 里看不到这条懒加载消息", !messagesOf(agent.snapshot(id)).some(nestedInstructionOf));
 		const loadedPaths = eventList.flatMap((event) => (event.type === "instruction_loaded" ? [event.path] : []));
 		check(
 			"instruction_loaded 事件发出且带相对路径（与启动集同一口径）",
@@ -435,12 +472,18 @@ try {
 		fake.setResponses([fakeAssistantMessage("前情摘要")]);
 		await maybeCompact(agent, id, Date.now());
 		const compacted = sessionManager.open(id);
-		const head = compacted.messages[0];
-		check("脚本化的压缩确实发生（视图以摘要开头）", head !== undefined && compactionSummaryOf(head) !== undefined, JSON.stringify(compacted.messages.slice(0, 3).map(firstTextOf)));
+		const compactedView = sessionManager.viewOf(compacted);
+		const head = compactedView.messages[0];
+		// system prompt 是账本第一行、压缩不折叠它（ADR-0108）：摘要排在它之后。
+		check(
+			"脚本化的压缩确实发生（视图以 system、然后摘要开头）",
+			head?.role === "system" && compactionSummaryOf(compactedView.messages[1]!) !== undefined,
+			JSON.stringify(compactedView.messages.slice(0, 3).map(firstTextOf)),
+		);
 		check(
 			"压缩之后懒加载行离开视图、「已加载」为空",
-			compacted.loadedInstructions.length === 0 && compacted.messages.every((message) => !nestedInstructionOf(message)),
-			JSON.stringify(compacted.loadedInstructions),
+			compactedView.loadedInstructions.length === 0 && compactedView.messages.every((message) => !nestedInstructionOf(message)),
+			JSON.stringify(compactedView.loadedInstructions),
 		);
 		await writeFile(join(root, "packages", "web", "CLAUDE.md"), "# web package v2\n\nNEW-WEB-RULE\n", "utf8");
 		await prompt(id, [
@@ -470,14 +513,15 @@ try {
 			capture(toolTurn(fakeToolCall("read", { path: "packages/web/src/a.ts" }, { id: "call-k1" }))),
 			answer(),
 		], "先碰一次这个目录");
-		const birthEntry = agent.snapshot(id).messages.find((message) => message.role === "user" && message.id !== undefined)?.id;
+		const birthEntry = messagesOf(agent.snapshot(id)).find((message) => message.role === "user" && message.id !== undefined)?.id;
 		if (birthEntry === undefined) throw new Error("the birth message did not carry an entry id");
 		agent.branchTo(id, birthEntry, false);
 		const branched = sessionManager.open(id);
+		const branchedView = sessionManager.viewOf(branched);
 		check(
 			"分支之后活跃链上没有那条懒加载行，「已加载」为空",
-			branched.loadedInstructions.length === 0 && branched.messages.every((message) => !nestedInstructionOf(message)),
-			JSON.stringify(branched.loadedInstructions),
+			branchedView.loadedInstructions.length === 0 && branchedView.messages.every((message) => !nestedInstructionOf(message)),
+			JSON.stringify(branchedView.loadedInstructions),
 		);
 		await prompt(id, [
 			capture(toolTurn(fakeToolCall("read", { path: "packages/web/src/a.ts" }, { id: "call-k2" }))),
@@ -490,32 +534,6 @@ try {
 		);
 	}
 
-	// ------------------------------------------------------------------ 12. 非持久会话：同样的合成消息
-	process.stdout.write("非持久会话（不落盘）：合成消息推进袋、无 id、自带时间\n");
-	{
-		const memorySession = inMemorySession(root);
-		const absInstruction = join(root, "packages", "web", "CLAUDE.md");
-		const text = `<system-reminder>\n# Loaded project instructions\n\n### ${absInstruction}\nWEB-PACKAGE-RULE\n</system-reminder>`;
-		sessionManager.recordInstructionLoaded(memorySession, { absPath: absInstruction, text });
-		const message = memorySession.messages[0];
-		check(
-			"非持久会话行为一致：一条无 id 的 user 消息进袋、自带 timestamp、『已加载』跟着装",
-			memorySession.fileCreated === false &&
-				memorySession.messages.length === 1 &&
-				message?.role === "user" &&
-				message.id === undefined &&
-				firstTextOf(message) === text &&
-				typeof message.timestamp === "number" &&
-				Number.isFinite(message.timestamp) &&
-				memorySession.loadedInstructions.length === 1 &&
-				memorySession.loadedInstructions[0] === absInstruction,
-			JSON.stringify({
-				messages: memorySession.messages.length,
-				timestamp: message?.timestamp,
-				loaded: memorySession.loadedInstructions.length,
-			}),
-		);
-	}
 } finally {
 	await rm(root, { recursive: true, force: true });
 	await rm(storeRoot, { recursive: true, force: true });

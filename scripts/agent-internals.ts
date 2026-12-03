@@ -14,8 +14,10 @@ import type {
 	Session,
 	SessionManager,
 	SessionRow,
+	SessionSnapshot,
 	ToolManager,
 } from "@my-agent/domain";
+import { nestedInstructionOf, sessionViewOf } from "@my-agent/domain";
 
 /** `Agent` 里生产不用、只有冒烟要看的那一面。字段名与类里的 private 成员逐字对应。 */
 interface AgentInternals {
@@ -75,6 +77,19 @@ export async function rowOf(agent: Agent, id: string): Promise<SessionRow | unde
 export function approvalsOf(agent: Agent, id: string): Record<string, boolean> {
 	const internals = internalsOf(agent);
 	return internals.approvalsOf(internals.sessionManager.open(id));
+}
+
+/**
+ * 一份快照的那一页行折成的对话消息（ADR-0113：快照以行交付，投影归读者）。
+ *
+ * 与窗口客户端同一条投影：`sessionViewOf(entries, usage)` 再滤掉 system prompt 与懒加载的项目
+ * 指示——两者都是账本里的行、不是对话里的一句（ADR-0108、ADR-0101）。smoke 断言的 `messages`
+ * 从前是快照的字段，现在是这个派生；断言因此与窗口看到的是同一份东西。
+ */
+export function messagesOf(sessionSnapshot: SessionSnapshot): Message[] {
+	return sessionViewOf(sessionSnapshot.entries, sessionSnapshot.usage).messages.filter(
+		(message) => message.role !== "system" && !nestedInstructionOf(message),
+	);
 }
 
 /**

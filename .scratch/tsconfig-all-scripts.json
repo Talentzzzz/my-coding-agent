@@ -1,0 +1,10 @@
+{
+	"extends": "../tsconfig.json",
+	"include": [
+		"../packages/app/src/**/*.ts",
+		"../packages/trigger/src/**/*.ts",
+		"../packages/domain/src/**/*.ts",
+		"../packages/infra/src/**/*.ts",
+		"../scripts/**/*.ts"
+	]
+}

@@ -138,8 +138,9 @@ UI 里做出的变更回到各自簇的文件。每个持有者是**无属性服
 ```bash
 npm run check                  # 对五模块与 web 客户端跑 tsc，加设计 token 审计与分层守卫
 node scripts/smoke-tools.ts    # 工具、会话存储、压缩，不需要供应商密钥
-node scripts/smoke-ledger-view.ts # 会话视图的不变量：袋就是重放（ADR-0035），记录动词的返回视图与 load 逐字段一致；不需要密钥
+node scripts/smoke-ledger-view.ts # 账本与视图的不变量：袋只剩 `{ sessionId, cwd, entries }`、`leafId` 由链尾现算、`usage` 每次由 `usageOf(readEntries)` 现折（ADR-0113），袋的链与文件里叶子的链逐行一致，移叶 / fork / 历史分页（按**行**）/ 分支图对同一份行作答；不需要密钥
 node scripts/smoke-sessions.ts # 会话注册表，不需要供应商密钥
+node scripts/smoke-workspaces.ts # 工作区登记与归档：首次对账、按 id 取行、归档/取消归档；不需要密钥
 node scripts/smoke-prompt-content.ts # 用户输入的内容口径：文本 + 图片进得了账本与请求，REST 的 text / images 解析；不需要密钥
 node scripts/smoke-models.ts   # 导入的模型与无模型占位，不需要密钥
 node scripts/smoke-model-manager.ts # 模型目录对真实 models.json 的往返：读时迁移、写前重读、未知键保留；不需要密钥
@@ -176,7 +177,7 @@ node scripts/smoke-desktop-close.ts # 外壳退出顺序：先关服务器再走
 node scripts/smoke-desktop-observability.ts # 外壳的失败面：子进程与渲染进程死亡、未捕获异常、启动超时；不需要密钥
 ```
 
-`smoke-api` 是唯一**不自带服务器**的一条：先在临时 agent home 上起一台活服务器，`MY_AGENT_URL` 指过去，跑完杀掉。`MY_AGENT_HOME` 指向临时目录，所以它会写的 `models.json` 与它出生的会话都落在那里，不碰机器自己的 agent home：
+`smoke-api` 是唯一**不自带服务器**的一条：先在临时 agent home 上起一台活服务器，`MY_AGENT_URL` 指过去，跑完杀掉。`MY_AGENT_HOME` 指向临时目录，所以它会写的 `models.json` 与它出生的会话都落在那里，不碰机器自己的 agent home。它也是唯一走真 HTTP 面覆盖 `GET /api/sessions/{id}/branch-graph` 的一条（200 带图、未知 id 404），所以这套命令要给它种一行模型再跑：
 
 ```bash
 MY_AGENT_HOME=$(mktemp -d) node packages/app/scripts/serve.ts --workDir . --port 8080 &
@@ -198,7 +199,7 @@ const api: ChatTransport = fake.chatTransport;
 const rows: ModelConfig[] = [{ name: "test", baseUrl: "http://127.0.0.1:1/v1", apiKey: "unused", id: "test-model", contextWindow: 200_000, maxTokens: 8_192 }];
 ```
 
-每次供应商调用一个响应、按顺序，所以一次运行可以按需流式、调工具、失败或卡住。在一个临时目录上构建会话——`session` 由 `createSession(cwd, storeDir)` 交出，存储走自造的 infra 实现注入给 `openAgent`：一只指向临时 home 的 `AgentFileStore`（home JSON 文件族指 home 本身、会话文件对指 `<home>/sessions`；模型行先经 `ModelManager.replaceRows(rows)` 种上）——就像 `scripts/smoke-session.ts` 的 `openSession()` 那样，并抄走它的**坑**：`finally` 里把临时目录和 store 一起删掉，端口永远指向临时 home，否则每次运行都会把会话文件写进本机真正的 agent home。
+每次供应商调用一个响应、按顺序，所以一次运行可以按需流式、调工具、失败或卡住。在一个临时目录上构建会话——`session` 由 `createSession(cwd)` 交出（会话文件落在注入的存储实现自己的 store 里：domain 不传目录、也不问路径，ADR-0110），存储走自造的 infra 实现注入给 `openAgent`：一只指向临时 home 的 `AgentFileStore`（home JSON 文件族指 home 本身、会话文件对指它自己的 `storeDir`；模型行先经 `ModelManager.replaceRows(rows)` 种上）——就像 `scripts/smoke-session.ts` 的 `openSession()` 那样，并抄走它的**坑**：`finally` 里把临时目录和 store 一起删掉，端口永远指向临时 home，否则每次运行都会把会话文件写进本机真正的 agent home。
 
 看一眼真窗口里客户端到底构建了什么（而不是只看一张图），跑 `packages/desktop/scripts/inspect-app`：它进程内启动服务器、加载真客户端，dump 出侧栏、标题、状态行与设置面板的文本，并演练一次会话切换。`--screenshot` 那条路截不到它——见上面的说明。
 

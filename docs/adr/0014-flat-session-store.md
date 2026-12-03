@@ -6,6 +6,10 @@
 「过滤词 `cwd` 必填、缺席即服务器默认目录」；「会话属于哪个项目由它自己快照的字段回答」不变，
 字段名随 0064 改为 `cwd`）。
 
+注记（2026-12-02）：本篇「id **就是**地址」作为**domain 也知道的规则**那一半由
+[0110](0110-session-address-belongs-to-the-implementation.md) 取代——布局不变（仍是 `<id>.jsonl` +
+同 stem 的 `.json`），但 `sessionPath` / `sessionRecordPath` 只住 infra，domain 的端口与袋都只认 id。
+
 ## 决定
 
 1. 会话 store 从「每工作目录一个子目录、文件名 `<ISO 时间戳>_<id>.{json,jsonl}`」改为**一个平目录**：

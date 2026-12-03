@@ -15,13 +15,12 @@ import {
 	createAssistantMessageEventStream,
 	createModel,
 	createSystemMessage,
-	getSystemMessageText,
+	getInitialSystemMessage,
 	type AssistantMessageEventStream,
 	type Context,
 	type Model,
 	type ModelChoice,
 	normalizeThinkingLevel,
-	toToolDeclaration,
 } from "./model-wire.ts";
 import { DEFAULT_MODEL_NAME, isPlaceholderRow, rowOrPlaceholder } from "./model/index.ts";
 import { type ModelPort, type ModelPortRequestOptions } from "./model-port.ts";
@@ -49,24 +48,34 @@ import type {
 	RequestPrefix,
 	Settings,
 	SettingsPatch,
+	BranchGraph,
+	SessionEntry,
 	SessionHistory,
+	SessionLedgerView,
 	SessionPhase,
+	SessionRecord,
 	SessionSnapshot,
 	SessionSubscription,
 	GlobalSubscription,
 	SessionRow,
 	SubscriptionOwner,
 	SnapshotInput,
+	SystemMessage,
 	ThinkingLevel,
-	Tool,
 	ToolCall,
 	ToolCallAnswer,
+	BeforeToolCallResult,
+	ToolDefinition,
+	ToolEventOutlet,
 	ToolResultContent,
+	ToolResultMessage,
 	RunRecoveryOptions,
 	RunStart,
 	Usage,
 	UsageTotals,
 	UserContent,
+	Workspace,
+	WorkspaceRegistry,
 } from "./types.ts";
 import {
 	addUsageSummary,
@@ -94,11 +103,14 @@ import { buildSystemPrompt } from "./systemprompt/index.ts";
 import { InstructionsManager, PROJECT_INSTRUCTION_FILES } from "./instructions/index.ts";
 import { SkillManager } from "./skill/index.ts";
 import { ModelManager } from "./model/index.ts";
+import { WorkspaceManager } from "./workspace/manager.ts";
 import { createSessionState } from "./session-state.ts";
 import {
 	recordedSelectionOf,
 	SessionManager,
 } from "./session/session-manager.ts";
+// 折叠是唯一换掉前缀的一步（ADR-0107）：回调要认出那一行，所以读账本的谓词（行是 domain 的词汇）。
+import { isCompactionEntry, leafIdOf } from "./session/ledger.ts";
 import type { Session, SessionDefaultSetting, SessionGroup } from "./types.ts";
 import type { PendingMessageQueue } from "./queues.ts";
 import {
@@ -181,8 +193,8 @@ type PendingDelivery =
  */
 interface GlobalSubscriptionRecord {
 	sub: GlobalSubscription;
-	/** 这条订阅的目录（已由发起方 `resolvePath`）：首部与增量都按它过滤。 */
-	cwd: string;
+	/** 这条订阅的目录（已由发起方 `resolvePath`）；`undefined` = 不按目录过滤。 */
+	cwd?: string;
 	/**
 	 * 已经见到的、属于 `cwd` 的会话 id。
 	 *
@@ -214,6 +226,21 @@ interface SubscriptionSink {
 	onBaseline(sessionSnapshot: SessionSnapshot): void;
 	/** 冷读取失败（含未知会话），恰好一次；活半不存在失败。此后不再有任何交付。 */
 	onError(error: unknown): void;
+}
+
+/**
+ * `handleToolCalls` 的私有产物：这一批落进账本的结果消息，以及审批有没有把这一批停驻。
+ *
+ * 停驻时 `toolCallResultList` 是空的——整批一条都没跑、一个结果都不写（ADR-0090 决定 3）；循环据此
+ * 把这条空结果交给 `turn_end`，并在取走点之前结束运行。它只是本文件的私有形状，不属于 `Agent` 的
+ * 公开面：{@link ExecutedToolCallBatch} 与 {@link BeforeToolCallResult} 供 `ToolManager` 与编排层
+ * 共用，所以住 types.ts，这一只只在编排层内流动。
+ */
+interface HandleToolCallsResult {
+	/** 这一批落下的工具结果消息；停驻时为空。 */
+	toolCallResultList: ToolResultMessage[];
+	/** 审批停驻了这一批：运行在取走点之前结束，等的答案从任何运行之外抵达（ADR-0090 决定 3）。 */
+	suspendForApproval: boolean;
 }
 
 /**
@@ -252,6 +279,13 @@ export class Agent {
 	 * 任何地方都没有第二份文件副本需要保持同步。见 {@link AgentConfig.modelManager}。
 	 */
 	private readonly modelManager: ModelManager;
+	/**
+	 * 工作区登记的持有者（`workspace.json` / `archive.json`）。
+	 *
+	 * 编排层在出生、fork、删除三个生命周期点上叫它一次：工作区成员跟着会话走，而不是由客户端
+	 * 各自维护。列表读取由门面转发；归档与改名是命令，经 controller 到达这里。
+	 */
+	private readonly workspaceManager: WorkspaceManager;
 
 	private readonly toolManager: ToolManager;
 	/**
@@ -271,9 +305,10 @@ export class Agent {
 	 */
 	private readonly instructionsManager: InstructionsManager;
 	/**
-	 * 一次请求之前的上下文阶梯（ADR-0037）：触发、截短、清空、折叠与它们的记录动词都在这里。
+	 * 一次请求之前的上下文阶梯（ADR-0037）：触发、截短、清空、折叠，以及每一步「记哪一行」的决定。
 	 *
-	 * 无属性服务（ADR-0006）：构造只收端口，每次调用收视图；编排层只提供摘要回调与事件出口。
+	 * 无属性服务（ADR-0006）：构造只收端口，每次调用收视图；编排层只提供摘要回调、落账回调与事件
+	 * 出口（ADR-0106）。
 	 */
 	private readonly contextManager: ContextManager;
 	/**
@@ -318,6 +353,7 @@ export class Agent {
 	constructor(agentConfig: AgentConfig) {
 		this.sessionManager = agentConfig.sessionManager;
 		this.modelManager = agentConfig.modelManager;
+		this.workspaceManager = new WorkspaceManager({ agentRepository: agentConfig.agentRepository });
 		this.toolManager = agentConfig.toolManager;
 		this.contextManager = agentConfig.contextManager;
 		this.skillManager = new SkillManager(agentConfig.agentRepository);
@@ -337,7 +373,8 @@ export class Agent {
 	 */
 	private approvalsOf(session: Session): Record<string, boolean> {
 		return resolveSettings(
-			session,
+			this.sessionManager.recordOf(session),
+			session.entries,
 			this.toolManager.toolDefaults(),
 			{ rows: this.modelManager.getModelConfigList() },
 			this.sessionManager.sessionDefaults(),
@@ -350,10 +387,10 @@ export class Agent {
 	 *
 	 * `Date.now()` 不够：同一毫秒内排队的两条消息会无法区分，其中一条的 echo 会被误认成另一条。从
 	 * 账本推导而不是持有计数器，所以重启——会忘掉所有计数器——也仍然发不出已有消息占用的戳：文件里
-	 * 最新的消息时间戳就是下限（袋的 `lastStamp`，ADR-0035）。
+	 * 最新的消息时间戳就是下限（视图的 `lastStamp`，每次现算）。
 	 */
 	private nextStamp(session: Session): number {
-		return Math.max(Date.now(), session.lastStamp + 1);
+		return Math.max(Date.now(), this.sessionManager.viewOf(session).lastStamp + 1);
 	}
 
 	/**
@@ -366,11 +403,16 @@ export class Agent {
 	 * 袋是参数而不是状态的字段（ADR-0013）：run 带着它在开头打开的那个，命令带着它为调用长度打开的
 	 * 那个，两者都不在调用之间留存。
 	 */
-	private projectionOf(sessionState: SessionState, session: Session, options?: { historyTailLimit?: number }): SessionSnapshot {
+	private projectionOf(
+		sessionState: SessionState,
+		session: Session,
+		options?: { historyTailLimit?: number },
+	): SessionSnapshot {
 		// 两半组合出的有效视图，本次投影用完即丢。与冷读、运行入口共用同一个组合（`resolveSettings`），
 		// 所以窗口帧、REST 读取与下一次运行不可能各执一词。
 		const resolved = resolveSettings(
-			session,
+			this.sessionManager.recordOf(session),
+			session.entries,
 			this.toolManager.toolDefaults(),
 			{ rows: this.modelManager.getModelConfigList() },
 			this.sessionManager.sessionDefaults(),
@@ -382,16 +424,14 @@ export class Agent {
 		// `danglingApprovals`，与 `pendingApprovals(id)` 同源。
 		//
 		// 问题集只属于**本进程内真正停在闸门上、且已经安顿的运行**（ADR-0070）：冷启动或中断留下的
-		// 悬空调用不在此列，它们点亮的是 `resumable`，由「继续」重新过闸门。运行在飞时（包括挂起那一
-		// 拍还在落盘的 turn_end）也不读，那是一个正在落地的结果，不是等人的问题。
+		// 悬空调用不在此列，「继续」由客户端从消息尾部现算（`resumableOf`，ADR-0113）。运行在飞时（包括
+		// 挂起那一拍还在落盘的 turn_end）也不读，那是一个正在落地的结果，不是等人的问题。
 		const pendingApprovals =
 			sessionState.suspended && sessionState.activeRun === undefined ? this.danglingApprovals(session) : [];
-		// 继续只在没有运行在飞时成立；挂起的运行也留下可继续的尾巴，但界面用审批表非空让它让位。
-		const resumable = sessionState.activeRun === undefined && resumableOf(session.messages);
 		return sessionSnapshot({
 			sessionManager: this.sessionManager,
 			session,
-			cwd: session.settings.cwd,
+			cwd: session.cwd,
 			// run 自己的模型就是请求发出时用的那个，计量测的是答案真正针对的窗口。空闲的 session 没有
 			// run 可问，所以在这里从组合出的行现建——和所有其他读者用的组合相同（ADR-0013），这也是
 			// 没有一份会过期的种子副本的原因。
@@ -404,7 +444,6 @@ export class Agent {
 			queued: sessionState.followUpQueue.previews(),
 			retryAttempt: sessionState.retryAttempt,
 			pendingApprovals,
-			resumable,
 		});
 	}
 
@@ -449,16 +488,22 @@ export class Agent {
 	 * ADR-0080、ADR-0093），排队消息在各自的取走点写（ADR-0002），assistant 与 toolResult 由 run 的 `message_end`
 	 * 事件写下（`handleEvent`，ADR-0083）——所以跟随 `entry_appended` 的 listener 看到的是完整的对话，
 	 * 而不只是引擎那一半。它也是写入边界：账本保留的 tool result 版本在这里一次性决定。
+	 *
+	 * `messages` 是这次运行的窗口（ADR-0107）：先落账、成功后把**被盖了行地址的那个对象**推进窗口尾。
+	 * `finalizeToolResult` 可能换出一个新对象（归档 / 硬截断），所以推进去的是递给 `appendMessage` 的那
+	 * 一份，而不是调用方手里那份；写盘抛错时窗口不动。
 	 */
-	private appendMessageEntry(session: Session, message: Message): void {
+	private appendMessageEntry(session: Session, message: Message, messages?: Message[]): void {
 		// 在已有后继的消息处追加是一条*新的*备选分支，而不是它末尾的延续——回退再问一次就是这样。树
 		// 在那里多了一个分支点，所以要告诉窗口叶子在哪，和移动分支的做法一样：它们的分支点来自快照，
 		// 而这次追加改变了它们。
-		// 分支裁决随追加收据（ADR-0035）：infra 在落账前按当前叶子已有的孩子数（leaf 记录也算）
-		// 回答 `branched`——原始子节点数，所以代价是多发一帧没有额外分支点的完整快照，无害。
-		const receipt = this.sessionManager.appendMessage(session, this.finalizeToolResult(session, message));
+		// 分支裁决随追加收据（ADR-0106）：端口在闸内按**文件里**当前叶子的孩子数（leaf 记录也算）回答
+		// `branched`——原始子节点数，所以代价是多发一帧没有额外分支点的完整快照，无害。
+		const finalized = this.finalizeToolResult(session, message);
+		const receipt = this.sessionManager.appendMessage(session, finalized);
+		messages?.push(finalized);
 		const sessionId = session.sessionId;
-		if (receipt.branched) this.publishEvent(sessionId, { type: "branch_changed", leafId: receipt.id });
+		if (receipt.branched) this.publishEvent(sessionId, { type: "branch_changed" });
 		this.publishEvent(sessionId, {
 			type: "entry_appended",
 			entryId: receipt.id,
@@ -493,10 +538,11 @@ export class Agent {
 
 	/** 告诉订阅者现在这个 session 长什么样，从调用方持有的 sessionState 半与记录读出。 */
 	private publishState(sessionState: SessionState, session: Session): void {
+		// 状态帧只带走量 / 阶段 / 队列那几个数（见 `frame.status`），分支图在这里现算没有读者。
 		const snapshot = this.projectionOf(sessionState, session);
 		const sessionId = session.sessionId;
 		// 行的活字段与任何观看者无关：无人在看时一个会话的行也照样更新。
-		this.publishRow({ id: sessionId, phase: snapshot.phase, resumable: snapshot.resumable });
+		this.publishRow({ id: sessionId, phase: snapshot.phase });
 		const records = this.sessionSubscriberMap.get(sessionId);
 		if (records === undefined) return;
 		for (const record of [...records.values()]) this.deliverToSessionRecord(record, { kind: "state", snapshot });
@@ -816,7 +862,7 @@ export class Agent {
 				// 完整行自带 `cwd`：它到得比增量早，也正是名单增长的地方。增量只带变化的字段，
 				// 所以它是否属于这条订阅由名单回答。
 				if (row.cwd !== undefined) {
-					if (row.cwd !== globalSubscriptionRecord.cwd) {
+					if (globalSubscriptionRecord.cwd !== undefined && row.cwd !== globalSubscriptionRecord.cwd) {
 						globalSubscriptionRecord.sessionIds.delete(row.id);
 						return;
 					}
@@ -891,8 +937,8 @@ export class Agent {
 	 * 这里只做一件事：把活半叠上去。同一份分组不在编排层再算一遍。
 	 *
 	 * 与 {@link SessionSnapshot} 同一个模式（ADR-0027）：冷半是一次目录扫描（身份、title、
-	 * modifyTime、resumable 标记），活半为每个活会话从那份 live 半现叠——这正是让一行
-	 * 能说"运行中"的原因，这个事实只存在于流内，磁盘上没有。
+	 * modifyTime），活半为每个活会话从那份 live 半现叠——这正是让一行能说"运行中"的原因，这个事实
+	 * 只存在于流内，磁盘上没有。可继续与否不在行上（ADR-0113）：它由客户端从消息尾部现算。
 	 */
 	async getSessionGroupList(cwd: string, signal?: AbortSignal): Promise<SessionGroup[]> {
 		const groups = await this.sessionManager.getSessionGroupList(cwd, signal);
@@ -929,8 +975,9 @@ export class Agent {
 	 */
 	private withLiveFields(sessionRow: SessionRow): SessionRow {
 		if (!this.hasSessionState(sessionRow.id)) return sessionRow;
+		// 这里只要阶段；每一行都去读一遍 JSONL 拼分支图，代价与这一行无关。
 		const snapshot = this.snapshot(sessionRow.id);
-		return { ...sessionRow, phase: snapshot.phase, resumable: snapshot.resumable };
+		return { ...sessionRow, phase: snapshot.phase };
 	}
 
 	/**
@@ -948,6 +995,13 @@ export class Agent {
 			return;
 		}
 		if (agentSessionEvent.type !== "entry_appended" || agentSessionEvent.kind !== "message") return;
+		// 工作区的「最近活动」跟着会话的消息走。写失败只影响排序里的那一格，不该让一次已经落账
+		// 的运行失败，所以吞掉；下一次成员变更会把它推平。
+		try {
+			this.workspaceManager.touchSession(sessionId);
+		} catch {
+			// 见上。
+		}
 		this.publishRow({
 			id: sessionId,
 			...(agentSessionEvent.at === undefined ? {} : { modifyTime: agentSessionEvent.at }),
@@ -972,7 +1026,7 @@ export class Agent {
 	private finalizeToolResult(session: Session, message: Message): Message {
 		if (message.role !== "toolResult") return message;
 		const spilled = this.contextManager.spillIfOversized({
-			cwd: session.settings.cwd,
+			cwd: session.cwd,
 			sessionId: session.sessionId,
 			toolName: message.toolName,
 			toolCallId: message.toolCallId,
@@ -1058,15 +1112,13 @@ export class Agent {
 	 * 会话历史的一页：`before`（上一页最早一条的 entry id，或 baseline `history.oldestEntryId`）
 	 * 所在链上严格在它之前的原始消息，旧→新，最多 `limit` 条。
 	 *
-	 * 原始链读法经端口直达（`loadHistoryPage`）：切口之前的历史与被清空的 tool result 按文件里写下
-	 * 的原样交付——这是历史浏览的语义，不是发请求的语义。分支由游标自己携带（它落在哪条链上，页就
-	 * 沿哪条链走），不需要单独指名。未知会话 404（`UnknownSessionError`）；未知游标以
+	 * 原始链读法经会话服务（`SessionManager.getHistoryPage`）：切口之前的历史与被清空的 tool result
+	 * 按文件里写下的原样交付——这是历史浏览的语义，不是发请求的语义。分支由游标自己携带（它落在哪条
+	 * 链上，页就沿哪条链走），不需要单独指名。未知会话 404（`UnknownSessionError`）；未知游标以
 	 * `Entry <id> not found` 拒绝，传输层把它应答成 400。
 	 */
 	sessionHistoryPage(id: string, before: string, limit: number): SessionHistory {
-		const absJsonl = this.sessionManager.getSessionFilePathById(id);
-		if (absJsonl === undefined) throw new UnknownSessionError(id);
-		return this.agentRepository.loadHistoryPage(absJsonl, { before, limit });
+		return this.sessionManager.getHistoryPage(this.sessionManager.open(id), before, limit);
 	}
 
 	/**
@@ -1082,17 +1134,24 @@ export class Agent {
 	}
 
 	/**
-	 * 把一个会话的一个分支复制成源会话旁边的一个新会话，报出新 id。
+	 * 把一个会话的一个分支复制成一份新的会话文件对，报出新 id。
 	 *
-	 * 先定位源，然后只读：它的文件不动，它自己的 leaf 不移，本进程正在运行的会话也从它正在写的文件
-	 * 上 fork，所以没有 hold 被打扰，活跃轮次保住它原本在写的东西。两个新文件在本函数返回之前同步
-	 * 写完，所以交回去的 id 在调用方拿到它时就可以打开。什么都不注册：没人持有的 fork 没有 live 半
-	 * 可留，它的第一次触碰会给自己一个。
+	 * 先核查源存在，然后只读：它的文件不动，它自己的 leaf 不移，本进程正在运行的会话也从它正在写的
+	 * 文件上 fork，所以没有 hold 被打扰，活跃轮次保住它原本在写的东西。新文件落在哪是新 id 在存储
+	 * 实现里的布局（ADR-0110）。两个新文件在本函数返回之前同步写完，所以交回去的 id 在调用方拿到它
+	 * 时就可以打开。什么都不注册：没人持有的 fork 没有 live 半可留，它的第一次触碰会给自己一个。
 	 */
 	forkFrom(sourceId: string, entryId: string | null): string {
-		const absSourcePath = this.sessionManager.getSessionFilePathById(sourceId);
-		if (absSourcePath === undefined) throw new Error(`Unknown session: ${sourceId}`);
-		return this.sessionManager.forkFrom(absSourcePath, entryId).sessionId;
+		if (!this.sessionManager.hasSession(sourceId)) throw new Error(`Unknown session: ${sourceId}`);
+		const cwd = this.sessionManager.recordOf(this.sessionManager.open(sourceId)).cwd;
+		const sessionId = this.sessionManager.forkFrom(sourceId, entryId);
+		try {
+			this.workspaceManager.rememberSession(cwd, sessionId);
+		} catch {
+			// fork 的两个文件已经落盘，删除它们只为了让一次列表写入失败也把会话丢掉，代价更差；
+			// 登记的悬空由第一次列表对账把文件收养回来。
+		}
+		return sessionId;
 	}
 
 	/**
@@ -1136,6 +1195,10 @@ export class Agent {
 			throw new Error(`Unknown mode: ${mode}`);
 		}
 		const session = this.sessionManager.createSession(cwd, mode, modelSelection);
+		// 登记先于落盘：写入失败时盘上还没有会话，错误从出生请求原样出去；登记成功之后才让运行
+		// 把第一条消息写成文件对。工作区因此不会出现「登记里有、盘上没有」的出生半成品（进程在
+		// 两者之间死掉留下的那一拍由第一次列表对账收掉）。
+		this.workspaceManager.rememberSession(cwd, session.sessionId);
 		const sessionState = await this.assembleSessionState({ session });
 		try {
 			const message = this.userMessageOf(session, userContent);
@@ -1145,6 +1208,11 @@ export class Agent {
 			await this.startRun(sessionState, session, { prompt: message });
 		} catch (error) {
 			this.sessionStateMap.delete(session.sessionId);
+			try {
+				this.workspaceManager.forgetSession(session.sessionId);
+			} catch {
+				// 出生失败的收尾不该盖住真正的原因；悬空的 id 由下一次列表对账摘掉。
+			}
 			throw error;
 		}
 		return session.sessionId;
@@ -1190,7 +1258,7 @@ export class Agent {
 	 * 这是表唯一的无条件出口，唯一的另一个删除者是运行自己的结束路径（空闲袋随运行出表）。
 	 */
 	async deleteSessionBySessionId(id: string): Promise<void> {
-		const onDisk = this.sessionManager.getSessionFilePathById(id) !== undefined;
+		const onDisk = this.sessionManager.hasSession(id);
 		if (!onDisk) {
 			if (this.sessionStateMap.delete(id)) return;
 			throw new UnknownSessionError(id);
@@ -1203,18 +1271,21 @@ export class Agent {
 		}
 		// ② 闸内删文件对。
 		await this.sessionManager.remove(id);
-		// ③ 出表。
+		// ③ 出表，并从两份工作区登记里摘掉这个 id（登记只是列表事实，删除已经落地，摘不掉
+		// 的 id 由下一次列表对账清掉）。
 		this.sessionStateMap.delete(id);
+		this.workspaceManager.forgetSession(id);
 	}
 
 	/**
-	 * 本会话 会话记录 所在的文件，还没有文件时为 `undefined`。
+	 * 这个 id 是否指名牌上已有文件的会话。
 	 *
 	 * 会话随第一条消息出生（ADR-0021），所以盘上没有文件的 id 就是本进程不知道的 id——这里的回答
-	 * 只是 store 自己的查找。纯数据，不重放；fork 自己找源，从不经过这里。
+	 * 只是 store 自己的存在性检查，文件叫什么、放在哪不归 domain（ADR-0110）。纯数据，不重放；fork
+	 * 自己找源，从不经过这里。
 	 */
-	fileAbsPathOf(id: string): string | undefined {
-		return this.sessionManager.getSessionFilePathById(id);
+	hasSession(id: string): boolean {
+		return this.sessionManager.hasSession(id);
 	}
 
 	/**
@@ -1349,9 +1420,58 @@ export class Agent {
 	 * 目录是必填的：客户端说它正在看哪个项目，服务端只答那一份。活字段在出口处统一现叠，
 	 * 所以调用方拿到的「行」只有一种形态。
 	 */
-	async getSessionRowList(cwd: string, signal?: AbortSignal): Promise<SessionRow[]> {
+	async getSessionRowList(cwd?: string, signal?: AbortSignal): Promise<SessionRow[]> {
 		const scanned = await this.sessionManager.getSessionRowList(cwd, signal);
 		return scanned.map((sessionRow) => this.withLiveFields(sessionRow));
+	}
+
+	// ---------------------------------------------------------------------------- 工作区登记
+	//
+	// 侧栏的列表不再是「当前项目的会话」，而是「这台机器登记了哪些工作区、每个工作区有哪些会话」。
+	// 登记住 `workspace.json` / `archive.json`，会话文件不动：归档只是把 id 从活动名单挪到归档
+	// 名单。客户端先取登记，再按名单里的 id 批量要行——两步都在下面这几个方法上。
+
+	/** 活动工作区登记（`workspace.json` 的形状，含成员对账）。 */
+	async getWorkspaceRegistry(): Promise<WorkspaceRegistry> {
+		return this.workspaceManager.getRegistry();
+	}
+
+	/** 归档工作区登记（`archive.json` 的形状）：同一个目录可能同时出现在两份里。 */
+	async getArchivedWorkspaceRegistry(): Promise<WorkspaceRegistry> {
+		return this.workspaceManager.getArchiveRegistry();
+	}
+
+	/** 按登记里的 id 批量取行：缺席的 id 跳过，顺序照名单。 */
+	async getSessionRowListByIds(sessionIds: readonly string[], signal?: AbortSignal): Promise<SessionRow[]> {
+		const scanned = await this.sessionManager.getSessionRowListByIds(sessionIds, signal);
+		return scanned.map((sessionRow) => this.withLiveFields(sessionRow));
+	}
+
+	/**
+	 * 把一个目录加进工作区列表：目录必须已经存在（ADR-0068），程序不建它。
+	 *
+	 * 与出生不同，这里不铸会话：空工作区是合法的列表条目，第一条消息到来时才诞生会话。
+	 */
+	async registerWorkspace(pathInput: string): Promise<Workspace> {
+		return this.workspaceManager.registerWorkspace(pathInput);
+	}
+
+	/** 给工作区换显示名；未知 id 以 {@link UnknownWorkspaceError} 拒绝（传输层映射 404）。 */
+	renameWorkspace(workspaceId: string, title: string): Workspace {
+		return this.workspaceManager.renameWorkspace(workspaceId, title);
+	}
+
+	/**
+	 * 归档一个会话：从活动列表移进归档列表。会话文件与活半都不动，所以它仍可按 id 打开；
+	 * 未知 id 在到达这里之前由 controller 以 {@link UnknownSessionError} 拒绝。
+	 */
+	archiveSession(sessionId: string): void {
+		this.workspaceManager.archiveSession(sessionId);
+	}
+
+	/** 取消归档：从归档列表移回活动列表的原工作区。 */
+	unarchiveSession(sessionId: string): void {
+		this.workspaceManager.unarchiveSession(sessionId);
 	}
 
 	// ---------------------------------------------------------------------------- 读取面
@@ -1370,6 +1490,17 @@ export class Agent {
 	snapshot(id: string, options?: { historyTailLimit?: number }): SessionSnapshot {
 		const session = this.sessionManager.open(id);
 		return this.projectionOf(this.sessionStateMap.get(id) ?? this.sessionStateOf(session), session, options);
+	}
+
+	/**
+	 * 这个会话的分支图：整棵树的 user 消息与离开活跃链的那些路（{@link BranchGraph}）。
+	 *
+	 * 不在快照里（ADR-0113）：它要整份 `.jsonl`，而打开会话的人多半从不开分支页。窗口在点开分支页
+	 * 时经 `GET /api/sessions/{id}/branch-graph` 单独要一份，打开会话本身不再为它读一遍文件。
+	 * 未知 id 沿 `open` 抛 {@link UnknownSessionError}。
+	 */
+	getBranchGraph(id: string): BranchGraph {
+		return this.sessionManager.getBranchGraph(this.sessionManager.open(id));
 	}
 
 	// ---------------------------------------------------------------------------- 运行生命周期
@@ -1535,7 +1666,8 @@ export class Agent {
 		// —— 同步准备：设置只在这里读一次（ADR-0069）。模型放进 live 槽位——循环与栈外快照都从
 		// 那里读（ADR-0071），不再作为入参旅行；其余派生只服务 prompt 的折叠，折叠完就丢。——
 		const settings = resolveSettings(
-			session,
+			this.sessionManager.recordOf(session),
+			session.entries,
 			this.toolManager.toolDefaults(),
 			{ rows: this.modelManager.getModelConfigList() },
 			this.sessionManager.sessionDefaults(),
@@ -1549,12 +1681,13 @@ export class Agent {
 		// 声明过的工具（「模型被告知什么与它可以运行什么」从同一个对象作答）。
 		const toolFace = this.activeToolsOf(settings);
 
+		// 这次运行的请求窗口（ADR-0081、ADR-0107）：恢复遍跑完、确定要发请求之后由
+		// `prepareContext` 折出来。声明的范围包住整个 `try`，因为失败路径也要把合成的失败消息推进
+		// 窗口——窗口可能还没出生（恢复遍就失败 / abort），所以它是可选的。
+		let context: Context | undefined;
+
 		try {
 			await this.handleEvent(sessionState, session, { type: "agent_start" });
-
-			// 选择记录：只对已有账本的会话归一化 wire id/level。出生会话的选择由 createSession 写成
-			// 快照，此刻还无法按 id 重放（文件在写入之前不存在）。
-			if (session.fileCreated) this.recordSelection(session, settings.model.config, settings.model.thinkingLevel);
 
 			// —— 起点的兑现（ADR-0079、ADR-0080、ADR-0093、ADR-0095）：先把账本尾部收干净，再折请求窗口，
 			// 最后写起点消息并进循环。恢复遍排在折叠之前：它要跑的是工具，只需要声明面与账本尾部，
@@ -1571,29 +1704,28 @@ export class Agent {
 						? { resume: true }
 						: { answers: start.answers };
 			// 账本是这次运行的写目标（ADR-0084）：就是入口打开的这一只，不按 id 重开——副本写不到 leaf
-			// 与出生标记上，`persist: false` 的会话更没有文件可开（ADR-0076）。
-			// 恢复遍扫账本尾部（`session.messages`，稍后折出的窗口里就是这一只数组，ADR-0081）；并发的
-			// 输入进的是队列，不是账本。
-			const dangling = danglingToolCallsOf(session.messages);
+			// 上，也带不走这次运行新挑的选择（ADR-0076）。
+			// 恢复遍扫账本尾部（`session.entries` 的现算中间产物；并发的输入进的是队列，不是账本）。
+			const dangling = danglingToolCallsOf(this.sessionManager.viewOf(session).messages);
 			if (dangling.length > 0) {
 				// 恢复遍收这次运行的起点与那几样事实：声明面、cwd、审批映射、signal 与事件出口都由这里
 				// 一样一个实参递进工具服务（ADR-0082、ADR-0083、ADR-0089），恢复机件本身不再认会话。
 				const recovered = await this.toolManager.recoverPendingToolCalls(
 					dangling,
 					recovery,
-					toolFace.declared,
-					session.settings.cwd,
+					toolFace.definitions,
+					session.cwd,
 					this.approvalsOf(this.sessionManager.open(session.sessionId)),
 					signal,
 					sessionState,
 					session,
 					// 事件出口就是 `this.handleEvent` 本身：它是类字段上的箭头函数，`this` 在构造时
-					// 已绑定，工具服务裸调用也不会丢接收者（ADR-0083）。
+					// 已绑定，工具服务裸调用也不会丢接收者（ADR-0083）。它**不带窗口**：恢复遍排在窗口
+					// 诞生之前，它写下的行由紧接的 `prepareContext` 那次出生投影带进窗口（ADR-0107）。
 					this.handleEvent,
 				);
-				// 恢复出的工具结果在 `handleEvent` 的 `message_end` 里写进账本，`adoptAppend` 那一下也
-				// 推进了账本投影；稍后折出的窗口读的就是这一只数组（ADR-0081），所以这里不收集它们——
-				// 没有人读运行的产出（ADR-0085）。
+				// 恢复出的工具结果在 `handleEvent` 的 `message_end` 里写进账本（袋随之推进）；稍后折出的
+				// 请求窗口会把它们一并投影进来，所以这里不收集它们——没有人读运行的产出（ADR-0085）。
 				if (recovered.suspended === true) {
 					// 恢复遍只在纯「继续」且仍有受闸调用时整批停驻（ADR-0090 决定 3 / 4）：`RunStart`
 					// 保证这次运行没有任何 grant——带答案的恢复只走否决 / 半套答案整批关闭 / 整批执行
@@ -1608,16 +1740,35 @@ export class Agent {
 			}
 
 			// —— 请求窗口（ADR-0081、ADR-0095）：到这里才折——恢复遍没有停驻，这次运行会走进循环发请求。
-			// 技能收集、项目指示、整轮固定的 system prompt 在这里收一次。运行消息原样进账本与上下文：
-			// 点名只写进 system prompt 的强指令，不改用户说的话。被提示的运行也要它，所以折叠仍在写之前。
+			// system prompt 已经由账本带来的就原样用它；没有的（会话的第一次运行）刚由这里拼好，要在
+			// 起点消息之前写成账本的第一行（ADR-0108）。运行的整轮冻结值（system、工具定义）随之定下。
 			const prepared = await this.prepareContext(session, start.prompt, toolFace, settings);
-			const context = prepared.context;
+			context = prepared.context;
+			// system prompt 是窗口的第一个元素，也是会话的第一行账：出生时落盘，此后从账本读（ADR-0108）。
+			// 只有窗口里还没有它的时候才会拼出一条（`prepareContext`），而窗口有没有它取决于账本里有没有
+			// 行：空链（这次运行就是出生，或 resetLeaf 之后的新根）由这一次追加写成第一行；已经有行却
+			// 没有 system 行的会话（本次变更之前写下的老文件）只把它补进窗口最前、不落账——它的账本里
+			// 没有 system 行，也不该为每一条旧会话改写文件。
+			if (prepared.systemMessage !== undefined) {
+				if (session.entries.length === 0) {
+					try {
+						this.appendMessageEntry(session, prepared.systemMessage, context.messages);
+					} catch (error) {
+						// 会话的出生写入失败：没有可报告的运行，合成一条 assistant 错误消息反而会把这次
+						// 失败的出生写成一条以 assistant 开头的会话（ADR-0066）。与起点消息的失败同一条出口。
+						this.publishFailure(session.sessionId, messageOf(error));
+						throw new InputWriteError(error);
+					}
+				} else {
+					context.messages.unshift(prepared.systemMessage);
+				}
+			}
 			// 起点消息就是入口递进来的那条（点名不再改写它）；带答案的恢复与「继续」一个字都不写
 			// （ADR-0079、ADR-0080）。
 			const message = prepared.prompt;
 			if (message !== undefined) {
 				try {
-					this.appendMessageEntry(session, message);
+					this.appendMessageEntry(session, message, context.messages);
 				} catch (error) {
 					// 第一条消息都没能落盘：这次运行没有任何账本可报告，合成一条 assistant 错误消息反而会把
 					// 失败的出生写成一条以 assistant 开头的会话（ADR-0066）。发布失败帧（若有人看着）后原样
@@ -1629,16 +1780,21 @@ export class Agent {
 				await this.handleEvent(sessionState, session, { type: "message_end", message });
 			}
 
+			// 选择记录：把本次运行所用的选择在快照上归一化（wire id 与规范化的档位）。放在第一次写入
+			// 之后——出生会话的 `.json` 此刻才存在，`recordSelection` 按 id 重放它、与盘上的基线比较；
+			// 出生时随 `createSession` 铸下的选择通常已经一致，这一步是空操作（ADR-0069）。
+			this.recordSelection(session, settings.model.config, settings.model.thinkingLevel);
+
 			await this.runLoop(sessionState, session, context, prepared.instructions);
 		} catch (error) {
-			// 出生写入失败（InputWriteError），或一个还没出生、也没有账本的会话在别处失败：没有可
-			// 报告的运行——合成一条 assistant 错误消息反而会把这次失败的出生写成会话（ADR-0066）。
-			// 原样穿出去，由调用方知道这条请求没被受理。
-			if (error instanceof InputWriteError || (session.persist && !session.fileCreated)) throw error;
+			// 出生写入失败（InputWriteError），或一次还没有任何账本行的会话在别处失败：没有可报告的
+			// 运行——合成一条 assistant 错误消息反而会把这次失败的出生写成会话（ADR-0066）。原样穿
+			// 出去，由调用方知道这条请求没被受理。
+			if (error instanceof InputWriteError || session.entries.length === 0) throw error;
 			// 引擎自身错误编码之外的一次抛出——引擎里的 bug，或逃出了自己处理的落盘——仍以完整的
 			// 事件流浮现，让订阅者看到终态。
 			try {
-				await this.handleRunFailure(sessionState, session, model, error, signal.aborted);
+				await this.handleRunFailure(sessionState, session, model, error, signal.aborted, context?.messages);
 			} catch (reportError) {
 				// 报告失败的那条路（落盘）也坏了：死因写不进盘，就只剩不落盘的一帧能说。说原始错误——
 				// 那才是运行死于其上的东西，`reportError` 只是它没能被写下来的原因。
@@ -1660,17 +1816,13 @@ export class Agent {
 			// 状态而不是一次泄漏的原因。其余读数保持运行结束时的样子——被挂起运行的标志说的是会话
 			// 在停驻，清掉它是恢复运行或弃置清扫的事，不是结束路径的。
 			sessionState.model = undefined;
-			// 快照的显示缓存跟随账本尾部的实际状态：挂起、中断与失败都留下可继续的尾巴，自然收尾
-			// 写 false（ADR-0070）。从账本现算而不是照抄 `sessionState.suspended`，因为 abort 之后运行已经
-			// 停下、账本却仍留着没跑完的尾巴。
-			this.sessionManager.setResumable(session, resumableOf(session.messages));
 			// `finishRun` 之后运行不再在飞，所以这是第一个无物在飞的时刻，不在这里发布就永远没人报告它。
 			// 它与下面的清扫都放在 `finally` 里而不是结果之后，因为运行的两种结束走的是两条路：正常结束
 			// 直接落到这里，而自己的失败处理 reject 了——报告失败的那个落盘恰恰就是坏掉的那个——的运行
 			// 以 rejection 的形态抵达这里，放在结果之后的发布会恰好被最需要那一帧的运行跳过。
-			// 只有已经出生的会话有状态可发布：失败的出生没有账本、也没有一行，发布它只会在侧栏
-			// 留下一只幻影行（ADR-0066）。
-			if (session.fileCreated) this.publishState(sessionState, session);
+			// 失败的出生也照样发布：没有账本、也没有一行的会话在侧栏没有行可更新，这一帧的增量字段
+			// 对未知 id 是操作；有订阅者时才可能被看见，而失败的出生还没有 id 递出去（ADR-0066）。
+			this.publishState(sessionState, session);
 			// 空闲且没有后继的 live 半随运行一起出表。live 半是可重建的缓存（ADR-0013）：队列已排空、
 			// 运行已安顿、partial 与重试读数在下一个 `startRun` 开头清零，下一次运行装配一份新的，
 			// 什么都不丢。两类 live 半留住：停驻在审批闸门的——它的队列与悬空调用等恢复运行来排空；
@@ -1687,37 +1839,69 @@ export class Agent {
 	 * 一次运行的请求窗口：确定这次运行要发请求之后折一次，整轮固定（ADR-0069、ADR-0081、ADR-0095）。
 	 *
 	 * 「确定」的意思是恢复遍已经跑完、没有停驻（{@link Agent.startRun}）：被停驻的运行一个请求都不发，
-	 * 所以它的技能、项目指示与 system prompt 一笔都不用读。三样准备在这里收拢，各自的「读一次」都只到
-	 * 这次运行为止：
+	 * 所以它的项目指示与技能一笔都不用读。三样准备在这里收拢，各自的「读一次」都只到这次运行为止：
 	 *
-	 * - **技能**：收集一次，折出清单段（填 system prompt）与这次运行点名的名字表（给 system prompt
-	 *   末尾那句「先 read 再动手」的强指令）。点名不是装载——运行 prompt 一个字节都不改写，正文由
-	 *   模型按清单里的路径用 `read` 取（{@link SkillManager.skillsForRun}）。
+	 * - **system prompt**：不再每次运行从代码里拼（ADR-0108）。会话第一次运行时由这里拼一次，由入口
+	 *   写成账本的第一行（`appendMessageEntry`）；此后每次运行从账本读出同一个对象——同一段文本跨运行
+	 *   逐字节相同，prompt 缓存才有东西可命中。账本里没有 system 行的老会话（本次变更之前写的文件）
+	 *   无处可插，退回旧行为：这次运行在内存里补一条，不落账。
 	 * - **项目指示**：那一族文件是工作目录的事实，读一次、折成请求开头的那条 user 消息的正文
 	 *   （{@link InstructionsManager.instructionsForRun}），随窗口一起交给循环——它不进 system
-	 *   prompt，也不进账本（ADR-0096）。
-	 * - **system prompt**：由工具面与审批集拼成，两样都来自入口读的那一份设置；运行期间再挪
-	 *   它们，下一次运行才生效（ADR-0069）。
+	 *   prompt，也不进账本（ADR-0096）。它每次运行都收：冻结的是 system 与工具面，不是它。
+	 * - **技能**：只在真的要拼 system prompt 时才收集——它的清单段与点名指令只喂 prompt；prompt 已经
+	 *   在账本里时，收集它没有读者。
 	 *
-	 * 窗口本身（`Context`）是账本投影的那只消息数组（**同一只**，不是副本，ADR-0081）、折好的
-	 * system prompt 与声明数组的副本（元素同一，ADR-0011）。循环只认这一只窗口——之后每一次落账
-	 * 都由 `adoptAppend` 原地推进它，压缩由 `prepareRequest` 把窗口重新指向新视图，固定开销由
-	 * 每次请求的填充照它量一次（ADR-0051）。
+	 * 窗口本身（`Context`）在这里**诞生**（ADR-0107）：它是账本在这一刻的重放投影（一次
+	 * `sessionViewOf`，之后不再按请求重取）与工具定义的副本（元素是表里实例的声明半，ADR-0108）。
+	 * 出生之后它就是这次运行的事实——每一次落账都同时就地改它，所以循环里的 `prepareRequest` 直接
+	 * 发它（固定开销仍由每次请求的填充照它量一次，ADR-0051）。起点消息排在这一
+	 * 次折出之后，由 `startRun` 的追加把它推进窗口。
 	 *
 	 * 返回的 `prompt` 就是入口递进来的那条运行消息，原引用、不改写——点名只改 system prompt 里的
 	 * 那句话，不改用户说的话。`instructions` 是那一条上下文消息的正文，没有项目指示时 `undefined`
 	 * ——它和窗口一样是这一次运行的冻结值，循环里每个请求都前置同一条。磁盘上的编辑在下一次运行
-	 * 生效，与设置同一时刻。
+	 * 生效，与设置同一时刻。`systemMessage` 只在账本还没有 system 行时才有值，由入口决定落账
+	 * （出生）还是只补进内存（老会话）。
 	 */
 	private async prepareContext(
 		session: Session,
 		message: Message | undefined,
 		toolFace: ActiveTools,
 		settings: Settings,
-	): Promise<{ context: Context; prompt: Message | undefined; instructions: string | undefined }> {
-		const cwd = session.settings.cwd;
-		const skills = await this.skillManager.skillsForRun(cwd, message);
+	): Promise<{
+		context: Context;
+		systemMessage: SystemMessage | undefined;
+		prompt: Message | undefined;
+		instructions: string | undefined;
+	}> {
+		const cwd = session.cwd;
 		const instructions = await this.instructionsManager.instructionsForRun(cwd);
+		// 窗口的第一次投影（ADR-0107）：system 行如果有，已经在窗口的第一个位置（投影负责把它提到
+		// 最前，ADR-0108）。
+		const context: Context = {
+			messages: this.sessionManager.viewOf(session).messages,
+			toolDefinitions: [...toolFace.definitions],
+		};
+		const systemMessage = getInitialSystemMessage(context.messages) === undefined
+			? await this.buildSystemMessage(session, message, toolFace, settings)
+			: undefined;
+		return { context, systemMessage, prompt: message, instructions };
+	}
+
+	/**
+	 * 拼出这个会话的 system prompt——只在账本还没有它的时候调用一次（ADR-0108）。
+	 *
+	 * 技能清单在这里收：它是 prompt 的一段，prompt 已经不重拼之后就没有别的读者。空 prompt 理论上不
+	 * 会出现（身份段永远非空），`createSystemMessage` 的 undefined 是类型上的兜底。
+	 */
+	private async buildSystemMessage(
+		session: Session,
+		message: Message | undefined,
+		toolFace: ActiveTools,
+		settings: Settings,
+	): Promise<SystemMessage | undefined> {
+		const cwd = session.cwd;
+		const skills = await this.skillManager.skillsForRun(cwd, message);
 		const basePrompt = buildSystemPrompt({
 			cwd,
 			getToolNameList: toolFace.names,
@@ -1725,12 +1909,7 @@ export class Agent {
 			skills: skills.section,
 			designatedSkills: skills.designatedNames,
 		});
-		const context: Context = {
-			messages: session.messages,
-			system: createSystemMessage(basePrompt),
-			tools: [...toolFace.declared],
-		};
-		return { context, prompt: message, instructions };
+		return createSystemMessage(basePrompt);
 	}
 
 	/**
@@ -1744,10 +1923,13 @@ export class Agent {
 	 * 在每次请求的填充里量），语义仍是 ADR-0069 的「整轮冻结」：入参是会话状态、账本、整只请求窗口
 	 * （ADR-0081、ADR-0082、ADR-0084）与项目指示那一条上下文消息的正文（ADR-0096），会话 id 与 cwd
 	 * 从递进来的账本上现读。每个事件经 `this.handleEvent`——它落盘并扇出——每轮的填充是
-	 * {@link Agent.prepareRequest}，两个取走点排空的都是本会话自己的队列。工具批本身归 `ToolManager`
+	 * {@link Agent.prepareRequest}，两个取走点排空的都是本会话自己的队列。窗口（`context`）是这次运行
+	 * 的事实（ADR-0107）：循环在开头把它绑进一只事件出口闭包，之后每一次落账都同时就地改它，所以填充
+	 * 只量开销、不再重取投影。工具批本身归 `ToolManager`
 	 * （ADR-0089）：循环只把本批的声明面、cwd、审批映射与事件出口打包成一只上下文递过去，事件仍旧从
-	 * 这里出门；一个响应之后的那一批（执行、挂起位、项目指示的懒加载）在
-	 * {@link Agent.executeToolCalls}，`turn_end` 与取走点仍排在循环里，要不要再要一个响应也在这里判。
+	 * 这里出门；一个响应之后的那一批整段归 {@link Agent.handleToolCalls}——判定（校验 + 审批）、执行
+	 * 与项目指示的懒加载都在那里，循环只收结果，`turn_end` 与取走点仍排在循环里，要不要再要一个响应
+	 * 也在这里判。
 	 * 跨过栈的是 live 半自己的槽位，供中途读 delta 的快照用。
 	 *
 	 * 循环不认识任何起点消息：起点消息由入口（{@link Agent.startRun}）在循环之前写进账本、也由
@@ -1774,9 +1956,11 @@ export class Agent {
 		// 账本是这次运行的写目标（ADR-0084）：循环只把它当写目标，消息一律从窗口 `context` 读写。会话 id
 		// 只在这里取一次，供队列帧用；cwd 由调用点按会话现读（ADR-0082、ADR-0083）。
 		const sessionId = session.sessionId;
-		// 窗口就是这一只（ADR-0081）：消息数组与账本投影是同一只，落账即入窗；`prepareRequest` 只在
-		// 压缩之后把 `context.messages` 重新指向新视图。循环不另记一份「这次产出了什么」——那份清单
-		// 的读者已经没有了（ADR-0085）。
+		// 窗口是这次运行的事实（ADR-0107）：入口折出之后，账本的每一处推进都同时就地改它。工具批经
+		// 闭包把窗口绑到事件出口上——`ToolEventOutlet` 仍是三参类型，闭包天然满足；恢复遍不走这里（它
+		// 排在窗口诞生之前）。
+		const outlet: ToolEventOutlet = (outletSessionState, outletSession, agentEvent) =>
+			this.handleEvent(outletSessionState, outletSession, agentEvent, context.messages);
 
 		// 取走点从空数组起步，由 drain 填充：每一轮——包括第一轮——都是 `turn_start`，然后一次 drain，
 		// 然后一个请求。steer 在每轮结尾轮询，所以 steer 消息最早也是在第一个响应之后浮现。运行自己的
@@ -1794,17 +1978,15 @@ export class Agent {
 				await this.handleEvent(sessionState, session, { type: "turn_start" });
 
 				// 下一个 assistant 响应之前处理排队的消息。它们在 `drainTranscribed` 取走的那一刻已经写进
-				// 账本（ADR-0002），`adoptAppend` 那一下也把它们推进了窗口（ADR-0081），所以取走点只剩
-				// 回显。steer 在更晚轮次排空的位置与这里相同。
+				// 账本（ADR-0002）并推进窗口，所以取走点只剩回显——下一个请求直接发窗口（ADR-0107）。
 				for (const message of pendingMessageList) {
 					await this.handleEvent(sessionState, session, { type: "message_start", message });
 					await this.handleEvent(sessionState, session, { type: "message_end", message });
 				}
 				pendingMessageList = [];
 
-				// 按请求的填充链（ADR-0005 §2）：超窗则压缩、组装本次请求——窗口
-				// 就地被压缩结果替换，模型、工具面与 prompt 来自入口的冻结，不再每请求从磁盘现算
-				// （ADR-0069）。
+				// 按请求的填充链（ADR-0005 §2）：超窗则压缩、组装本次请求。压缩就地施加到窗口上
+				// （ADR-0107），模型、工具面与 prompt 来自入口的冻结，不再每请求从磁盘现算（ADR-0069）。
 				const requestContext = await this.prepareRequest(context, sessionState, session, model, signal, instructions);
 
 				// 请求构建期间运行可能被砍短——来自 `close()` 的 abort、来自窗口的 stop——而
@@ -1816,7 +1998,7 @@ export class Agent {
 				// 流式读取 assistant 响应。请求经构造收进的模型端口发出：编排半在这里——每次请求开一条
 				// outer 流、重试泵骑在它上面——而「发什么、发到哪」是端口的契约。事件出口是 `this`，
 				// 没有为被动调用而现造的 sink 闭包（ADR-0083）。
-				const message = await this.streamAssistantResponse(sessionState, session, requestContext, model, signal);
+				const message = await this.streamAssistantResponse(sessionState, session, requestContext, context.messages, model, signal);
 
 				if (message.stopReason === "error" || message.stopReason === "aborted") {
 					await this.handleEvent(sessionState, session, { type: "turn_end", message, toolResults: [] });
@@ -1827,32 +2009,33 @@ export class Agent {
 				// 这一批有工具调用就再要一个响应；没有，这条链就到此为止（排队的消息仍能把它叫起来）。
 				const toolCallList = message.content.filter((block): block is ToolCall => block.type === "toolCall");
 				hasMoreToolCalls = toolCallList.length > 0;
-				// "length" 停止意味着输出被 token 上限截断：整批判失败，参数按定义也是断的、不能当
-				// 路径用（ADR-0101）。
-				const truncated = message.stopReason === "length";
+				// 这一批没有调用时连批都不进——空批没有可判、可跑、可加载的，`turn_end` 仍要带着空结果
+				// 落一次。
+				let toolCallResultList: ToolResultMessage[] = [];
+				if (hasMoreToolCalls) {
+					// 一批三步（ADR-0090，0104 的注记）：判定（校验 + 审批）→ 执行 → 项目指示的懒加载。
+					// 整段归 {@link Agent.handleToolCalls}，循环只收结果：这一批落下的结果消息，以及审批
+					// 有没有把这一批停驻——停驻位在这里置上，这一轮在取走点之前结束（下面的 `break`）。
+					const handleToolCallsResult = await this.handleToolCalls(sessionState, session, message, toolCallList, context, signal, outlet);
+					toolCallResultList = handleToolCallsResult.toolCallResultList;
+					suspended = handleToolCallsResult.suspendForApproval;
+				}
 
-				// 有调用才进 {@link Agent.executeToolCalls}——两条路（执行 / 判失败）、挂起位与项目
-				// 指示的懒加载都在那里；没有时连批的上下文都不打包，`turn_end` 仍要带着空结果落一次。
-				const executedToolBatch: ExecutedToolCallBatch = hasMoreToolCalls
-					? await this.executeToolCalls(sessionState, session, toolCallList, truncated, context, signal)
-					: { messages: [] };
-				suspended = executedToolBatch.suspended === true;
-
-				await this.handleEvent(sessionState, session, { type: "turn_end", message, toolResults: executedToolBatch.messages });
+				await this.handleEvent(sessionState, session, { type: "turn_end", message, toolResults: toolCallResultList });
 
 				// 被挂起的批在此结束运行：取走点被跳过，所以没有任何新东西被取进闸门已经停下的运行
 				// ——被接受的等在队列上、由调用方的运行末尾清扫写出，而对挂起调用的答案从任何运行
 				// 之外抵达、启动下一次运行。
 				if (suspended) break;
 
-				pendingMessageList = await this.drainTranscribed(sessionState.steeringQueue, session);
+				pendingMessageList = await this.drainTranscribed(sessionState.steeringQueue, session, context.messages);
 			}
 
 			// 挂起连同运行的 follow-up 侧一起结束：排队的消息从未被取走，会回答它们的运行已经结束。
 			if (suspended) break;
 
 			// 运行本要在这里停下。取走 follow-up 队列里的一切。
-			const followUpMessages = await this.drainTranscribed(sessionState.followUpQueue, session);
+			const followUpMessages = await this.drainTranscribed(sessionState.followUpQueue, session, context.messages);
 			if (followUpMessages.length > 0) {
 				// 置为 pending，让内层循环处理它们。
 				pendingMessageList = followUpMessages;
@@ -1867,93 +2050,170 @@ export class Agent {
 	}
 
 	/**
-	 * 执行一个响应里带的那一批工具调用：`length` 截断的批改判失败（参数可能已损坏，不执行），否则
-	 * 交给 `ToolManager`；批跑完之后，把这一批指名的目录链上还没加载过的项目指示折进账本
-	 * （ADR-0101）。批的上下文打包一次，两条路共用。
+	 * 一次响应之后的那一批工具调用（ADR-0090 的三步、ADR-0101 的懒加载）：判定（校验 + 审批）→ 执行
+	 * → 项目指示的懒加载。
 	 *
-	 * 只做执行：`turn_end` 与「要不要再要一个响应」不是它的事——前者要 assistant 消息本身，后者的
-	 * 判据在循环里（{@link Agent.runLoop}）。收的是**非空**的一批：「这一批有没有调用」由调用点的
-	 * `hasMoreToolCalls` 判过，空批值不得打包执行上下文。
+	 * 判定段（{@link Agent.beforeExecuteToolCalls}）只回答两个标志；停驻的批一条都没跑，所以执行与
+	 * 懒加载都不发生，运行在取走点之前结束、等的答案从任何运行之外抵达——停驻位在这里置上，循环只读
+	 * 交回的 {@link HandleToolCallsResult}（ADR-0090 决定 3）。`turn_end` 与「要不要再要一个响应」仍归
+	 * 循环（{@link Agent.runLoop}）：前者要 assistant 消息本身，后者的判据是这一批有没有调用。
 	 *
-	 * 懒加载有两道门：停驻的批一个工具都没跑过（置位后立刻交回），`length` 截断的批参数按定义是
-	 * 断的、不能当路径用。
+	 * 截断（`length`）的批参数按定义是断的、不能当路径用（ADR-0101）：这里从响应上读出来，判定段直接
+	 * 把它标成参数错误，执行段逐个写「重新发」的错误结果，懒加载的门在
+	 * {@link Agent.afterExecuteToolCall} 里。调用已经由循环从同一条响应上派生好（它还要用那组数组判
+	 * `hasMoreToolCalls`），所以这里只收那一份、不再自己滤一遍。
+	 *
+	 * 收的是**非空**的一批：「这一批有没有调用」由调用点（{@link Agent.runLoop}）的
+	 * `hasMoreToolCalls` 判过，空批值不得进这三步——判定段要重放一次账本来读审批映射，而空批没有任何
+	 * 调用要问人。
 	 */
-	private async executeToolCalls(
+	private async handleToolCalls(
 		sessionState: SessionState,
+		session: Session,
+		message: AssistantMessage,
+		toolCallList: readonly ToolCall[],
+		context: Context,
+		signal: AbortSignal | undefined,
+		outlet: ToolEventOutlet,
+	): Promise<HandleToolCallsResult> {
+		// "length" 停止意味着输出被 token 上限截断：整批判失败，参数按定义也是断的、不能当路径用
+		// （ADR-0101）。
+		const truncated = message.stopReason === "length";
+		const beforeToolCallResult = await this.beforeExecuteToolCalls(session, toolCallList, truncated, context, signal);
+		// 审批停驻在执行之前就已经决定：这一批一条都没跑，执行与懒加载都不发生，这一轮只落一条
+		// 空结果的 `turn_end`。
+		if (beforeToolCallResult.suspended) {
+			sessionState.suspended = true;
+			return { toolCallResultList: [], suspendForApproval: true };
+		}
+		const executedToolCallBatch = await this.executeToolCalls(
+			sessionState,
+			session,
+			toolCallList,
+			beforeToolCallResult,
+			truncated,
+			context,
+			signal,
+			outlet,
+		);
+		// 批之后、取走点之前（ADR-0101）：截断与空批的门在 {@link Agent.afterExecuteToolCall} 里。
+		await this.afterExecuteToolCall(session, toolCallList, truncated, context);
+		return { toolCallResultList: executedToolCallBatch.messages, suspendForApproval: false };
+	}
+
+	/**
+	 * 批的判定段（ADR-0090 的第一、二段）：只回答两件事——这一批要不要停驻、参数有没有错。
+	 *
+	 * 截断的批参数按定义是断的，不校验、不问人，直接标成参数错误（ADR-0101）；其余交给
+	 * `ToolManager.beforeExecuteToolCalls` 做整批解析、校验与审批。这里**不产生任何结果**：错误结果、
+	 * 停驻收尾都在执行段（{@link Agent.executeToolCalls}）按交回的两个标志产生。它也不改调用，所以
+	 * 调用点手里的 `toolCallList` 原样就是执行段要的那一份。空批走不到这里：调用点
+	 * （{@link Agent.runLoop}）在进三步之前就交回空结果。
+	 */
+	private async beforeExecuteToolCalls(
 		session: Session,
 		toolCallList: readonly ToolCall[],
 		truncated: boolean,
 		context: Context,
 		signal: AbortSignal | undefined,
-	): Promise<ExecutedToolCallBatch> {
-		// 事件出口与审批映射在调用点现取/现读：前者就是 `this.handleEvent`（类字段箭头函数，`this`
-		// 已绑定，可直接递出去），后者每批重放账本一次、整批共用（ADR-0089）。会话状态与账本随参数
-		// 一起递——工具服务不读它们，只把它们转给那只出口。
-		const executedToolBatch = truncated
-			? await this.toolManager.failToolCalls(toolCallList, sessionState, session, this.handleEvent)
-			: await this.toolManager.executeToolCalls(
-					toolCallList,
-					context.tools,
-					session.settings.cwd,
-					this.approvalsOf(this.sessionManager.open(session.sessionId)),
-					signal,
-					sessionState,
-					session,
-					this.handleEvent,
-				);
-		if (executedToolBatch.suspended === true) {
-			sessionState.suspended = true;
-			return executedToolBatch;
-		}
-		// 批之后、取走点之前（ADR-0101）：这一批调用指名的目录链上，还没加载过的项目指示折进账本，
-		// 下一个请求就带着它们。触发只看 tool call 本身——执行失败也算碰过（模型已经进入到那个
-		// 目录了）；`length` 截断的批参数按定义是断的，不触发。
-		if (!truncated) await this.loadNestedInstructionsForBatch(session, toolCallList, context);
-		return executedToolBatch;
+	): Promise<BeforeToolCallResult> {
+		if (truncated) return { suspended: false, hasArgumentError: true };
+		// 审批映射在这里现读一次、整批共用（ADR-0089 决定 4）；它只在判定段有读者，执行段不再看一眼。
+		return this.toolManager.beforeExecuteToolCalls(
+			toolCallList,
+			context.toolDefinitions,
+			this.approvalsOf(this.sessionManager.open(session.sessionId)),
+			signal,
+		);
 	}
 
 	/**
-	 * 批之后、取走点之前（ADR-0101）：这一批调用指名的目录链上还没加载过的项目指示折进账本，并把
-	 * 窗口重新指回袋里的数组——逐条落账经 `adoptView` 整体替换了它（ADR-0081 的同一只数组纪律），
-	 * 下一次请求才发得对。
+	 * 批的执行段（ADR-0090 的第三段与决定 2）：按判定段的两个标志选择整批全跑、整批作废写错误结果，
+	 * 或（截断与中止）一条结果都不写。
+	 *
+	 * `turn_end` 与「要不要再要一个响应」仍归循环（{@link Agent.runLoop}）；批之后的项目指示懒加载在
+	 * {@link Agent.afterExecuteToolCall}。
+	 */
+	private async executeToolCalls(
+		sessionState: SessionState,
+		session: Session,
+		toolCallList: readonly ToolCall[],
+		beforeToolCallResult: BeforeToolCallResult,
+		truncated: boolean,
+		context: Context,
+		signal: AbortSignal | undefined,
+		outlet: ToolEventOutlet,
+	): Promise<ExecutedToolCallBatch> {
+		// 截断的批：一条都不执行，逐个写「重新发」的错误结果（ADR-0101）。
+		if (truncated) return this.toolManager.failToolCalls(toolCallList, sessionState, session, outlet);
+		// 参数有错：整批作废，逐个写错误结果、不弹卡片（ADR-0090 决定 2）。
+		if (beforeToolCallResult.hasArgumentError) {
+			return this.toolManager.abortToolCallBatch(
+				toolCallList,
+				context.toolDefinitions,
+				signal,
+				sessionState,
+				session,
+				outlet,
+			);
+		}
+		return this.toolManager.executeToolCalls(
+			toolCallList,
+			context.toolDefinitions,
+			session.cwd,
+			signal,
+			sessionState,
+			session,
+			outlet,
+		);
+	}
+
+	/**
+	 * 批之后、取走点之前（ADR-0101）：这一批调用指名的目录链上还没加载过的项目指示折进账本，并就地
+	 * 推进窗口——这一批新落下的指示行现在就可见（ADR-0107），下一个请求直接发它。
 	 *
 	 * 触发只看 tool call 本身：执行失败也算碰过（模型已经进入到那个目录了）。认哪三个工具、取
 	 * `arguments.path`、按 `cwd` 解析在这里，收取与落账归 {@link Agent.loadNestedInstructions}。
-	 * 停驻的批与 `length` 截断的批由调用点（{@link Agent.executeToolCalls}）挡在外面。
+	 * `length` 截断的批参数按定义是断的、不能当路径用，空批没有路径可加载——两道门在这里；停驻的
+	 * 批一个工具都没跑过，由调用点（{@link Agent.handleToolCalls}）挡在外面。
 	 */
-	private async loadNestedInstructionsForBatch(
+	private async afterExecuteToolCall(
 		session: Session,
 		toolCallList: readonly ToolCall[],
+		truncated: boolean,
 		context: Context,
 	): Promise<void> {
+		if (truncated || toolCallList.length === 0) return;
 		const absPaths = toolCallList.flatMap((toolCall) => {
 			if (!NESTED_INSTRUCTION_TOOL_NAMES.has(toolCall.name)) return [];
 			const pathArgument = toolCall.arguments.path;
 			if (typeof pathArgument !== "string" || pathArgument.length === 0) return [];
-			return [resolveToolPath(session.settings.cwd, pathArgument)];
+			return [resolveToolPath(session.cwd, pathArgument)];
 		});
-		await this.loadNestedInstructions(session, absPaths);
-		context.messages = session.messages;
+		await this.loadNestedInstructions(session, absPaths, context.messages);
 	}
 
 	/**
 	 * 把这一批已经解析过的路径所触达的目录链上、还没加载过的项目指示写进账本（ADR-0101 的懒加载半）。
 	 *
 	 * 收的是**绝对路径**：认哪三个工具、取 `arguments.path`、按 `cwd` 解析，都是调用点
-	 * （{@link Agent.loadNestedInstructionsForBatch}）的事。这里做的是**策略**：从每条路径走出它
+	 * （{@link Agent.afterExecuteToolCall}）的事。这里做的是**策略**：从每条路径走出它
 	 * `cwd` 之下的目录链（浅的先来，`cwd` 自己那一层属于启动集、不在其内），按 `PROJECT_INSTRUCTION_FILES`
 	 * 的顺序逐目录点名候选文件，滤掉本会话已经加载过的与这一批里重复的，再逐个问
 	 * {@link InstructionsManager.instructionAt}「这个文件里是什么」。
 	 *
-	 * 取哪一份、什么顺序、写过没有，都靠 `cwd` 与 `session.loadedInstructions`——那两样只有编排层有，
+	 * 取哪一份、什么顺序、写过没有，都靠 `cwd` 与视图的 `loadedInstructions`——那两样只有编排层有，
 	 * 所以它们不归 `InstructionsManager`。每条记录经 {@link SessionManager.recordInstructionLoaded}
-	 * 落账（有文件的会话走端口并换掉袋里的那只数组），并宣布 `instruction_loaded`——事件带的是显示用
+	 * 落账（有文件的会话经端口写一行、袋随之推进），并宣布 `instruction_loaded`——事件带的是显示用
 	 * 的相对路径（{@link InstructionsManager.labelOf}，ADR-0101 决定 6），账本正文里的标题才是绝对路径。
+	 *
+	 * `messages` 是这次运行的窗口（ADR-0107）：指示行落账成功之后由会话服务就地追加到窗口尾——那一
+	 * 刻窗口尾正是触发它的那批结果，与重放投影给出的位置一致。
 	 */
-	private async loadNestedInstructions(session: Session, absPaths: readonly string[]): Promise<void> {
+	private async loadNestedInstructions(session: Session, absPaths: readonly string[], messages: Message[]): Promise<void> {
 		if (absPaths.length === 0) return;
-		const seen = new Set(session.loadedInstructions.map(instructionKeyOf));
-		for (const directory of instructionDirectoriesOf(session.settings.cwd, absPaths)) {
+		const seen = new Set(this.sessionManager.viewOf(session).loadedInstructions.map(instructionKeyOf));
+		for (const directory of instructionDirectoriesOf(session.cwd, absPaths)) {
 			for (const fileName of PROJECT_INSTRUCTION_FILES) {
 				const absPath = join(directory, fileName);
 				const key = instructionKeyOf(absPath);
@@ -1961,10 +2221,10 @@ export class Agent {
 				const text = await this.instructionsManager.instructionAt(absPath);
 				if (text === undefined) continue;
 				seen.add(key);
-				this.sessionManager.recordInstructionLoaded(session, { absPath, text });
+				this.sessionManager.recordInstructionLoaded(session, { absPath, text }, messages);
 				this.publishEvent(session.sessionId, {
 					type: "instruction_loaded",
-					path: this.instructionsManager.labelOf(absPath, session.settings.cwd),
+					path: this.instructionsManager.labelOf(absPath, session.cwd),
 				});
 			}
 		}
@@ -1979,22 +2239,21 @@ export class Agent {
 	 * 放它的地方——开头的 system 消息——请求不带显式 `system` 时传输从那里读。
 	 *
 	 * 每个消息边界与每段 delta 都直接经 `this.handleEvent` 发出（ADR-0083：没有 sink 值在方法之间
-	 * 旅行）；`requestContext` 只是这次请求的形状，落账与扇出都和它无关。
+	 * 旅行）；`requestContext` 只是这次请求的形状，落盘与扇出都和它无关。
+	 *
+	 * `messages` 是这次运行的窗口（ADR-0107）：`message_end` 时 `handleEvent` 把定稿的 assistant 消息
+	 * **推进窗口**，而请求负载自发出之后一个字节都不再改——流的中间态只活在 `sessionState.partial` 与
+	 * 事件里。窗口与请求负载是两只数组（后者由 `prepareRequest` 从前者拼出），所以这里没有「发出去的
+	 * 数组又长了」这件事。
 	 */
 	private async streamAssistantResponse(
 		sessionState: SessionState,
 		session: Session,
-		context: Context,
+		requestContext: Context,
+		messages: Message[],
 		model: Model,
 		signal: AbortSignal | undefined,
 	): Promise<AssistantMessage> {
-		const requestContext: Context = {
-			messages: context.messages,
-			// 工具以表里的实例交给端口（ADR-0011）：wire 只读声明字段、从不在它们上面调用任何东西，
-			// 削声明是 infra 侧的事。压缩请求带的是同一个数组，两条路的前缀因此逐字节相同（ADR-0100）。
-			tools: context.tools,
-		};
-
 		const assistantMessageEventStream = this.requestAssistantStream(
 			sessionState,
 			session,
@@ -2020,7 +2279,6 @@ export class Agent {
 			switch (event.type) {
 				case "start":
 					partialMessage = event.partial;
-					requestContext.messages.push(partialMessage);
 					addedPartial = true;
 					await this.handleEvent(sessionState, session, { type: "message_start", message: { ...partialMessage } });
 					break;
@@ -2036,7 +2294,6 @@ export class Agent {
 				case "toolcall_end":
 					if (partialMessage) {
 						partialMessage = event.partial;
-						requestContext.messages[requestContext.messages.length - 1] = partialMessage;
 						await this.handleEvent(sessionState, session, {
 							type: "message_update",
 							assistantMessageEvent: event,
@@ -2048,28 +2305,20 @@ export class Agent {
 				case "done":
 				case "error": {
 					const finalMessage = await settled();
-					if (addedPartial) {
-						requestContext.messages[requestContext.messages.length - 1] = finalMessage;
-					} else {
-						requestContext.messages.push(finalMessage);
-					}
 					if (!addedPartial) {
 						await this.handleEvent(sessionState, session, { type: "message_start", message: { ...finalMessage } });
 					}
-					await this.handleEvent(sessionState, session, { type: "message_end", message: finalMessage });
+					await this.handleEvent(sessionState, session, { type: "message_end", message: finalMessage }, messages);
 					return finalMessage;
 				}
 			}
 		}
 
 		const finalMessage = await settled();
-		if (addedPartial) {
-			requestContext.messages[requestContext.messages.length - 1] = finalMessage;
-		} else {
-			requestContext.messages.push(finalMessage);
+		if (!addedPartial) {
 			await this.handleEvent(sessionState, session, { type: "message_start", message: { ...finalMessage } });
 		}
-		await this.handleEvent(sessionState, session, { type: "message_end", message: finalMessage });
+		await this.handleEvent(sessionState, session, { type: "message_end", message: finalMessage }, messages);
 		return finalMessage;
 	}
 
@@ -2085,6 +2334,7 @@ export class Agent {
 		model: Model,
 		error: unknown,
 		aborted: boolean,
+		messages?: Message[],
 	): Promise<void> {
 		const failureMessage = {
 			role: "assistant",
@@ -2097,7 +2347,7 @@ export class Agent {
 			timestamp: Date.now(),
 		} satisfies Message;
 		await this.handleEvent(sessionState, session, { type: "message_start", message: failureMessage });
-		await this.handleEvent(sessionState, session, { type: "message_end", message: failureMessage });
+		await this.handleEvent(sessionState, session, { type: "message_end", message: failureMessage }, messages);
 		await this.handleEvent(sessionState, session, { type: "turn_end", message: failureMessage, toolResults: [] });
 		await this.handleEvent(sessionState, session, { type: "agent_end" });
 	}
@@ -2110,26 +2360,25 @@ export class Agent {
 
 	// —— 运行的读写面 ——
 
-	/** 本次请求活跃的工具名单与同一份组合查表所得的声明数组，一次派生（ADR-0011）。 */
+	/** 本次请求活跃的工具名单与同一份组合投影出的工具定义，一次派生（ADR-0011、ADR-0108）。 */
 	private activeToolsOf(settings: Settings): ActiveTools {
 		const names = settings.tools;
-		// 声明数组是名单在表上的投影，一次派生：数组每请求新建、元素恒为表里的同一个实例（表只增，
-		// 所以同一名字在两次请求间解析到同一个对象，ADR-0011）。
-		return { names, declared: this.toolManager.select(names) };
+		// 定义数组是名单在表上的投影，一次派生：数组每请求新建、元素是表里实例的声明半（ADR-0108）。
+		return { names, definitions: this.toolManager.definitionsOf(names) };
 	}
 
 	/**
-	 * 把本次运行所用的选择写进会话：对比盘上基线，需要时在表上开新袋补写（ADR-0069：入口一次）。
+	 * 把本次运行所用的选择写进会话：对比盘上基线，需要时补写（ADR-0069：入口一次）。
 	 *
 	 * 请求所用的模型已经是生效中的选择——输入框挪动时已把它写上快照（ADR-0013）——所以这里只补
 	 * 手势无从得知的部分：该行此刻应答的 wire id，与规范化后的档位。因此它通常是一次空操作，而非
-	 * 空时，写入经过**全新的**袋而不是运行的那只：快照被整体重写，而在运行开始时打开的副本可能带着
-	 * 某个其后被人挪过的选择。两个字段都显式设置，所以快照里的其他东西无论哪种情况都不被触碰。
+	 * 空时也只有一两次补丁（ADR-0113）：`setModel` / `setThinkingLevel` 各自只陈述自己那一格，端口在
+	 * 闸内读旧 record、合并、写回，盘上其余字段——包括这份快照上没有的那些——原样不动。袋不参与
+	 * 这件事：这些值不在袋上，也没有「整份重写」需要一只新袋来凑齐。
 	 *
 	 * 它对比的基线是文件的、不是袋的——`recordedOnDisk` 读的是快照，所以同一选择上的多轮运行只花
 	 * 一次读、零次写。没有行应答的选择不记录行（占位行的 wire id 不是可写的选择）：它所属的请求即将
-	 * 被传输层拒绝而非发送。开袋走 `SessionManager.open(session.sessionId)`——运行那只袋可能带着某个
-	 * 其后被人挪过的选择。
+	 * 被传输层拒绝而非发送。
 	 */
 	private recordSelection(session: Session, modelConfig: ModelConfig, thinkingLevel: string | undefined): void {
 		const recorded = this.sessionManager.recordedOnDisk(session);
@@ -2141,20 +2390,18 @@ export class Agent {
 		) {
 			return;
 		}
-		const reopenedSession = this.sessionManager.open(session.sessionId);
-		if (hasRow) this.sessionManager.setModel(reopenedSession, modelConfig.name, modelConfig.id);
-		this.sessionManager.setThinkingLevel(reopenedSession, level);
-		this.sessionManager.flushState(reopenedSession);
+		if (hasRow) this.sessionManager.setModel(session, modelConfig.name, modelConfig.id);
+		this.sessionManager.setThinkingLevel(session, level);
 	}
 
 	/**
 	 * 从运行窗口到请求对象的按请求填充链：量非消息开销、决定压不压、压缩、组装。
 	 *
 	 * 顺序：先按窗口里的 system、声明数组与那条项目指示消息量一次非消息开销（三样都整轮冻结，量在
-	 * 每次请求上），再与窗口的消息（就是账本投影的那只数组，ADR-0081）一起决定压不压缩（量的是整个
-	 * 请求，ADR-0051），压缩的结果写回窗口并已由阶梯落盘，然后组装成本轮发送的唯一请求对象。模型与
-	 * 窗口的另两样（system prompt、声明数组）都是循环开头冻结的值——运行期间不再读磁盘——所以这里
-	 * 没有任何东西活得比请求久。
+	 * 每次请求上），再与窗口的消息（就是这次运行一直在用的那只数组，ADR-0081、ADR-0107）一起决定压不
+	 * 压缩（量的是整个请求，ADR-0051），压缩就地施加在窗口上并已由阶梯落盘，然后组装成本轮发送的
+	 * 唯一请求对象。模型与窗口的另两样（system prompt、声明数组）都是循环开头冻结的值——运行期间不再
+	 * 读磁盘——所以这里没有任何东西活得比请求久。
 	 *
 	 * 组装出的请求比窗口多一条消息：项目指示那一条（ADR-0096）。它只活在这一份请求里——账本、事件与
 	 * 快照都看不见它，压缩也无从删掉它，所以每个请求都重新前置、永远在窗口前面。
@@ -2167,58 +2414,45 @@ export class Agent {
 		signal: AbortSignal | undefined,
 		instructions: string | undefined,
 	): Promise<Context> {
-		// 窗口与账本投影必须是同一只数组：落账那一步（`adoptAppend`）同时推进两者，压缩的同一步
-		// 再把两者一起指向新视图（ADR-0081）。分开就不再同源——这是引擎自己的 bug，不是可以带着
-		// 继续跑的偏差。
-		if (context.messages !== session.messages) {
-			throw new Error("the run window is not the ledger projection");
-		}
-		// 请求的骨架先拼出来（ADR-0100）：system 消息与项目指示。值整轮冻结，但量就在用它的这一行
-		// 之前，与压缩的触发线同源（ADR-0051）。压缩也要它——摘要请求原样复用这份骨架，所以骨架必须
-		// 先于压缩存在；压缩之后组装的请求用的是同一份。
-		const systemMessage = context.system;
-		// 入口折叠的 basePrompt 永远非空，system 消息必然在；空串回落只是类型上的兜底。
-		const system = createSystemMessage(systemMessage === undefined ? "" : getSystemMessageText(systemMessage));
+		// 窗口就是这次运行的事实（ADR-0107）：它由 `startRun` 折出一次，之后只被就地改，所以这里既不
+		// 重取投影、也不重新赋值。压缩那一步直接在窗口上施加（`compactFor` 的 `messages` 实参），请求
+		// 再从窗口拼出——两者不会各执一词。
+		// 请求的前缀先拼出来（ADR-0100、ADR-0108）：窗口首条的 system 消息与项目指示那条 user 消息。
+		// system 不是另造的一份：它就是窗口的第一个元素，所以两条请求的 system 文本逐字节相同。值整轮
+		// 冻结，但量就在用它的这一行之前，与压缩的触发线同源（ADR-0051）。压缩也要它——摘要请求原样
+		// 复用这份前缀，所以前缀必须先于压缩存在；压缩之后组装的请求用的是同一份。
+		const systemMessage = getInitialSystemMessage(context.messages);
+		const header: Message[] = systemMessage === undefined ? [] : [systemMessage];
 		// 项目指示先于窗口的第一条消息（ADR-0096）：infra 的 wire 装配本来就把相邻的 user 消息折成
 		// 一条（`mergeAdjacentUserMessages`，tool-result 之后跟 steering 文本走的是同一条路），所以它在
 		// 模型那里读起来是「用户提问之前，应用先说了这个项目的规矩」。没有项目指示时请求逐字如旧。
-		const header: Message[] = system === undefined ? [] : [system];
 		if (instructions !== undefined) header.push(contextMessageOf(instructions));
-		// 请求里消息之外的固定开销在这一请求上量：system prompt、工具声明与那条上下文消息整轮冻结，
-		// 但量就在用它的这一行之前，与压缩的触发线同源（ADR-0051）。冻结的只是值，不是量测的住址。
-		const overheadTokens = requestOverheadTokens(
-			systemMessage === undefined ? "" : getSystemMessageText(systemMessage),
-			context.tools,
-			instructions,
-		);
-		// 一趟决定请求携带什么、以及是否必须摘要：触发器、过期工具结果的清理、摘要读的都是同一袋
-		// 消息（ADR-0035），所以决策与请求不可能对 prompt 有多大各执一词。它量的是整个请求——消息
-		// 加上上面那两处非消息文本（ADR-0051）。骨架与工具声明一起递进去：摘要请求就是这只请求，
-		// 只在末尾多一条指令（ADR-0100）。
-		const messages = await this.compactFor(
+		// 请求里消息之外的固定开销在这一请求上量：工具定义与那条上下文消息整轮冻结，但量就在用它的
+		// 这一行之前，与压缩的触发线同源（ADR-0051）。system prompt 不再在这里：它是窗口的第一条消息，
+		// 已经由 `estimateTokens(messages)` 量进去（ADR-0108）。冻结的只是值，不是量测的住址。
+		const overheadTokens = requestOverheadTokens(context.toolDefinitions, instructions);
+		// 一趟决定请求携带什么、以及是否必须摘要：触发器、过期工具结果的清理、摘要读的都是同一只
+		// 窗口（ADR-0107），所以决策与请求不可能对 prompt 有多大各执一词。它量的是整个请求——消息
+		// 加上工具定义与那条上下文消息（ADR-0051）。前缀与工具定义一起递进去：摘要请求就是这只
+		// 请求，只在末尾多一条指令（ADR-0100）。
+		await this.compactFor(
 			sessionState,
 			session,
 			Date.now(),
 			signal,
 			model,
 			overheadTokens,
-			{ messages: header, tools: context.tools },
+			{ messages: header, toolDefinitions: context.toolDefinitions },
+			context.messages,
 		);
-		// 压缩可能换掉投影的那只数组（记录动词经端口重投影、`adoptView` 收下新视图），窗口跟着指向
-		// 它——下一轮与下一次请求都读同一只（ADR-0081）。
-		context.messages = messages;
-		if (context.messages !== session.messages) {
-			throw new Error("compaction left the run window off the ledger projection");
-		}
 		// 请求携带的工具结果按重放侧读取（袋的视图已应用账本自己的记录），所以没有按请求对它们的
-		// 另一次遍历：账本里的工具结果已经是喂给模型的那个版本。骨架与账本的同一条装配路也服务摘要
+		// 另一次遍历：账本里的工具结果已经是喂给模型的那个版本。前缀与账本的同一条装配路也服务摘要
 		// 请求（ADR-0100），两处不可能漂移。
 		return {
-			messages: requestMessagesOf(header, messages),
-			// 本次运行声明过的工具数组，元素是表自己的实例（ADR-0011）。wire 从实例上读声明字段，所以
-			// 声明不需要在这里另造一份；整轮冻结，执行链对着同一个数组按名解析，两者不可能漂移
-			// （ADR-0069）。
-			tools: [...context.tools],
+			messages: requestMessagesOf(header, context.messages),
+			// 本次运行声明过的工具定义（ADR-0108）：元素是表里实例的声明半，模型只看到 name /
+			// description / parameters。整轮冻结，执行链按名字回表解析，两者不可能漂移（ADR-0069）。
+			toolDefinitions: [...context.toolDefinitions],
 		};
 	}
 
@@ -2351,18 +2585,21 @@ export class Agent {
 	// ---------------------------------------------------------------------------- 压缩
 
 	/**
-	 * 在下一个请求之前收缩上下文，以该请求应携带的消息作答（袋的对齐数组，ADR-0035）。
+	 * 在下一个请求之前收缩窗口（ADR-0107：窗口是事实，账本记决策）。
 	 *
 	 * 阶梯本体在 context 包的 `ContextManager.prepare`（ADR-0037）：触发计算、截短、清空与折叠都
-	 * 住那里，记录动词也住那里——落盘会话经 `AgentRepository` 写 entry、infra 的重投影把施加带回，
-	 * 不落盘的会话由它自己施加；摘要经它构造时收进的模型端口（spec：模型端口，Summarize 接缝
-	 * 退场）。这里只剩编排层自己的两件事：把会话现行设置解析出的模型值递进去——「用哪个模型」是
-	 * 编排层解析成值递入的设置事实，端口不解析设置（ADR-0013 纪律不变）——以及**事件契约**，把
-	 * prepare 交回的 fact 翻成 `tool_call_args_trimmed` / `tool_results_cleared` / `compaction` /
-	 * `compaction_failed`（ADR-0016）。
+	 * 住那里，记哪一行的决定也住那里——它构造 entry、经这里的回调交回来，落盘与袋的推进归会话服务
+	 * （ADR-0106）；摘要经它构造时收进的模型端口（spec：模型端口，Summarize 接缝退场）。这里只剩
+	 * 编排层自己的两件事：把会话现行设置解析出的模型值递进去——「用哪个模型」是编排层解析成值递入
+	 * 的设置事实，端口不解析设置（ADR-0013 纪律不变）——以及**事件契约**，把 prepare 交回的 fact
+	 * 翻成 `tool_call_args_trimmed` / `tool_results_cleared` / `compaction` / `compaction_failed`
+	 * （ADR-0016）。
 	 *
-	 * 视图先收进袋、事件后发，让作出反应的监听者读回相同的数字。返回要发送的消息：没有任何一步
-	 * 改变东西时是袋原样的那些，走完足够的一步后是 prepare 带回的视图。
+	 * `messages` 是这次运行的窗口，**就地**被阶梯施加：截短与清空由会话服务按行指名改那几条消息，
+	 * 折叠由这里的回调重建整个窗口（`splice`，数组引用不变）。所以本方法不返回任何东西——调用方手里
+	 * 那只数组就是施加之后的窗口。
+	 *
+	 * 行先落进袋、事件后发，让作出反应的监听者读回相同的数字。
 	 *
 	 * `overheadTokens` 是这次请求里消息之外的估算（system prompt 与工具声明）：触发线按整个请求
 	 * 量，而阶梯自己只搬得动消息，所以调用方每次请求量一次、递进来（ADR-0051）。
@@ -2375,25 +2612,35 @@ export class Agent {
 		model: Model,
 		overheadTokens: number,
 		prefix: RequestPrefix,
-	): Promise<Message[]> {
-		const outcome = await this.contextManager.prepare({
-			// 袋与端口交出的会话视图同形（ADR-0035）；prepare 只读它、用新对象作答。
-			view: session,
-			// 还没诞生的会话没有 entry 可写，由 context 自己施加（与 SessionManager.onDisk 同一判据）。
-			absJsonl: this.sessionManager.ledgerPathOf(session),
-			// 这一请求的骨架：打头的 system 消息、项目指示那条 user 消息与工具实例。摘要请求原样
-			// 复用它，前缀才与普通请求逐字节相同（ADR-0100）。
-			prefix,
-			// 触发线看整个请求，所以非消息那两处由调用方量好递进来——本方法只搬得动消息。
-			overheadTokens,
-			now,
-			// 摘要与那一轮相同的模型：一次请求的配置就是模型本身（ADR-0071 起 ContextRequest 直接收
-			// `Model`），递入的是运行冻结的那只，不是另起一份配置。
-			model,
-			...(signal === undefined ? {} : { signal }),
-		});
+		messages: Message[],
+	): Promise<void> {
+		const outcome = await this.contextManager.prepare(
+			{
+				// 窗口就是运行的这一份（ADR-0107）：阶梯就地施加它的每一步，不再用新对象作答。
+				messages,
+				// 这一请求的骨架：打头的 system 消息、项目指示那条 user 消息与工具实例。摘要请求原样
+				// 复用它，前缀才与普通请求逐字节相同（ADR-0100）。
+				prefix,
+				// 触发线看整个请求，所以非消息那两处由调用方量好递进来——本方法只搬得动消息。
+				overheadTokens,
+				now,
+				// 摘要与那一轮相同的模型：一次请求的配置就是模型本身（ADR-0071 起 ContextRequest 直接收
+				// `Model`），递入的是运行冻结的那只，不是另起一份配置。
+				model,
+				// 阶梯造出的状态行挂在当前叶子之下：它是一个标量，不随投影走（ADR-0107）。
+				leafId: leafIdOf(session),
+				...(signal === undefined ? {} : { signal }),
+			},
+			// 阶梯只决定记哪一行；落盘、id 复核与叶子推进归会话服务（ADR-0106），窗口的推进也在同一处
+			// （ADR-0107）：截短 / 清空按行指名就地改窗口，与重放投影共用同一批消息级函数。
+			// 折叠是唯一换掉前缀的一步，所以它由**调用方**重建窗口：切口的定义仍然只有投影一份，代价是
+			// 每压缩一次多一次 O(链)——那一次请求已经花了，这点重算可以忽略（ADR-0107）。
+			(entry) => {
+				this.sessionManager.adoptEntry(session, entry, messages);
+				if (isCompactionEntry(entry)) messages.splice(0, messages.length, ...this.sessionManager.viewOf(session).messages);
+			},
+		);
 
-		if (outcome.view !== undefined) this.sessionManager.adoptView(session, outcome.view);
 		if (outcome.trimmed !== undefined) this.publishEvent(session.sessionId, { type: "tool_call_args_trimmed", ...outcome.trimmed });
 		if (outcome.cleared !== undefined) this.publishEvent(session.sessionId, { type: "tool_results_cleared", ...outcome.cleared });
 		// abort 不是压缩失败：运行正在结束。判断住在编排层，因为 signal 在这里、而 context 只报告
@@ -2402,7 +2649,6 @@ export class Agent {
 			this.publishEvent(session.sessionId, { type: "compaction_failed", message: outcome.failure });
 		}
 		if (outcome.compaction !== undefined) this.publishEvent(session.sessionId, { type: "compaction", ...outcome.compaction });
-		return outcome.messages;
 	}
 
 	/**
@@ -2415,22 +2661,27 @@ export class Agent {
 	 * 本身；真实运行的触发线还会加上那两处（{@link Agent.prepareRequest}，ADR-0051）。骨架也一样：
 	 * 不传时 `messages` 与 `tools` 都为空——摘要请求于是没有 system、没有工具，与「这条路不装配
 	 * 请求」同一纪律；冒烟要断言「骨架原样复用」时递一只合成 `RequestPrefix` 进来。
+	 *
+	 * 窗口由本方法自造（一次重放投影，ADR-0107）并交回：这条路没有运行中的窗口，返回值就是阶梯施加
+	 * 之后的那一只（形状不变——冒烟拿它断言「请求会携带什么」）。
 	 */
 	private async compact(
 		sessionState: SessionState,
 		session: Session,
 		now: number,
 		signal?: AbortSignal,
-		prefix: RequestPrefix = { messages: [], tools: [] },
+		prefix: RequestPrefix = { messages: [], toolDefinitions: [] },
 	): Promise<Message[]> {
 		const resolved = resolveSettings(
-			session,
+			this.sessionManager.recordOf(session),
+			session.entries,
 			this.toolManager.toolDefaults(),
 			{ rows: this.modelManager.getModelConfigList() },
 			this.sessionManager.sessionDefaults(),
 			this.toolManager.getToolNameList(),
 		);
-		return this.compactFor(
+		const messages = this.sessionManager.viewOf(session).messages;
+		await this.compactFor(
 			sessionState,
 			session,
 			now,
@@ -2438,7 +2689,9 @@ export class Agent {
 			createModel(resolved.model.config, resolved.model.thinkingLevel),
 			0,
 			prefix,
+			messages,
 		);
+		return messages;
 	}
 
 	// ---------------------------------------------------------------------------- 运行的事件半
@@ -2454,15 +2707,18 @@ export class Agent {
 	 * 所以账本在那里获得它，「既不在队列里也不在存储里」的缝隙永远不会打开。运行自己的那条 user 消息
 	 * 不在这里写：入口在循环之前写它（`startRun`，ADR-0080、ADR-0093）；排队消息仍在各自的取走点写
 	 * （ADR-0002）。回显从不落盘 user 消息，所以没有什么需要被标记为已写。
+	 *
+	 * `messages` 是这次运行的窗口（ADR-0107）：`appendMessageEntry` 落账成功后把那条消息推进它，所以
+	 * 下一个请求直接发窗口，不必重放。
 	 */
-	private drainTranscribed(pendingMessageQueue: PendingMessageQueue, session: Session): Message[] {
-		const messages: Message[] = [];
+	private drainTranscribed(pendingMessageQueue: PendingMessageQueue, session: Session, messages: Message[]): Message[] {
+		const drained: Message[] = [];
 		for (const userContent of pendingMessageQueue.drain()) {
 			const message = this.userMessageOf(session, userContent);
-			this.appendMessageEntry(session, message);
-			messages.push(message);
+			this.appendMessageEntry(session, message, messages);
+			drained.push(message);
 		}
-		return messages;
+		return drained;
 	}
 
 	/**
@@ -2485,7 +2741,7 @@ export class Agent {
 		// 账本里没有无人认领的悬空。
 		const sessionState = this.sessionStateMap.get(id);
 		if (sessionState === undefined) {
-			if (this.sessionManager.getSessionFilePathById(id) === undefined) throw new UnknownSessionError(id);
+			if (!this.sessionManager.hasSession(id)) throw new UnknownSessionError(id);
 			return;
 		}
 		// 只读一次：运行在安顿时自己清掉自己的注册，而这个 promise 正是等待那次安顿的东西。
@@ -2536,12 +2792,14 @@ export class Agent {
 		const session = this.sessionManager.open(id);
 		// 分发只需要 id，投影读活的那一半——在飞已被上面拒绝，表内的与表外弃置的 live 半在此同形。
 		const sessionState = this.sessionStateMap.get(id) ?? this.sessionStateOf(session);
-		// descend 的解析（走到 tip）住端口的 moveLeaf（ADR-0035）：移动与 tip 是同一次读改写，
-		// 返回的叶子位置就是这次手势落下的地方。指名了已有行的移动必落到一个行 id 上。
+		// descend 的解析（走到 tip）住 `SessionManager.branch`：一次 `readEntries` + domain 的纯计算
+		// （ADR-0106，袋只持链，所以 tip 读盘）——移动与 tip 读同一份行、同一次索引，返回的叶子位置就是
+		// 这次手势落下的地方。指名了已有行的移动必落到一个行 id 上。
 		const leafId = this.sessionManager.branch(session, entryId, descend) ?? entryId;
 		// 挪动不搭任何配置报告：模型、档位与工具选择如今是会话自己的值（`.json` 快照），挪 leaf 不改
-		// 它们中的任何一个——不像它们还从分支的 entry 上重放的那些日子。
-		this.publishEvent(session.sessionId, { type: "branch_changed", leafId });
+		// 它们中的任何一个——不像它们还从分支的 entry 上重放的那些日子。事件只说「结构变了」：位置
+		// 在随后那份新快照的链尾，不在事件里重复一遍（ADR-0112）。
+		this.publishEvent(session.sessionId, { type: "branch_changed" });
 		this.publishState(sessionState, this.sessionManager.open(id));
 		return leafId;
 	}
@@ -2607,12 +2865,12 @@ export class Agent {
 	}
 
 	/**
-	 * 把一条模型选择落到一只会话袋上：对比现行值，需要时改写袋并整体重写快照。
+	 * 把一条模型选择落到一只会话袋点名的会话上：对比盘上 record，需要时补写快照。
 	 *
 	 * {@link Agent.applyModelSelection} 的写半——「名字 → 目录行」的折算与出生路径共用
 	 * {@link Agent.rowOfChoice}，规则不复制；出生时的选择不经这里，它在铸造之前就地备齐、随
-	 * `createSession` 一次写入（见 {@link Agent.createAndPrompt}）。这里的写入只有袋与文件：快照从
-	 * 袋上整体重写（`flushState`），事件帧与状态发布留给调用方。
+	 * `createSession` 一次登记（见 {@link Agent.createAndPrompt}）。写入只有文件（ADR-0113）：快照
+	 * 写上的是补丁，不经过袋，事件帧与状态发布留给调用方。
 	 *
 	 * 现行的选择不只是记录的那个：没人选过模型的会话也有一条——设置的默认，组合方式与每次读取完全
 	 * 一样（ADR-0013）——而只点名档位的手势必须连带指名那一行才记录得下来。所选模型没有容身的档位
@@ -2622,40 +2880,35 @@ export class Agent {
 	 * 返回只带变动字段的变更集：换名的行、挪动的档位，一个都没动时是空表——调用方据此保持沉默。
 	 */
 	private writeModelSelection(session: Session, modelSelection: ModelSelection): { model?: string; thinkingLevel?: string } {
-		const setting = session.settings;
+		const sessionRecord = this.sessionManager.recordOf(session);
 		const inForce = resolveSettings(
-			session,
+			sessionRecord,
+			session.entries,
 			this.toolManager.toolDefaults(),
 			{ rows: this.modelManager.getModelConfigList() },
 			this.sessionManager.sessionDefaults(),
 			this.toolManager.getToolNameList(),
 		);
-		const previousName = setting.model?.name ?? inForce.model.config.name;
-		const previousLevel = normalizeThinkingLevel(setting.model?.thinkingLevel ?? inForce.model.thinkingLevel);
+		const previousName = sessionRecord.model?.name ?? inForce.model.config.name;
+		const previousLevel = normalizeThinkingLevel(sessionRecord.thinkingLevel ?? inForce.model.thinkingLevel);
 
 		const userModel = this.rowOfChoice(modelSelection.model, previousName, modelSelection.modelId);
 
-		// 选择是客户端的选择，按到达时的原样写到会话自己的 setting 上：行的名字、该行此刻应答的
-		// wire id，以及调用方点名的档位或已在生效的那个。wire id 随写入一起走，因为这*就是*那次写入
-		// （ADR-0013）：载着它的袋在本函数返回的那一刻就被丢掉，而磁盘格式只在两个名字都在场时才记
-		// 一行——不带 id 的写入会让文件里根本没有模型，下一次重放会答「从未选择过」。
+		// 选择是客户端的选择，按到达时的原样写到会话自己的 record 上：行的名字、该行此刻应答的 wire id，
+		// 以及调用方点名的档位或已在生效的那个。wire id 随写入一起走，因为这*就是*那次写入（ADR-0013）：
+		// 磁盘格式只在两个名字都在场时才记一行——不带 id 的写入会让文件里根本没有模型，下一次重放会答
+		// 「从未选择过」。补丁只陈述变动的键，其余字段在盘上原地不动。
+		const nextLevel = modelSelection.thinkingLevel ?? normalizeThinkingLevel(sessionRecord.thinkingLevel);
 		const renamed = previousName !== userModel.name;
-		setting.model = {
-			// 换名时连它所属的 wire id 一起丢掉；该行自己的 id 无论如何都会在下面补上位置。
-			...(renamed ? {} : setting.model),
-			name: userModel.name,
-			modelId: userModel.id,
-			thinkingLevel: modelSelection.thinkingLevel ?? normalizeThinkingLevel(setting.model?.thinkingLevel),
-		};
-		// 快照从袋上整体重写，这就是为什么一次调用就是完整的写入：上面那个 setter 留在袋上的，正是
-		// 文件此后必须持有的东西。
-		this.sessionManager.flushState(session);
+		if (renamed || sessionRecord.model?.modelId !== userModel.id) {
+			// 换名时连它所属的 wire id 一起丢掉；该行自己的 id 无论如何都会补上位置。
+			this.sessionManager.setModel(session, userModel.name, userModel.id);
+		}
+		if (nextLevel !== sessionRecord.thinkingLevel) this.sessionManager.setThinkingLevel(session, nextLevel);
 
 		return {
-			...(setting.model.name === previousName ? {} : { model: userModel.name }),
-			...(normalizeThinkingLevel(setting.model.thinkingLevel) === previousLevel
-				? {}
-				: { thinkingLevel: setting.model.thinkingLevel }),
+			...(renamed ? { model: userModel.name } : {}),
+			...(normalizeThinkingLevel(nextLevel) === previousLevel ? {} : { thinkingLevel: nextLevel }),
 		};
 	}
 
@@ -2674,7 +2927,8 @@ export class Agent {
 		const session = this.sessionManager.open(id);
 		const held = this.sessionStateMap.get(id);
 		const seatBefore = resolveSettings(
-			session,
+			this.sessionManager.recordOf(session),
+			session.entries,
 			this.toolManager.toolDefaults(),
 			{ rows: this.modelManager.getModelConfigList() },
 			this.sessionManager.sessionDefaults(),
@@ -2711,7 +2965,8 @@ export class Agent {
 		// 座位没动就不报告——重发现行值的补丁不得声称任何东西变了。`null` 显式携带「回到默认」，
 		// 因为 JSON 丢掉 undefined。
 		const seatAfter = resolveSettings(
-			after,
+			this.sessionManager.recordOf(after),
+			after.entries,
 			this.toolManager.toolDefaults(),
 			{ rows: this.modelManager.getModelConfigList() },
 			this.sessionManager.sessionDefaults(),
@@ -2737,7 +2992,10 @@ export class Agent {
 	 * 运行已经结束的。
 	 */
 	private danglingApprovals(session: Session): PendingApproval[] {
-		return danglingApprovalsOf(session.messages, new Set(approvalToolsOf(this.approvalsOf(session))));
+		return danglingApprovalsOf(
+			this.sessionManager.viewOf(session).messages,
+			new Set(approvalToolsOf(this.approvalsOf(session))),
+		);
 	}
 
 	/**
@@ -2847,7 +3105,7 @@ export class Agent {
 		if (sessionState.suspended && this.danglingApprovals(session).length > 0) {
 			throw new Error("The session is waiting for an approval answer: answer it instead of resuming");
 		}
-		if (!resumableOf(session.messages)) {
+		if (!resumableOf(this.sessionManager.viewOf(session).messages)) {
 			throw new Error("The session has nothing to resume: its last run finished");
 		}
 		if (held === undefined) this.sessionStateMap.set(id, sessionState);
@@ -2989,11 +3247,17 @@ export class Agent {
 	 * **它是类字段上的箭头函数，不是原型方法**：工具服务把它当事件出口原样收下、以裸函数调用，
 	 * 所以 `this` 必须在构造时就绑定好，调用点才递得出去 `this.handleEvent` 本身而不必再 `bind`
 	 * （ADR-0083）。
+	 *
+	 * 第四参 `messages` 是这次运行的窗口（ADR-0107）：`message_end` 落账成功后，非 user 消息被推进
+	 * 窗口尾。它**可选**，因为工具服务的事件出口类型仍是三参（`ToolEventOutlet`）——循环在
+	 * {@link Agent.runLoop} 里造一只闭包把窗口绑上去，恢复遍则继续递裸方法（它排在窗口诞生之前，写下的
+	 * 行由 `startRun` 那次投影带进窗口）。
 	 */
 	private readonly handleEvent = async (
 		sessionState: SessionState,
 		session: Session,
 		agentEvent: AgentEvent,
+		messages?: Message[],
 	): Promise<void> => {
 		if (agentEvent.type === "message_update") {
 			// 热路径：每个供应商 delta 一个事件。留住运行中的消息，供必须把错过的文本交给中途挂上来的
@@ -3010,7 +3274,7 @@ export class Agent {
 			// 的其余东西没有别的写者，在这里按现状写下——落到这里时内容已是定稿（写边界是最后一次改写）。
 			// 这也是「先通告、后入库」的分界：`message_start` 只发帧，`message_end` 才写账本。
 			if (agentEvent.message.role !== "user") {
-				this.appendMessageEntry(session, agentEvent.message);
+				this.appendMessageEntry(session, agentEvent.message, messages);
 			}
 		}
 		if (agentEvent.type === "agent_end" && !sessionState.suspended) {
@@ -3361,17 +3625,17 @@ function contextMessageOf(text: string): Message {
 }
 
 /**
- * 一次请求里消息之外那部分的大小：system prompt、工具声明与项目指示那一条上下文消息。
+ * 一次请求里消息之外那部分的大小：工具定义与项目指示那一条上下文消息。
  *
  * 压缩的触发线要和 provider 算同一笔账，而 `estimateTokens` 只看得见消息（ADR-0051）；项目指示那条
- * 消息不在账本里，所以它必须在这里被量到，否则压缩会以为请求比实际小一整块。声明先经
- * `toToolDeclaration` 剥掉可执行字段，量的就是真正发出去的那个形状。调用点在 `prepareRequest`
- * 的填充链开头，每次请求量一次——冻结的是 prompt 与声明数组，不是这个数。
+ * 消息不在账本里，所以它必须在这里被量到，否则压缩会以为请求比实际小一整块。system prompt 不在这里
+ * ——它是窗口的第一条消息，已经被 `estimateTokens(messages)` 量进去（ADR-0108）。工具定义就是真正
+ * 发出去的那个形状（name / description / parameters），不需要再剥任何东西。调用点在
+ * `prepareRequest` 的填充链开头，每次请求量一次——冻结的是定义数组，不是这个数。
  */
-function requestOverheadTokens(prompt: string, tools: readonly Tool<any>[], contextBlock?: string): number {
-	const declarations = tools.map((tool) => toToolDeclaration(tool));
+function requestOverheadTokens(toolDefinitions: readonly ToolDefinition[], contextBlock?: string): number {
 	const block = contextBlock === undefined ? 0 : estimateTextTokens(contextBlock);
-	return estimateTextTokens(prompt) + estimateTextTokens(JSON.stringify(declarations)) + block;
+	return estimateTextTokens(JSON.stringify(toolDefinitions)) + block;
 }
 
 /**
@@ -3442,24 +3706,25 @@ export function selectModelRow(rows: readonly ModelConfig[], ref: string | undef
  * 组合一个 session 的设置：快照的选择与各持有者的一次现读，现算成一份有效视图。
  *
  * 这是「这个会话此刻处于什么配置」的唯一答案，每次读取都现算一次——一次运行、一次请求、一次快照、
- * 一次审批读取各算各的，产物用完即丢（ADR-0013）。输入由调用方现取：`toolDefaults` 是 ToolManager
- * 的一次现读，`modelView` 是模型目录的一次现查（只含行——默认 ref 归会话簇，ADR-0044），
- * `sessionDefaults` 是会话簇的一次现读（新会话默认：模型 ref、档位、模式指针），`session` 是
- * 重放出的那只袋，`known` 是本构建认识的工具名。纯函数：它不读任何文件、不持有任何东西。
+ * 一次审批读取各算各的，产物用完即丢（ADR-0013）。输入由调用方现取：`sessionRecord` 是盘上快照
+ * （`SessionManager.recordOf` 的一次现读），`entries` 是它的链（只供模型选择的弱回落），
+ * `toolDefaults` 是 ToolManager 的一次现读，`modelView` 是模型目录的一次现查（只含行——默认 ref 归
+ * 会话簇，ADR-0044），`sessionDefaults` 是会话簇的一次现读（新会话默认：模型 ref、档位、模式指针），
+ * `known` 是本构建认识的工具名。纯函数：它不读任何文件、不持有任何东西——袋上没有这些值了
+ * （ADR-0113），所以它认的是「record + 链」，不是袋。
  *
  * 模型的回落链：会话记录的选择——模型以分支最后一条 assistant 消息作弱回落（`recordedSelectionOf`）
  * ——其次会话簇默认指名的（ADR-0044），再其次内置默认行，最后第一行。档位是记录的那个，没有记录
  * 则跟随会话簇默认；没有行应答的选择丢掉档位——它所属的请求即将被传输层拒绝而非发送。
  */
 export function resolveSettings(
-	session: Session,
+	sessionRecord: SessionRecord,
+	entries: readonly SessionEntry[],
 	toolDefaults: ToolDefaults,
 	modelView: ModelView,
 	sessionDefaultSetting: SessionDefaultSetting,
 	known: readonly string[],
 ): Settings {
-	const selection = session.settings;
-
 	// —— 工具集与审批基线：模式指针指向 `modes` 表的一个预设，缺席/悬空即内置「默认」 ——
 	// 会话自己的指针缺席即跟随会话簇默认指针（ADR-0044）；指针悬空——模式被改名或删除——读作
 	// 内置「默认」，但指针本身保留在来源上：模式再出生时，重新挂上。这是指针语义的一部分，不是
@@ -3469,7 +3734,7 @@ export function resolveSettings(
 	let tools = globalTools;
 	let baseline: Record<string, boolean> = toolDefaults.approval;
 	let mode: string | undefined;
-	const pointer = selection.mode ?? sessionDefaultSetting.mode;
+	const pointer = sessionRecord.mode ?? sessionDefaultSetting.mode;
 	if (pointer !== undefined && pointer !== DEFAULT_MODE_NAME) {
 		const preset = modes.find((candidate) => candidate.name === pointer);
 		if (preset !== undefined) {
@@ -3482,7 +3747,7 @@ export function resolveSettings(
 	const approval = { ...baseline };
 
 	// —— 模型：记录的选择 → 会话簇默认 → 内置默认行 → 第一行 ——
-	const recorded = recordedSelectionOf(session);
+	const recorded = recordedSelectionOf(sessionRecord, entries);
 	const recordedRef =
 		recorded.model === undefined ? undefined : `${recorded.model.name}/${recorded.model.modelId}`;
 	const ref = recordedRef ?? sessionDefaultSetting.model;
@@ -3512,9 +3777,13 @@ export function resolveSettings(
 // 纯函数，这正是意义所在：不构建 `Agent`、不读文件系统、不触碰任何循环。活的 session 从自己循环
 // 正在做的事回答，而本进程*没有*在跑的 session 仅凭 session 文件回答。形状半（`UsageTotals` /
 // `PendingApproval` / `SessionSnapshot` / `SnapshotInput`）住根 types.ts 的编排节（ADR-0033 类型
-// 归拢），本节只有运行期值。快照直读袋（ADR-0035）：messages / usage 都是袋自己的，messages 里每条
-// 消息自己带着行地址（`Message.id`），条目级的解包（`entryUsage`）随视图下沉 infra。用量汇总由
-// infra 在重放时折好（ADR-0098），本节只把 `contextTokens` / `contextWindow` 补上去。
+// 归拢），本节只有运行期值。
+//
+// **账本以行交付，不以消息交付**（ADR-0113）：链就在袋上，快照直接交它的一页行（截页按行），投影
+// 交给客户端一次 `sessionViewOf(entries, usage)`。本节只为 `usage` 读一次账本投影
+// （ADR-0106：`SessionManager.viewOf`——它的投影折好了用量汇总，ADR-0098），再补上
+// `contextTokens` / `contextWindow`。分支图不在这里：它要整份文件，由 `Agent.getBranchGraph` 在
+// 分支页打开时才取（ADR-0112、ADR-0113）。
 //
 // `addUsage` / `EMPTY_USAGE` 出包门面：窗口客户端在 `turn_end` 上按同一个加法增量折 usage（经 case
 // 的 protocol 网关），它的数与服务端的总额对得上，正因为这是同一个函数。
@@ -3548,64 +3817,54 @@ export function addUsage(usageTotals: UsageTotals, usage: Usage, contextWindow: 
 export function sessionSnapshot(snapshotInput: SnapshotInput): SessionSnapshot {
 	const sessionManager = snapshotInput.sessionManager;
 	const session = snapshotInput.session;
-	// `.json` 快照：身份和当前选择，已在袋里。
-	const state = sessionManager.getState(session);
-	// 链尾截页（打开会话的 baseline 半）：`messages` 只保留最后 N 条，`history` 说明游标。
-	// hasMore 的两个判据都读袋的**全量**投影视图——截断发生即有更多；没截断而视图头是压缩检查点
-	// 投影出的消息（没有 `id`），说明切口之前还有原始历史。视图头带着 id 时，它就是链头
-	// （投影视图 = 摘要消息(若有) + 切口后的全部消息），再往前没有东西。游标取页里最早一条带 id 的
-	// 消息；整页只有摘要消息（切口之后还没有新消息）时回落到检查点行自己的 id——切口前的历史照常
-	// 可翻，null 只剩「没有切口也没有历史」一种。
+	// 账本在这一刻的投影（ADR-0106）：用量从它读。链本身不再经它：快照以**行**交付（ADR-0113），
+	// 行就在袋上，投影归客户端。
+	const view = sessionManager.viewOf(session);
+	// 链尾截页（打开会话的 baseline 半）：`entries` 只保留链上最后 N **行**，`history` 说明游标。
+	// 分页单位是行而不是消息（ADR-0113）：状态行也占名额，所以同样 N 行能看到的对话比从前少——这是
+	// 「快照交行」的既定代价。没截断即没有更早的东西可翻，`hasMore` 为假；`oldestEntryId` 就是页首
+	// 那一行自己的 id，空页回答 null（全量交付不截页，字段缺席）。
 	const tailLimit = snapshotInput.historyTailLimit;
-	// 懒加载的项目指示是账本的第七种行，投影成一条 user 消息，但它不是对话里的一条（ADR-0101）：
-	// 客户端看不到、标题也不从它派生。在截页之前先滤掉，页的游标口径（带 id 的消息 / 检查点行）
-	// 保持原样。
-	let messageList = session.messages.filter((message) => !nestedInstructionOf(message));
+	let entryList = session.entries;
 	let history: SessionSnapshot["history"];
 	if (tailLimit !== undefined) {
-		const truncated = messageList.length > tailLimit;
-		const headIsFolded = messageList[0] !== undefined && messageList[0].id === undefined;
-		if (truncated) messageList = messageList.slice(-tailLimit);
-		const firstWithId = messageList.findIndex((message) => message.id !== undefined);
+		const truncated = entryList.length > tailLimit;
+		if (truncated) entryList = entryList.slice(-tailLimit);
 		history = {
-			hasMore: truncated || headIsFolded,
-			oldestEntryId: firstWithId === -1 ? (session.checkpointRowId ?? null) : messageList[firstWithId]!.id!,
+			hasMore: truncated,
+			oldestEntryId: entryList[0]?.id ?? null,
 		};
 	}
 	return {
 		id: session.sessionId,
 		cwd: snapshotInput.cwd,
-		createTime: new Date(state.timestamp).getTime(),
 		title: sessionManager.getTitle(session),
 		model: snapshotInput.model.name,
 		thinkingLevel: snapshotInput.model.thinkingLevel ?? "off",
 		...(snapshotInput.mode === undefined ? {} : { mode: snapshotInput.mode }),
-		messages: messageList,
+		entries: entryList,
 		...(history === undefined ? {} : { history }),
-		branchGraph: sessionManager.getBranchGraph(session),
-		leafId: session.leafId,
 		...(snapshotInput.partial === undefined ? {} : { partial: snapshotInput.partial }),
 		phase: snapshotInput.phase,
 		queued: snapshotInput.queued,
 		retryAttempt: snapshotInput.retryAttempt,
-		usage: sessionUsage(session, snapshotInput.model.contextWindow),
+		usage: sessionUsage(view, snapshotInput.model.contextWindow),
 		pendingApprovals: snapshotInput.pendingApprovals,
-		resumable: snapshotInput.resumable,
 	};
 }
 
 /**
  * 整个会话记录的用量合计，按文件顺序。
  *
- * 汇总半（`uncachedInput` / `cacheRead` / `output` / `totalTokens` / `cacheHitRate`）由 infra 在重放
- * 时从整份文件折好（袋的 `usage`：assistant 消息、压缩的摘要调用与无归属的 usage 行三处来源），
- * 这里只补上下文两个值。这是对「总数意味着什么」的决定：在叶子早已离开的那趟树上烧掉的 token
- * 同样是花掉的，压缩的摘要调用的 token 也是——记在它的行上，但没有 assistant 消息携带它。唯一保持
- * 分支相对的字段是 `contextTokens`，因为它根本不是求和：它是窗口此刻多满，这是叶子所在分支的属性，
- * 与别的无关。
+ * 汇总半（`uncachedInput` / `cacheRead` / `output` / `totalTokens` / `cacheHitRate`）由 session 包的
+ * 投影从整份账本折好（视图的 `usage`：assistant 消息、压缩的摘要调用与无归属的 usage 行三处来源，
+ * ADR-0106），这里只补上下文两个值。这是对「总数意味着什么」的决定：在叶子早已离开的那趟树上烧掉的
+ * token 同样是花掉的，压缩的摘要调用的 token 也是——记在它的行上，但没有 assistant 消息携带它。唯一
+ * 保持分支相对的字段是 `contextTokens`，因为它根本不是求和：它是窗口此刻多满，这是叶子所在分支的
+ * 属性，与别的无关。
  */
-export function sessionUsage(session: Session, contextWindow: number): UsageTotals {
-	return { ...session.usage, contextTokens: branchContextTokens(session.messages), contextWindow };
+export function sessionUsage(sessionLedgerView: SessionLedgerView, contextWindow: number): UsageTotals {
+	return { ...sessionLedgerView.usage, contextTokens: branchContextTokens(sessionLedgerView.messages), contextWindow };
 }
 
 /** 分支最后一条携带 usage 的 assistant 消息报告的 context 占用。 */
@@ -3660,13 +3919,14 @@ async function assemble(sessionManager: SessionManager, toolManager: ToolManager
 	// cwd 变成绝对路径的唯一一处，让之后每次对该 entry `cwd` 的读取——工具的
 	// run context、prompt、快照——都是同一个值。目录是 会话记录 自己的：`createSession` 种下时已
 	// 解析、重放时恢复，所以这里没有覆盖——会话自己决定住在哪里，没有调用方递入第二个答案。
-	const cwd = resolvePath(assembleOptions.session.settings.cwd);
+	const cwd = resolvePath(assembleOptions.session.cwd);
 	// 两半组合出的有效视图（ADR-0019）：两个持有者的现读在这里各来一次，会话侧的选择来自
-	// 袋自己。它是派生的而不是被存下的（ADR-0013），因为会话之后每次读取都得从刚重放的那只袋回答
-	// 同一个问题。没有行的会话照样打开，`Agent` 用一句「该加什么」替它作答：占位行在完全无名的状态
-	// 下承担事实，拒绝发送的是传输层。
+	// 盘上的 record 与它的链（ADR-0113：袋上没有那些值）。它是派生的而不是被存下的（ADR-0013），
+	// 因为会话之后每次读取都得从同一对 record + 链回答同一个问题。没有行的会话照样打开，`Agent` 用
+	// 一句「该加什么」替它作答：占位行在完全无名的状态下承担事实，拒绝发送的是传输层。
 	const resolved = resolveSettings(
-		assembleOptions.session,
+		sessionManager.recordOf(assembleOptions.session),
+		assembleOptions.session.entries,
 		toolManager.toolDefaults(),
 		{ rows: modelManager.getModelConfigList() },
 		sessionManager.sessionDefaults(),
@@ -3697,9 +3957,8 @@ export async function readSessionSnapshot(openAgentOptions: OpenAgentOptions): P
 	const toolManager = openAgentOptions.toolManager ?? createToolManager({ agentRepository: openAgentOptions.agentRepository });
 	const modelManager = new ModelManager({ agentRepository: openAgentOptions.agentRepository });
 	const { cwd, resolved } = await assemble(sessionManager, toolManager, modelManager, openAgentOptions);
-	// 账本尾部可继续与否由同一个派生回答；审批不属于冷读（ADR-0070：审批只属于活进程），冷启动的
-	// 悬空调用只点亮 `resumable`，点继续后才重新过闸门。
-	const resumable = resumableOf(openAgentOptions.session.messages);
+	// 审批不属于冷读（ADR-0070：审批只属于活进程）；「继续」也不在服务端现算了（ADR-0113）——它由
+	// 客户端从消息尾部用同一个 `resumableOf` 现算。
 	return sessionSnapshot({
 		sessionManager,
 		session: openAgentOptions.session,
@@ -3714,7 +3973,6 @@ export async function readSessionSnapshot(openAgentOptions: OpenAgentOptions): P
 		queued: [],
 		retryAttempt: 0,
 		pendingApprovals: [],
-		resumable,
 	});
 }
 

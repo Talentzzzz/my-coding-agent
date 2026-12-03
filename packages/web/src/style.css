@@ -547,6 +547,106 @@ body {
 	color: var(--dsw-label-primary);
 }
 
+/*
+ * 列表底部的归档区（ADR-0114）。
+ *
+ * 它是同一个列表的另一半，不是另一个页面：分隔线以上是活动的工作区，以下是收起来的会话。标题
+ * 沿用目录标题的尺寸与圆角 —— 两个都是列表里的可折叠行 —— 图标换成盒子，收起时与目录标题同一条
+ * 交换规则（盒子让位给 chevron，chevron 转向右）。
+ */
+.archive {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+	margin-top: 10px;
+	padding-top: 10px;
+	border-top: 1px solid var(--dsw-border-l1);
+}
+
+.archive-head {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	width: 100%;
+	height: 34px;
+	padding: 0 8px;
+	border: none;
+	border-radius: var(--dsw-radius-md);
+	background: transparent;
+	color: var(--dsw-label-tertiary);
+	font: inherit;
+	font-size: var(--dsw-fs-meta);
+	line-height: var(--dsw-lh-meta);
+	font-weight: 600;
+	text-align: left;
+	cursor: pointer;
+	transition:
+		background var(--dsw-duration-fast) var(--dsw-ease),
+		color var(--dsw-duration-fast) var(--dsw-ease);
+}
+
+.archive-head:hover {
+	background: var(--dsw-bg-hover);
+}
+
+.archive-head:focus-visible {
+	outline: 2px solid var(--dsw-state-business);
+	outline-offset: -2px;
+}
+
+.archive-head svg {
+	width: 13px;
+	height: 13px;
+	flex: none;
+	opacity: 0.75;
+}
+
+.archive-name {
+	flex: 1;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+/* 计数与标签分开写：数量由每一次登记变化补丁，标签不必跟着重写。 */
+.archive-count {
+	color: var(--dsw-label-caption);
+	font-weight: 400;
+}
+
+.archive-icon-chev {
+	display: none;
+}
+
+.archive-icon-chev svg {
+	transition: transform var(--dsw-duration) var(--dsw-ease);
+}
+
+.archive-head:hover .archive-icon-chev,
+.archive-head[aria-expanded="false"] .archive-icon-chev {
+	display: inline-flex;
+}
+
+.archive-head:hover .archive-icon,
+.archive-head[aria-expanded="false"] .archive-icon {
+	display: none;
+}
+
+.archive-head[aria-expanded="false"] {
+	color: var(--dsw-label-secondary);
+}
+
+.archive-head[aria-expanded="false"] .archive-icon-chev svg {
+	transform: rotate(-90deg);
+}
+
+/* 归档行与活动行同高同形：归档只改变位置，不改变这是一个会话行的事实。 */
+.archive-rows {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+}
+
 .sidebar-foot {
 	display: flex;
 	align-items: center;

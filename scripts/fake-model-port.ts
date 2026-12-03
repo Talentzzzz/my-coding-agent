@@ -7,10 +7,10 @@
 //
 // 票 01（端口统一）之后端口契约是流式的：`request(model, context, options)` 返回事件流，canned
 // 回答以 error / done 事件推完、`end()` 收口。记录面从 `(model, context, options)` 折算成请求值。
-// 摘要请求不再是「一条序列化对话」：它和引擎请求同形——system 是消息数组开头那条、工具原样随请求
-// ——所以记录面记完整 messages、请求携带的工具实例与 cacheRetention（ADR-0100：压缩请求复用本请求
-// 前缀）。system prompt 从 `getInitialSystemMessage(context.messages)` 折出，两条路都不再有
-// `Context.system`。
+// 摘要请求不再是「一条序列化对话」：它和引擎请求同形——system 是消息数组开头那条、工具定义原样随
+// 请求——所以记录面记完整 messages、请求携带的工具定义与 cacheRetention（ADR-0100：压缩请求复用本
+// 请求前缀）。system prompt 从 `getInitialSystemMessage(context.messages)` 折出：`Context` 自
+// ADR-0108 起只有 messages 与 toolDefinitions 两个字段。
 import {
 	createAssistantMessageEventStream,
 	getInitialSystemMessage,
@@ -22,7 +22,7 @@ import {
 	type Model,
 	type ModelPort,
 	type ModelPortRequestOptions,
-	type Tool,
+	type ToolDefinition,
 } from "@my-agent/domain";
 
 /** 一次 canned 补全的剧本步骤：stopReason 与正文都可编程。 */
@@ -46,8 +46,8 @@ export interface RecordedRequest {
 	systemPrompt: string | undefined;
 	/** 完整消息数组的克隆：摘要请求的前缀断言逐条看它。 */
 	messages: Message[];
-	/** 请求携带的工具，原样（`context.tools` 的实例）——`JSON.stringify` 与普通请求可比。 */
-	tools: Tool[];
+	/** 请求携带的工具定义，原样——`JSON.stringify` 与普通请求可比。 */
+	toolDefinitions: ToolDefinition[];
 	/** 本次请求允许的最大输出 token 数（`options.maxTokens`）。 */
 	maxTokens: number | undefined;
 	/** prompt cache 保留偏好（`options.cacheRetention`）；`undefined` 即实现的缺省。 */
@@ -65,6 +65,16 @@ export interface FakeModelPort {
 	program(responses: CannedResponse[]): void;
 }
 
+/**
+ * 构造假端口的选项。
+ *
+ * `observe` 是给 smoke 的观察缝（ADR-0107 的「窗口 == 重放投影」不变量）：每个请求交给端口之前调一次，
+ * 拿到的就是端口将要收到的那一份。它不改请求、不写文件，所以断言与生产路径零耦合。
+ */
+export interface FakeModelPortOptions {
+	observe?: (context: Context, options: ModelPortRequestOptions | undefined) => void;
+}
+
 const CANNED_USAGE = {
 	input: 0,
 	output: 0,
@@ -74,7 +84,7 @@ const CANNED_USAGE = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-export function createFakeModelPort(): FakeModelPort {
+export function createFakeModelPort(options: FakeModelPortOptions = {}): FakeModelPort {
 	const recordedRequestList: RecordedRequest[] = [];
 	let pendingCannedResponseList: CannedResponse[] = [];
 	return {
@@ -82,6 +92,8 @@ export function createFakeModelPort(): FakeModelPort {
 		port: {
 			request: (model: Model, context: Context, modelPortRequestOptions?: ModelPortRequestOptions) => {
 				const assistantMessageEventStream = createAssistantMessageEventStream();
+				// 观察缝在记录之前：smoke 断言的是「端口将收到的那一份」。
+				options.observe?.(context, modelPortRequestOptions);
 				// system 消息只能是开头那条（两条请求路都把它排在 messages[0]）：折出来的就是
 				// wire 会放进去的 prompt 文本。
 				const initialSystemMessage = getInitialSystemMessage(context.messages);
@@ -91,7 +103,7 @@ export function createFakeModelPort(): FakeModelPort {
 					systemPrompt:
 						initialSystemMessage === undefined ? undefined : getSystemMessageText(initialSystemMessage),
 					messages: structuredClone(context.messages),
-					tools: [...context.tools],
+					toolDefinitions: structuredClone(context.toolDefinitions),
 					maxTokens: modelPortRequestOptions?.maxTokens,
 					cacheRetention: modelPortRequestOptions?.cacheRetention,
 					signal: modelPortRequestOptions?.signal,

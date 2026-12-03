@@ -35,6 +35,12 @@
 `SessionState` / `Session`——它一个字都不读，只为转交给出口，所以本篇决定 2 的「不 import
 `SessionState` / `Session`」字面失效，边界从「不认识会话」退成「不读会话」。
 
+**同日再注（0104 的第二次形状调整）**：决定 1 的**三个入口**拆成五个——`beforeExecuteToolCalls`（判定：解析、
+校验、审批）、`executeToolCalls`（执行）、`abortToolCallBatch`（参数有错时整批作废）分家，
+`failToolCalls` / `recoverPendingToolCalls` 不动；判定段只交回 `BeforeToolCallResult`（`suspended` /
+`hasArgumentError`），事件与错误结果都留在执行段产生。判定顺序、三条短路与批的住址都不变；
+`PreparedToolCall` 仍在本子包内，不导出。
+
 **2026-11-29 注（[0091](0091-tool-progress-updates-retired.md)）**：决定 1 里的 `toolUpdateSinkOf`、
 决定 5 里的 `appendableTextOf`、决定 6 里的 `ToolUpdateSink` 三个名字随工具进度上报一起删除——工具执行
 不再有中途帧。批的三个入口、`ToolBatchContext`、`PreparedToolCall` 与其余私有步骤都不变。

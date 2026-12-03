@@ -17,6 +17,7 @@ import { createServer, Router, SessionController, SystemController } from "@my-a
 import { createRoutes } from "@my-agent/trigger";
 import { createSessionAgent, isBusyPhase } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
+import { messagesOf } from "./agent-internals.ts";
 import { mountSession } from "./mount-session.ts";
 import { type ModelConfig, ModelManager, createToolManager } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
@@ -138,8 +139,8 @@ try {
 		await until(() => !isBusyPhase(agent.snapshot(sessionId).phase), 8_000),
 		agent.snapshot(sessionId).phase,
 	);
-	check("the tool ran", JSON.stringify(agent.snapshot(sessionId).messages).includes("notes.txt"), "");
-	check("and the closing answer is there", agent.snapshot(sessionId).messages.some((message) => JSON.stringify(message).includes("done")), "");
+	check("the tool ran", JSON.stringify(messagesOf(agent.snapshot(sessionId))).includes("notes.txt"), "");
+	check("and the closing answer is there", messagesOf(agent.snapshot(sessionId)).some((message) => JSON.stringify(message).includes("done")), "");
 
 	// 应答过一次之后就不再是可应答的：同样的请求现在也冲突。
 	const twice = await request("POST", `/api/sessions/${sessionId}/approvals`, {
@@ -188,7 +189,7 @@ try {
 		await until(() => !isBusyPhase(agent.snapshot(sessionId).phase), 8_000),
 		agent.snapshot(sessionId).phase,
 	);
-	const closed = JSON.stringify(agent.snapshot(sessionId).messages);
+	const closed = JSON.stringify(messagesOf(agent.snapshot(sessionId)));
 	check("all three tools ran", ["one.txt", "two.txt", "three.txt"].every((path) => closed.includes(path)), closed);
 	check("none of them was closed as an unanswered orphan", !closed.includes("left unanswered"), closed);
 	check("and the model's closing answer is there", closed.includes("all three closed"), "");

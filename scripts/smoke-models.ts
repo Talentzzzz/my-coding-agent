@@ -148,7 +148,7 @@ try {
 			}) as typeof fetch;
 			const messages = [{ role: "user" as const, content: [{ type: "text" as const, text: "hi" }], timestamp: Date.now() }];
 			try {
-				const assistantMessageEventStream = anthropicMessages.stream(model, { messages, tools: [] }, {
+				const assistantMessageEventStream = anthropicMessages.stream(model, { messages, toolDefinitions: [] }, {
 					...simpleStreamOptions,
 					fetch: capture,
 				});
@@ -253,7 +253,7 @@ try {
 			}) as typeof fetch;
 			const messages = [{ role: "user" as const, content: [{ type: "text" as const, text: "hi" }], timestamp: Date.now() }];
 			await anthropicMessages
-				.stream(createModel(modelConfig, level), { messages, tools: [] }, {
+				.stream(createModel(modelConfig, level), { messages, toolDefinitions: [] }, {
 					apiKey: "secret",
 					fetch: capture,
 				} satisfies SimpleStreamOptions)

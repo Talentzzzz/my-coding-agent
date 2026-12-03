@@ -6,9 +6,9 @@
 // Run with: node scripts/smoke-sidebar.ts
 import { Sidebar, pagingOf } from "../packages/web/src/render/sidebar.ts";
 import { askForText } from "../packages/web/src/render/text-dialog.ts";
-import { SessionRows } from "../packages/web/src/rows.ts";
+import { groupsOfWorkspaces } from "../packages/web/src/groups.ts";
 import { installDom, type FakeNode } from "./dom-shim.ts";
-import type { SessionRow } from "@my-agent/domain";
+import type { SessionRow, Workspace } from "@my-agent/domain";
 import type { DirectoryPaging, SidebarHandlers, SidebarState } from "../packages/web/src/types.ts";
 
 let failures = 0;
@@ -116,7 +116,18 @@ function root(sidebar: Sidebar): FakeNode {
 
 /** One row as the channel would send it. */
 function row(id: string, modified: number, extra: Partial<SessionRow> = {}): SessionRow {
-	return { id, cwd: "/w", createTime: 1, title: `会话 ${id}`, modifyTime: modified, phase: "idle", ...extra };
+	return { id, cwd: "/w", title: `会话 ${id}`, modifyTime: modified, phase: "idle", ...extra };
+}
+
+/** One registry entry as `workspace.json` would give it. */
+function workspace(
+	id: string,
+	path: string,
+	title: string,
+	sessionIds: string[],
+	updatedAt = "2026-01-01T00:00:00.000Z",
+): Workspace {
+	return { id, path, title, sessionIds, createdAt: updatedAt, updatedAt };
 }
 
 function state(rows: SessionRow[], over: Partial<SidebarState> = {}): SidebarState {
@@ -427,8 +438,8 @@ process.stdout.write("\nsidebar：fork 的行跟普通行一模一样\n");
 
 	// One session, one fork of it. The fork is an ordinary row: sorted like any other, drawn with
 	// its stored title, no suffix, no indent, no mark of any kind.
-	const sourceRow = row("s", 300, { createTime: 100 });
-	const forked = row("f", 200, { createTime: 200, title: "会话 s" });
+	const sourceRow = row("s", 300);
+	const forked = row("f", 200, { title: "会话 s" });
 	sidebar.render(state([sourceRow, forked]));
 
 	const order = titlesOf(sidebar).map((t) => t.title);
@@ -446,10 +457,10 @@ process.stdout.write("\nsidebar：行的名字就是它存的标题\n");
 
 	// Forked sessions share the source's stored title, and the list draws both as-is: two rows
 	// wearing the same name is the honest flat picture, not something to disambiguate here.
-	const sourceRow = row("s", 500, { createTime: 100 });
-	const one = row("f1", 400, { createTime: 300, title: "会话 s" });
-	const two = row("f2", 300, { createTime: 200, title: "改过的名字" });
-	const three = row("f3", 200, { createTime: 400, title: "会话 s" });
+	const sourceRow = row("s", 500);
+	const one = row("f1", 400, { title: "会话 s" });
+	const two = row("f2", 300, { title: "改过的名字" });
+	const three = row("f3", 200, { title: "会话 s" });
 	sidebar.render(state([sourceRow, one, two, three]));
 
 	const titles = titlesOf(sidebar).map((t) => t.title);
@@ -468,11 +479,11 @@ process.stdout.write("\nsidebar：新会话出现在列表里\n");
 	// which is exactly what the connection's `session_row` frame delivers. The row has to appear
 	// like any other row, and nothing already on screen may be rebuilt to make room: the client
 	// never inserts a row of its own.
-	const sourceRow = row("s", 300, { createTime: 100 });
+	const sourceRow = row("s", 300);
 	sidebar.render(state([sourceRow]));
 	const fakeNode = all(sidebar, "session-item")[0]?.fakeNode;
 
-	sidebar.render(state([sourceRow, row("f", 200, { createTime: 200, title: "会话 s" })]));
+	sidebar.render(state([sourceRow, row("f", 200, { title: "会话 s" })]));
 	const after = titlesOf(sidebar);
 	check("fork 出现了", after.length === 2, JSON.stringify(after.map((t) => t.title)));
 	check("作为普通行出现", after.map((t) => t.title).join(",") === "会话 s,会话 s", JSON.stringify(after.map((t) => t.title)));
@@ -532,8 +543,8 @@ process.stdout.write("\nsidebar：就地改名\n");
 	// clean name — the fork's own suffix is a fact about its birth, not something to retype — and
 	// committing changes nothing on this row, because the name is real storage on the server and the
 	// row wears the new one only when its row frame arrives.
-	const sourceRow = row("s", 300, { createTime: 100 });
-	const forked = row("f", 200, { createTime: 200, title: "会话 s" });
+	const sourceRow = row("s", 300);
+	const forked = row("f", 200, { title: "会话 s" });
 	sidebar.render(state([sourceRow, forked]));
 
 	const forkRow = all(sidebar, "session-item")[1]?.fakeNode;
@@ -557,7 +568,7 @@ process.stdout.write("\nsidebar：就地改名\n");
 
 	// The server stored it; the row frame is how the list finds out. The row wears the stored title
 	// and nothing else — there is no display suffix to re-derive.
-	sidebar.render(state([sourceRow, row("f", 200, { createTime: 200, title: "新名字" })]));
+	sidebar.render(state([sourceRow, row("f", 200, { title: "新名字" })]));
 	check("行帧到了，名字换上", titlesOf(sidebar).map((t) => t.title).join(",") === "会话 s,新名字", JSON.stringify(titlesOf(sidebar).map((t) => t.title)));
 
 	// Escape sends nothing at all — the typed text included.
@@ -574,25 +585,200 @@ process.stdout.write("\nsidebar：就地改名\n");
 	check("Escape 取消，什么都没提交", renamed.length === 1 && titlesOf(sidebar).map((t) => t.title).join(",") === "会话 s,新名字", `${JSON.stringify(renamed)} / ${JSON.stringify(titlesOf(sidebar).map((t) => t.title))}`);
 }
 
-// ------------------------------------------------- 7. directory group ordering
+// ------------------------------- 12b. 工作区分组、标题与归档区
 
-process.stdout.write("\nsidebar：目录按最近活跃在前\n");
+process.stdout.write("\nsidebar：工作区分组、标题与归档区\n");
 
 {
-	// The server's own listing sorts groups by their newest activity, most recent first, and the
-	// window's live path must agree with it — a message landing in a directory moves that directory
-	// to the top of the sidebar. The store, not the view, owns this sort, so the check drives
-	// `SessionRows` directly: two groups whose newest rows disagree in both directions.
-	const sessionRows = new SessionRows();
-	sessionRows.put(row("a", 100, { cwd: "/old" }));
-	sessionRows.put(row("c", 300, { cwd: "/new" }));
-	check("初始：最近活跃的在前", sessionRows.getSessionGroupList().map((group) => group.cwd).join(",") === "/new,/old", JSON.stringify(sessionRows.getSessionGroupList().map((group) => group.cwd)));
+	// 组现在由登记构造（ADR-0114），不再由行按 `cwd` 就地归并：只有登记知道一个还没有会话的工作区，
+	// 也只有它带着标题。排序仍是活动顺序——组按名下最新的行排，空组按自己的 `updatedAt` 排——所以
+	// 一个目录不会只因为刚被添加就沉到底部。
+	const sessionRowMap = new Map<string, SessionRow>([
+		["a", row("a", 100, { cwd: "/old" })],
+		["c", row("c", 300, { cwd: "/new" })],
+	]);
+	const groupList = groupsOfWorkspaces(
+		[
+			workspace("w-old", "/old", "旧项目", ["a"]),
+			workspace("w-new", "/new", "新项目", ["c"]),
+			workspace("w-empty", "/empty", "空项目", [], "2026-03-01T00:00:00.000Z"),
+		],
+		(sessionId) => sessionRowMap.get(sessionId),
+	);
+	check(
+		"组按组内最新活动排，空工作区按 updatedAt 排且不消失",
+		groupList.map((group) => group.title).join(",") === "空项目,新项目,旧项目",
+		JSON.stringify(groupList.map((group) => group.title)),
+	);
+	check(
+		"组带着工作区身份与标题",
+		groupList[1]?.workspaceId === "w-new" && groupList[1]?.cwd === "/new" && groupList[1]?.title === "新项目",
+		JSON.stringify(groupList[1]),
+	);
+	check(
+		"登记里的缺席 id 只是空格，不是错误",
+		groupsOfWorkspaces([workspace("w-gap", "/gap", "缺行", ["a", "missing"])], (sessionId) => sessionRowMap.get(sessionId))[0]
+			?.sessions.map((sessionRow) => sessionRow.id)
+			.join(",") === "a",
+	);
 
-	// A message lands in the older directory: its row's `modifyTime` moves forward and the group order
-	// follows — the one frame the hub sends for every appended message.
-	sessionRows.put(row("a", 400, { cwd: "/old" }));
-	check("活跃后：老的反超到第一", sessionRows.getSessionGroupList().map((group) => group.cwd).join(",") === "/old,/new", JSON.stringify(sessionRows.getSessionGroupList().map((group) => group.cwd)));
+	// 组顺序就是活动顺序，而且它是从行现算的：一条行的时间往前挪，它所在的组跟着往前挪。
+	sessionRowMap.set("a", row("a", 500, { cwd: "/old" }));
+	const reordered = groupsOfWorkspaces(
+		[
+			workspace("w-old", "/old", "旧项目", ["a"]),
+			workspace("w-new", "/new", "新项目", ["c"]),
+			workspace("w-empty", "/empty", "空项目", [], "2026-03-01T00:00:00.000Z"),
+		],
+		(sessionId) => sessionRowMap.get(sessionId),
+	);
+	check(
+		"一条行的时间往前挪，它的组跟着往前挪",
+		reordered.map((group) => group.title).join(",") === "空项目,旧项目,新项目",
+		JSON.stringify(reordered.map((group) => group.title)),
+	);
+
+	const archivedCalls: string[] = [];
+	const sidebar = new Sidebar(
+		handlers({
+			onArchiveSession: (sessionId) => archivedCalls.push(`archive:${sessionId}`),
+			onUnarchiveSession: (sessionId) => archivedCalls.push(`unarchive:${sessionId}`),
+		}),
+	);
+	const directories = [
+		{ cwd: "/old", title: "服务端标题", workspaceId: "w-old", sessions: [row("a", 100, { cwd: "/old" })] },
+		{ cwd: "/new", title: "新项目", workspaceId: "w-new", sessions: [row("c", 300, { cwd: "/new" })] },
+	];
+	const archived = [{ cwd: "/old", title: "旧项目", workspaceId: "w-old", sessions: [row("z", 150, { cwd: "/old" })] }];
+	const archivedIds = new Set(["z"]);
+	const render = (over: Partial<SidebarState> = {}): void =>
+		sidebar.render({
+			directories,
+			archived,
+			archivedIds,
+			archiveOpen: false,
+			collapsed: false,
+			paging: {},
+			channel: "live",
+			...over,
+		});
+	const rowNode = (title: string): FakeNode | undefined =>
+		all(sidebar, "session-item")
+			.map((entry) => entry.fakeNode)
+			.find((fakeNode) => fakeNode.querySelector(".session-item-title")?.textContent === title);
+	const menuItemNodes = (): FakeNode[] =>
+		(bodyChildren().find((node) => node.className === "menu")?.children ?? []).filter((node) => node.className === "menu-item");
+	const menuLabels = (): string[] => menuItemNodes().map((node) => node.querySelector(".menu-label")?.textContent ?? "");
+	const menuItem = (label: string): FakeNode | undefined =>
+		menuItemNodes().find((node) => node.querySelector(".menu-label")?.textContent === label);
+
+	// 本窗口遗留的本地名字仍然优先——那是服务器还不知道工作区之前用户自己起的名字——然后是登记里
+	// 的标题，最后才是文件夹自己的名字。
+	render({ directoryNames: { "/old": "本地名字" } });
+	const headingNames = all(sidebar, "directory-name").map((entry) => entry.fakeNode.textContent);
+	check("标题优先本窗口遗留的名字", headingNames.join(",") === "本地名字,新项目", JSON.stringify(headingNames));
+	render({ directoryNames: undefined });
+	const titleNames = all(sidebar, "directory-name").map((entry) => entry.fakeNode.textContent);
+	check("其次是工作区的 title", titleNames.join(",") === "服务端标题,新项目", JSON.stringify(titleNames));
+
+	// 收起时这一段只有标题与计数，它下面那些行不在屏幕上。
+	check("归档区标题带计数", all(sidebar, "archive-count")[0]?.fakeNode.textContent === "· 1", String(all(sidebar, "archive-count")[0]?.fakeNode.textContent));
+	check("收起时头说 aria-expanded=false", all(sidebar, "archive-head")[0]?.fakeNode.getAttribute("aria-expanded") === "false");
+	check("收起时不画归档行", (all(sidebar, "archive-rows")[0]?.fakeNode.children ?? []).length === 0);
+	check("收起时归档行整体不在屏幕上", rowNode("会话 z") === undefined);
+
+	render({ archiveOpen: true });
+	check("展开时头说 aria-expanded=true", all(sidebar, "archive-head")[0]?.fakeNode.getAttribute("aria-expanded") === "true");
+	check(
+		"展开时归档行平铺在活动组之后",
+		titlesOf(sidebar).map((entry) => entry.title).join(",") === "会话 a,会话 c,会话 z",
+		JSON.stringify(titlesOf(sidebar).map((entry) => entry.title)),
+	);
+
+	// 行菜单说的是位置：归档行可以回来，活动行可以放进去。两边都保留派生、重命名与删除——归档只
+	// 改变一个会话在列表里住在哪儿。
+	rowNode("会话 z")?.dispatch("contextmenu", { clientX: 5, clientY: 5, preventDefault() {} });
+	check("归档行的菜单有「取消归档」、没有「归档」", menuLabels().includes("取消归档") && !menuLabels().includes("归档"), menuLabels().join(","));
+	menuItem("取消归档")?.dispatch("click");
+	check("「取消归档」递到 handler", archivedCalls.join(",") === "unarchive:z", archivedCalls.join(","));
+	rowNode("会话 a")?.dispatch("contextmenu", { clientX: 5, clientY: 5, preventDefault() {} });
+	check("活动行的菜单有「归档」、没有「取消归档」", menuLabels().includes("归档") && !menuLabels().includes("取消归档"), menuLabels().join(","));
+	menuItem("归档")?.dispatch("click");
+	check("「归档」递到 handler", archivedCalls.join(",") === "unarchive:z,archive:a", archivedCalls.join(","));
+
+	// 只剩归档会话的列表不是空列表。
+	render({ directories: [], archiveOpen: true });
+	check(
+		"只剩归档时不画「暂无会话」",
+		!all(sidebar, "session-list-empty").some((entry) => entry.fakeNode.textContent === "暂无会话") && all(sidebar, "archive-head").length === 1,
+	);
+	render({ directories: [], archived: [], archiveOpen: true });
+	check(
+		"两个列表都空才画「暂无会话」",
+		all(sidebar, "session-list-empty").some((entry) => entry.fakeNode.textContent === "暂无会话") && all(sidebar, "archive-head").length === 0,
+	);
 }
+
+// ------------------------------------- 12c. 工作区的改名写登记，草稿的改名留本窗口
+
+process.stdout.write("\nsidebar：工作区的改名写登记，草稿的改名留本窗口\n");
+
+await (async () => {
+	const renamed: { workspaceId: string; title: string }[] = [];
+	const legacy: { cwd: string; name: string }[] = [];
+	const sidebar = new Sidebar(
+		handlers({
+			onRenameWorkspace: (workspaceId, title) => renamed.push({ workspaceId, title }),
+			onRenameDirectory: (cwd, name) => legacy.push({ cwd, name }),
+		}),
+	);
+	sidebar.render({
+		directories: [
+			{ cwd: "/reg", title: "服务端标题", workspaceId: "w-reg", sessions: [] },
+			// 草稿的临时组：登记里还没有这个目录，它没有身份可写，只能改本窗口的视图。
+			{ cwd: "/draft", sessions: [] },
+		],
+		collapsed: false,
+		paging: {},
+		channel: "live",
+	});
+	const heading = (index: number): FakeNode | undefined => all(sidebar, "directory-head")[index]?.fakeNode;
+	const menuItemAt = (label: string): FakeNode | undefined =>
+		(bodyChildren().find((fakeNode) => fakeNode.className === "menu")?.children ?? []).find(
+			(fakeNode) => fakeNode.className === "menu-item" && fakeNode.querySelector(".menu-label")?.textContent === label,
+		);
+	const renameTo = async (index: number, value: string): Promise<void> => {
+		heading(index)?.dispatch("contextmenu", { clientX: 10, clientY: 10, preventDefault() {} });
+		menuItemAt("重命名…")?.dispatch("click");
+		const field = bodyChildren().find((child) => child.className === "text-dialog-overlay")?.querySelector(".text-dialog-input");
+		if (field != null) {
+			field.value = value;
+			field.dispatch("keydown", { key: "Enter", preventDefault() {} });
+		}
+		await settle();
+	};
+
+	await renameTo(0, "新标题");
+	check(
+		"登记里的工作区改的是服务端的 title",
+		renamed.length === 1 && renamed[0]!.workspaceId === "w-reg" && renamed[0]!.title === "新标题",
+		JSON.stringify(renamed),
+	);
+	await renameTo(1, "草稿组");
+	check(
+		"没有工作区的组仍只写本窗口的视图",
+		legacy.length === 1 && legacy[0]!.cwd === "/draft" && legacy[0]!.name === "草稿组",
+		JSON.stringify(legacy),
+	);
+	check("工作区的改名没有落到本地视图上", legacy.length === 1, JSON.stringify(legacy));
+	// 只输空白与「什么都没输」同一个意思：安静取消，而不是带着空标题打一次注定 400 的请求。
+	await renameTo(0, "   ");
+	check(
+		"只输空白等于取消，不发任何改名请求",
+		renamed.length === 1 && legacy.length === 1,
+		JSON.stringify({ renamed, legacy }),
+	);
+})();
 
 // -------- 13. paging: one more page per press, one back per collapse, side by side
 
@@ -688,9 +874,9 @@ process.stdout.write("\nsidebar：分页按行走 —— fork 出来的会话各
 	// Nine rows — five roots and four forks, forks indistinguishable from roots. Each row is a
 	// conversation of its own now, so the first page holds the first five rows and the button
 	// counts the remaining four.
-	const family = row("root", 900, { createTime: 100 });
+	const family = row("root", 900);
 	const forks = [1, 2, 3].map((index) =>
-		row(`fork${index}`, 800 - index * 10, { createTime: 100 + index, title: "会话 root" }),
+		row(`fork${index}`, 800 - index * 10, { title: "会话 root" }),
 	);
 	const rest = Array.from({ length: 5 }, (_unused, index) => row(`r${index}`, 700 - index * 100));
 	sidebar.render(state([family, ...forks, ...rest], { activeSessionId: "root" }));

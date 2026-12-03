@@ -17,6 +17,11 @@ smoke-session / sessions / subscribe / approval-queue / approval-recovery 绿。
 注记（2026-11-30）：那个写者不再是独立方法——`runFromStart` 并入入口 `startRun`（[0093](0093-start-inlined-into-the-entry.md)）；
 位置（交棒之前）与上面两条不变。
 
+注记（2026-12-02）：决定 3 / 4 里以 `session.persist && !session.fileCreated`、`session.fileCreated` 为
+判据的两处，随 [0111](0111-birth-belongs-to-the-port.md) 换成「袋上的链有没有行」
+（`session.entries.length === 0`）：失败的出生仍不合成 assistant 错误消息、其运行也不发行——两条结论
+不变，变的只是从哪里读「出生没有」这个事实。
+
 ## 背景
 
 ADR-0002 把「运行中接受的 prompt」从「接受即落盘」改到「取走点落盘」，但给启动运行的那条 prompt 留了

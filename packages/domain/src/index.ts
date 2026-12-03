@@ -66,6 +66,7 @@ export {
 	createAssistantMessageEventStream,
 	getInitialSystemMessage,
 	getSystemMessageText,
+	toToolDefinition,
 	type AssistantMessageEvent,
 	type Context,
 } from "./agent/model-wire.ts";
@@ -77,6 +78,7 @@ export {
 	type UserContent,
 	type Tool,
 	type ToolCall,
+	type ToolDefinition,
 	type ToolExecutionMode,
 	type ToolResult,
 	type ToolResultMessage,
@@ -178,8 +180,8 @@ export { estimateContextTokens, estimateTextTokens, estimateTokens } from "./age
 // 纯函数，不接进 `compact()`——那一步在 `compaction.ts`；这里只让 smoke 能直接驱动它。
 export { buildCheckpoint, checkpointBlocksOf } from "./agent/context/checkpoint.ts";
 // 截短与清空的决策半（smoke 测试缝）：不再是子包公开面，经根门面继续可达（spec：模型端口与
-// context 包收敛）。截短的施加半（`ARG_KEEP_CHARS` / `ARG_TRIM_MARKER` 与变换）随 ADR-0035 下沉
-// infra——domain 只留政策常量与决策半；常量留守根 types.ts，infra 经端口词汇共享它们。
+// context 包收敛）。截短的施加半（`ARG_KEEP_CHARS` / `ARG_TRIM_MARKER` 的用法）自 ADR-0106 起住
+// session/ledger.ts——政策常量仍留根 types.ts，决策半与施加半都从它取。
 export {
 	ARG_KEEP_CHARS,
 	ARG_TRIM_MARKER,
@@ -243,23 +245,32 @@ export {
 	openAgent,
 	readSessionSnapshot,
 	resolveSettings,
+	resumableOf,
 	selectModelRow,
 } from "./agent/agent.ts";
-// 路径语义自 paths.ts 迁入根 types.ts（§2.3）；`sessionPath` / `sessionRecordPath` /
-// `sessionJsonlPath` 迁 infra 的 agent-repository.ts（文件对命名规则是存储布局知识），`sessionsDir` /
-// `setSessionsDir` 随端口注入消亡。
-// 会话的值类型与服务的出口（ADR-0035）：行词汇与施加半已下沉 infra，包对外的面只剩会话视图的
-// 消费者要的东西——袋、服务、发现的行族与派生标题。`fillSession` 保留为 load 的薄壳（smoke 与
-// 冷读的入口）。
+// 路径语义自 paths.ts 迁入根 types.ts（§2.3）；`sessionTranscriptPath` / `sessionMetaPath` 迁
+// infra 的 agent-repository.ts（文件对命名规则是存储布局知识），`sessionsDir` / `setSessionsDir`
+// 随端口注入消亡。
+// 会话的值类型与服务的出口（ADR-0106 反转了 ADR-0035 的两半）：行词汇、树与施加半都回到 domain
+// （session 包的 ledger.ts / branch.ts / title.ts），包对外的面因此多出整族行类型——infra 的端口实现
+// 只把它们当 JSON 搬运，`SessionLedgerView` 仍是视图那一个形状。`fillSession` 保留为 load 的薄壳
+// （smoke 与冷读的入口），只收 id；会话的文件名与目录是存储实现的布局知识（ADR-0110），不再从包面
+// 出任何拼路径的函数——要路径的测试从 infra 取 `sessionTranscriptPath` / `sessionMetaPath`。
 export {
 	CURRENT_SESSION_VERSION,
 	SessionManager,
 	deriveTitle,
 	fillSession,
-	inMemorySession,
-	newSession,
 	shortenTitle,
 } from "./agent/session/session-manager.ts";
+// 工作区登记（workspace.json / archive.json）的持有者与它的两个文件常量。会话文件不因工作区
+// 改变：登记只记 id，归档是列表事实。
+export {
+	ARCHIVE_FILE,
+	UnknownWorkspaceError,
+	WORKSPACE_FILE,
+	WorkspaceManager,
+} from "./agent/workspace/manager.ts";
 // 会话行的公开词汇（快照行、分支族）与袋的值类型 `Session` 住 agent 根的 types.ts（2026-11-24 自
 // session 子包迁入；ADR-0043 的分工被「agent 包一份限界上下文」取代）。`SessionLedgerView` 与它们
 // 现在同住一份，context 子包也从那里取（ContextManager 的进件）。
@@ -278,9 +289,44 @@ export {
 	type Session,
 	type SessionAppendResult,
 	type SessionRecord,
+	type SessionRecordPatch,
 	type SessionRow,
+	type Workspace,
+	type WorkspaceManagerOptions,
+	type WorkspaceRegistry,
 } from "./agent/types.ts";
 export { type SessionLedgerView } from "./agent/types.ts";
+// 账本的行词汇（ADR-0106 自 infra 请回 domain）：八种 kind 的轮廓、收据与投影的入口。infra 的端口
+// 实现经包门面取这些类型（只当 JSON 搬运）；`sessionViewOf`、`usageOf` 与树导航的纯函数供 smoke 直接
+// 驱动（`usageOf` 是「袋上的用量 == 整份文件折出来的那份」这条断言的对照半）。
+export {
+	type ClearToolResultEntry,
+	type CompactionEntry,
+	type InstructionEntry,
+	type LeafEntry,
+	type MessageEntry,
+	type SessionEntry,
+	type SessionEntryBase,
+	type SessionEntryReceipt,
+	type TrimToolCallArgEntry,
+	type UsageEntry,
+} from "./agent/types.ts";
+// 袋上的叶子位置是链尾的导数值（ADR-0112）：没有 `Session.leafId` 这一段，读者用 `leafIdOf`。
+// `rawMessagesOf` 是「把一页行折成消息」的那一半：更早的历史页按原始历史渲染（不施加切口/截短/
+// 清空），窗口客户端与 smoke 都直接用它。
+export { leafIdOf, rawMessagesOf, sessionViewOf, usageOf } from "./agent/session/ledger.ts";
+// 行种类的谓词：字面量与骨架 union 对 `.type` 的判别不可收窄，收窄只能靠它们（与行类型同一家）。
+// infra 的诞生闸问「这一行是不是 user/assistant 消息」用的就是 `isMessageEntry`。
+export {
+	isClearToolResultEntry,
+	isCompactionEntry,
+	isInstructionEntry,
+	isLeafEntry,
+	isMessageEntry,
+	isTrimToolCallArgEntry,
+	isUsageEntry,
+} from "./agent/session/ledger.ts";
+export { branchGraphOf, sessionHistoryPageOf, subtreeTipOf } from "./agent/session/branch.ts";
 export {
 	type SessionDefaultSetting,
 	type SessionManagerOptions,
@@ -298,6 +344,7 @@ export {
 	type BashSettings,
 	type ExecutedToolCallBatch,
 	type ModeSettings,
+	type BeforeToolCallResult,
 	createToolManager,
 	fillTools,
 	narrowToKnown,
@@ -319,7 +366,7 @@ export { type DiffOptions } from "./agent/types.ts";
 export { defaultLauncher } from "./agent/tool/shell.ts";
 export { type Launcher } from "./agent/types.ts";
 
-// `prepareCompaction` 是决策半的演练缝（ADR-0037 自 session 包拆回 context；ADR-0035 起对袋的
-// `messages` 作答，行地址骑在每条消息的 `id` 上），smoke 直接驱动它——同为「smoke 测试缝」，
+// `prepareCompaction` 是决策半的演练缝（ADR-0037 自 session 包拆回 context；ADR-0106 起对账本此刻
+// 的投影 `messages` 作答，行地址骑在每条消息的 `id` 上），smoke 直接驱动它——同为「smoke 测试缝」，
 // 不再是子包公开面。
 export { prepareCompaction } from "./agent/context/compaction.ts";

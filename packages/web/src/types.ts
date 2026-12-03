@@ -23,6 +23,7 @@ import type {
 	ServerMessage,
 	SessionSnapshot,
 	UsageTotals,
+	Message,
 } from "@my-agent/domain";
 
 // 分支图的协议词汇经这里转发给 render/*，视图文件只认 ./types.ts 一条 import 面。
@@ -278,7 +279,15 @@ export interface ViewState {
 	items: Item[];
 	/** 其消息还没有出现在 `items` 里的条目 id。 */
 	pendingEntries: PendingEntry[];
-	/** 会话的分支图，随每个快照更新，供头部的条目和分支页使用。 */
+	/**
+	 * 账本尾部那条链折成的消息，baseline 一次 `sessionViewOf(entries, usage)` 得到，此后按
+	 * `message_end` 追加。
+	 *
+	 * 窗口不维护链本身（ADR-0113）：链在快照里以行交付，投影只做一次。它服务「继续」横幅
+	 * （`resumableOf(messages)` 现算）——服务端不再为这件事算一遍。
+	 */
+	messages: Message[];
+	/** 会话的分支图：只在打开分支页时拉取，打开会话本身不再带图（ADR-0113）。 */
 	branchGraph?: BranchGraph;
 	/**
 	 * 历史分页事实，随 baseline 更新：`items` 只画了链尾一页时说明往前还有没有、游标在哪。
@@ -291,12 +300,6 @@ export interface ViewState {
 	/** 往上翻页的一页已经在路上：防重入，也让 transcript 画出加载中的状态。 */
 	historyLoading?: boolean;
 	streaming: boolean;
-	/**
-	 * 账本尾部有没有没跑完的事（ADR-0070）：为真且不在流式、也没有待审批时，输入区上方出现
-	 * 「继续」横幅。baseline 与 status 帧播种它，`agent_start` 之后由 `streaming` 让位，
-	 * 流的结束清除它。
-	 */
-	resumable: boolean;
 	usage: UsageTotals;
 	approvals: PendingApproval[];
 	/** 循环尚未排干的已接受消息，按服务端最后一次发布的版本。 */
@@ -461,7 +464,8 @@ export type IconName =
 	| "check"
 	| "database"
 	| "clock"
-	| "timer";
+	| "timer"
+	| "archive";
 
 // ---------------------------------------------------------------------------
 // Markdown（render/markdown.ts）
@@ -627,25 +631,60 @@ export interface SidebarHandlers {
 	/** 目录的「收起」被点击：展开退回一页。 */
 	onCollapseDirectory(cwd: string): void;
 	/**
-	 * 给这一标题指名的目录一个新标签（票 06）。
+	 * 给一个**没有工作区身份**的目录一个新标签。
 	 *
-	 * `cwd` 是卡片打开其上的组，`name` 是用户输入的。两者都不指名磁盘上的任何东西：
-	 * 标签是设置记住的一个视图，所以窗口唯一的职责是存它、并重画戴着它的标题。
+	 * 只有草稿的临时组走到这里（ADR-0114 之后，登记里的目录都带 `workspaceId`，它们的改名走
+	 * {@link onRenameWorkspace}）。`cwd` 是卡片打开其上的组，`name` 是用户输入的。两者都不指名
+	 * 磁盘上的任何东西：标签是本窗口设置记住的一个视图，所以窗口唯一的职责是存它、并重画戴着它
+	 * 的标题。
 	 */
 	onRenameDirectory(cwd: string, name: string): void;
 	/**
-	 * 把这一标题指名的目录从列表移除，磁盘上什么都不碰。
+	 * 把这一行指名的目录从列表移除，磁盘上什么都不碰。
 	 *
 	 * 菜单里叫 `delete`，因为那正是用户从他所坐的位置在做的事；handler 的职责 —— 和端点的名字
 	 * —— 是更窄的「hide」。
 	 */
 	onDeleteDirectory(cwd: string): void;
+	/**
+	 * 把这一行指名的会话移进归档。
+	 *
+	 * 归档只搬登记里的 id：会话记录、账本与文件都原地不动，所以这是一个关于列表的操作，不是一次
+	 * 删除。缺省时行菜单不提供这一项 —— 冒烟脚本构造的侧栏没有归档的概念。
+	 */
+	onArchiveSession?(sessionId: string): void;
+	/** 把一个归档会话移回它原来的工作区。 */
+	onUnarchiveSession?(sessionId: string): void;
+	/** 展开或收起列表底部的归档区。 */
+	onToggleArchive?(): void;
+	/**
+	 * 给一个工作区换显示名（`workspace.json` 里的 `title`）。
+	 *
+	 * 与 {@link onRenameDirectory} 的区别是这个名字存在服务端：它跟着登记走，别的窗口也看得见，
+	 * 而 `directoryNames` 只是本窗口的视图。
+	 */
+	onRenameWorkspace?(workspaceId: string, title: string): void;
 }
 
 export interface SidebarState {
-	/** 每个有存储会话的目录，最近使用在前。 */
+	/** 登记里的活动工作区，最近活动在前；空工作区也在这里。 */
 	directories: readonly SessionGroup[];
 	activeSessionId?: string;
+	/**
+	 * 归档工作区及其会话，列表底部那一段的来源；缺失或为空表示没有归档区。
+	 *
+	 * 与 `directories` 同形，所以同一套行绘制、同一套菜单都直接用得上；区别只在两处：归档区是
+	 * 平铺的（不分页、不折叠到标题），以及归档行多一个「取消归档」。
+	 */
+	archived?: readonly SessionGroup[];
+	/** 归档区是否展开；只在 `archived` 非空时有意义。 */
+	archiveOpen?: boolean;
+	/**
+	 * 归档会话的 id 集合，行的菜单按它分岔。
+	 *
+	 * 名单来自登记而不是行表：一个归档会话的行可能还没被要回来，菜单仍然该说「取消归档」。
+	 */
+	archivedIds?: ReadonlySet<string>;
 	/**
 	 * 本窗口的草稿会话，按本地 id；缺失表示没有草稿。
 	 *
@@ -666,9 +705,10 @@ export interface SidebarState {
 	/**
 	 * 用户给目录起的名字，按路径，本窗口 UI 设置持有的样子。
 	 *
-	 * 有 `directoryNames[cwd]` 时标题戴着它，否则戴文件夹自己的名字。条目是一个
-	 * *视图*：磁盘上的文件夹从不改名，所以这就是一次改名改变的全部 —— 也是它骑客户端自己的
-	 * 设置而不是服务端列出的组的原因。
+	 * 组的标题按这个顺序取值：`directoryNames[cwd]` → 工作区登记的 `title` → 文件夹自己的名字。
+	 * 第一条是 ADR-0029 时代留下的本地视图，仍然先说话（升级之后用户已有的名字不会突然消失），
+	 * 一次改名把它清空；此后服务端的 `title` 是唯一来源。条目是一个 *视图*：磁盘上的文件夹从不
+	 * 改名，所以这就是一次改名改变的全部 —— 也是它骑客户端自己的设置的原因。
 	 */
 	directoryNames?: Record<string, string>;
 	/**

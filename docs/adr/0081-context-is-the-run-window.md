@@ -10,6 +10,10 @@
 的「运行袋作为 `runLoop` 的实参」；[0071](0071-runinput-four-slots.md) 里 `context` 槽只剩两样的那一格；
 [0035](0035-ledger-sinks-below-port.md) 的「请求从账本重放出来」这一半。
 
+取代者：[0108](0108-two-field-context-and-persisted-system-message.md)（部分，2026-12-02——决定 1 里
+「`Context` = `messages` + `system` + `tools`」那句形状描述：窗口仍是 `Context`、仍是循环的读写面，
+但 system prompt 成了 `messages[0]`、工具成了 `toolDefinitions`；窗口语义本身不变）
+
 没有被取代的：0080 的起点写盘与顺序契约（入口在循环之前写 `message`、回显、再进循环）一个字不动；
 0002 的排队消息落盘点、0066 的 `InputWriteError`、0078 的「入参只带值、不带句柄与状态」、0079 的恢复遍
 与三变体、0035 的「视图由 infra 投影、记录动词住 context 包」全部成立。
@@ -32,6 +36,11 @@
 `Message.id`，`stamps` 由 [0103](0103-one-message-one-timestamp.md) 删掉，阶梯现在只从视图读
 `messages`（每条带自己的 `id` 与 `timestamp`）。决定 4 的「阶梯从窗口出发、压缩结果写回窗口」与其余
 决定不变。
+
+注记（2026-12-02）：决定 2 / 3 里「窗口的 `messages` 与账本投影是**同一只**数组、落账即入窗」的字面由
+[0106](0106-session-entries-back-into-domain.md) 取代——袋不再持有消息数组，`prepareRequest` 在每次请求
+开头从账本现算一次投影、压缩后再指向阶梯交回的那一份，两处「必须是同一只数组」的运行期断言随之删除。
+窗口仍是这次运行的 `Context`、仍是循环唯一的读写面、仍不是账本的副本（每次重新投影，而不是缓存一份）。
 
 ## 背景
 

@@ -113,19 +113,15 @@ function snapshot(sessionId: string, sessionPhase: SessionPhase = "idle"): Sessi
 	return {
 		id: sessionId,
 		cwd: "/tmp",
-		createTime: 1,
 		title: sessionId,
 		model: "m/1",
 		thinkingLevel: "off",
-		messages: [],
-		branchGraph: { main: [], branches: [] },
-		leafId: null,
+		entries: [],
 		phase: sessionPhase,
 		queued: [],
 		retryAttempt: 0,
 		usage: { ...EMPTY_USAGE, contextWindow: 1000 },
 		pendingApprovals: [],
-		resumable: false,
 	};
 }
 
@@ -352,28 +348,29 @@ process.stdout.write("\nmux client: 按 streamId 分派\n");
 process.stdout.write("\n行 store：一个写者\n");
 
 function row(id: string, modified: number, sessionPhase: SessionPhase = "idle"): SessionRow {
-	return { id, cwd: "/w", createTime: 1, title: id, modifyTime: modified, phase: sessionPhase };
+	return { id, cwd: "/w", title: id, modifyTime: modified, phase: sessionPhase };
 }
 
 {
 	const sessionRows = new SessionRows();
 	sessionRows.replaceAll([row("a", 100), row("b", 300)]);
 
-	// Newest activity first, and groups ordered by their own newest row — the same rule the server's
-	// hub's row store applies, so a live channel and a REST fallback draw the same list.
-	const groups = sessionRows.getSessionGroupList();
-	check("组内按 modifyTime 降序", groups[0]?.sessions.map((r) => r.id).join(",") === "b,a", JSON.stringify(groups[0]?.sessions.map((r) => r.id)));
-	check("整行替换", sessionRows.get("a")?.modifyTime === 100);
+	// Newest activity first — the list order the sidebar draws, and the order the workspace's own
+	// rows keep inside their group.
+	const rowIds = sessionRows.getSessionRowList().map((sessionRow) => sessionRow.id);
+	check("整表替换", sessionRows.get("a")?.modifyTime === 100);
+	check("行按 modifyTime 降序", rowIds.join(",") === "b,a", JSON.stringify(rowIds));
 
 	sessionRows.put({ ...row("a", 100), phase: "running" });
 	check("增量替换整行", sessionRows.get("a")?.phase === "running");
 
 	// The rule that removes the race: while the channel owns the rows, a listing is refused outright
 	// rather than merged, so a file-derived snapshot can never put a working session back to idle.
-	const taken = sessionRows.loadFrom([{ cwd: "/w", sessions: [row("a", 100, "idle")] }], true);
+	// The window stops asking while live; this is the store's own half of the same rule.
+	const taken = sessionRows.loadFrom([row("a", 100, "idle")], true);
 	check("通道 live 时 REST 列表被拒收", taken === false && sessionRows.get("a")?.phase === "running", `taken=${taken}`);
 
-	sessionRows.loadFrom([{ cwd: "/w", sessions: [row("a", 100, "idle")] }], false);
+	sessionRows.loadFrom([row("a", 100, "idle")], false);
 	check("通道不在时 REST 兜底", sessionRows.get("a")?.phase === "idle");
 	check("兜底也是整表替换（删掉的行会消失）", sessionRows.get("b") === undefined, JSON.stringify([...sessionRows.getSessionRowList()].map((r) => r.id)));
 }

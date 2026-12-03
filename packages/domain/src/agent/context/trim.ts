@@ -1,6 +1,6 @@
 // 截短的决策半（2026-11-22 自 session 包拆回 context 包，ADR-0037；ADR-0031 曾把它并进 session）：
-// 哪些调用合格被截短。施加半（记录施加到视图上长什么样）随账本下沉 infra——记录动词返回重投影后
-// 的视图（落盘会话经 AgentRepository，不落盘会话的唯一内存镜像住 ContextManager）；政策常量
+// 哪些调用合格被截短。施加半（记录施加到视图上长什么样）住 session/ledger.ts（ADR-0106）：本包只
+// 构造「截短了哪些行」那一行，经 `prepare` 的回调交回编排层落账；政策常量
 // （`ARG_TRIM_TOOLS` / `ARG_TRIM_THRESHOLD_CHARS`）住根 types.ts 共享内核（§2.3），两个半都从它取。
 import { ARG_TRIM_THRESHOLD_CHARS, ARG_TRIM_TOOLS, type Message } from "../types.ts";
 

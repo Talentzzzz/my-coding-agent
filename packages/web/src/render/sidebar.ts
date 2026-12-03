@@ -2,7 +2,7 @@ import { element, icon, iconButton } from "../dom.ts";
 import { openMenuAt } from "./menu.ts";
 import { askForText } from "./text-dialog.ts";
 import type { SessionRow, SessionGroup } from "@my-agent/domain";
-import type { ChannelState, DirectoryPaging, SidebarHandlers, SidebarState } from "../types.ts";
+import type { ChannelState, DirectoryPaging, MenuItem, SidebarHandlers, SidebarState } from "../types.ts";
 
 /**
  * 行的席位在说什么，即 tooltip 点亮时多出来的那行。
@@ -16,8 +16,6 @@ import type { ChannelState, DirectoryPaging, SidebarHandlers, SidebarState } fro
 function busyOf(sessionRow: SessionRow): string | undefined {
 	if (sessionRow.phase === "awaiting_approval") return "待审批";
 	if (sessionRow.phase === "running" || sessionRow.phase === "retrying") return "运行中";
-	// 审批优先显示：一个停在本进程闸门上的会话既「待审批」又可继续，但前者才是此刻要人做的动作。
-	if (sessionRow.resumable === true) return "可继续";
 	return undefined;
 }
 
@@ -163,10 +161,12 @@ export class Sidebar {
 	private renderRows(sidebarState: SidebarState): void {
 		const wanted = new Set<string>();
 		const groups = sidebarState.directories;
+		const archivedGroups = sidebarState.archived ?? [];
 		const filter = this.filterText.trim().toLowerCase();
 		this.treeRowMapById.clear();
 
-		if (groups.length === 0) {
+		// 两个列表都空才是「什么都没有」：只剩归档会话的窗口仍然有一整段要画。
+		if (groups.length === 0 && archivedGroups.length === 0) {
 			this.drawnNodeMap.clear();
 			this.list.replaceChildren(this.headRow, this.searchRow, element("div", "session-list-empty", "暂无会话"));
 			this.searchRow.hidden = !this.searchOpen;
@@ -179,11 +179,8 @@ export class Sidebar {
 		let matches = 0;
 		for (const group of groups) {
 			const entry = pagingOf(sidebarState.paging, group.cwd);
-			// 空键是草稿的假组（「未选择目录」）：它不是磁盘路径，没有文件夹名可取，标签自己说出来。
-			const label =
-				sidebarState.directoryNames?.[group.cwd] ??
-				(group.cwd.length === 0 ? "未选择目录" : directoryName(group.cwd));
-			const wrapper = this.groupFor(group.cwd, entry, label);
+			const label = directoryLabel(group.cwd, group.title, sidebarState.directoryNames);
+			const wrapper = this.groupFor(group, entry, label);
 			const rows = rowsOf(group);
 			for (const row of rows) this.treeRowMapById.set(row.session.id, row);
 			// 按行*戴着*的标签匹配，而不是别的什么：标签是人读到的东西。
@@ -236,6 +233,10 @@ export class Sidebar {
 			wanted.add(`head:${group.cwd}`);
 		}
 
+		// 归档区在列表末尾、所有工作区之后：它是同一个列表的另一半，不是另一个页面。搜索是一次扫描
+		// （与工作区组的规则相同），所以过滤时归档的匹配一律展开，收起状态只在没有过滤时说了算。
+		matches += this.renderArchive(archivedGroups, sidebarState, filter, wanted);
+
 		this.noMatch.hidden = !(filter !== "" && matches === 0);
 
 		// 这一列画过、且不再需要的全部退场，标题包括，而这里正是*过期*条目成为关键的地方：被改名
@@ -264,6 +265,96 @@ export class Sidebar {
 		parent.insertBefore(node, wanted);
 	}
 
+	/**
+	 * 列表底部的归档区：一条「归档 · N」的标题，和它下面平铺的归档行。
+	 *
+	 * 归档是列表位置而不是访问限制（ADR-0114）：这些会话仍然可以被打开、被继续对话，所以行就是
+	 * 普通的会话行 —— 同一套绘制、同一套补丁、同一个行菜单（多一项「取消归档」）。区别只有两个：
+	 * 它是平铺的（不分页、不按工作区分段），以及整段可以收起。
+	 *
+	 * 返回这一段画出的匹配数，让上面的搜索能说出「没有匹配」——归档里的命中也是命中。空归档时
+	 * 整段退场，不留一条空标题。
+	 */
+	private renderArchive(
+		archivedGroups: readonly SessionGroup[],
+		sidebarState: SidebarState,
+		filter: string,
+		wanted: Set<string>,
+	): number {
+		if (archivedGroups.length === 0) {
+			this.stale("archive");
+			return 0;
+		}
+		wanted.add("archive");
+		const archive = this.archiveFor();
+		// 过滤中的列表显示它匹配的一切：一次扫描不该被一个收起状态关在门外。
+		const open = filter !== "" || sidebarState.archiveOpen === true;
+		const expanded = open ? "true" : "false";
+		if (archive.head.getAttribute("aria-expanded") !== expanded) archive.head.setAttribute("aria-expanded", expanded);
+
+		const kept = archivedSessionRows(archivedGroups).filter(
+			(treeRow) => filter === "" || treeRow.label.toLowerCase().includes(filter),
+		);
+		const count = `· ${kept.length}`;
+		if (archive.count.textContent !== count) archive.count.textContent = count;
+
+		// 收起时容器里不留行：它们与活动行共用同一批画过的节点，收起来之后不该继续占着位置。
+		// 标题本身仍然在列表末尾 —— 收起是这一段唯一可点的东西。
+		this.placeArchive(archive.container);
+		if (!open) {
+			archive.rows.replaceChildren();
+			return kept.length;
+		}
+		let previous: HTMLElement | undefined;
+		for (const treeRow of kept) {
+			wanted.add(treeRow.session.id);
+			this.treeRowMapById.set(treeRow.session.id, treeRow);
+			const button = this.rowFor(treeRow, sidebarState);
+			this.place(archive.rows, button, previous);
+			previous = button;
+		}
+		return kept.length;
+	}
+
+	/** 归档区的容器，构建一次之后只补丁标题、计数与行。 */
+	private archiveFor(): ArchivedParts {
+		const existing = this.drawnNodeMap.get("archive");
+		if (existing?.archived !== undefined) return existing.archived;
+
+		const container = element("div", "archive");
+		const head = element("button", "archive-head", undefined, {
+			type: "button",
+			"aria-expanded": "false",
+			title: "归档的会话还在，只是不在列表上",
+		});
+		const glyph = element("span", "archive-icon");
+		glyph.append(icon("archive"));
+		const name = element("span", "archive-name", "归档");
+		const count = element("span", "archive-count");
+		const chev = element("span", "archive-icon-chev");
+		chev.append(icon("chevron"));
+		head.append(glyph, name, count, chev);
+		head.addEventListener("click", () => this.handlers.onToggleArchive?.());
+		const rows = element("div", "archive-rows");
+		container.append(head, rows);
+
+		const archived: ArchivedParts = { container, head, count, rows };
+		this.drawnNodeMap.set("archive", { button: container, archived });
+		return archived;
+	}
+
+	/**
+	 * 把归档区放在列表末尾。
+	 *
+	 * 追加会让它离开原来的位置（`append` 总是移动到末尾），这正是每次重画都要的结果：新建的工作区
+	 * 组总是落在它上面。`noMatch` 是列表的永久后缀，跟着挪到最后。
+	 */
+	private placeArchive(container: HTMLElement): void {
+		if (this.list.lastElementChild === container) return;
+		this.list.append(container);
+		if (this.list.contains(this.noMatch)) this.list.append(this.noMatch);
+	}
+
 	private ensureHeading(): void {
 		// 标题行和搜索行是列表的固定前缀；丢了它们的列表 —— 比如空阶段的 `replaceChildren` ——
 		// 以相同顺序取回。无匹配的提示是列表的后缀，只在不在末尾时移动。
@@ -288,7 +379,8 @@ export class Sidebar {
 	 * `label` 是用户给这个目录起的名字，调用者已经从设置解析好：改名改变的只是这个字符串，所以
 	 * 节点以 `cwd` 为键 —— 改名不再移动它 —— 只有文本被补丁。
 	 */
-	private groupFor(cwd: string, directoryPaging: DirectoryPaging, label: string): HTMLElement {
+	private groupFor(group: SessionGroup, directoryPaging: DirectoryPaging, label: string): HTMLElement {
+		const cwd = group.cwd;
 		const key = `head:${cwd}`;
 		const existing = this.drawnNodeMap.get(key);
 		if (existing !== undefined) {
@@ -322,7 +414,7 @@ export class Sidebar {
 		// 重命名、删除"被提供的唯一地方 —— 会话行菜单走的同一条路。
 		head.addEventListener("contextmenu", (event) => {
 			event.preventDefault();
-			this.openDirectoryMenu(cwd, label, event.clientX, event.clientY);
+			this.openDirectoryMenu(group, label, event.clientX, event.clientY);
 		});
 
 		const wrapper = element("div", "directory");
@@ -341,7 +433,8 @@ export class Sidebar {
 	 * 删除带着说明它不做什么的 tooltip。菜单用词是用户正在找的那个；它背后的端点和它下面的句子
 	 * 都更窄，从侧栏删除一个项目的人有权知道文件夹哪儿也不会去。
 	 */
-	private openDirectoryMenu(cwd: string, label: string, x: number, y: number): void {
+	private openDirectoryMenu(group: SessionGroup, label: string, x: number, y: number): void {
+		const cwd = group.cwd;
 		// 空键是草稿的假组（「未选择目录」）：它不是磁盘路径，没有「在这里新建」「重命名」「删除」
 		// 可言 —— 它唯一的出口是把打开的草稿在目录芯片上安个目录。菜单因此只留草稿自己的话。
 		if (cwd.length === 0) {
@@ -358,7 +451,11 @@ export class Sidebar {
 				onSelect: () => this.handlers.onNewSession(cwd),
 			},
 			{ kind: "separator" },
-			{ label: "重命名…", title: "改它在这个列表里显示的名字，磁盘上的文件夹不动", onSelect: () => void this.renameDirectory(cwd, label) },
+			{
+				label: "重命名…",
+				title: "改它在这个列表里显示的名字，磁盘上的文件夹不动",
+				onSelect: () => void this.renameDirectory(group, label),
+			},
 			{
 				icon: "trash",
 				label: "删除",
@@ -374,10 +471,13 @@ export class Sidebar {
 	 * 收集的是一个*标签*，所以它不可能错到付出代价的地步：目录保留自己的名字，没有任何会话记录
 	 * 被改写。读起来像路径的名字仍然被丢弃 —— 标题坐落在一个真实目录名的列表里，一个看起来像
 	 * 目录移动的名字只会被误读。空盒子是共享对话框表达"没被要求"的方式，所以收回自定义名是设置
-	 * 那条路的职责（`directoryNames[cwd] = ""`），不是这张卡片的。标题已经戴着的标签
+	 * 那条路的职责（ADR-0029：`directoryNames[cwd] = ""`），不是这张卡片的。标题已经戴着的标签
 	 * 被丢弃的理由更简单：那不是变更。
+	 *
+	 * 名字写到哪里由这个组有没有身份决定：登记里的工作区改的是服务端的 `title`（别的窗口也看得见），
+	 * 草稿的临时组没有身份，改的仍只是本窗口的视图。
 	 */
-	private async renameDirectory(cwd: string, label: string): Promise<void> {
+	private async renameDirectory(group: SessionGroup, label: string): Promise<void> {
 		const typed = await askForText({
 			title: "重命名目录",
 			label: "显示名称",
@@ -387,9 +487,18 @@ export class Sidebar {
 		});
 		if (typed === undefined) return;
 		const name = typed.trim();
+		// 只剩空白与「没输入」同一个意思：取消。让它落到下面去，会带着空标题打一次注定 400 的
+		// 请求——服务端的 `title` 端点拒绝空串——用户看到的就成了错误而不是安静收回。
+		if (name.length === 0) return;
 		if (name === label) return;
+		// 读起来像路径的名字被丢弃：标题坐落在一个真实目录名的列表里，一个看起来像目录移动的名字
+		// 只会被误读。
 		if (name.includes("/") || name.includes("\\") || name === "." || name === "..") return;
-		this.handlers.onRenameDirectory(cwd, name);
+		if (group.workspaceId !== undefined && this.handlers.onRenameWorkspace !== undefined) {
+			this.handlers.onRenameWorkspace(group.workspaceId, name);
+			return;
+		}
+		this.handlers.onRenameDirectory(group.cwd, name);
 	}
 
 	private paintExpanded(head: HTMLElement, collapsed: boolean): void {
@@ -426,11 +535,14 @@ export class Sidebar {
 	}
 
 	/**
-	 * 一个会话行拥有的唯一菜单：派生、重命名、删除。
+	 * 一个会话行拥有的唯一菜单：派生、重命名、归档、删除。
 	 *
 	 * 在指针处打开，`contextmenu` 要求的方式。派生的 tooltip 写的是这次调用真正做的 —— 整份日志
 	 * 被复制、对话从那里继续 —— 因为"从最后一条继续"承诺得比派生多：分支会话最后*记录*的位置
 	 * 不是"最后一个回合"，而复制的是一切。
+	 *
+	 * 归档是列表操作，不是删除：它出现在活动行上是「归档」，出现在归档行上是「取消归档」。菜单
+	 * 说的是位置，行与文件都没动过。
 	 *
 	 * 草稿行是另一张菜单：服务端对它一无所知，所以派生与重命名（两个都走服务端）没有可指的对象，
 	 * 只有"丢弃"—— 一个本地的、不可撤销的移除。
@@ -448,7 +560,18 @@ export class Sidebar {
 			]);
 			return;
 		}
-		openMenuAt(x, y, [
+		const archived = this.lastSidebarState?.archivedIds?.has(sessionId) === true;
+		const itemList: MenuItem[] = [
+			...(archived && this.handlers.onUnarchiveSession !== undefined
+				? [
+						{
+							icon: "archive" as const,
+							label: "取消归档",
+							title: "移回它原来的工作区",
+							onSelect: () => this.handlers.onUnarchiveSession?.(sessionId),
+						},
+					]
+				: []),
 			{
 				icon: "fork",
 				label: "派生新会话",
@@ -457,6 +580,16 @@ export class Sidebar {
 			},
 			{ kind: "separator" },
 			{ label: "重命名", onSelect: () => this.startRename(sessionId) },
+			...(!archived && this.handlers.onArchiveSession !== undefined
+				? [
+						{
+							icon: "archive" as const,
+							label: "归档",
+							title: "从列表上收起来：会话文件原样留在磁盘上，随时可以取消归档",
+							onSelect: () => this.handlers.onArchiveSession?.(sessionId),
+						},
+					]
+				: []),
 			{
 				icon: "trash",
 				label: "删除",
@@ -464,7 +597,8 @@ export class Sidebar {
 				title: "永久删除这条会话",
 				onSelect: () => this.handlers.onDeleteSession(sessionId),
 			},
-		]);
+		];
+		openMenuAt(x, y, itemList);
 	}
 
 	/**
@@ -515,7 +649,7 @@ export class Sidebar {
 	}
 
 	/**
- * 把一行当前值放进已在屏幕上的那行。
+	 * 把一行当前值放进已在屏幕上的那行。
 	 *
 	 * 每个分支只写不同的东西，因为它每帧都跑，而原地补丁的全部意义就是没变时重渲染零成本。连
 	 * 写入已经存在的值都被跳过：无条件赋 `textContent` 会在每次心跳时替换文本节点，恰是这个设计
@@ -525,17 +659,6 @@ export class Sidebar {
 		const isActive = treeRow.session.id === sidebarState.activeSessionId;
 		const isDraft = sidebarState.drafts?.has(treeRow.session.id) === true;
 
-		// tooltip 只由可能变化的东西构成，创建日期 —— 唯一要花一次真 `toLocaleString` 的部分 ——
-		// 每个时间戳格式化一次并保存。每帧重组字符串是廉价的；为从不变的日期每帧调 `Intl` 不是，
-		// 而且它按行、按帧、对屏幕上每行都在跑。
-		let created = rowParts.created;
-		if (
-			treeRow.session.createTime !== undefined &&
-			(created === undefined || created.at !== treeRow.session.createTime)
-		) {
-			created = { at: treeRow.session.createTime, text: formatDate(treeRow.session.createTime) };
-			rowParts.created = created;
-		}
 		// 草稿的 tooltip 是它自己的话：还没有任何记录可谈，目录与"未发送"就是全部。busy 对它
 		// 永远缺席 —— 没说过的会话不可能在运行。busy 行骑在末尾：圆点是扫一眼，文字是细看。
 		const busy = busyOf(treeRow.session);
@@ -544,7 +667,7 @@ export class Sidebar {
 		const tooltip =
 			(isDraft
 				? `${treeRow.label}\n${draftDirectory}\n未发送 —— 发出第一条消息时才创建`
-				: `${treeRow.label}\n${rowDirectory}${created === undefined ? "" : `\n创建于 ${created.text}`}`) +
+				: `${treeRow.label}\n${rowDirectory}`) +
 			(busy === undefined ? "" : `\n${busy}`);
 		if (rowParts.tooltip !== tooltip) {
 			rowParts.tooltip = tooltip;
@@ -552,7 +675,7 @@ export class Sidebar {
 		}
 
 		if (rowParts.title.textContent !== treeRow.label) rowParts.title.textContent = treeRow.label;
-		this.paintTime(rowParts, treeRow.session.modifyTime ?? treeRow.session.createTime ?? 0);
+		this.paintTime(rowParts, treeRow.session.modifyTime ?? 0);
 		this.paintSlot(rowParts, busy);
 
 		// 草稿的灰显是属性开关，与其他一切一样原地补丁：行从草稿转正（create 完成、真实行到达）
@@ -670,7 +793,7 @@ export class Sidebar {
  * 在分页行上，所以补丁代码可以直达任何一个而不必问拿到的条目碰巧是不是另一种。
  */
 interface DrawnNode {
-	/** 行的按钮，或组标题、分页行的容器。 */
+	/** 行的按钮，或组标题、分页行、归档区的容器。 */
 	button: HTMLElement;
 	/** 行自己的部件，和最后写入它们的值。非行条目缺席。 */
 	parts?: RowParts;
@@ -680,6 +803,25 @@ interface DrawnNode {
 	name?: HTMLElement;
 	/** 分页行的两个按钮，给分页条目。 */
 	paging?: PagingRow;
+	/** 归档区的三块，给归档条目。 */
+	archived?: ArchivedParts;
+}
+
+/**
+ * 归档区握着的几块，和它们分开的理由与 {@link RowParts} 相同。
+ *
+ * 行不在这一块里：归档行就是普通的会话行，按会话 id 住在同一张 `drawnNodeMap` 里。这里只有
+ * 区自己的容器、头按钮、计数与装行的格子。
+ */
+interface ArchivedParts {
+	/** 整段的容器；`list` 末尾的子节点。 */
+	container: HTMLElement;
+	/** 头按钮：「归档 · N」，展开状态在 `aria-expanded` 上。 */
+	head: HTMLButtonElement;
+	/** 计数那一段，与标签分开补丁 —— 数量每次登记变化都会变。 */
+	count: HTMLElement;
+	/** 装行的格子；收起时清空。 */
+	rows: HTMLElement;
 }
 
 /**
@@ -721,8 +863,6 @@ interface RowParts {
 	busy?: string;
 	/** 屏幕上的 tooltip 字符串，没变的既不重组也不重写。 */
 	tooltip?: string;
-	/** tooltip 日期格式化自的创建时间戳，`toLocaleString` 每行只跑一次。 */
-	created?: { at: number; text: string };
 }
 
 /**
@@ -783,6 +923,44 @@ function rowsOf(sessionGroup: SessionGroup): TreeRow[] {
 }
 
 /**
+ * 归档区的一批行：把各归档工作区的行摊平，按最近活动降序。
+ *
+ * 平铺而不是按工作区分段，因为归档区回答的是"我收起来过哪些会话"，不是"哪些目录还在"：收起来
+ * 之后目录通常连一个会话都不剩，分段会退化成一个个只有标题的空壳。同一个会话只能出现在一处，
+ * 所以重复的 id 让最后一条赢（登记由服务端保证互斥，这里只是不信任输入）。
+ */
+function archivedSessionRows(sessionGroups: readonly SessionGroup[]): TreeRow[] {
+	const treeRowMap = new Map<string, TreeRow>();
+	for (const sessionGroup of sessionGroups) {
+		for (const treeRow of rowsOf(sessionGroup)) treeRowMap.set(treeRow.session.id, treeRow);
+	}
+	return [...treeRowMap.values()].sort((left, right) => (right.session.modifyTime ?? 0) - (left.session.modifyTime ?? 0));
+}
+
+/**
+ * 一个目录标题该戴的名字，也是目录芯片该戴的名字——两处同一条优先级。
+ *
+ * 三处来源按这个顺序说话：本窗口 UI 设置里的旧名字（ADR-0029 的遗留，它过去是唯一的地方）、
+ * 工作区登记里的 `title`（服务端，别的窗口也看得见）、最后是文件夹自己的名字。空字符串收回一个
+ * 名字 —— 那是存储里"已清除"的形态，不是"画一个空标题"的指令。
+ *
+ * 草稿的临时组（空键）没有磁盘路径，名字由它自己说出来。
+ *
+ * 规则只这一份：侧栏的标题（这里）与输入条上方的芯片（`main.ts`）都调它。分住两处时，两边的
+ * 优先级会在某一次改名之后开始分歧。
+ */
+export function directoryLabel(
+	cwd: string,
+	title: string | undefined,
+	directoryNames: Record<string, string> | undefined,
+): string {
+	const named = directoryNames?.[cwd];
+	if (named !== undefined && named.length > 0) return named;
+	if (title !== undefined && title.length > 0) return title;
+	return cwd.length === 0 ? "未选择目录" : directoryName(cwd);
+}
+
+/**
  * 一个目录一页装多少对话。
  *
  * 是页，不是折叠上限：目录先显示这么多对话，「展开其余」再提供一页，不多于此的目录根本不戴
@@ -800,11 +978,10 @@ export function directoryName(cwd: string): string {
 /**
  * 列表行的紧凑时间。
  *
- * 刻意粗略：列表是被扫描的，不是被读的，"3天"就是扫一眼能区分条目的东西。更精确的在行的
- * tooltip 里。
+ * 刻意粗略：列表是被扫描的，不是被读的，"3天"就是扫一眼能区分条目的东西。
  *
- * 从 `modifyTime` 读而不是 `createTime`。按对话最后活跃排序、却用创建时间标注，行会排在第二位却
- * 读着"3天前" —— 关于同一会话的两个事实在光天化日下打架。
+ * 行上只有这一个时间——`modifyTime`，文件自己的最后活动。它是排序的依据，也是显示的文本，所以
+ * 「排在第二位却读着『3天前』」这种两个事实打架的情况不存在。
  *
  * 最老的分支按时间戳缓存。超过一周后标签是月和日 —— 只关于时间戳本身的事实，里面没有"现在"
  * —— 但产出它要花 `Intl`，而这里按行、按帧跑；一段长列表曾让这成为侧栏在 tooltip 自己的
@@ -824,15 +1001,4 @@ function relativeTime(timestamp: number): string {
 		dateLabels.set(timestamp, label);
 	}
 	return label;
-}
-
-/** 行的创建时间，供 tooltip。永远只是日期：行本身携带精确的时间。 */
-function formatDate(timestamp: number): string {
-	return new Date(timestamp).toLocaleString("zh-CN", {
-		year: "numeric",
-		month: "numeric",
-		day: "numeric",
-		hour: "2-digit",
-		minute: "2-digit",
-	});
 }

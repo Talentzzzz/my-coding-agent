@@ -1,7 +1,8 @@
 import type {
 	ApprovalAnswer,
+	BranchGraph,
 	ConfigPatch,
-	SessionGroup,
+	SessionRow,
 	GlobalSettingsSnapshot,
 	ModelInput,
 	ModelOption,
@@ -9,6 +10,8 @@ import type {
 	PromptBehavior,
 	SessionHistory,
 	SessionSnapshot,
+	Workspace,
+	WorkspaceRegistry,
 } from "@my-agent/domain";
 import type { PanelSettingsPatch } from "./types.ts";
 
@@ -81,7 +84,7 @@ export class SessionApi {
 	 * `modelId` / `thinkingLevel` 是随这条消息出发的选择 —— 模式指针与模型行在出生写入之前落到快照上。
 	 *
 	 * 答案指名新会话，让窗口把自己指过去。侧栏的行同一时刻只有一个写入者——通道可用时是通道，
-	 * 不可用时是 {@link getSessionGroupList}——见 {@link sessionId}。
+	 * 不可用时是窗口按登记要回的那份行表（{@link lookupSessions}）——见 {@link sessionId}。
 	 */
 	async createSession(input: {
 		text: string;
@@ -130,11 +133,20 @@ export class SessionApi {
 	}
 
 	/**
+	 * 这个会话的分支图：主链上的 user 消息与离开它们的每条路。
+	 *
+	 * 它不随快照走（ADR-0113）：图要整份日志，所以只有打开分支页的窗口才付这一遍读。
+	 */
+	async getBranchGraph(sessionId: string): Promise<{ branchGraph: BranchGraph }> {
+		return this.send("GET", `/api/sessions/${encodeURIComponent(sessionId)}/branch-graph`, undefined);
+	}
+
+	/**
 	 * 会话历史的一页：往上游翻（transcript 滚动到顶时）。
 	 *
-	 * `before` 是已持有的最早一条消息背后的 entry id——上一页的游标，或打开时 baseline `history`
-	 * 字段给的那一个。页按文件里写下的原样交付（原始链读法：压缩切口之前的历史照常到达），沿游标
-	 * 所在的链往链根方向走；分支由游标自己携带，请求不需要指名分支。
+	 * `before` 是已持有的最早一**行**的 id——上一页的游标，或打开时 baseline `history` 字段给的那
+	 * 一个。页按文件里写下的原样交付（原始链读法：压缩切口之前的历史照常到达），沿游标所在的链往
+	 * 链根方向走；分支由游标自己携带，请求不需要指名分支。
 	 */
 	async sessionHistory(sessionId: string, before: string, limit: number): Promise<SessionHistory> {
 		const query = `before=${encodeURIComponent(before)}&limit=${String(limit)}`;
@@ -156,12 +168,58 @@ export class SessionApi {
 	}
 
 	/**
-	 * `cwd` 目录下有会话的组，供侧栏。缺席时服务端落回自己的目录；客户端说得出一个项目
-	 * （页面的 `?cwd=`、或 health 报的目录）时总是带上它。
+	 * 本机登记的工作区，以及每个工作区名下的 session id —— 窗口打开时的第一份读取。
+	 *
+	 * 登记是列表的权威（ADR-0114）：先读它、再按 {@link lookupSessions} 要行，两步而不是让服务端
+	 * 扫全部会话拼一张表。顺序是作者顺序，客户端可以按自己的规则再排。
 	 */
-	async getSessionGroupList(cwd?: string): Promise<{ directories: SessionGroup[] }> {
-		const query = cwd === undefined || cwd === "" ? "" : `?cwd=${encodeURIComponent(cwd)}`;
-		return this.send("GET", `/api/directories${query}`, undefined);
+	async getWorkspaces(): Promise<WorkspaceRegistry> {
+		return this.send("GET", "/api/workspaces", undefined);
+	}
+
+	/** 归档登记：与活动那份同形，`sessionIds` 里是归档会话。 */
+	async getArchive(): Promise<WorkspaceRegistry> {
+		return this.send("GET", "/api/archive", undefined);
+	}
+
+	/**
+	 * 按名单批量要行：登记里的 id 一次要回。
+	 *
+	 * 顺序照名单，不在盘上的 id 被安静跳过 —— 登记可能比文件旧一拍（另一个窗口刚删掉一条会话）。
+	 * 这正是两步协议的第二半：服务端不为某个目录算列表，只回答被点名的那些 id。
+	 */
+	async lookupSessions(sessionIds: readonly string[]): Promise<{ sessions: SessionRow[] }> {
+		return this.send("POST", "/api/sessions/lookup", { sessionIds });
+	}
+
+	/**
+	 * 把一个已经存在的目录登记成工作区。
+	 *
+	 * 只是列表里加一条记录，磁盘上什么都不创建。目录缺席或不是目录时服务端以 400 拒绝
+	 * （与出生同一条校验，ADR-0068），拒绝原样抛给窗口。
+	 */
+	async registerWorkspace(path: string): Promise<{ workspace: Workspace }> {
+		return this.send("POST", "/api/workspaces", { path });
+	}
+
+	/** 改一个工作区的显示名；未知 id 是 404。会话文件与目录名都不动。 */
+	async renameWorkspace(workspaceId: string, title: string): Promise<{ workspace: Workspace }> {
+		return this.send("PATCH", `/api/workspaces/${encodeURIComponent(workspaceId)}`, { title });
+	}
+
+	/**
+	 * 把一个会话移进归档：只搬登记里的 id，会话记录与文件原样不动。
+	 *
+	 * 归档是列表位置而不是访问限制 —— 归档的会话仍可以被打开、被继续对话，服务端不会因此改变
+	 * 它的任何字节之外的东西。
+	 */
+	async archiveSession(sessionId: string): Promise<{ archived: true }> {
+		return this.send("POST", `/api/sessions/${encodeURIComponent(sessionId)}/archive`, {});
+	}
+
+	/** 把一个归档会话移回它原来的工作区；归档区空了的工作区整条退场。 */
+	async unarchiveSession(sessionId: string): Promise<{ archived: false }> {
+		return this.send("POST", `/api/sessions/${encodeURIComponent(sessionId)}/unarchive`, {});
 	}
 
 	async getModelOptionList(): Promise<{ models: ModelOption[] }> {
@@ -198,7 +256,7 @@ export class SessionApi {
 	/**
 	 * 出生与 fork 的应答都是 `{ sessionId }`：id 是这两个命令的全部答案。
 	 *
-	 * 侧栏的行不随任何应答走——通道可用时由通道写、不可用时由 {@link getSessionGroupList} 写。无条件
+	 * 侧栏的行不随任何应答走——通道可用时由通道写、不可用时由 {@link lookupSessions} 写。无条件
 	 * 采用命令应答里的列表会招来第二个写入者，而第二个写入者就是一行说一个正在工作的会话空闲的行。
 	 */
 	private async sessionId(method: string, path: string, body: unknown): Promise<{ sessionId: string }> {

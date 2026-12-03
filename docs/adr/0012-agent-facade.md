@@ -22,6 +22,11 @@ sessionDefaultsRepository / modelRepository / toolDefaultsRepository / toolResul
 设计过程见 `.scratch/hub-agent-facade/`（map + 01–08 号票；01–03 号票是裁决、04–07 号票是
 执行，本 ADR 是 08 号票的收账）。
 
+注记（2026-12-02）：窄读清单里的 `fileAbsPathOf(id)` 由
+[0110](0110-session-address-belongs-to-the-implementation.md) 换成 `hasSession(id): boolean`——
+公开面仍是「按 id 问一个不装配任何东西的事实」，只是不再交出路径；该篇记的「这些窄读服务于谁」
+不变。
+
 ## 背景
 
 本 ADR 之前的形状，要从三份 ADR 合起来读：[0006](0006-services-drop-instance-state.md) 定了

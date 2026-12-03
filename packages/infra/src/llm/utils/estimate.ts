@@ -98,7 +98,7 @@ export function estimateContextTokens(context: Context): ContextUsageEstimate {
 	const messages = context.messages;
 	// 工具不属于任何消息，所以在这里计数而不是交给 `estimateMessageTokens`。漏掉它们会让 context
 	// 被少报请求上的每个工具 schema。
-	const toolTokens = estimateToolsTokens(context.tools);
+	const toolTokens = estimateToolsTokens(context.toolDefinitions);
 	const usageInfo = getLastAssistantUsageInfo(messages);
 	if (usageInfo) {
 		const usageTokens = calculateContextTokens(usageInfo.usage);

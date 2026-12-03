@@ -12,7 +12,7 @@ import { SessionRows } from "./rows.ts";
 import { Composer } from "./composer.ts";
 import { TranscriptView } from "./render/transcript.ts";
 import { BranchView, shortId } from "./render/branch-view.ts";
-import { Sidebar, pagingOf, directoryName } from "./render/sidebar.ts";
+import { Sidebar, pagingOf, directoryLabel } from "./render/sidebar.ts";
 import { SettingsPanel, modeSummaryOf } from "./render/settings.ts";
 import { openMenu, openMenuAt } from "./render/menu.ts";
 import { StatusBar } from "./render/statusbar.ts";
@@ -34,13 +34,17 @@ import type {
 	UiSettingsPatch,
 	ViewState,
 } from "./types.ts";
-import { groupSessionsByDirectory } from "@my-agent/domain";
+import { groupsOfWorkspaces } from "./groups.ts";
+import { resumableOf } from "@my-agent/domain";
 import type {
 	ConnectionItem,
 	SessionGroup,
+	SessionRow,
 	ModelOption,
 	ServerMessage,
 	SessionSnapshot,
+	Workspace,
+	WorkspaceRegistry,
 } from "@my-agent/domain";
 
 /**
@@ -84,8 +88,6 @@ interface DraftSession {
 	cwd?: string;
 	/** 草稿上选的模式指针；缺省就是内置「默认」，与快照的 `mode` 字段同一语义。 */
 	mode?: string | null;
-	/** 草稿创建的本地时刻，供侧栏行的时间字段。 */
-	createTime: number;
 }
 
 /**
@@ -159,11 +161,12 @@ function main(): void {
 	 */
 	let chosen: { model?: string; thinkingLevel?: string } = {};
 	/**
-	 * 页面 URL 上的 `?cwd=`：这个窗口打开的是哪个项目。
+	 * 页面 URL 上的 `?cwd=`：外壳给这个窗口的初始项目目录。
 	 *
-	 * 桌面外壳在加载页面时写上它，目录选择器切换项目时改写它；浏览器直接打开时缺席，由 health
-	 * 报的目录补上。REST 与 `/mux` 都从这里拿同一个值——服务端按它过滤，客户端与服务器因此永远
-	 * 对"现在在看哪个项目"有同一个答案。
+	 * 桌面外壳在加载页面时写上它；浏览器直接打开时缺席，由 health 报的目录补上。它现在只回答一件
+	 * 事——「还没有别的答案时，新会话落在哪」——因为列表已经是整台机器的（ADR-0114）：`/mux` 用
+	 * `?scope=all` 拿全部行，REST 的两步读取也不按目录收窄。切换项目不再重载页面，所以它也不会
+	 * 被改写。
 	 */
 	const pageCwd = new URL(window.location.href).searchParams.get("cwd")?.trim() ?? "";
 	/** 本窗口的项目目录；health 到达之前可能还是空字符串。 */
@@ -214,6 +217,31 @@ function main(): void {
 	let channelState: ChannelState = "connecting";
 	/** 侧栏的行：通道可用时由它写，不可用时由 REST 写。 */
 	const sessionRows = new SessionRows();
+	/**
+	 * 本窗口的列表：活动与归档两份工作区登记，各是 `workspace.json` / `archive.json` 的那份。
+	 *
+	 * 组由登记构造（`groupsOfWorkspaces`），行按 `sessionIds` 从 {@link sessionRows} 里填。这是
+	 * 两步读取的第一半，也是唯一一份权威：行表回答"每个会话现在在做什么"，登记回答"有哪些工作区、
+	 * 每个工作区里有哪些会话"（ADR-0114）。
+	 */
+	let workspaces: Workspace[] = [];
+	let archivedWorkspaces: Workspace[] = [];
+	/** 归档区是否展开；窗口自己的偏好，不落任何文件。 */
+	let archiveOpen = false;
+	/**
+	 * 登记每被重读一次就加一。
+	 *
+	 * 侧栏的绘制门按它判断"列表本身动了没有"：改名、归档、添加目录都只动登记，行的版本可能一个
+	 * 数字都没变，没有这一格它们就画不出来。
+	 */
+	let registryRevision = 0;
+	/**
+	 * 登记读取的到达顺序，每次 {@link refreshLists} 认领一个号。
+	 *
+	 * 只有最后发起的那次算数：两次刷新并发时（例如登记变化与一条出生行同时到），晚到的旧应答
+	 * 会把新登记盖掉一帧，而那一帧没有任何东西会再纠正它。
+	 */
+	let listsReadRevision = 0;
 
 	/**
 	 * 窗口当前在一个会话的哪次导航上，每次点击递增。
@@ -270,6 +298,10 @@ function main(): void {
 	let approvalsDrawn: ViewState["approvals"] | undefined;
 	/** 「继续」横幅上一次的可见性：状态帧与流式变化都只在这一位翻转时动 DOM。 */
 	let resumableDrawn: boolean | undefined;
+	/** 上一次为哪一条链问过分支图：失败之后不回环，链一动（新的尾行）才重试（ADR-0113）。 */
+	let branchGraphAttempt: string | undefined;
+	/** 一次分支图请求在路上：分支页与 `apply` 都可能来要，只让它飞一次。 */
+	let branchGraphLoading = false;
 	/** 一次继续请求在路上：按钮禁用，防止同一段尾巴被点两次。 */
 	let resuming = false;
 	/** 当前批量审批卡片的提交入口；卡片随审批数组重建。`force` 用于「全部拒绝」与 Escape。 */
@@ -309,9 +341,10 @@ function main(): void {
 	/**
 	 * 分支条目，进入分支页的唯一门。
 	 *
-	 * 它指名正在读的那条路 —— `当前分支`、从那条路的条目裁出的短 id、以及它下面说的第一句话。
-	 * 路少于两条时没有可指名的，所以 id 和句子空着，chip 只显示标记和文字：单路对话恰恰是最需要
-	 * 这扇门的，而它打开的页面会给出使用说明。
+	 * 它指名正在读的那条路 —— `当前分支`、从那条路的最后一条 user 消息裁出的短 id，以及它说的第一
+	 * 句话。这两样从 transcript 自己读（ADR-0113）：图只在打开分支页时才拉，头部的条目不能等它。
+	 * 没有 user 消息时 id 与句子空着，chip 只显示标记和文字：单路对话恰恰是最需要这扇门的，而它打开
+	 * 的页面会给出使用说明。
 	 */
 	const branchChip = element("button", "branch-chip", undefined, { type: "button", title: "打开分支视图" });
 	const branchChipId = element("span", "branch-chip-id");
@@ -333,8 +366,13 @@ function main(): void {
 		if (pane === next) return;
 		pane = next;
 		document.body.dataset.pane = next;
-		if (next === "branch") branchView.enter();
-		else branchView.leave();
+		if (next === "branch") {
+			branchView.enter();
+			// 图按需拉取（ADR-0113）：打开会话不带它，分支页才是唯一要它的地方。一次显式打开总是
+			// 重新问一次，失败过的那一把不会把这个手势钉死。
+			branchGraphAttempt = undefined;
+			void loadBranchGraph();
+		} else branchView.leave();
 	}
 
 	/**
@@ -613,7 +651,7 @@ function main(): void {
 			[
 				...groups.map((group) => ({
 					icon: "folder" as const,
-					label: uiSettings.directoryNames?.[group.cwd] ?? directoryName(group.cwd),
+					label: labelForDirectory(group.cwd),
 					title: group.cwd,
 					active: group.cwd === absChosenDir,
 					onSelect: () => {
@@ -687,6 +725,16 @@ function main(): void {
 		},
 		onRenameDirectory: (cwd, name) => void renameDirectory(cwd, name),
 		onDeleteDirectory: (cwd) => void deleteDirectory(cwd),
+		// 登记里的工作区改名走服务端：名字跟着 `workspace.json` 走，别的窗口也看得见。
+		onRenameWorkspace: (workspaceId, title) => void renameWorkspace(workspaceId, title),
+		// 归档 / 取消归档只搬登记里的 id。屏幕上的会话不动：归档是列表位置，不是访问限制
+		// （ADR-0114），所以打开着的那个会话不因为被归档而关闭。
+		onArchiveSession: (sessionId) => void setArchived(sessionId, true),
+		onUnarchiveSession: (sessionId) => void setArchived(sessionId, false),
+		onToggleArchive: () => {
+			archiveOpen = !archiveOpen;
+			renderSidebar();
+		},
 	});
 
 	/**
@@ -899,11 +947,20 @@ function main(): void {
 	function onConnectionItem(connectionItem: ConnectionItem): void {
 		if (connectionItem.type === "sessions") {
 			sessionRows.replaceAll(connectionItem.sessions);
+			// 基线里出现登记没提过的会话：另一个窗口在本次连接之前生出的。登记是权威，而它的出生
+			// 已经写过 `workspace.json`，所以重读一次登记就能把这一行归位——行的归属只由登记回答。
+			if (connectionItem.sessions.some((sessionRow) => !knownSessionId(sessionRow.id))) {
+				void refreshLists().catch(report);
+			}
 			renderSidebar();
 			return;
 		}
 		if (connectionItem.type === "session_row") {
+			const known = knownSessionId(connectionItem.session.id);
 			sessionRows.put(connectionItem.session);
+			// 一条登记没提过的行是一条新会话：它的工作区在这一刻才被登记（出生 / fork 都写登记），
+			// 所以重读登记，而不是让侧栏画一条没有家的行。
+			if (!known) void refreshLists().catch(report);
 			renderSidebar();
 			return;
 		}
@@ -913,26 +970,40 @@ function main(): void {
 			// 的，没了就是没了。
 			foldFromDeleted(connectionItem.sessionId);
 			sessionRows.remove(connectionItem.sessionId);
+			// 删除同时是登记的一次成员变更（域侧把 id 从两份登记里摘掉），而通道只说"这一行没了"。
+			void refreshLists().catch(report);
 			renderSidebar();
 			return;
 		}
 		sidebar.tick();
 	}
 
+	/** 这个 id 是否已经被某份登记提到过；行的归属只由登记回答。 */
+	function knownSessionId(sessionId: string): boolean {
+		return [workspaces, archivedWorkspaces].some((workspaceList: readonly Workspace[]) =>
+			workspaceList.some((workspace) => workspace.sessionIds.includes(sessionId)),
+		);
+	}
+
 	/** 只重画侧栏。行按自己的节奏变化，不按状态的。 */
 	function renderSidebar(): void {
-		// 这里的门就是这一列的逐帧故事：流式帧不改变侧栏读取的任何输入 —— 行表的版本、被跟随的
-		// 会话、窗口自己的三个事实 —— 所以它在这里被跳过，而不是在里面走一遍再打补丁。逐 token
-		// 渲染侧栏是性能剖析的 H7，一笔随目录数增长的固定逐帧税；行真的变化时会递增 `rows.version`。
+		// 这里的门就是这一列的逐帧故事：流式帧不改变侧栏读取的任何输入 —— 行表的版本、登记的版本、
+		// 被跟随的会话、窗口自己的几个事实 —— 所以它在这里被跳过，而不是在里面走一遍再打补丁。
+		// 逐 token 渲染侧栏是性能剖析的 H7，一笔随目录数增长的固定逐帧税；行真的变化时会递增
+		// `rows.version`，登记真的变化时递增 `registryRevision`。
 		// 分页状态在签名里，因为它现在是侧栏的输入之一：折叠或翻页不改变行表的任何东西，没有它的
 		// 签名意味着这次点击什么都不画。序列化是确定的 —— 条目以固定的字段顺序构建 —— 所以相同
 		// 映射的字符串稳定。
-		// 名字在签名里的理由与分页映射相同：改名不动行表的任何东西，忽略标签的签名意味着这次点击
+		// 名字与归档区的展开状态同理：改名、归档/取消归档都不动行表，忽略它们的签名意味着这次点击
 		// 什么都不重画。
 		const names = uiSettings.directoryNames;
-		const drawn = `${sessionRows.version}|${followed ?? ""}|${draft?.id ?? ""}|${draft?.cwd ?? ""}|${draftRowMap.size}|${absPickedDirectory}|${collapsed ? 1 : 0}|${channelState}|${JSON.stringify(paging)}|${JSON.stringify(names ?? {})}`;
+		const drawn = `${sessionRows.version}|${registryRevision}|${archiveOpen ? 1 : 0}|${followed ?? ""}|${draft?.id ?? ""}|${draft?.cwd ?? ""}|${draftRowMap.size}|${absPickedDirectory}|${collapsed ? 1 : 0}|${channelState}|${JSON.stringify(paging)}|${JSON.stringify(names ?? {})}`;
 		if (drawn === sidebarDrawn) return;
 		sidebarDrawn = drawn;
+		// 归档组在这里才构造：上面那道门存在的全部理由就是不让流式帧付这次分配，而在门之前算好
+		// 它们，等于门白设。它的输入（行表版本、登记版本、展开状态）都在签名里。
+		const archived = archivedGroups();
+		const archivedIds = new Set(archivedWorkspaces.flatMap((workspace) => workspace.sessionIds));
 		const activeSessionId = followed ?? draft?.id;
 		sidebar.render({
 			directories: directoriesWithDrafts(),
@@ -941,55 +1012,90 @@ function main(): void {
 			paging,
 			...(names === undefined ? {} : { directoryNames: names }),
 			...(draftRowMap.size === 0 ? {} : { drafts: new Set(draftRowMap.keys()) }),
+			archived,
+			archiveOpen,
+			archivedIds,
 			channel: channelState,
 		});
 	}
 
 	/**
-	 * 行表里的可见分组：被用户藏起的目录不进侧栏。
+	 * 输入条上方那个目录 chip 的标签。
+	 *
+	 * 它回答"下一个会话落在哪"，标签是那个目录在这个列表里的名字 —— 与侧栏标题同一条优先级。
+	 * 分出来是因为登记到达或改名之后要单独重画它一次：它由整份 `render` 绘制，而登记刷新只走
+	 * {@link refreshLists}，那一次调用不该顺带重画屏幕上的对话。
+	 */
+	function drawDirectoryChip(): void {
+		const directory = directoryForNewSession();
+		const text = directory === undefined ? "选择目录" : labelForDirectory(directory);
+		const drawn = `${directory ?? ""}|${text}`;
+		if (drawn === chipDrawn) return;
+		chipDrawn = drawn;
+		chipLabel.textContent = text;
+		directoryChip.title = directory ?? "未选择目录 —— 先在这里选一个，才能开始对话";
+	}
+
+	/**
+	 * 侧栏的可见分组：登记里的每个工作区，空工作区也在。
+	 *
+	 * 组由登记构造（`groupsOfWorkspaces`），行按 `sessionIds` 从行表里填 —— 组不再由行按 `cwd`
+	 * 就地归并，因为那样会丢掉没有行的工作区，也会丢掉工作区自己的标题（ADR-0114）。
 	 *
 	 * 过滤在这里而不是服务端——隐藏列表是本窗口的 UI 设置（ADR-0029），服务端不再知道它。
-	 * 两个读取者（侧栏与目录芯片）共用这一份，让同一个决定只有一个答案。
+	 * 三个读取者（侧栏、归档区、目录芯片）共用这一份，让同一个决定只有一个答案。
 	 */
 	function visibleGroups(): SessionGroup[] {
-		const groups = [...sessionRows.getSessionGroupList()];
+		return withoutHiddenDirectories(groupsOfWorkspaces(workspaces, (sessionId) => sessionRows.get(sessionId)));
+	}
+
+	/** 归档区：同一套构造，同一套隐藏过滤 —— 藏起来的目录连它的归档也不该列。 */
+	function archivedGroups(): SessionGroup[] {
+		return withoutHiddenDirectories(groupsOfWorkspaces(archivedWorkspaces, (sessionId) => sessionRows.get(sessionId)));
+	}
+
+	/** 把用户藏起的目录从一份分组里拿掉；隐藏列表为本窗口 UI 设置持有（ADR-0029）。 */
+	function withoutHiddenDirectories(groups: SessionGroup[]): SessionGroup[] {
 		const hidden = uiSettings.hiddenDirectories ?? [];
 		if (hidden.length === 0) return groups;
 		return groups.filter((group) => !hidden.some((path) => sameDirectory(path, group.cwd)));
 	}
 
 	/**
-	 * 侧栏的分组：服务端的行，叠上草稿行。
+	 * 侧栏的分组：登记给出的工作区，叠上本窗口的草稿行。
 	 *
-	 * 草稿是窗口自己的事实，不进连接层的行表 —— 它作为一行参与分组（目录在草稿创建时就解析好了，
-	 * 所以它一定落进有名有姓的组），目录还没有行时草稿为它开一个。分工是干净的：草稿只往行里添一
-	 * 行，怎么分组、组怎么排，全交给 `groupSessionsByDirectory`（与服务端同一份规则）。所以一个刚
-	 * 写下的草稿排在本目录的最前、它的目录排到列表的最上。被藏起的目录不进列表（ADR-0029）。
+	 * 草稿是窗口自己的事实，不进连接层的行表，也不是工作区：记录还没出生，服务端对它一无所知。
+	 * 所以它只往它所属的组里添一行；登记里还没有的目录（刚挑的、或没选目录）得到一个临时组，
+	 * 它不指名任何工作区 —— 第一条消息出生、登记刷新之后，由真实的工作区组接替。
 	 */
 	function directoriesWithDrafts(): SessionGroup[] {
-		const groups = visibleGroups();
+		const groups = visibleGroups().map((group) => ({ ...group, sessions: [...group.sessions] }));
 		if (draftRowMap.size === 0) return groups;
-		const rows = groups.flatMap((group) => group.sessions);
 		for (const draftSession of draftRowMap.values()) {
-			// 没有目录的草稿没有组可进：它的行以空键为目录，落进「未选择目录」那一组，目录芯片一选定
-			// 就随新键归组。真实目录组永远以解析过的路径为键，空键只会由这里产生。
-			rows.push({
+			const cwd = draftSession.cwd ?? "";
+			const draftRow: SessionRow = {
 				id: draftSession.id,
-				cwd: draftSession.cwd ?? "",
-				createTime: draftSession.createTime,
+				cwd,
 				title: "新会话",
-				modifyTime: draftSession.createTime,
+				modifyTime: Date.now(),
 				phase: "idle",
-			});
+			};
+			const existing = groups.find((group) => sameDirectory(group.cwd, cwd));
+			if (existing !== undefined) {
+				existing.sessions.push(draftRow);
+				continue;
+			}
+			// 没有目录的草稿以空键成组，它就是「未选择目录」那一组：目录芯片一选定，草稿换键归组。
+			groups.unshift({ cwd, sessions: [draftRow] });
 		}
-		return groupSessionsByDirectory(rows);
+		return groups;
 	}
 
 	/**
-	 * 这个窗口正在看哪个项目：页面 `?cwd=` 优先，否则是 health 报的服务器目录。
+	 * 这个窗口的默认项目目录：页面 `?cwd=` 优先，否则是 health 报的服务器目录。
 	 *
-	 * 空字符串表示还什么都不知道（health 未到达且 URL 没写）——那时请求不带 `cwd`，由服务端
-	 * 落回它自己的目录；一旦知道，REST 与 `newSession` 用的都是这一个值。
+	 * 空字符串表示还什么都不知道（health 未到达且 URL 没写）。它现在是 {@link directoryForNewSession}
+	 * 的最后一档回落，也是目录 chip 在没有任何选择时的答案；列表读取不再按它收窄（ADR-0114）。
 	 */
 	function currentCwd(): string | undefined {
 		return absCurrentDirectory === "" ? undefined : absCurrentDirectory;
@@ -1009,12 +1115,14 @@ function main(): void {
 	}
 
 	/**
-	 * 操作系统文件夹选择器，是这个窗口切换项目的方式。
+	 * 操作系统文件夹选择器，是工作区进入列表的唯一道路。
 	 *
-	 * 应用从不自己浏览文件系统：系统对话框负责浏览，它回答的路径成为窗口新的 `cwd`——整页重载
-	 * 带着 `?cwd=` 重新开始，让 REST 与 `/mux` 都从同一个事实出发（通道没有运行时换 scope 的
-	 * 动词，重载就是那个动词）。旧行为的"选一个目录 = 立刻开一个草稿"随着侧栏收窄到一个项目而
-	 * 退场：新项目的第一条消息自己会诞生会话。
+	 * 应用从不自己浏览文件系统：系统对话框负责浏览，它回答的路径被登记成工作区（ADR-0114）——
+	 * 只是列表里多一条记录，磁盘上什么都不创建，页面也不重载：工作区是登记的一条记录，不是窗口
+	 * 的项目。选中它成为下一个新会话的落点，与过去重载之后的效果相同，只是没有把窗口重置。
+	 *
+	 * 目录缺席或不是目录时服务端以 400 拒绝（ADR-0068）：应用从不替用户创建目录，所以拒绝原样
+	 * 报到错误行上，列表保持原样。
 	 */
 	async function addDirectory(): Promise<void> {
 		if (window.desktop?.pickFolder === undefined) {
@@ -1029,9 +1137,17 @@ function main(): void {
 			return;
 		}
 		if (absPath === undefined) return;
-		const url = new URL(window.location.href);
-		url.searchParams.set("cwd", absPath);
-		window.location.assign(url.toString());
+		try {
+			await sessionApi.registerWorkspace(absPath);
+			reachable();
+			// 重新添加一个被藏起的目录，就是让它回到列表上的表示；选中的目录同时成为下一个会话的
+			// 落点，与过去的 reload 给出的效果相同。
+			unhideDirectory(absPath);
+			absPickedDirectory = absPath;
+			await refreshLists();
+		} catch (error) {
+			unreachable(error);
+		}
 	}
 
 	/** 重画状态行，且只在有新的用量可画时。 */
@@ -1083,6 +1199,9 @@ function main(): void {
 	 */
 	function apply(next: ViewState, applyOptions: ApplyOptions = {}): void {
 		viewState = next;
+		// 分支页开着而图不在场（重连后的基线、别处的分支移动都会清掉它）：补一份按需拉取。图在场时
+		// 什么都不发生，所以这条对每一帧都只是两次比较。
+		if (pane === "branch" && next.branchGraph === undefined) void loadBranchGraph();
 		if (applyOptions.coalesce === true) {
 			oncePerFrame.schedule();
 			return;
@@ -1270,41 +1389,33 @@ function main(): void {
 				: undefined,
 		);
 
-		// 分支条目跟随会话的分支图，基线或一条结束的 user 消息都可能改变它，所以签名是图的同一性
-		// 加上裁出标签的要素。"none" 是单路形状 —— chip 站着但无物可指名 —— 图与"none"之间的任何
-		// 移动都会改变签名，所以它携带的标签总是随之重画。
-		const graph = viewState.branchGraph;
-		const mainLast = graph?.main.at(-1);
-		const branchSig =
-			mainLast === undefined ? "none" : `${mainLast.entryId}|${graph?.branches.length ?? 0}|${snapshot?.title ?? ""}`;
+		// 分支条目指名正在读的那条路：最后一条 user 消息的短 id 与它说的第一句话。图不再随快照
+		// 到来（ADR-0113）——它要整份日志，只在打开分支页时才取——所以这里从 transcript 自己读：
+		// `items` 里的 user 消息带着自己那一行的地址。"none" 是没有 user 消息时的签名，所以 chip
+		// 的空白与有内容之间的任何移动都会重画。
+		const lastUser = lastUserItem(viewState.items);
+		const branchSig = lastUser === undefined ? "none" : `${lastUser.forkEntryId}|${snapshot?.title ?? ""}`;
 		if (branchSig !== branchChipDrawn) {
 			branchChipDrawn = branchSig;
 			// 永远可见：只有一条路的对话恰恰是最需要这扇门的，而它打开的页面给出使用说明。id 和
-			// 标签是另一回事：没有派生的会话只有一条分支，"我在哪一条上"自问自答，数字只说"最新的
-			// 用户消息" —— 噪声。派生存在时它们才出现，那时问题才有值得读的答案。
-			if (mainLast !== undefined && (graph?.branches.length ?? 0) > 0) {
-				branchChipId.textContent = shortId(mainLast.entryId);
-				branchChipLabel.textContent = mainLast.preview;
+			// 标签在没有 user 消息时空着——没有可指名的东西。
+			if (lastUser !== undefined) {
+				branchChipId.textContent = shortId(lastUser.forkEntryId!);
+				branchChipLabel.textContent = lastUser.text.split("\n").find((line) => line.trim().length > 0)?.trim() ?? "";
 			} else {
 				branchChipId.textContent = "";
 				branchChipLabel.textContent = "";
 			}
 		}
 
-		// 分支页从同一张图画自己，并在同样的稀有性上门控：除非基线改变了图或运行改变了锁，它的
+		// 分支页从同一张图画自己，并在同样的稀有性上门控：除非按需拉取换了图或运行改变了锁，它的
 		// render 只花一次比较。
-		branchView.render(graph, viewState.streaming);
+		branchView.render(viewState.branchGraph, viewState.streaming);
 
 		// chip 是 composer 头部唯一的常驻者且永远在那里：输入上方的那行就是"下一个会话落在哪里"
 		// 属于的地方，无论上面的 transcript 在做什么。无目录草稿让这个问题没有答案 —— 标签把话说
 		// 出来，而不是显示一个空名字。
-		const directory = directoryForNewSession();
-		const chipSig = directory ?? "";
-		if (chipDrawn !== chipSig) {
-			chipDrawn = chipSig;
-			chipLabel.textContent = directory === undefined ? "选择目录" : directoryName(directory);
-			directoryChip.title = directory ?? "未选择目录 —— 先在这里选一个，才能开始对话";
-		}
+		drawDirectoryChip();
 
 		// 一次 send 会携带什么，席位就显示什么，所以席位从 `prompt` 读取的同一批值绘制，而不是只
 		// 从快照。里面的两个选择器在自己的签名上门控，所以每帧仍然便宜。
@@ -1390,11 +1501,14 @@ function main(): void {
 	 * 条件四件一起成立：看着一个真实会话、账本尾部可继续、没有运行在飞、也没有审批卡片占着席位。
 	 * 审批非空时让位是刻意的——停在闸门的会话要的是答案，不是「继续」；两个手势同时出现会让人
 	 * 以为继续也等于授权。流式一开始就藏起来，`agent_start` 之后不再需要单独清标志。
+	 *
+	 * 可继续那一项现在由窗口自己现算（ADR-0113）：服务端不再把 `resumable` 放进快照或状态帧，
+	 * 而 `viewState.messages` 就是它一直在算的那条尾巴的投影——`resumableOf` 是全应用同一个派生。
 	 */
 	function renderResumeBar(): void {
 		const visible =
 			followed !== undefined &&
-			viewState.resumable &&
+			resumableOf(viewState.messages) &&
 			!viewState.streaming &&
 			viewState.approvals.length === 0;
 		if (visible === resumableDrawn) return;
@@ -1601,14 +1715,53 @@ function main(): void {
 		void refreshLists().catch(report);
 	}
 
-	/** 经 REST 重读侧栏的行，但只在通道不是权威时。 */
+	/**
+	 * 重读两份工作区登记，并在通道不是权威时按名单把行一次要回来。
+	 *
+	 * 两步是列表的全部协议（ADR-0114）：登记说"有哪些工作区、每个工作区里有哪些 id"，`lookupSessions`
+	 * 说"这些 id 现在的行"。服务端不替窗口扫全部会话拼一张表——登记是权威，行是现算，两件事在
+	 * 协议上就是两个事实。
+	 *
+	 * 通道 live 时只更新登记：那时通道是行的权威（ADR-0027），从文件算出的行会把一个正在运行的
+	 * 会话画回空闲。登记必须每次重读，因为工作区的增删改不经通道。
+	 */
 	async function refreshLists(): Promise<void> {
-		const { directories } = await sessionApi.getSessionGroupList(currentCwd());
+		// 认领这一趟的号；后面每过一个 await 都重新问一次「我还是最后发起的那次吗」。
+		const revision = ++listsReadRevision;
+		const [workspaceRegistry, archiveRegistry] = await Promise.all([
+			sessionApi.getWorkspaces(),
+			sessionApi.getArchive(),
+		]);
+		if (revision !== listsReadRevision) return;
 		reachable();
-		// 通道 live 时被拒绝。一张表两个写入者正是要避免的竞态：从文件算出的列表会落在一次
-		// `running: true` 之后，把行拉回空闲，窗口就会把正在工作的会话显示成没在工作。
-		if (!sessionRows.loadFrom(directories, channelState === "live")) return;
+		workspaces = registryWorkspacesOf(workspaceRegistry);
+		archivedWorkspaces = registryWorkspacesOf(archiveRegistry);
+		registryRevision += 1;
+		// 通道 live 时第二次读取不发：那时行归通道，要回来也只能被拒（`SessionRows.loadFrom` 的
+		// 同一条规则），一次注定被丢掉的请求没有价值。
+		if (channelStateIsLive()) {
+			drawDirectoryChip();
+			renderSidebar();
+			return;
+		}
+		const sessionIds = [
+			...new Set([...workspaces, ...archivedWorkspaces].flatMap((workspace) => workspace.sessionIds)),
+		];
+		// 空名单不发请求：服务端对空名单只会回答空数组（`sessionIdsRequest` 明确允许它），而窗口此时
+		// 本来也没有行要画——这一次往返省掉的是纯等待。
+		const { sessions } =
+			sessionIds.length === 0 ? { sessions: [] as SessionRow[] } : await sessionApi.lookupSessions(sessionIds);
+		if (revision !== listsReadRevision) return;
+		// 名单要回来的时候通道可能已经连上：那时它的基线才是行的权威，这次读取让位（同一个判断经
+		// 函数问一次，而不是复用上面那次早退的陈旧答案 —— 中间隔着网络往返）。
+		sessionRows.loadFrom(sessions, channelStateIsLive());
+		drawDirectoryChip();
 		renderSidebar();
+	}
+
+	/** 通道此刻是不是行的权威。经函数读，让「await 之后它可能变了」在调用处也成立。 */
+	function channelStateIsLive(): boolean {
+		return channelState === "live";
 	}
 
 	/**
@@ -1783,7 +1936,6 @@ function main(): void {
 		const draftSession: DraftSession = {
 			id: crypto.randomUUID(),
 			cwd: cwd ?? directoryForNewSession(),
-			createTime: Date.now(),
 		};
 		draftRowMap.set(draftSession.id, draftSession);
 		openDraft(draftSession.id);
@@ -1822,11 +1974,11 @@ function main(): void {
 	}
 
 	/**
-	 * 给目录一个侧栏显示的名字，磁盘不动（ADR-0029）。
+	 * 给没有工作区身份的目录一个侧栏显示的名字，磁盘不动（ADR-0029）。
 	 *
-	 * `name` 是标签，不是路径：标签是本窗口 UI 设置记住的一个视图，写回客户端自己的存储并重画。
-	 * 行不动 —— 目录由它的 transcript 记录的目录标识 —— 所以本窗口欠这次变更的只是一次重画，
-	 * 清掉的 `sidebarDrawn` 强制它越过下面的门。
+	 * 只剩一种目录走到这里：登记里还没有它、只为一条草稿临时成组的那一个。`name` 是标签，不是
+	 * 路径：标签是本窗口 UI 设置记住的一个视图，写回客户端自己的存储并重画。行不动 —— 目录由它
+	 * 的 transcript 记录的目录标识 —— 所以本窗口欠这次变更的只是一次重画。
 	 *
 	 * 空名字收回自定义名，标题落回文件夹自己的名字。
 	 */
@@ -1835,6 +1987,72 @@ function main(): void {
 		// 签名里没有随标签动的东西：行还是那些行，否则戴着新标签的标题会保留旧文字。
 		sidebarDrawn = undefined;
 		renderSidebar();
+	}
+
+	/**
+	 * 给一个登记里的工作区换显示名：改的是 `workspace.json` 里的 `title`，不是本窗口的视图。
+	 *
+	 * 名字因此跟着登记走，另一个窗口下一次读登记也看得见。本地遗留的目录名同时清掉：它过去是
+	 * 唯一的地方（ADR-0029），留着会继续盖住服务端的新标题。
+	 */
+	async function renameWorkspace(workspaceId: string, title: string): Promise<void> {
+		const workspace = workspaceForId(workspaceId);
+		try {
+			const { workspace: renamed } = await sessionApi.renameWorkspace(workspaceId, title);
+			reachable();
+			// 先就地换掉这一条：登记读取还在路上，标题却已经由这次应答确认过，等它回来才换会先画
+			// 一帧旧名字（本地遗留的名字刚被清掉）再跳成新名字。
+			workspaces = workspaces.map((candidate) => (candidate.id === renamed.id ? renamed : candidate));
+			archivedWorkspaces = archivedWorkspaces.map((candidate) => (candidate.id === renamed.id ? renamed : candidate));
+			registryRevision += 1;
+			if (workspace !== undefined) saveUi({ directoryNames: { [workspace.path]: "" } });
+			await refreshLists();
+		} catch (error) {
+			unreachable(error);
+		}
+	}
+
+	/**
+	 * 归档 / 取消归档一个会话：只动登记的成员，不碰会话文件，也不关掉屏幕上打开的那个会话。
+	 *
+	 * 归档是列表位置而不是访问限制（ADR-0114）：归档的会话仍然可以被打开、被继续对话，继续之前
+	 * 也不必先把它移回来 —— 移回来是用户对列表的一次显式动作。
+	 */
+	async function setArchived(sessionId: string, archived: boolean): Promise<void> {
+		try {
+			if (archived) await sessionApi.archiveSession(sessionId);
+			else await sessionApi.unarchiveSession(sessionId);
+			reachable();
+			await refreshLists();
+		} catch (error) {
+			unreachable(error);
+		}
+	}
+
+	/** 两份登记一起问：活动名单优先，归档名单兜底——同一个 id 或同一个目录只该有一个答案。 */
+	function workspaceFor(predicate: (workspace: Workspace) => boolean): Workspace | undefined {
+		return workspaces.find(predicate) ?? archivedWorkspaces.find(predicate);
+	}
+
+	/** 登记里的工作区，按 id 现找。 */
+	function workspaceForId(workspaceId: string): Workspace | undefined {
+		return workspaceFor((workspace) => workspace.id === workspaceId);
+	}
+
+	/** 指名这个目录的工作区。 */
+	function workspaceForDirectory(cwd: string): Workspace | undefined {
+		return workspaceFor((workspace) => sameDirectory(workspace.path, cwd));
+	}
+
+	/**
+	 * 一个目录在这个列表里该戴的名字——侧栏标题与目录芯片同一条优先级，规则住
+	 * {@link directoryLabel}（`render/sidebar.ts`）。
+	 *
+	 * 这里只补一半：登记里这个目录的 `title`。本窗口遗留的 `directoryNames` 与文件夹名由那条
+	 * 规则自己回答，两处因此不会在改名之后各画各的。
+	 */
+	function labelForDirectory(cwd: string): string {
+		return directoryLabel(cwd, workspaceForDirectory(cwd)?.title, uiSettings.directoryNames);
 	}
 
 	/**
@@ -1930,6 +2148,9 @@ function main(): void {
 		try {
 			await sessionApi.deleteSession(sessionId);
 			reachable();
+			// 登记里的 id 由服务端摘掉，行随 `session_gone` 离开。通道不在时那个帧不会来，所以列表
+			// 自己补一次；live 时它只重读两份小文件，行仍归通道。
+			void refreshLists().catch(report);
 		} catch (error) {
 			// 繁忙的会话 —— 运行进行中、审批等待中 —— 是服务端带着它的理由拒绝；错误条正是那些
 			// 理由已经显示的地方。
@@ -2050,8 +2271,37 @@ function main(): void {
 		}
 	}
 
-	// ---------------------------------------------------------------- 监听
+	// ---------------------------------------------------------------- 分支图（按需）
 
+	/**
+	 * 拉这个会话的分支图（ADR-0113）。
+	 *
+	 * 打开会话的快照不再带图——它要整份 `.jsonl`，而打开会话的人多半从不开分支页。分支页才是唯一
+	 * 要它的地方，所以进入分支页时问一次，图到了就交给 `apply` 去画。图已经在场就什么都不做。
+	 *
+	 * 失败不回环：`branchGraphAttempt` 记住这一次问的是哪条链（会话 + 尾行），同一把失败过就不再
+	 * 重复问；链因为新消息往前走、或用户重新打开分支页，才允许再试。切换会话途中到的应答属于旧的
+	 * 链，丢弃——与历史翻页同一条守卫。
+	 */
+	async function loadBranchGraph(): Promise<void> {
+		const requested = followed;
+		if (requested === undefined || viewState.branchGraph !== undefined) return;
+		const attempt = `${requested}|${viewState.snapshot?.entries.at(-1)?.id ?? ""}`;
+		if (branchGraphLoading || branchGraphAttempt === attempt) return;
+		branchGraphAttempt = attempt;
+		branchGraphLoading = true;
+		try {
+			const { branchGraph } = await sessionApi.getBranchGraph(requested);
+			if (followed !== requested) return;
+			apply({ ...viewState, branchGraph });
+		} catch (error) {
+			report(error);
+		} finally {
+			branchGraphLoading = false;
+		}
+	}
+
+	// ---------------------------------------------------------------- 监听
 	/**
 	 * 焦点是否在某处按键另有含义的地方。
 	 *
@@ -2183,6 +2433,29 @@ function main(): void {
 	})();
 
 	composer.focus();
+}
+
+/**
+ * 一份登记里的工作区，按 `workspaceIds` 的顺序。
+ *
+ * 索引是作者顺序（添加的先后），内容按 id 住在一张映射里；两者在服务端读取时已经对过账，这里
+ * 只是按索引取。缺席的 id 不可能出现，仍然过滤掉 —— 一份手编文件不该让侧栏画出空槽。
+ */
+function registryWorkspacesOf(workspaceRegistry: WorkspaceRegistry): Workspace[] {
+	return workspaceRegistry.workspaceIds
+		.map((workspaceId) => workspaceRegistry.workspaces[workspaceId])
+		.filter((workspace): workspace is Workspace => workspace !== undefined);
+}
+
+/** transcript 里最后一条带行地址的 user 消息；没有它就没有可指名的「当前分支」。 */
+function lastUserItem(
+	items: ViewState["items"],
+): Extract<ViewState["items"][number], { kind: "message" }> | undefined {
+	for (let index = items.length - 1; index >= 0; index--) {
+		const item = items[index]!;
+		if (item.kind === "message" && item.role === "user" && typeof item.forkEntryId === "string") return item;
+	}
+	return undefined;
 }
 
 main();

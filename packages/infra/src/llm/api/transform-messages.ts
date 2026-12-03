@@ -76,8 +76,9 @@ function downgradeUnsupportedImages<TApi extends Api>(messages: Message[], model
  *   调用点读起来仍如原样。
  * - provider 专属的元数据字段 `thoughtSignature` 不再为跨模型重放而修剪。这条 wire 不产出它，
  *   所以没有东西可修剪。
- * - 对话中段的 system 消息不再被扣住等它的 tool result 到齐。它在这里不可能落进一个 tool turn：
- *   每个请求都被重建为一条开头的 system 消息加上非 system 消息，如 `Agent.prepareRequest` 所述。
+ * - 对话中段的 system 消息原样通过，不再被扣住等它的 tool result 到齐：它落进 tool turn 也只是排在
+ *   那里，`buildParams` 会按模型的兼容性决定发出去还是并进开头那条（ADR-0108）。开头的 system
+ *   消息由 `buildParams` 先摘走，进请求顶层的 `system` 字段。
  */
 export function transformMessages<TApi extends Api>(
 	messages: Message[],

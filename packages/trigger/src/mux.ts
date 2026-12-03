@@ -59,7 +59,7 @@ export class MuxServer {
 	 *
 	 * 返回的 promise 在开场完成（或被撤销）时落地；连接对象本身由调用者持有，上行帧交给 `handle`。
 	 */
-	async accept(webSocketConnection: WebSocketConnection, cwd: string): Promise<void> {
+	async accept(webSocketConnection: WebSocketConnection, cwd?: string): Promise<void> {
 		if (this.shuttingDown) {
 			webSocketConnection.close(CLOSE_GOING_AWAY, REASON_SHUTTING_DOWN);
 			throw new Error("The server is shutting down");
@@ -164,8 +164,13 @@ export function muxUpgrade(
 		if (webSocket === undefined) return true;
 
 		// 客户端在握手 URL 上说它正在看哪个项目（`/mux?cwd=`）；没说的连接收服务器默认目录。
-		const requestedCwd = new URL(request.url ?? "/", "http://localhost").searchParams.get("cwd")?.trim();
-		const cwd = resolvePath(requestedCwd === undefined || requestedCwd === "" ? muxServer.defaultCwd : requestedCwd);
+		// `?scope=all` 是工作区视图：整台机器的行，不按目录收窄。
+		const searchParams = new URL(request.url ?? "/", "http://localhost").searchParams;
+		const requestedCwd = searchParams.get("cwd")?.trim();
+		const cwd =
+			searchParams.get("scope") === "all"
+				? undefined
+				: resolvePath(requestedCwd === undefined || requestedCwd === "" ? muxServer.defaultCwd : requestedCwd);
 
 		void muxServer
 			.accept(webSocket, cwd)

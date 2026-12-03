@@ -1,6 +1,6 @@
 // 「继续」作为正式运行入口（ADR-0070）：不发用户消息，拿账本重放出的上下文接着跑。
 //
-//   1. 冷会话的尾部有悬空调用（重启后停在闸门的形状）：快照报 idle + resumable，审批列表为空；
+//   1. 冷会话的尾部有悬空调用（重启后停在闸门的形状）：快照报 idle，审批列表为空，账本尾部可继续；
 //      resume 让调用重新过闸门、审批这时才出现；grant 之后工具执行、运行完成，账本里没有新增
 //      用户消息。
 //   2. 非闸门的悬空调用：resume 直接执行工具并继续模型请求。
@@ -20,6 +20,7 @@ import {
 	UnknownSessionError,
 	createToolManager,
 	openAgent,
+	resumableOf,
 	SessionManager,
 	type Agent,
 	type Message,
@@ -40,7 +41,7 @@ import {
 } from "@my-agent/trigger";
 import { AgentFileStore } from "@my-agent/infra";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
-import { internalsOf } from "./agent-internals.ts";
+import { internalsOf, messagesOf } from "./agent-internals.ts";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-resume-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-resume--store-"));
@@ -76,16 +77,17 @@ function textOf(message: Message): string {
 	return message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
 }
 
-function messagesOf(agent: Agent): Message[] {
-	return agent.snapshot(sidOf(agent)).messages;
+/** 会话此刻那条链折成的消息：与窗口客户端同一条投影（ADR-0113，快照以行交付）。 */
+function sessionMessagesOf(agent: Agent): Message[] {
+	return messagesOf(agent.snapshot(sidOf(agent)));
 }
 
 function userTexts(agent: Agent): string[] {
-	return messagesOf(agent).filter((message) => message.role === "user").map((message) => textOf(message));
+	return sessionMessagesOf(agent).filter((message) => message.role === "user").map((message) => textOf(message));
 }
 
 function toolResultTexts(agent: Agent): string[] {
-	return messagesOf(agent).filter((message) => message.role === "toolResult").map((message) => textOf(message));
+	return sessionMessagesOf(agent).filter((message) => message.role === "toolResult").map((message) => textOf(message));
 }
 
 /**
@@ -254,9 +256,9 @@ try {
 	{
 		const agent = await openSession({ approval: { read: true } });
 		appendDanglingCall(agent, "notes.txt");
-		const before = messagesOf(agent);
+		const before = sessionMessagesOf(agent);
 		const userBefore = userTexts(agent).length;
-		check("the tail is resumable", agent.snapshot(sidOf(agent)).resumable === true);
+		check("the tail is resumable", resumableOf(sessionMessagesOf(agent)) === true);
 		check("but no approval is claimed before a live run parks", agent.snapshot(sidOf(agent)).pendingApprovals.length === 0, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
 		check("the phase is idle", agent.snapshot(sidOf(agent)).phase === "idle", agent.snapshot(sidOf(agent)).phase);
 
@@ -267,7 +269,7 @@ try {
 		check("continue parks on the gate again", agent.snapshot(sidOf(agent)).pendingApprovals.length === 1, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
 		check("the phase says the question is live", agent.snapshot(sidOf(agent)).phase === "awaiting_approval", agent.snapshot(sidOf(agent)).phase);
 		check("continue wrote no user message", userTexts(agent).length === userBefore, JSON.stringify(userTexts(agent)));
-		check("and the ledger grew only the approved call's result later", messagesOf(agent).length >= before.length);
+		check("and the ledger grew only the approved call's result later", sessionMessagesOf(agent).length >= before.length);
 		// ADR-0095：停驻在闸门上的这次运行一个请求都不发，所以技能清单与项目指示一笔都不该读。
 		check(
 			"a continue that parks never folds the prompt",
@@ -280,14 +282,14 @@ try {
 		await internalsOf(agent).settle(sidOf(agent));
 
 		check("the granted tool ran", toolResultTexts(agent).some((text) => text.includes("notes.txt")), JSON.stringify(toolResultTexts(agent)));
-		check("the model carried on", messagesOf(agent).some((message) => message.role === "assistant" && textOf(message) === "after the resume"));
+		check("the model carried on", sessionMessagesOf(agent).some((message) => message.role === "assistant" && textOf(message) === "after the resume"));
 		// 这次运行走到请求了，所以折叠恰好发生一次——停驻的那次一次都没有。
 		check(
 			"a run that reaches a request folds the prompt exactly once",
 			readsOf(agent).skillReads === 1 && readsOf(agent).instructionReads === 1,
 			JSON.stringify({ skillReads: readsOf(agent).skillReads, instructionReads: readsOf(agent).instructionReads }),
 		);
-		check("the run finished clean", agent.snapshot(sidOf(agent)).phase === "idle" && agent.snapshot(sidOf(agent)).resumable === false, JSON.stringify({ phase: agent.snapshot(sidOf(agent)).phase, resumable: agent.snapshot(sidOf(agent)).resumable }));
+		check("the run finished clean", agent.snapshot(sidOf(agent)).phase === "idle" && resumableOf(sessionMessagesOf(agent)) === false, JSON.stringify({ phase: agent.snapshot(sidOf(agent)).phase, resumable: resumableOf(sessionMessagesOf(agent)) }));
 		check("and still no user message was added by continue", userTexts(agent).length === userBefore, JSON.stringify(userTexts(agent)));
 		await internalsOf(agent).close(sidOf(agent));
 	}
@@ -300,16 +302,16 @@ try {
 		const agent = await openSession();
 		appendDanglingCall(agent, "notes.txt");
 		const userBefore = userTexts(agent).length;
-		check("the tail is resumable", agent.snapshot(sidOf(agent)).resumable === true);
+		check("the tail is resumable", resumableOf(sessionMessagesOf(agent)) === true);
 
 		fake.setResponses([fakeAssistantMessage("after the orphan")]);
 		agent.resume(sidOf(agent));
 		await internalsOf(agent).settle(sidOf(agent));
 
 		check("the dangling call ran without a gate", toolResultTexts(agent).some((text) => text.includes("notes.txt")), JSON.stringify(toolResultTexts(agent)));
-		check("and the model was asked again", messagesOf(agent).some((message) => message.role === "assistant" && textOf(message) === "after the orphan"));
+		check("and the model was asked again", sessionMessagesOf(agent).some((message) => message.role === "assistant" && textOf(message) === "after the orphan"));
 		check("continue wrote no user message", userTexts(agent).length === userBefore, JSON.stringify(userTexts(agent)));
-		check("the tail is finished", agent.snapshot(sidOf(agent)).resumable === false);
+		check("the tail is finished", resumableOf(sessionMessagesOf(agent)) === false);
 		await internalsOf(agent).close(sidOf(agent));
 	}
 
@@ -327,7 +329,7 @@ try {
 
 		await agent.abort(sidOf(agent));
 		check("the stop settled without denying anything", agent.snapshot(sidOf(agent)).pendingApprovals.length === 0);
-		check("the aborted tail is resumable", agent.snapshot(sidOf(agent)).resumable === true, agent.snapshot(sidOf(agent)).phase);
+		check("the aborted tail is resumable", resumableOf(sessionMessagesOf(agent)) === true, agent.snapshot(sidOf(agent)).phase);
 		check("and the phase is idle", agent.snapshot(sidOf(agent)).phase === "idle", agent.snapshot(sidOf(agent)).phase);
 
 		fake.setResponses([fakeAssistantMessage("the resumed answer")]);
@@ -335,8 +337,8 @@ try {
 		await internalsOf(agent).settle(sidOf(agent));
 
 		check("continue wrote no user message", userTexts(agent).length === userBefore, JSON.stringify(userTexts(agent)));
-		check("and the model was asked again", messagesOf(agent).some((message) => message.role === "assistant" && textOf(message) === "the resumed answer"), JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message)}`)));
-		check("the run finished clean", agent.snapshot(sidOf(agent)).phase === "idle" && agent.snapshot(sidOf(agent)).resumable === false);
+		check("and the model was asked again", sessionMessagesOf(agent).some((message) => message.role === "assistant" && textOf(message) === "the resumed answer"), JSON.stringify(sessionMessagesOf(agent).map((message) => `${message.role}:${textOf(message)}`)));
+		check("the run finished clean", agent.snapshot(sidOf(agent)).phase === "idle" && resumableOf(sessionMessagesOf(agent)) === false);
 		await internalsOf(agent).close(sidOf(agent));
 	}
 
@@ -349,7 +351,7 @@ try {
 		fake.setResponses([fakeAssistantMessage("all done")]);
 		await finished.prompt(sidOf(finished), "finish this", promptOptions);
 		await internalsOf(finished).settle(sidOf(finished));
-		check("a naturally finished session is not resumable", finished.snapshot(sidOf(finished)).resumable === false);
+		check("a naturally finished session is not resumable", resumableOf(sessionMessagesOf(finished)) === false);
 		let refused = "";
 		try {
 			finished.resume(sidOf(finished));

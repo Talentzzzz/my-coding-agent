@@ -4,16 +4,24 @@
 // （session-store / home-json / tool-results / project-instructions / skill-store）与组合类
 // AgentFileStore 已合并：这里没有转发层，方法体就是实现。
 //
-// 端口面的形状（ADR-0035）：domain 在边界上只见「会话视图 + 记录动词」，六种 entry JSON、树与投影是
-// 本文件的私有实现。读一面 `load` 收会话视图，写一面是记录动词（`appendMessage` / `recordXxx` /
-// `moveLeaf` / `forkLedger`），除追加快据外一律返回重投影后的视图——施加半只有一个家。
+// 端口面的形状（ADR-0106）：domain 在边界上只见「JSONL 的行流 + 文件对机械」——行词汇、树与投影
+// 都是 domain 的（ADR-0035 曾把它们下沉到这里）。读两面（`load` 交回全部行、`readEntries` 哑读），
+// 写一面 `appendEntry` / `createSessionPair` 各搬行，返回的收据只说行 id 与 `branched`。
+// 投影与分支图不在本文件里发生；袋只持叶子的那条链（ADR-0106），所以树与历史读 `readEntries`。
+//
+// **出生归本实现（ADR-0111）。** 域不再持「是否落盘」「文件是否已存在」的字段：`beginSession` 登记
+// 新 id，文件在第一条 user / assistant / system 消息到达时创建（`appendEntry` 的诞生半）；登记与
+// 文件都不在的写入读作「没有这个会话」。登记表是易失簿记，与 hold 同类——重启即空，重启后的会话
+// 都经 `load` 重放，不依赖它。
 //
 // hold 契约三条（ADR-0023 修订）：每个触碰文件对的方法对该文件对原子；撞闸、复活守卫失败、load 打
 // 不开、remove 未知 id 一律读作「没有这个会话」（`UnknownSessionError` 归 domain 声明）；load 是一
 // 次可能删除文件的读取——打不开的配对先 prune 再抛。
 //
-// 文件对布局契约：店是**扁平**目录，id 就是地址——`<storeDir>/<id>.jsonl` 装*说过什么*，
-// `<storeDir>/<id>.json` 装*是什么*（诞生的提交标记，最后写）。
+// 文件对布局（ADR-0110 起是本实现的私有知识，端口只收 id）：店是**扁平**目录，id 就是地址——
+// `<storeDir>/<id>.jsonl` 是 **transcript**（装*说过什么*），`<storeDir>/<id>.json` 是 **meta**
+// （装*是什么*：诞生的提交标记，最后写）。
+// domain 既不拼也不问路径；换布局只改这里与 `sessionTranscriptPath`。
 import { randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import {
@@ -35,104 +43,45 @@ import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 // 实现消费 domain 声明的端口与词汇（infra → domain 是允许的边）：错误种类、格式版本、路径语义，
-// 以及施加半要用的共享政策与文案（标签对、截短界、清空通知、标题截短），还有项目指示与技能的位置
-// 约定（ADR-0038、ADR-0042）。
+// 以及项目指示与技能的位置约定（ADR-0038、ADR-0042）。transcript 的行词汇与投影自 ADR-0106 起也归
+// domain——本文件只把行当 JSON 搬运，不认识它们的语义。
 import {
-	addUsageSummary,
-	ARG_KEEP_CHARS,
-	ARG_TRIM_MARKER,
-	ARG_TRIM_THRESHOLD_CHARS,
-	ARG_TRIM_TOOLS,
-	BRANCH_LABEL_MAX,
-	COMPACTION_SUMMARY_PREFIX,
-	COMPACTION_SUMMARY_SUFFIX,
-	compactionSummaryOf,
-	clearedToolResultText,
-	EMPTY_USAGE_SUMMARY,
+	CURRENT_SESSION_VERSION,
 	GLOBAL_SKILLS_DIR,
-	nestedInstructionOf,
+	isMessageEntry,
 	PROJECT_INSTRUCTION_FILES,
 	PROJECT_SKILLS_DIR,
-	SKILL_FILE_NAME,
-	shortenTitle,
-	CURRENT_SESSION_VERSION,
 	resolvePath,
+	SKILL_FILE_NAME,
 	type AgentRepository,
-	type BranchGraph,
-	type BranchList,
-	type BranchNode,
-	type Message,
 	type ProjectInstructionFile,
-	type SessionAppendResult,
-	type SessionHistory,
-	type SessionLedgerView,
+	type SessionEntry,
+	type SessionEntryReceipt,
 	type SessionRecord,
+	type SessionRecordPatch,
 	type Skill,
-	type Usage,
-	type UsageSummary,
 	UnknownSessionError,
 } from "@my-agent/domain";
-// 类型之家（2026-11-29 自本文件拆出）：构造 options 与账本的行词汇都住 ./types.ts，实现这里只
-// 使用它们；包门面经 ./index.ts 转发公开的那一份。
-import type {
-	AgentFileStoreOptions,
-	ClearToolResultJson,
-	CompactionJson,
-	InstructionJson,
-	LeafJson,
-	MessageJson,
-	JsonIndex,
-	SessionFilePair,
-	SessionJson,
-	SubtreeDescription,
-	TrimToolCallArgJson,
-	UsageJson,
-} from "./types.ts";
+// 类型之家（2026-11-29 自本文件拆出）：构造 options 与扫描簿记住 ./types.ts，实现这里只使用它们；
+// 包门面经 ./index.ts 转发公开的那一份。
+import type { AgentFileStoreOptions, SessionFilePair, SessionMeta, SessionTranscript } from "./types.ts";
 
 // ============================================================================
-// 会话账本的 JSON 词汇谓词（形状住 ./types.ts；ADR-0035 起是 infra 的私有实现）
+// transcript 行的读写机械（ADR-0106：行词汇归 domain，这里只认「一行是 JSON」）
 // ============================================================================
-
-function isMessageJson(sessionJson: SessionJson): sessionJson is MessageJson {
-	return sessionJson.type === "message";
-}
-
-function isCompactionJson(sessionJson: SessionJson): sessionJson is CompactionJson {
-	return sessionJson.type === "compaction";
-}
-
-function isClearToolResultJson(sessionJson: SessionJson): sessionJson is ClearToolResultJson {
-	return sessionJson.type === "clear_tool_result";
-}
-
-function isTrimToolCallArgJson(sessionJson: SessionJson): sessionJson is TrimToolCallArgJson {
-	return sessionJson.type === "trim_tool_call_arg";
-}
-
-function isLeafJson(sessionJson: SessionJson): sessionJson is LeafJson {
-	return sessionJson.type === "leaf";
-}
-
-function isUsageJson(sessionJson: SessionJson): sessionJson is UsageJson {
-	return sessionJson.type === "usage";
-}
-
-function isInstructionJson(sessionJson: SessionJson): sessionJson is InstructionJson {
-	return sessionJson.type === "instruction";
-}
 
 /** 解析一行 JSONL，失败返回 null：一行读不了不能让 session 其余部分也读不了。 */
-function parseJsonlLine(line: string): SessionJson | null {
+function parseTranscriptLine(line: string): SessionEntry | null {
 	if (!line.trim()) return null;
 	try {
-		return JSON.parse(line) as SessionJson;
+		return JSON.parse(line) as SessionEntry;
 	} catch {
 		return null;
 	}
 }
 
-/** 未被任何行占用的短 id。`knownIds` 是按 id 查行的索引（Map 或 Set——只问 `has`）。 */
-function freshJsonId(knownIds: { has(id: string): boolean }): string {
+/** 未被任何行占用的短 id（撞车时重发用）。`knownIds` 只被问 `has`。 */
+function freshEntryId(knownIds: { has(id: string): boolean }): string {
 	for (let attempt = 0; attempt < 100; attempt++) {
 		const id = randomUUID().slice(0, 8);
 		if (!knownIds.has(id)) return id;
@@ -145,24 +94,24 @@ function freshJsonId(knownIds: { has(id: string): boolean }): string {
 // ============================================================================
 
 /**
- * 一个 session id 所指的 `.jsonl` 条目流。
+ * 一个 session id 所指的 `.jsonl` transcript。
  *
  * id→路径规则唯一的安放处：store 里其他所有地方都问这里，不自己拼名字。`storeDir` 是它的 store，
- * **必填**——文件对布局契约的声明半在 domain 的 `AgentRepository`（诞生命名拼同一条规则），实现
- * 两侧同源。
+ * **必填**——布局是实现的私有知识（ADR-0110），端口只收 id，domain 既不拼也不问路径；导出它是为了
+ * smoke 能按同一条规则取路径，而不是另抄一份。
  */
-export function sessionPath(sessionId: string, storeDir: string): string {
+export function sessionTranscriptPath(sessionId: string, storeDir: string): string {
 	return join(storeDir, `${sessionId}.jsonl`);
 }
 
-/** `.jsonl` 在 `absJsonlPath` 的 session 的 `.json` 快照路径——两个文件共享 stem，按 stem 配对。 */
-export function sessionRecordPath(absJsonlPath: string): string {
-	return absJsonlPath.replace(/\.jsonl$/, ".json");
+/** `.jsonl` 在 `absTranscriptPath` 的 session 的 `.json` meta 路径——两个文件共享 stem，按 stem 配对。 */
+export function sessionMetaPath(absTranscriptPath: string): string {
+	return absTranscriptPath.replace(/\.jsonl$/, ".json");
 }
 
-/** `.json` 在 `absJsonPath` 的 session 的 `.jsonl` 流路径——配对的另一半。 */
-function sessionJsonlPath(absJsonPath: string): string {
-	return absJsonPath.replace(/\.json$/, ".jsonl");
+/** `.json` 在 `absMetaPath` 的 session 的 `.jsonl` transcript 路径——配对的另一半。 */
+function sessionTranscriptPathFromMeta(absMetaPath: string): string {
+	return absMetaPath.replace(/\.json$/, ".jsonl");
 }
 
 /** 一次查找可以建 key 的路径：已解析，并在文件系统不区分大小写的地方同样折叠。 */
@@ -172,16 +121,16 @@ function absPathKey(absPath: string): string {
 }
 
 // ============================================================================
-// 快照与账本的读半
+// meta 与 transcript 的读半
 // ============================================================================
 
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
 
-/** 整体读取一个 session 的条目流并解析成行。`absFilePath` 已由调用方解析。 */
-function parseJsonlFile(absFilePath: string): SessionJson[] {
+/** 整体读取一个 session 的 transcript 并解析成行。`absFilePath` 已由调用方解析。 */
+function parseTranscriptFile(absFilePath: string): SessionTranscript {
 	if (!existsSync(absFilePath)) return [];
 
-	const sessionJsonList: SessionJson[] = [];
+	const entryList: SessionEntry[] = [];
 	let pending = "";
 	const fd = openSync(absFilePath, "r");
 	try {
@@ -196,8 +145,8 @@ function parseJsonlFile(absFilePath: string): SessionJson[] {
 			let lineStart = 0;
 			let newlineIndex = pending.indexOf("\n", lineStart);
 			while (newlineIndex !== -1) {
-				const json = parseJsonlLine(pending.slice(lineStart, newlineIndex));
-				if (json) sessionJsonList.push(json);
+				const entry = parseTranscriptLine(pending.slice(lineStart, newlineIndex));
+				if (entry) entryList.push(entry);
 				lineStart = newlineIndex + 1;
 				newlineIndex = pending.indexOf("\n", lineStart);
 			}
@@ -205,19 +154,23 @@ function parseJsonlFile(absFilePath: string): SessionJson[] {
 		}
 
 		pending += decoder.end();
-		const finalJson = parseJsonlLine(pending);
-		if (finalJson) sessionJsonList.push(finalJson);
+		const finalEntry = parseTranscriptLine(pending);
+		if (finalEntry) entryList.push(finalEntry);
 	} finally {
 		closeSync(fd);
 	}
 
 	// 没有结尾换行的最后一行会被下一次追加接上去。
 	if (pending) appendFileSync(absFilePath, "\n");
-	return sessionJsonList;
+	return entryList;
 }
 
 /**
- * 读取 session 的 `.json` 快照，读不了就拒绝。
+ * 读取 session 的 `.json` meta（{@link SessionMeta}），读不了就拒绝。
+ *
+ * 创建时刻是文件的事实，不是 domain 的字段（ADR-0109）：domain 的 `SessionRecord` 不声明它，本文件
+ * 在诞生写对时盖下、之后每次重写沿用。所以读半把它当身份字段校验——缺了它，这依旧是「不是本构建
+ * 的 session」——而写半从不问调用方要它。
  *
  * 读不了的文件、缺身份字段的文件、版本不是本构建的文件，答案都一样：不是本构建的 session。拒绝
  * 意味着什么由调用方决定——load 把它变成删掉再抛，发现环节变成跳过。
@@ -225,10 +178,10 @@ function parseJsonlFile(absFilePath: string): SessionJson[] {
  * 消息文本里的 "my-agent" 是 {@link SessionRecord} 的身份措辞（APP_NAME 自 domain 迁往组合根后的
  * 内联，分层重构 §2.3）。
  */
-function readStateFile(absJsonPath: string): SessionRecord {
-	// 2026-11-27：盘上字段从 `workDir` 改名为 `cwd`，版本号不动。旧快照照旧读取，下一次写快照时
+function readMetaFile(absMetaPath: string): SessionMeta {
+	// 2026-11-27：盘上字段从 `workDir` 改名为 `cwd`，版本号不动。旧文件照旧读取，下一次写 meta 时
 	// 自然换成新名字——不需要迁移，也不会因为改名丢掉一个会话。
-	const raw = JSON.parse(readFileSync(absJsonPath, "utf8")) as SessionRecord & { workDir?: unknown };
+	const raw = JSON.parse(readFileSync(absMetaPath, "utf8")) as Partial<SessionMeta> & { workDir?: unknown };
 	const cwd = raw.cwd ?? raw.workDir;
 	if (
 		typeof raw?.id !== "string" ||
@@ -236,12 +189,89 @@ function readStateFile(absJsonPath: string): SessionRecord {
 		typeof cwd !== "string" ||
 		cwd === ""
 	) {
-		throw new Error(`Session file is not a valid my-agent session: ${absJsonPath}`);
+		throw new Error(`Session file is not a valid my-agent session: ${absMetaPath}`);
 	}
 	if (raw.version !== CURRENT_SESSION_VERSION) {
-		throw new Error(`Session version ${String(raw.version)} is not this build's ${CURRENT_SESSION_VERSION}: ${absJsonPath}`);
+		throw new Error(`Session version ${String(raw.version)} is not this build's ${CURRENT_SESSION_VERSION}: ${absMetaPath}`);
 	}
-	return { ...raw, cwd };
+	// 上面三道检查就是这里的证明：身份字段齐了，`timestamp` 也是字符串。
+	return { ...raw, cwd } as SessionMeta;
+}
+
+/**
+ * 写出一个 session 的 `.json` meta：同目录 temp 再 rename，读者要么看到旧 meta 要么看到新 meta，
+ * 绝不会看到撕裂的。
+ *
+ * `timestamp` 只在这里决定：旧 meta 在场就沿用它的创建时刻，不在场（诞生）就盖下这一刻。每次重写
+ * 都必须沿用——meta 是整体替换的，落下旧值就等于把创建时刻从文件里抹掉，而 {@link readMetaFile}
+ * 仍把它当身份字段。旧 meta 读不出来时（被外部改坏）落回「此刻」：文件对仍然可打开，比留下一个永远
+ * 打不开的配对好。身份三字段在前，与旧文件的写法同序。
+ */
+function writeMetaFile(absMetaPath: string, sessionRecord: SessionRecord): void {
+	const { version, id, cwd, ...selection } = sessionRecord;
+	const stored: SessionMeta = {
+		version,
+		id,
+		timestamp: readTimestampOf(absMetaPath) ?? new Date().toISOString(),
+		cwd,
+		...selection,
+	};
+	const absTemp = `${absMetaPath}.${process.pid}.tmp`;
+	const fd = openSync(absTemp, "wx");
+	try {
+		writeFileSync(fd, `${JSON.stringify(stored, null, "\t")}\n`);
+	} finally {
+		closeSync(fd);
+	}
+	renameSync(absTemp, absMetaPath);
+}
+
+/**
+ * 把一次补丁合进盘上的 meta（ADR-0113）：只替换补丁里**出现**的键，其余字段原样留着。
+ *
+ * 「出现」按 `undefined` 判定——JSON 没有「把键设成 undefined」这件事，所以补丁的缺席就是不动；
+ * 唯一的清除写法是 `mode: null`（回到内置默认在盘上的形态就是指针缺席）。值没变时**返回原对象**，
+ * 调用方拿 `merged !== current` 就能省掉一次重写：盘上 meta 是小文件，但一次改名不值得多写一次。
+ *
+ * `model` 复制成新对象，不让补丁里的那一个被写方与读者共用；`timestamp`、`version`、`id`、`cwd`
+ * 不在补丁词汇里，因此总跟着旧 record 走（创建时刻由 {@link writeMetaFile} 自己沿用）。
+ */
+function mergeMeta(current: SessionRecord, patch: SessionRecordPatch): SessionRecord {
+	let merged: SessionRecord | undefined;
+	const touch = (): SessionRecord => {
+		merged ??= { ...current };
+		return merged;
+	};
+
+	if (patch.title !== undefined && patch.title !== current.title) touch().title = patch.title;
+	if (patch.thinkingLevel !== undefined && patch.thinkingLevel !== current.thinkingLevel) {
+		touch().thinkingLevel = patch.thinkingLevel;
+	}
+	if (patch.model !== undefined) {
+		const previous = current.model;
+		if (previous === undefined || previous.name !== patch.model.name || previous.modelId !== patch.model.modelId) {
+			touch().model = { ...patch.model };
+		}
+	}
+	if (patch.mode !== undefined) {
+		if (patch.mode === null) {
+			if (current.mode !== undefined) delete touch().mode;
+		} else if (patch.mode !== current.mode) {
+			touch().mode = patch.mode;
+		}
+	}
+
+	return merged ?? current;
+}
+
+/** 盘上 meta 记下的创建时刻；没有 meta、读不出来或值不像时间戳时缺席（诞生、或已被删掉的半对）。 */
+function readTimestampOf(absMetaPath: string): string | undefined {
+	try {
+		const raw = JSON.parse(readFileSync(absMetaPath, "utf8")) as { timestamp?: unknown };
+		return typeof raw.timestamp === "string" && raw.timestamp !== "" ? raw.timestamp : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 // ============================================================================
@@ -255,14 +285,14 @@ function readStateFile(absJsonPath: string): SessionRecord {
  * 为一个幽灵付代价。触发点是 store 扫描和 load——每个证明配对打不开的读者都移除它，store 保持是
  * 一个 session 清单，而不是同时还是一片坟场。
  */
-function pruneSessionFiles(absJsonPath: string, absJsonlPath: string): void {
+function pruneSessionFiles(absMetaPath: string, absTranscriptPath: string): void {
 	try {
-		rmSync(absJsonPath, { force: true });
+		rmSync(absMetaPath, { force: true });
 	} catch {
 		// 删除失败不能掩盖配对失败的原因；下一次扫描会再试。
 	}
 	try {
-		rmSync(absJsonlPath, { force: true });
+		rmSync(absTranscriptPath, { force: true });
 	} catch {
 		// 同理：反正配对已死，下一次扫描清理这一轮没清掉的。
 	}
@@ -275,10 +305,10 @@ function pruneSessionFiles(absJsonPath: string, absJsonlPath: string): void {
  * 未配对的半边是半途夭折的诞生，版本不是本构建的文件是上一代写下的文件。两者都在这里删除——扫描
  * 是唯一走遍每个文件的地方，所以也是唯一一处能不跑第二遍就淘汰打不开的配对的地方。
  *
- * 清除抓不到进行中的诞生：整个函数是一个同步块，诞生（appendMessage 的诞生半）也是一个同步块，一个
+ * 清除抓不到进行中的诞生：整个函数是一个同步块，诞生（appendEntry 的诞生半）也是一个同步块，一个
  * 进程从不同时跑两者——并发写入的情形不在格式的章程之内。
  */
-function settleSessionFiles(absDir: string): { absJsonl: string; record: SessionRecord }[] {
+function settleSessionFiles(absDir: string): { absTranscript: string; meta: SessionMeta }[] {
 	const pairs = new Map<string, SessionFilePair>();
 	for (const file of readdirSync(absDir)) {
 		const dot = file.lastIndexOf(".");
@@ -286,28 +316,28 @@ function settleSessionFiles(absDir: string): { absJsonl: string; record: Session
 		const ext = file.slice(dot);
 		if (ext !== ".json" && ext !== ".jsonl") continue;
 		const pair = pairs.get(file.slice(0, dot)) ?? {};
-		if (ext === ".json") pair.absJson = join(absDir, file);
-		else pair.absJsonl = join(absDir, file);
+		if (ext === ".json") pair.absMeta = join(absDir, file);
+		else pair.absTranscript = join(absDir, file);
 		pairs.set(file.slice(0, dot), pair);
 	}
 
-	const settled: { absJsonl: string; record: SessionRecord }[] = [];
+	const settled: { absTranscript: string; meta: SessionMeta }[] = [];
 	for (const pair of pairs.values()) {
-		if (pair.absJson === undefined || pair.absJsonl === undefined) {
-			pruneSessionFiles(pair.absJson ?? "", pair.absJsonl ?? "");
+		if (pair.absMeta === undefined || pair.absTranscript === undefined) {
+			pruneSessionFiles(pair.absMeta ?? "", pair.absTranscript ?? "");
 			continue;
 		}
 		try {
-			const record = readStateFile(pair.absJson);
-			// 快照存在时流在法律上不可能是空的——诞生先写完整条日志再写快照——所以空流是半途夭折
-			// 的配对。
-			if (statSync(pair.absJsonl).size === 0) {
-				pruneSessionFiles(pair.absJson, pair.absJsonl);
+			const meta = readMetaFile(pair.absMeta);
+			// meta 存在时 transcript 在法律上不可能是空的——诞生先写完整条日志再写 meta——所以空
+			// transcript 是半途夭折的配对。
+			if (statSync(pair.absTranscript).size === 0) {
+				pruneSessionFiles(pair.absMeta, pair.absTranscript);
 				continue;
 			}
-			settled.push({ absJsonl: pair.absJsonl, record });
+			settled.push({ absTranscript: pair.absTranscript, meta });
 		} catch {
-			pruneSessionFiles(pair.absJson, pair.absJsonl);
+			pruneSessionFiles(pair.absMeta, pair.absTranscript);
 		}
 	}
 	return settled;
@@ -355,29 +385,29 @@ function migrateLegacyDirectory(storeDir: string, absDir: string): boolean {
 	}
 	let empty = true;
 	for (const name of names) {
-		if (!name.endsWith(".json")) continue; // 每个配对按其快照（身份那一半）找到
-		const absJson = join(absDir, name);
-		const absJsonl = sessionJsonlPath(absJson);
-		if (!existsSync(absJsonl)) continue;
+		if (!name.endsWith(".json")) continue; // 每个配对按其 meta（身份那一半）找到
+		const absMeta = join(absDir, name);
+		const absTranscript = sessionTranscriptPathFromMeta(absMeta);
+		if (!existsSync(absTranscript)) continue;
 		let id: string;
 		try {
-			id = readStateFile(absJson).id;
+			id = readMetaFile(absMeta).id;
 		} catch {
 			empty = false; // 读不了：store 扫描会清理它，这次移动不碰它
 			continue;
 		}
-		const target = sessionPath(id, storeDir);
-		if (existsSync(sessionRecordPath(target))) {
+		const target = sessionTranscriptPath(id, storeDir);
+		if (existsSync(sessionMetaPath(target))) {
 			empty = false; // 已诞生的 session 占用了这个 id：旧配对原地不动
 			continue;
 		}
 		try {
-			// 先移流，后移快照：两次 rename 之间目标处放着一个未配对的流，所有读者把它读成
-			// 「没有这个 session」——绝不会读成半个诞生的 session。被早前中断的一轮遗落在那的流
-			// 本来就是这个 id 自己的日志，所以 rename 之前清掉它不会让另一个 session 付出任何代价。
+			// 先移 transcript，后移 meta：两次 rename 之间目标处放着一个未配对的 transcript，所有读者把它
+			// 读成「没有这个 session」——绝不会读成半个诞生的 session。被早前中断的一轮遗落在那的
+			// transcript 本来就是这个 id 自己的日志，所以 rename 之前清掉它不会让另一个 session 付出任何代价。
 			rmSync(target, { force: true });
-			renameSync(absJsonl, target);
-			renameSync(absJson, sessionRecordPath(target));
+			renameSync(absTranscript, target);
+			renameSync(absMeta, sessionMetaPath(target));
 		} catch {
 			empty = false;
 		}
@@ -399,493 +429,6 @@ let removeGate: (() => Promise<void>) | undefined;
 /** 设置或清除 {@link removeGate}；传 `undefined` 即清除。 */
 export function setRemoveGate(gate: (() => Promise<void>) | undefined): void {
 	removeGate = gate;
-}
-
-// ============================================================================
-// 账本的重放与索引（不缓存）：每次操作从盘上现读现析，一次算好树与叶子。
-// ============================================================================
-
-/** 按 id 索引行。 */
-function indexById(jsons: SessionJson[]): Map<string, SessionJson> {
-	const index = new Map<string, SessionJson>();
-	for (const json of jsons) index.set(json.id, json);
-	return index;
-}
-
-/**
- * 文件顺序重放出的叶子位置：leaf 记录指名对话去了哪；其他每个种类靠被追加这件事*就是*对话去了哪。
- * 文件顺序是最后一句话，所以任何种类的更晚行推翻更早记录所说的话。记录的 null 是一个自己的位置
- * ——「第一条之前」——只有文件不持有的目标（只有手改文件能做到这一点）才回落到记录自己的树位置，
- * 与 `chainOf` 给未知 id 的回答是同一族。
- */
-function recordedLeaf(jsons: SessionJson[], byId: Map<string, SessionJson>): string | null {
-	let leafId: string | null = null;
-	for (const json of jsons) {
-		if (isLeafJson(json)) {
-			leafId = json.leafId === null || byId.has(json.leafId) ? json.leafId : (json.parentId ?? null);
-		} else {
-			leafId = json.id;
-		}
-	}
-	return leafId;
-}
-
-function buildJsonIndex(jsons: SessionJson[]): JsonIndex {
-	const byId = indexById(jsons);
-	const childCounts = new Map<string, number>();
-	for (const json of jsons) {
-		if (json.parentId === null) continue;
-		childCounts.set(json.parentId, (childCounts.get(json.parentId) ?? 0) + 1);
-	}
-	return { jsons, byId, childCounts, leafId: recordedLeaf(jsons, byId) };
-}
-
-// ============================================================================
-// 投影：活跃链 → 会话视图（施加半的唯一家，ADR-0035）
-// ============================================================================
-
-/**
- * 从根到 `leafId` 的链，沿 parent 链接上溯，含两端。
- *
- * `leafId` 为 null 表示「第一条之前」并得到空链。没有行持有的 id 与缺失的 id 落到同一个回落值
- * （最后一条行）——这让调用方可以不指名行就遍历整份日志。
- */
-function chainOf(jsons: SessionJson[], byId: Map<string, SessionJson>, leafId?: string | null): SessionJson[] {
-	if (leafId === null) return [];
-	let leaf: SessionJson | undefined;
-	if (leafId) leaf = byId.get(leafId);
-	leaf ??= jsons[jsons.length - 1];
-	if (!leaf) return [];
-
-	const sessionJsonList: SessionJson[] = [];
-	let current: SessionJson | undefined = leaf;
-	while (current) {
-		sessionJsonList.push(current);
-		current = current.parentId ? byId.get(current.parentId) : undefined;
-	}
-	sessionJsonList.reverse();
-	return sessionJsonList;
-}
-
-/** 本链上每条 `clear_tool_result` 记录清空的行 id。从链读，不从视图读。 */
-function clearedJsonIds(chain: SessionJson[]): Set<string> {
-	const cleared = new Set<string>();
-	for (const json of chain) {
-		if (!isClearToolResultJson(json)) continue;
-		for (const id of json.clearedEntryIds) cleared.add(id);
-	}
-	return cleared;
-}
-
-/** 本链上每条 `trim_tool_call_arg` 记录指名的行 id。从链读，不从视图读。 */
-function trimmedJsonIds(chain: SessionJson[]): Set<string> {
-	const trimmed = new Set<string>();
-	for (const json of chain) {
-		if (!isTrimToolCallArgJson(json)) continue;
-		for (const id of json.trimmedEntryIds) trimmed.add(id);
-	}
-	return trimmed;
-}
-
-/** 同一行但记录的 tool call 参数被截短，或行原样返回。 */
-function trimJson(sessionJson: SessionJson): SessionJson {
-	if (!isMessageJson(sessionJson) || sessionJson.message.role !== "assistant") return sessionJson;
-
-	let changed = false;
-	const content = sessionJson.message.content.map((block) => {
-		if (block.type !== "toolCall" || !ARG_TRIM_TOOLS.has(block.name)) return block;
-		const args = block.arguments;
-		if (typeof args !== "object" || args === null || Array.isArray(args)) return block;
-
-		let argsChanged = false;
-		const trimmed: Record<string, unknown> = {};
-		for (const [key, value] of Object.entries(args)) {
-			if (typeof value === "string" && value.length > ARG_TRIM_THRESHOLD_CHARS) {
-				trimmed[key] = `${value.slice(0, ARG_KEEP_CHARS)}${ARG_TRIM_MARKER}`;
-				argsChanged = true;
-			} else {
-				trimmed[key] = value;
-			}
-		}
-		if (!argsChanged) return block;
-		changed = true;
-		// 保留的值是 call 原有的 JsonObject，被替换的那个是字符串，所以记录整体仍然是 JSON；这个
-		// 类型标注只是重申 block 的形状。
-		return { ...block, arguments: trimmed as typeof block.arguments };
-	});
-
-	return changed ? { ...sessionJson, message: { ...sessionJson.message, content } } : sessionJson;
-}
-
-/** 同一行但 result 正文被替换。图片和其他 block 一起被替换：它们同样是可重取的。 */
-function clearJson(sessionJson: SessionJson): SessionJson {
-	if (!isMessageJson(sessionJson) || sessionJson.message.role !== "toolResult") return sessionJson;
-	return {
-		...sessionJson,
-		message: { ...sessionJson.message, content: [{ type: "text", text: clearedToolResultText(sessionJson.message.toolName) }] },
-	};
-}
-
-/**
- * 应用了最新检查点的链：检查点本身，然后是它保留的一切。
- *
- * 以行形式记录的三个决定在投影里应用：压缩行是检查点——链上最新的一个被保留，它指名的行之前的被
- * 丢弃，从 `firstKeptEntryId` 起的被保留；截短与清空记录指名的行在原位被施加。恰好落在保留范围内的
- * 更早压缩也一并保留；贡献摘要的是最新的那个。截短与清空的收集遍历**整条链**（切口之前的记录同样
- * 施加于切口之后保留的行）。
- */
-function contextJsonsFrom(chain: SessionJson[]): SessionJson[] {
-	let compaction: CompactionJson | null = null;
-	for (const json of chain) {
-		if (isCompactionJson(json)) compaction = json;
-	}
-	if (!compaction) return chain;
-
-	const compactionIndex = chain.findIndex((json) => json.id === compaction!.id);
-	if (compactionIndex < 0) return chain;
-
-	const sessionJsonList: SessionJson[] = [compaction];
-	let foundFirstKept = false;
-	for (let index = 0; index < compactionIndex; index++) {
-		const json = chain[index]!;
-		if (json.id === compaction.firstKeptEntryId) foundFirstKept = true;
-		if (foundFirstKept) {
-			sessionJsonList.push(json);
-		}
-	}
-	sessionJsonList.push(...chain.slice(compactionIndex + 1));
-	return sessionJsonList;
-}
-
-/** 作用于一条链的三个视图决定，顺序为压缩、截短、清空。 */
-function projectedJsons(chain: SessionJson[]): SessionJson[] {
-	const trimmed = trimmedJsonIds(chain);
-	const cleared = clearedJsonIds(chain);
-	if (trimmed.size === 0 && cleared.size === 0) return contextJsonsFrom(chain);
-	return contextJsonsFrom(chain).map((json) => {
-		let applied = trimmed.has(json.id) ? trimJson(json) : json;
-		if (cleared.has(json.id)) applied = clearJson(applied);
-		return applied;
-	});
-}
-
-/**
- * 把一行被选中的行投影成模型看到的消息。
- *
- * 压缩行代表它替换掉的一切：只有摘要，投影成它所代表的 user turn，并包上 `compactionSummaryOf`
- * 认得的标签——发给 provider 的是 user 消息，所以会话记录用这个形状携带摘要。懒加载行同理贡献一条
- * user 消息（正文已带 `<system-reminder>` 外框），也不挂行 id。其他行种类都是纯状态，不贡献任何东西。
- * system prompt 不在其中：它每次请求都从设置和活的工具集重建，所以没有行需要携带它。
- */
-function jsonToMessages(sessionJson: SessionJson): Message[] {
-	if (isMessageJson(sessionJson)) {
-		const message = sessionJson.message;
-		// 消息自己带行地址（`Message.id`）：行 id 是行的事，视图把它挂上去，消费方就不必再维护
-		// 一份与 messages 逐位对齐的平行数组。
-		// session 文件解析时不做校验，所以手改过的或更旧的文件可能装着 content 为 null 或缺失的
-		// 消息。在这里修复它，而不是把 provider 读不了的形状递出去。
-		if (message.role === "system" && message.content == null) return [{ ...message, content: "", id: sessionJson.id }];
-		if (
-			(message.role === "user" || message.role === "assistant" || message.role === "toolResult") &&
-			message.content == null
-		) {
-			return [{ ...message, content: [], id: sessionJson.id }];
-		}
-		return [{ ...message, id: sessionJson.id }];
-	}
-	if (isCompactionJson(sessionJson)) {
-		const message: Message = {
-			role: "user",
-			content: [
-				{
-					type: "text",
-					text: `${COMPACTION_SUMMARY_PREFIX}${sessionJson.summary}${COMPACTION_SUMMARY_SUFFIX}`,
-				},
-			],
-			timestamp: new Date(sessionJson.timestamp).getTime(),
-		};
-		return [message];
-	}
-	if (isInstructionJson(sessionJson)) {
-		// 懒加载行（第七种）与压缩行同一先例：它是状态的投影，不是一条消息行——所以正文原样交给
-		// 模型、消息上没有 `id`。外框与标题由 domain 拼好写在 `text` 里，这里不认识 `<system-reminder>`。
-		const message: Message = {
-			role: "user",
-			content: [{ type: "text", text: sessionJson.text }],
-			timestamp: new Date(sessionJson.timestamp).getTime(),
-		};
-		return [message];
-	}
-	return [];
-}
-
-/**
- * 写盘前摘掉视图给消息挂的行地址。
- *
- * `id` 是投影的产物（`jsonToMessages`），行的正文自己不该再持有一份——否则同一个 id 会在文件里
- * 出现两遍，而它们没有理由保持一致。没有 `id` 的消息原样返回，不付一次拷贝。
- */
-function withoutEntryId(message: Message): Message {
-	if (message.id === undefined) return message;
-	const { id: _ignored, ...messageBody } = message;
-	return messageBody as Message;
-}
-
-/** 一行携带的 usage，无论由哪种行持有。 */
-function jsonUsage(sessionJson: SessionJson): Usage | undefined {
-	if (isMessageJson(sessionJson)) {
-		const message = sessionJson.message;
-		if (message.role !== "assistant") return undefined;
-		return (message as { usage?: Usage }).usage;
-	}
-	if (isCompactionJson(sessionJson) || isUsageJson(sessionJson)) return sessionJson.usage;
-	return undefined;
-}
-
-function extractTextContent(message: Message): string {
-	const content = (message as { content?: unknown }).content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter((block): block is { type: "text"; text: string } => {
-			return typeof block === "object" && block !== null && (block as { type?: unknown }).type === "text";
-		})
-		.map((block) => block.text)
-		.join(" ");
-}
-
-/**
- * 把一份账本投影成会话视图：活跃链上的消息（每条带着自己那一行的 `id`）、整份文件的用量汇总、
- * 标题回落与时间戳下限。`load` 与每条记录动词的返回都经过这里——施加半只有一个家。
- *
- * 时间是逐行读的，且只有这一处二分：**消息行原样交出消息体，时间就是消息自己的 `timestamp`**；
- * 压缩摘要与懒加载指示这些状态行没有消息体可依，**取那一行自己的 `timestamp`**（见
- * `jsonToMessages`）。这是全仓唯一保留「读行时间」的地方；消息的写侧则由 `appendMessage` 原样
- * 采用消息体的时间，盘上一行只有一个时间。
- */
-function projectView(jsons: SessionJson[], leafId: string | null): SessionLedgerView {
-	const byId = indexById(jsons);
-	const chain = chainOf(jsons, byId, leafId);
-
-	const messageList: Message[] = [];
-	// 「哪些懒加载指示已经加载过」是推导量（ADR-0101）：它从**施加过投影**的同一批行折出来，链序、
-	// 压缩切口之后。于是分支切走时它自然变短，压缩折掉之后它同样变短，fork 随日志继承，resume 重放
-	// 即恢复——不为它新增任何持久字段。
-	const loadedInstructions: string[] = [];
-	for (const json of projectedJsons(chain)) {
-		if (isInstructionJson(json)) loadedInstructions.push(json.absPath);
-		for (const message of jsonToMessages(json)) {
-			messageList.push(message);
-		}
-	}
-
-	// 检查点行的真实地址：摘要消息自己没有 `id`（它不是消息行），这个 id 是它背后的行——历史分页
-	// 在页里没有任何带 id 的消息时拿它当 `before`（切口前的历史照常可达）。没有切口时缺席。
-	let checkpointJsonId: string | undefined;
-	for (const json of chain) {
-		if (isCompactionJson(json)) checkpointJsonId = json.id;
-	}
-
-	let lastStamp = 0;
-	// 用量按整份文件、文件序在重放里折好（端口契约）：切走的分支、压缩之前、摘要调用与 usage 行都算。
-	let usageSummary: UsageSummary = { ...EMPTY_USAGE_SUMMARY };
-	for (const json of jsons) {
-		const usage = jsonUsage(json);
-		if (usage) usageSummary = addUsageSummary(usageSummary, usage);
-		if (isMessageJson(json) && typeof json.message.timestamp === "number" && json.message.timestamp > lastStamp) {
-			lastStamp = json.message.timestamp;
-		}
-	}
-
-	// 标题回落：活跃链第一条「shortenTitle 后非空」的 user 消息原文。压缩检查点与懒加载行按形状都是
-	// user turn，按说话者不是——靠标签而不是靠 role 识别它们。
-	let firstUserText: string | undefined;
-	for (const message of messageList) {
-		if (message.role !== "user" || compactionSummaryOf(message) !== undefined || nestedInstructionOf(message)) continue;
-		const text = extractTextContent(message);
-		if (text.length > 0 && shortenTitleFallback(text)) {
-			firstUserText = text;
-			break;
-		}
-	}
-
-	return {
-		messages: messageList,
-		leafId,
-		...(checkpointJsonId === undefined ? {} : { checkpointRowId: checkpointJsonId }),
-		usage: usageSummary,
-		...(firstUserText === undefined ? {} : { firstUserText }),
-		lastStamp,
-		loadedInstructions,
-	};
-}
-
-/** 截短后非空才算标题候选——与 deriveTitle 的判定一致，规则只有一份（domain 的 shortenTitle）。 */
-function shortenTitleFallback(text: string): boolean {
-	return shortenTitle(text).length > 0;
-}
-
-// ============================================================================
-// 树导航（ADR-0035：树是账本的形状，导航是它的机械）
-// ============================================================================
-
-/** 每行的孩子，按文件顺序，一遍扫完日志建好。 */
-function childrenIndex(jsons: SessionJson[]): Map<string, SessionJson[]> {
-	const index = new Map<string, SessionJson[]>();
-	for (const json of jsons) {
-		if (json.parentId === null) continue;
-		const siblings = index.get(json.parentId);
-		if (siblings === undefined) index.set(json.parentId, [json]);
-		else siblings.push(json);
-	}
-	return index;
-}
-
-/** 一个孩子的总和：`entryId` 之下的子树在哪里结束、是否可达消息。按行记忆化。 */
-function subtreeDescription(
-	byId: Map<string, SessionJson>,
-	entryId: string,
-	children: Map<string, SessionJson[]>,
-	memo: Map<string, SubtreeDescription>,
-): SubtreeDescription {
-	const cached = memo.get(entryId);
-	if (cached !== undefined) return cached;
-	// 下降前先放入种子：这是被手改成环的文件绕回来时找到的东西，于是遍历在此结束而不是空转。
-	memo.set(entryId, { tip: entryId, message: false });
-
-	const json = byId.get(entryId);
-	const descents = (children.get(entryId) ?? []).map((child) =>
-		subtreeDescription(byId, child.id, children, memo),
-	);
-	const described: SubtreeDescription = {
-		// 最新的孩子是最后写入的，而文件按写入顺序排列。
-		tip: descents.length === 0 ? entryId : descents[descents.length - 1]!.tip,
-		message: (json !== undefined && isMessageJson(json)) || descents.some((descent) => descent.message),
-	};
-	memo.set(entryId, described);
-	return described;
-}
-
-/** `entryId` 所根的子树的最深 tip：那条工作线会从哪里恢复。 */
-function subtreeTip(byId: Map<string, SessionJson>, children: Map<string, SessionJson[]>, entryId: string): string {
-	return subtreeDescription(byId, entryId, children, new Map()).tip;
-}
-
-/** 一行简短文字，说明一条消息说了什么，供分支切换器的标签。 */
-function previewOfMessage(message: Message): string {
-	const text = extractTextContent(message).replace(/\s+/g, " ").trim();
-	if (text.length === 0) return "";
-	return text.length > BRANCH_LABEL_MAX ? `${text.slice(0, BRANCH_LABEL_MAX - 3)}...` : text;
-}
-
-/**
- * 日志的分支图：主 list 是活跃链上的 user 消息，`branches` 是离开它的每条路。
- *
- * 图只由 user 消息组成——assistant 回合与状态行被折叠进边里，所以挂载点总是「这条备选从哪个问题
- * 岔出来」。一个孩子只有当消息经它可达时才算延续：状态行——tool result 清空、压缩、leaf 记录——
- * 被穿越下去，回退、收缩视图、再问一次是一个延续，不是两个。
- *
- * 遍历覆盖**每一条**行而不只是当前链的，这让树成为对话的属性而不是叶子当前位置的属性：回退到
- * 第一个问题，更下面的 fork 仍然可以画出来。主 list 由 leafId 决定——挪动 leaf 不改变图的形状，
- * 只改变哪条路平铺成横线。
- *
- * 每条分支按前缀路切分：从挂载点分出去的链外孩子开始，沿唯一的延续走下去，到第一个再分叉的行
- * 为止——它的孩子们各自另起一条路，挂回本路的最后一个节点。于是每个节点在全图恰好出现一次，
- * `branches` 里祖先的路先到，任何一条分支的挂载点在它之前就已发出。子树里一条 user 消息都没有
- * 的路（实践中几乎不会发生）没有节点可挂，被丢弃而不是挂错地方。
- *
- * 每个节点还带 `tail` 落点：它的路上到下一条 user 消息之前的最后一行（中间的状态行也算）。
- * 选中节点时叶子落到这里，下一条消息便接在本回合之后；节点是岔口或下面再没有行时缺席，
- * 叶子落在节点自己身上。
- */
-function branchGraphOf(jsons: SessionJson[], leafId: string | null): BranchGraph {
-	const byId = indexById(jsons);
-	const chain = chainOf(jsons, byId, leafId);
-	const onChain = new Set(chain.map((json) => json.id));
-	const children = childrenIndex(jsons);
-	const memo = new Map<string, SubtreeDescription>();
-
-	/** 这行之下的孩子里可达消息的那些：唯一的延续直接走下去，多于一个即分叉。 */
-	const reachingChildren = (sessionJson: SessionJson): SessionJson[] =>
-		(children.get(sessionJson.id) ?? []).filter(
-			(child) => subtreeDescription(byId, child.id, children, memo).message,
-		);
-
-	const branchNodeList: BranchNode[] = [];
-	const branchListList: BranchList[] = [];
-
-	// 主 list：活跃链上的 user 消息，按链序平铺。沿途记住最后一个节点——链上分叉的备选挂它，
-	// 而它必然已发出：主 list 先于任何引用它的分支完成。每个节点的 tail 是链上它到下一条
-	// user 消息之间的最后一行（叶子在它后面时就是叶子自己）——选中它，叶子落到那一行。
-	let lastUser: string | undefined;
-	let lastUserAt = -1;
-	let lastUserNode: BranchNode | undefined;
-	for (let i = 0; i < chain.length; i += 1) {
-		const json = chain[i]!;
-		if (isMessageJson(json) && json.message.role === "user") {
-			const branchNode: BranchNode = { entryId: json.id, preview: previewOfMessage(json.message) };
-			// 结算上一个节点的落点：紧邻（中间没有行）时缺席，叶子落在问题自己身上。
-			if (lastUserNode !== undefined && i - 1 > lastUserAt) lastUserNode.tail = chain[i - 1]!.id;
-			branchNodeList.push(branchNode);
-			lastUser = json.id;
-			lastUserAt = i;
-			lastUserNode = branchNode;
-		}
-		// 链上的分叉：被走的孩子就是主 list 自己的延续，其余的各起一条路。挂载点在第一个问题
-		// 之前（对话以 assistant 开场的分叉）没有节点可挂，同样被丢弃。
-		const kids = reachingChildren(json);
-		if (kids.length > 1 && lastUser !== undefined) {
-			for (const kid of kids) {
-				if (!onChain.has(kid.id)) emitPath(kid, lastUser);
-			}
-		}
-	}
-	// 主链最后一节点的落点：链在它后面还有行（叶子坐在回答上）就是那行。
-	if (lastUserNode !== undefined && chain.length - 1 > lastUserAt) {
-		lastUserNode.tail = chain[chain.length - 1]!.id;
-	}
-	return { main: branchNodeList, branches: branchListList };
-
-	/** 沿一条链外的路收集 user 节点：唯一的延续走下去，分叉处把孩子们另起成路。 */
-	function emitPath(sessionJson: SessionJson, attachTo: string): void {
-		const branchNodeList: BranchNode[] = [];
-		let attach = attachTo;
-		const seen = new Set<string>();
-		let current: SessionJson | undefined = sessionJson;
-		let lastVisited: SessionJson | undefined;
-		while (current !== undefined && !seen.has(current.id)) {
-			seen.add(current.id);
-			if (isMessageJson(current) && current.message.role === "user") {
-				const branchNode: BranchNode = { entryId: current.id, preview: previewOfMessage(current.message) };
-				// 上一个节点的落点：走到本节点之前的那一行——紧邻则缺席。
-				const previous = branchNodeList.at(-1);
-				if (previous !== undefined && lastVisited !== undefined && lastVisited.id !== previous.entryId) {
-					previous.tail = lastVisited.id;
-				}
-				branchNodeList.push(branchNode);
-				attach = current.id;
-			}
-			lastVisited = current;
-			const kids = reachingChildren(current);
-			if (kids.length > 1) {
-				// 分叉：本路到 current 为止，先交自己，再让孩子们各起一条路挂在本路的最后一个
-				// 节点上——祖先的路先到，子分支的挂载点于是总已存在。最后一个节点的 tail 缺席：
-				// 往下不止一条路，没有唯一的落点，选中它就是从这个节点另起一条路。
-				if (branchNodeList.length > 0) branchListList.push({ attachTo, nodes: branchNodeList });
-				for (const kid of kids) emitPath(kid, attach);
-				return;
-			}
-			current = kids.length === 1 ? byId.get(kids[0]!.id) : undefined;
-		}
-		// 路到头了（没有分叉）：最后一个节点的落点是这条路停下的地方——子树 tip，含终端的
-		// 状态行；tip 就是它自己（下面什么都没有）时缺席。
-		const last = branchNodeList.at(-1);
-		if (last !== undefined) {
-			const tip = subtreeTip(byId, children, last.entryId);
-			if (tip !== last.entryId) last.tail = tip;
-		}
-		if (branchNodeList.length > 0) branchListList.push({ attachTo, nodes: branchNodeList });
-	}
 }
 
 // ============================================================================
@@ -1036,10 +579,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * 技能收集与出生落点的目录校验，全部是这一个类上的方法。
  *
  * 构造收 agent home 与会话 store 目录（组合根从设置 home 翻译而来，spec §5.1）；会话目录按需创建
- * ——第一次诞生写入时（appendMessage 的诞生半），构造时不建，生产 home 布局零变化。
+ * ——第一次诞生写入时（appendEntry 的诞生半），构造时不建，生产 home 布局零变化。
  */
 export class AgentFileStore implements AgentRepository {
-	/** 会话文件对所在的扁平 store 目录——布局契约的声明半（AgentRepository.storeDir）。 */
+	/** 会话文件对所在的扁平 store 目录——**本实现的布局知识**（ADR-0110：端口只收 id，路径不出这一层）。 */
 	readonly storeDir: string;
 
 	/** home JSON 文件族所在的 agent home（`sessions.json` / `models.json` / `tools.json` 的父目录）。 */
@@ -1051,13 +594,23 @@ export class AgentFileStore implements AgentRepository {
 	/** 旧布局的惰性迁移只做一次：迁移过的 store 不再触碰遗留目录。 */
 	private migrated = false;
 
+	/**
+	 * 已登记、还没诞生的新会话：id → 登记时刻（或最新一次 meta 补丁）的值。
+	 *
+	 * 域的一声「这个 id 是新的」（`beginSession`）落在这里，诞生写入把它换成文件对并删除条目。
+	 * 它是易失簿记，重建不必要——重启之后没有「还没诞生」的会话，它们要么在盘上经 `load` 重放，
+	 * 要么随进程一起消失。登记值服务于两件事：未诞生会话的 meta 读（`readSnapshot` / `patchSnapshot`）
+	 * 与诞生写入带上的整份 meta（`appendEntry`）。
+	 */
+	private readonly pendingBirths = new Map<string, SessionRecord>();
+
 	constructor(agentFileStoreOptions: AgentFileStoreOptions) {
 		this.storeDir = agentFileStoreOptions.storeDir;
 		this.home = agentFileStoreOptions.home;
 		this.globalSkillsDir = join(agentFileStoreOptions.home, GLOBAL_SKILLS_DIR);
 	}
 
-	/** 旧布局迁移的惰性触发点：locate 与 getSessionPairList——两个否则会错过遗留配对的读取。 */
+	/** 旧布局迁移的惰性触发点：locate / hasSession / load / getSessionPairList——会错过遗留配对的读取。 */
 	private ensureStoreMigrated(): void {
 		if (this.migrated) return;
 		this.migrated = true;
@@ -1075,7 +628,7 @@ export class AgentFileStore implements AgentRepository {
 	 * 保护的东西（同一 stem 的 `.json` + `.jsonl`）重合。进闸时发现 `closing` 在场（一次删除正跨着
 	 * await），以 `UnknownSessionError` 拒绝——读作「没有这个会话」。同步方法的进出是瞬时的：
 	 * 单线程进程里同步块不可被打断，它的意义不是互斥等待，而是与 `closing` 闸的相遇点。热读
-	 * （readSnapshot / branchGraph）从不进闸；load 是冷路径唯一的入口，做 I/O 且可能
+	 * （readSnapshot / readEntries）从不进闸；load 是冷路径唯一的入口，做 I/O 且可能
 	 * prune，所以进闸。
 	 *
 	 * 这张表是易失簿记——重启即空、不落盘、不可重建也不需重建（ADR-0023 修订）。它同时也是
@@ -1118,57 +671,55 @@ export class AgentFileStore implements AgentRepository {
 
 	/**
 	 * 写前复核提交标记仍在——**复活守卫**：删除完成后陈旧调用方进闸时已撞不到 `closing`，闸条目随
-	 * remove 的 finally 整条退场；没有这道复核，一次 append 会把 `.jsonl` 造回来、一次 writeSnapshot
+	 * remove 的 finally 整条退场；没有这道复核，一次 append 会把 `.jsonl` 造回来、一次 writeMetaFile
 	 * 会把 `.json` 造回去，被删的会话无声诈尸成半个会话。标记不在即以 `UnknownSessionError` 拒绝。
 	 */
-	private reviveGuard(absJsonl: string): void {
-		if (!existsSync(sessionRecordPath(absJsonl))) {
-			throw new UnknownSessionError(basename(absJsonl, ".jsonl"));
+	private reviveGuard(absTranscript: string): void {
+		if (!existsSync(sessionMetaPath(absTranscript))) {
+			throw new UnknownSessionError(basename(absTranscript, ".jsonl"));
 		}
 	}
 
-	// ---------------------------------------------------------------- 账本重放
-
-	/** 整读一份账本并建它的索引：每次调用都从盘上现读现析，读到的就是当前文件。 */
-	private readJsonIndex(absJsonl: string): JsonIndex {
-		return buildJsonIndex(parseJsonlFile(absJsonl));
-	}
+	// ---------------------------------------------------------------- transcript 重放
 
 	/**
-	 * 诞生写入：两文件 `wx`、快照最后写（提交标记）——`appendMessage` 的诞生半与 `forkLedger` 的写
-	 * 目标半共用。目录不存在时创建；流写失败不留半对。
+	 * 诞生写入：两文件 `wx`、meta 最后写（提交标记）——`appendEntry` 的诞生半与 `createSessionPair`
+	 * 的写目标半共用。目录不存在时创建；流写失败不留半对。
 	 */
-	private createPairFiles(absJsonl: string, jsons: readonly SessionJson[], sessionRecord: SessionRecord): void {
-		mkdirSync(dirname(absJsonl), { recursive: true });
-		const fd = openSync(absJsonl, "wx");
+	private createPairFiles(absTranscript: string, entries: readonly SessionEntry[], sessionRecord: SessionRecord): void {
+		mkdirSync(dirname(absTranscript), { recursive: true });
+		const fd = openSync(absTranscript, "wx");
 		try {
-			for (const json of jsons) writeFileSync(fd, `${JSON.stringify(json)}\n`);
+			for (const entry of entries) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
 		} catch (error) {
 			// 没能落盘的流什么也不留下；下一次有闸门的写入从同一份内存日志重试诞生。
 			closeSync(fd);
-			rmSync(absJsonl, { force: true });
+			rmSync(absTranscript, { force: true });
 			throw error;
 		}
 		closeSync(fd);
-		const absTemp = `${sessionRecordPath(absJsonl)}.${process.pid}.tmp`;
-		const metaFd = openSync(absTemp, "wx");
-		try {
-			writeFileSync(metaFd, `${JSON.stringify(sessionRecord, null, "\t")}\n`);
-		} finally {
-			closeSync(metaFd);
-		}
-		renameSync(absTemp, sessionRecordPath(absJsonl));
+		writeMetaFile(sessionMetaPath(absTranscript), sessionRecord);
 	}
 
 	// ---------------------------------------------------------------- 会话文件对（端口）
 
+	/**
+	 * id → 这个实现里那对文件的 `.jsonl` transcript 路径；配对不存在时 `undefined`。
+	 *
+	 * **不在端口上**（ADR-0110）：地址是实现的私有知识，domain 只认 id。导出它是给 smoke 看盘上的
+	 * 原样行用的；端口的存在性检查是 {@link hasSession}，行为与它同源（配对 = 提交标记在场）。
+	 */
 	locate(id: string): string | undefined {
 		this.ensureStoreMigrated();
-		const absJsonl = sessionPath(id, this.storeDir);
-		// 流旁边的 `.json` 快照是诞生的提交标记，它的存在才是「配对存在」的那一半。快照没了的名字
-		// 回答 `undefined`，每个调用方读作「没有这个 session」；流没了的快照是一次半途夭折的诞生，
-		// load 被要求打开它时会清除。
-		return existsSync(sessionRecordPath(absJsonl)) ? absJsonl : undefined;
+		const absTranscript = sessionTranscriptPath(id, this.storeDir);
+		// transcript 旁边的 `.json` meta 是诞生的提交标记，它的存在才是「配对存在」的那一半。meta 没了
+		// 的名字回答 `undefined`，每个调用方读作「没有这个 session」；transcript 没了的 meta 是一次
+		// 半途夭折的诞生，load 被要求打开它时会清除。
+		return existsSync(sessionMetaPath(absTranscript)) ? absTranscript : undefined;
+	}
+
+	hasSession(id: string): boolean {
+		return this.locate(id) !== undefined;
 	}
 
 	isDeleting(id: string): boolean {
@@ -1177,85 +728,86 @@ export class AgentFileStore implements AgentRepository {
 		return this.holds.get(absPathKey(absPath))?.closing !== undefined;
 	}
 
-	load(
-		absPath: string,
-		at?: { id: string | null; descend?: boolean },
-	): { record: SessionRecord; view: SessionLedgerView } {
-		const resolved = resolvePath(absPath);
-		// 路径可指两半中的任何一个：手里拿着 `.json` 的调用方传它，流在同一 stem 上找到。
-		const absJsonl = resolved.endsWith(".json") ? sessionJsonlPath(resolved) : resolved;
-		const absJson = sessionRecordPath(absJsonl);
-		const id = basename(absJsonl, ".jsonl");
-		let sessionRecord: SessionRecord;
-		let sessionJsonList: SessionJson[];
+	load(id: string): { record: SessionRecord; entries: SessionEntry[] } {
+		this.ensureStoreMigrated();
+		const absTranscript = sessionTranscriptPath(id, this.storeDir);
+		const absMeta = sessionMetaPath(absTranscript);
 		try {
-			const held = this.holdingFileKey(absPathKey(absJsonl), id, () => {
-				if (!existsSync(absJsonl)) {
+			return this.holdingFileKey(absPathKey(absTranscript), id, () => {
+				if (!existsSync(absTranscript)) {
 					// 无论如何都是未配对：清掉存在的半边，拒绝打开。
-					if (existsSync(absJson)) pruneSessionFiles(absJson, absJsonl);
+					if (existsSync(absMeta)) pruneSessionFiles(absMeta, absTranscript);
 					throw new UnknownSessionError(id);
 				}
 				let openedRecord: SessionRecord;
 				try {
-					openedRecord = readStateFile(absJson);
+					openedRecord = readMetaFile(absMeta);
 				} catch {
-					pruneSessionFiles(absJson, absJsonl);
+					pruneSessionFiles(absMeta, absTranscript);
 					throw new UnknownSessionError(id);
 				}
-				const parsed = parseJsonlFile(absJsonl);
-				if (parsed.length === 0) {
-					// 快照存在时条目流在法律上不能是空的：诞生是两边一起写的，空流就是半途夭折的配对。
-					// 和其他情况一样清掉。
-					pruneSessionFiles(absJson, absJsonl);
+				const entries = parseTranscriptFile(absTranscript);
+				if (entries.length === 0) {
+					// meta 存在时 transcript 在法律上不能是空的：诞生是两边一起写的，空 transcript 就是
+					// 半途夭折的配对。和其他情况一样清掉。
+					pruneSessionFiles(absMeta, absTranscript);
 					throw new UnknownSessionError(id);
 				}
-				return { record: openedRecord, jsons: parsed };
+				return { record: openedRecord, entries };
 			});
-			sessionRecord = held.record;
-			sessionJsonList = held.jsons;
 		} catch (error) {
 			// 撞闸（进闸时的 closing 在场）已经是正确的种类；其余的打开失败——契约 #2——也读作
 			// 「没有这个会话」。
 			if (error instanceof UnknownSessionError) throw error;
 			throw new UnknownSessionError(id);
 		}
-		// `at` 的解析在 UnknownSessionError 的包裹之外：目标未知的 `Entry <id> not found` 与
-		// 「没有这个会话」是两种失败，调用方（getBranchTip 的问法）区分它们。
-		const leafId = this.resolveLoadLeaf(sessionJsonList, at);
-		return { record: sessionRecord, view: projectView(sessionJsonList, leafId) };
 	}
 
-	/** `at` 到叶子位置的解析：缺席即文件记录的位置；指名即该行（descend 时走到子树的 tip）。 */
-	private resolveLoadLeaf(jsons: SessionJson[], at?: { id: string | null; descend?: boolean }): string | null {
-		if (at === undefined) return recordedLeaf(jsons, indexById(jsons));
-		if (at.id === null) return null;
-		const byId = indexById(jsons);
-		if (!byId.has(at.id)) throw new Error(`Entry ${at.id} not found`);
-		return at.descend === true ? subtreeTip(byId, childrenIndex(jsons), at.id) : at.id;
+	readEntries(id: string): SessionEntry[] {
+		this.ensureStoreMigrated();
+		// 哑读（ADR-0106）：不配对裁决、不 prune、不进闸。fork 的源半要的是文件里有什么行，
+		// meta 读不了是那次调用的另一件事（`readSnapshot` 自己会拒绝）。缺席回答空数组。
+		return parseTranscriptFile(sessionTranscriptPath(id, this.storeDir));
 	}
 
-	readSnapshot(absPath: string): SessionRecord {
-		const resolved = resolvePath(absPath);
-		// 快照读半：不 prune、不进闸（读不拿锁）。打不开以普通错误拒绝——调用方决定怎么读它
-		// （fork 的源半、recordedOnDisk、发现环节的尽力而为各不相同）。
-		return readStateFile(resolved.endsWith(".jsonl") ? sessionRecordPath(resolved) : resolved);
+	beginSession(id: string, sessionRecord: SessionRecord): void {
+		// 只登记，不触盘：文件在诞生写入那一拍创建（ADR-0111 把「没有对话就没有文件」的实现整个
+		// 收到这里）。登记值是那一刻的整份 meta，诞生写入会用调用方交来的更新的一份盖掉它。
+		this.pendingBirths.set(id, sessionRecord);
 	}
 
-	writeSnapshot(absJsonl: string, sessionRecord: SessionRecord): void {
-		const resolved = resolvePath(absJsonl);
-		this.reviveGuard(resolved);
-		this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
-			// 整体重写 `.json` 快照：写一个同目录的 temp 文件，再 rename 盖到快照上——读者要么看到
-			// 旧快照要么看到新快照，绝不会看到撕裂的。
-			const absJson = sessionRecordPath(resolved);
-			const absTemp = `${absJson}.${process.pid}.tmp`;
-			const fd = openSync(absTemp, "wx");
-			try {
-				writeFileSync(fd, `${JSON.stringify(sessionRecord, null, "\t")}\n`);
-			} finally {
-				closeSync(fd);
-			}
-			renameSync(absTemp, absJson);
+	readSnapshot(id: string): SessionRecord {
+		// meta 读半：不 prune、不进闸（读不拿锁）。打不开以普通错误拒绝——调用方决定怎么读它
+		// （fork 的源半、recordedOnDisk、发现环节的尽力而为各不相同）。还没诞生的已登记会话回答
+		// 登记值：那正是诞生写入将会落下的内容，读者不必知道文件还不存在。
+		const absMeta = sessionMetaPath(sessionTranscriptPath(id, this.storeDir));
+		if (!existsSync(absMeta)) {
+			const pending = this.pendingBirths.get(id);
+			if (pending !== undefined) return pending;
+		}
+		return readMetaFile(absMeta);
+	}
+
+	patchSnapshot(id: string, patch: SessionRecordPatch): SessionRecord {
+		const absTranscript = sessionTranscriptPath(id, this.storeDir);
+		const absMeta = sessionMetaPath(absTranscript);
+		if (!existsSync(absMeta)) {
+			// 还没诞生：登记值合并后写回登记表，文件不动。没有登记、盘上也没有配对的 id 是陈旧袋
+			// ——复活守卫的相遇点，绝不把 meta 造出来。
+			const pending = this.pendingBirths.get(id);
+			if (pending === undefined) throw new UnknownSessionError(id);
+			const merged = mergeMeta(pending, patch);
+			if (merged !== pending) this.pendingBirths.set(id, merged);
+			return merged;
+		}
+		this.reviveGuard(absTranscript);
+		return this.holdingFileKey(absPathKey(absTranscript), id, () => {
+			// 闸内现读、合并、写回：补丁只陈述变动的键，其余（含更年轻构建写下的未知键与创建时刻）
+			// 原样留在盘上。值没变时连写都不发生。
+			const current = readMetaFile(absMeta);
+			const merged = mergeMeta(current, patch);
+			if (merged !== current) writeMetaFile(absMeta, merged);
+			return merged;
 		});
 	}
 
@@ -1266,11 +818,11 @@ export class AgentFileStore implements AgentRepository {
 		const fileKey = absPathKey(absPath);
 		const entry = this.enterHold(fileKey, id);
 		const closing = (async () => {
-			// 两步 rm 的顺序是刻意的：先删 `.json`（诞生的提交标记），后删 `.jsonl`（流）。`.json`
-			// 先走，两步 rm 之间到达的一切新写入方都查 state、都读到「不存在」——中间态读作半途夭折
-			// 的诞生，由既有扫描自愈。两步 rm 都带 `force`：扫描自愈可能在 rm 的 await 窗口里抢先
+			// 两步 rm 的顺序是刻意的：先删 `.json`（诞生的提交标记），后删 `.jsonl`（transcript）。
+			// `.json` 先走，两步 rm 之间到达的一切新写入方都查 meta、都读到「不存在」——中间态读作半途
+			// 夭折的诞生，由既有扫描自愈。两步 rm 都带 `force`：扫描自愈可能在 rm 的 await 窗口里抢先
 			// 清掉另一半——文件已被删掉就是删除已经达成。
-			await rm(sessionRecordPath(absPath), { force: true });
+			await rm(sessionMetaPath(absPath), { force: true });
 			if (removeGate !== undefined) await removeGate();
 			await rm(absPath, { force: true });
 		})();
@@ -1282,232 +834,80 @@ export class AgentFileStore implements AgentRepository {
 		}
 	}
 
-	async getSessionPairList(): Promise<{ absJsonl: string; record: SessionRecord }[]> {
+	async getSessionPairList(): Promise<{ id: string; record: SessionRecord }[]> {
 		this.ensureStoreMigrated();
 		// 缺失或读不了的目录是正常的首次运行/不可读的 store：发现是尽力而为，回答空表（与迁移前的
-		// existsSync 守卫 + try/catch 同一答案）。
+		// existsSync 守卫 + try/catch 同一答案）。行按 id 交回——路径是实现的内部形状。
 		try {
-			return settleSessionFiles(this.storeDir);
+			return settleSessionFiles(this.storeDir).map((pair) => ({ id: basename(pair.absTranscript, ".jsonl"), record: pair.meta }));
 		} catch {
 			return [];
 		}
 	}
 
-	appendMessage(
-		absJsonl: string,
-		message: Message,
-		request: { id: string; record: SessionRecord; birth: boolean },
-	): SessionAppendResult {
-		const resolved = resolvePath(absJsonl);
-		const absJson = sessionRecordPath(resolved);
-		const id = basename(resolved, ".jsonl");
-		// 视图挂在消息上的行地址只属于视图：盘上的地址是行自己的 `id`，正文不再重复一份。
-		const storedMessage = withoutEntryId(message);
-		// 诞生闸（ADR-0035 决定 6）：配对缺席且调用方记得自己尚未诞生时建对——先写行后写快照，
-		// 提交标记最后写。半途夭折的诞生留下未配对的半边，由 store 扫描清除而不是保留。
-		if (!existsSync(absJson)) {
-			// 复活守卫的相遇点：配对缺席而袋记得自己诞生过，是一次删除完成后的陈旧追加——
+	appendEntry(id: string, entry: SessionEntry): SessionEntryReceipt {
+		const absTranscript = sessionTranscriptPath(id, this.storeDir);
+		const absMeta = sessionMetaPath(absTranscript);
+		// 诞生闸（ADR-0111）：配对缺席而 id 已登记时，这一行若是 user / assistant / system 的**消息行**
+		// 就建对——先写行后写 meta，提交标记最后写；半途夭折的诞生留下未配对的半边，由 store 扫描
+		// 清除。system 是会话的第一行（ADR-0108，system prompt 作为窗口首条落账）。别的种类不建对，
+		// 文件不动。
+		//
+		// 诞生写下的 meta 取**登记值**（ADR-0113）：`beginSession` 收下出生选择、此后的
+		// `patchSnapshot` 就地更新登记表，所以它就是文件该有的那一刻的值——追加不再随行带一份
+		// record，让「痛一次」的 meta 写入只有一个来源。
+		if (!existsSync(absMeta)) {
+			// 复活守卫的相遇点：配对缺席、这个 id 也从未登记过，是一次删除完成后的陈旧追加——
 			// 读作「没有这个会话」，绝不把文件对造回来。
-			if (!request.birth) throw new UnknownSessionError(id);
-			if (message.role !== "user" && message.role !== "assistant") {
-				// 不可达边缘（引擎的回显顺序保证 assistant 先于 toolResult，而 assistant 会诞生）：
-				// 诞生被角色拒绝的追加不落盘，收据如实报告——调用方的袋照常推进，文件不动。
-				return { id: request.id, branched: false, created: false };
+			const birthRecord = this.pendingBirths.get(id);
+			if (birthRecord === undefined) throw new UnknownSessionError(id);
+			if (
+				!(
+					isMessageEntry(entry) &&
+					(entry.message.role === "user" || entry.message.role === "assistant" || entry.message.role === "system")
+				)
+			) {
+				// 没有文件可读，所以没有父行有孩子：`branched` 只能答 false（ADR-0106）。
+				return { id: entry.id, branched: false };
 			}
-			// 消息行的行时间取消息体自己的时间：写盘不盖第二个时刻（端口契约的那条二分）。
-			const timestamp = new Date(message.timestamp).toISOString();
-			const messageJson: MessageJson = { type: "message", id: request.id, parentId: null, timestamp, message: storedMessage };
-			this.holdingFileKey(absPathKey(resolved), id, () => {
-				this.createPairFiles(resolved, [messageJson], request.record);
+			// 第一条行没有父：根就是根，调用方交来的 parentId 在诞生这一拍只能是 null。
+			const firstEntry: SessionEntry = { ...entry, parentId: null };
+			this.holdingFileKey(absPathKey(absTranscript), id, () => {
+				this.createPairFiles(absTranscript, [firstEntry], birthRecord);
 			});
-			return { id: messageJson.id, branched: false, created: true };
+			this.pendingBirths.delete(id);
+			return { id: firstEntry.id, branched: false };
 		}
-		// 复活守卫先于闸（与今天同一顺序）：已诞生的会话的追加一律以提交标记在场为前提。
-		this.reviveGuard(resolved);
-		return this.holdingFileKey(absPathKey(resolved), id, (): SessionAppendResult => {
-			const index = this.readJsonIndex(resolved);
-			const parentId = index.leafId;
-			// 分支裁决在追加之前：原始孩子数（leaf 记录也算）说清这次追加是不是一条新的备选。
-			const branched = parentId !== null && (index.childCounts.get(parentId) ?? 0) > 0;
-			const jsonId = index.byId.has(request.id) ? freshJsonId(index.byId) : request.id;
-			const timestamp = new Date(message.timestamp).toISOString();
-			const messageJson: MessageJson = { type: "message", id: jsonId, parentId, timestamp, message: storedMessage };
-			appendFileSync(resolved, `${JSON.stringify(messageJson)}\n`);
-			return { id: messageJson.id, branched, created: false };
-		});
-	}
-
-	recordCompaction(
-		absJsonl: string,
-		record: { summary: string; firstKeptId: string | null; tokensBefore: number; usage?: Usage },
-	): SessionLedgerView {
-		const resolved = resolvePath(absJsonl);
-		this.reviveGuard(resolved);
-		return this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
-			const index = this.readJsonIndex(resolved);
-			const jsonId = freshJsonId(index.byId);
-			const compactionJson: CompactionJson = {
-				type: "compaction",
-				id: jsonId,
-				parentId: index.leafId,
-				timestamp: new Date().toISOString(),
-				summary: record.summary,
-				// firstKeptId 为 null 表示这次压缩不保留任何更早的行，检查点就是剩下的全部历史，
-				// 条目指向自己。
-				firstKeptEntryId: record.firstKeptId ?? jsonId,
-				tokensBefore: record.tokensBefore,
-				...(record.usage === undefined ? {} : { usage: record.usage }),
-			};
-			appendFileSync(resolved, `${JSON.stringify(compactionJson)}\n`);
-			index.jsons.push(compactionJson);
-			return projectView(index.jsons, compactionJson.id);
-		});
-	}
-
-	recordTrimmedArgs(absJsonl: string, record: { ids: readonly string[]; tokensBefore: number }): SessionLedgerView {
-		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
-			type: "trim_tool_call_arg",
-			id: jsonId,
-			parentId,
-			timestamp,
-			trimmedEntryIds: [...record.ids],
-			tokensBefore: record.tokensBefore,
-		} satisfies TrimToolCallArgJson));
-	}
-
-	recordClearedResults(absJsonl: string, record: { ids: readonly string[]; tokensBefore: number }): SessionLedgerView {
-		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
-			type: "clear_tool_result",
-			id: jsonId,
-			parentId,
-			timestamp,
-			clearedEntryIds: [...record.ids],
-			tokensBefore: record.tokensBefore,
-		} satisfies ClearToolResultJson));
-	}
-
-	recordUsage(absJsonl: string, record: { operation: string; model: string; usage: Usage }): SessionLedgerView {
-		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
-			type: "usage",
-			id: jsonId,
-			parentId,
-			timestamp,
-			operation: record.operation,
-			model: record.model,
-			usage: record.usage,
-		} satisfies UsageJson));
-	}
-
-	recordInstructionLoaded(absJsonl: string, record: { absPath: string; text: string }): SessionLedgerView {
-		// 第七种状态行（ADR-0101）：挂在当前叶子之下、推进叶子——位置就是行在链上的位置，所以投影
-		// 出来天然落在触发它的工具结果之后。外框已经在 `text` 里，这里不认识那个标签。
-		return this.recordStateJson(absJsonl, (jsonId, parentId, timestamp) => ({
-			type: "instruction",
-			id: jsonId,
-			parentId,
-			timestamp,
-			absPath: record.absPath,
-			text: record.text,
-		} satisfies InstructionJson));
-	}
-
-	/** 状态行的共同写法：生成 id、挂在当前叶子之下、追加、把新行补进这份重放、返回重投影视图。 */
-	private recordStateJson(
-		absJsonl: string,
-		build: (jsonId: string, parentId: string | null, timestamp: string) => SessionJson,
-	): SessionLedgerView {
-		const resolved = resolvePath(absJsonl);
-		this.reviveGuard(resolved);
-		return this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
-			const index = this.readJsonIndex(resolved);
-			const jsonId = freshJsonId(index.byId);
-			const json = build(jsonId, index.leafId, new Date().toISOString());
-			appendFileSync(resolved, `${JSON.stringify(json)}\n`);
-			index.jsons.push(json);
-			return projectView(index.jsons, json.id);
-		});
-	}
-
-	moveLeaf(absJsonl: string, id: string | null, descend?: boolean): SessionLedgerView {
-		const resolved = resolvePath(absJsonl);
-		this.reviveGuard(resolved);
-		return this.holdingFileKey(absPathKey(resolved), basename(resolved, ".jsonl"), () => {
-			const index = this.readJsonIndex(resolved);
-			let target: string | null;
-			if (id === null) {
-				target = null;
-			} else {
-				if (!index.byId.has(id)) throw new Error(`Entry ${id} not found`);
-				target = descend === true ? subtreeTip(index.byId, childrenIndex(index.jsons), id) : id;
+		// 复活守卫先于闸：已诞生的会话的追加一律以提交标记在场为前提。
+		this.reviveGuard(absTranscript);
+		return this.holdingFileKey(absPathKey(absTranscript), id, (): SessionEntryReceipt => {
+			// 重读文件为两件事：id 复核（撞车时重发自己的，收据为准），以及 `branched`——父行在文件里
+			// 是否已有孩子，含 leaf 行（ADR-0106）。判据与 domain 索引的 `childCounts` 同一问法；它归
+			// 端口，是因为袋只持链，而链上问不出这个文件事实。
+			const existing = parseTranscriptFile(absTranscript);
+			const knownIds = new Set(existing.map((row) => row.id));
+			const parentIds = new Set<string>();
+			for (const row of existing) {
+				if (row.parentId !== null) parentIds.add(row.parentId);
 			}
-			// 已在位置不写：一串 no-op 移动不花任何文件，与 state setter 对自己的写入施加的守卫相同。
-			if (target === index.leafId) return projectView(index.jsons, index.leafId);
-			const leafJson: LeafJson = {
-				type: "leaf",
-				id: freshJsonId(index.byId),
-				parentId: index.leafId,
-				timestamp: new Date().toISOString(),
-				leafId: target,
-			};
-			appendFileSync(resolved, `${JSON.stringify(leafJson)}\n`);
-			index.jsons.push(leafJson);
-			return projectView(index.jsons, target);
+			const entryId = knownIds.has(entry.id) ? freshEntryId(knownIds) : entry.id;
+			const storedEntry: SessionEntry = { ...entry, id: entryId };
+			appendFileSync(absTranscript, `${JSON.stringify(storedEntry)}\n`);
+			return { id: entryId, branched: entry.parentId !== null && parentIds.has(entry.parentId) };
 		});
 	}
 
-	branchGraph(absJsonl: string): BranchGraph {
-		const resolved = resolvePath(absJsonl);
-		// 热读不进闸（与 readSnapshot 同一裁定）：不缓存，每次从盘上现读现析。
-		const index = this.readJsonIndex(resolved);
-		return branchGraphOf(index.jsons, index.leafId);
-	}
-
-	loadHistoryPage(absJsonl: string, options: { before: string; limit: number }): SessionHistory {
-		const resolved = resolvePath(absJsonl);
-		// 热读不进闸（与 branchGraph 同一裁定）：不缓存，每次从盘上现读现析。
-		const index = this.readJsonIndex(resolved);
-		if (!index.byId.has(options.before)) {
-			throw new Error(`Entry ${options.before} not found`);
-		}
-		// 游标所在行的祖先链（根→before，含两端）。这是**原始链**读法：行按文件里写下的原样交付，
-		// 投影（切口、清空、截短）在这里一步也不发生——会话历史浏览说的是写过的，不是发过的。
-		const chain = chainOf(index.jsons, index.byId, options.before);
-		// 链的最后一行是 before 自己；页取它之前的消息行里最靠近 before 的 limit 条。
-		const messageJsonList = chain.slice(0, -1).filter(isMessageJson);
-		const start = Math.max(0, messageJsonList.length - options.limit);
-		const pageJsonList = messageJsonList.slice(start);
-		return {
-			messageList: pageJsonList.map((json) => ({ ...json.message, id: json.id })),
-			hasMore: start > 0,
-		};
-	}
-
-	forkLedger(source: string, target: string, atId: string | null, sessionRecord: SessionRecord): void {
-		const absSourceJsonl = resolvePath(source);
-		const absTargetJsonl = resolvePath(target);
-		// 源半是哑读（不走 prune 编排——今天 fork 不 prune，复用它会是行为变化）：快照读不了以普通
-		// 错误拒绝，空源与未知 id 由这里拼出指名了源的那两句话。
-		const absSource = absSourceJsonl.endsWith(".json") ? sessionJsonlPath(absSourceJsonl) : absSourceJsonl;
-		const sourceMeta = readStateFile(sessionRecordPath(absSource));
-		const sourceJsons = parseJsonlFile(absSource);
-		if (sourceJsons.length === 0) {
-			throw new Error(`Cannot fork: source session file is empty or invalid: ${absSourceJsonl}`);
-		}
-
-		const branch = atId === null ? sourceJsons : chainOf(sourceJsons, indexById(sourceJsons), atId);
-		if (atId !== null && branch.length === 0) {
-			throw new Error(`Session ${sourceMeta.id} has no entry ${atId}`);
-		}
-
-		const targetId = basename(absTargetJsonl, ".jsonl");
-		// 写目标半在闸内：两文件 `wx`、快照最后写（提交标记）。
-		this.holdingFileKey(absPathKey(absTargetJsonl), targetId, () => {
-			this.createPairFiles(absTargetJsonl, branch, sessionRecord);
+	createSessionPair(id: string, entries: readonly SessionEntry[], sessionRecord: SessionRecord): void {
+		const absTranscript = sessionTranscriptPath(id, this.storeDir);
+		// 写目标半在闸内：两文件 `wx`、meta 最后写（提交标记）。行原样写入——保留源写入的 id 与
+		// parent 链接（domain 的 fork 已经挑好了这一批）。
+		this.holdingFileKey(absPathKey(absTranscript), id, () => {
+			this.createPairFiles(absTranscript, entries, sessionRecord);
 		});
 	}
 
-	mtimeOf(absJsonl: string): number {
-		return statSync(resolvePath(absJsonl)).mtimeMs;
+	mtimeOf(id: string): number {
+		return statSync(sessionTranscriptPath(id, this.storeDir)).mtimeMs;
 	}
 
 	// ---------------------------------------------------------------- home JSON 文件族

@@ -9,6 +9,9 @@
 取代者：[0011](0011-tool-manager-instance-table.md)（部分，2026-11-06——*后果* 里「一次请求只有一个
 `Context` 穿过边界」那条中「`prepareRequest` 建它（`tools` 就是活跃的可执行集合）、引擎用它」这句
 现状陈述；决定 2/3/7 全部成立）
+取代者：[0108](0108-two-field-context-and-persisted-system-message.md)（部分，2026-12-02——决定 3 的字面
+形状：`Context` 自那时起只剩 `messages` + `toolDefinitions`，`system` 字段与「`tools` 装可执行实例」
+退场；「一次请求一只 `Context`」与工具声明仍是请求参数这两条成立）
 取代者：分层重构步 4（spec §2.3/§8.6，2026-11-21；ADR-0030 五模块分层随步 5 落笔）——部分：决定 2 的
 住址半与决定 4 的出口半（见各条下的注记）。`Context` 留 llm（传输机械）不变；`Tool` 与消息词汇自
 `llm/types.ts` 迁 agent 根 `types.ts` 共享内核（`ToolRunContext` 随行），「core 顶层只转发名字」的

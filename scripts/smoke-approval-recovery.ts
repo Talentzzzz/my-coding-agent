@@ -18,7 +18,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAssistantMessageEventStream, isBusyPhase, type ModelPort, type Message } from "@my-agent/domain";
+import { createAssistantMessageEventStream, isBusyPhase, resumableOf, type Message, type ModelPort } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import {
 	createToolManager,
@@ -34,7 +34,7 @@ import {
 	type ToolManager,
 } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
-import { approvalsOf, internalsOf } from "./agent-internals.ts";
+import { approvalsOf, internalsOf, messagesOf } from "./agent-internals.ts";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-approval-recovery-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval-recovery--store-"));
@@ -72,7 +72,7 @@ function textOf(message: Message | undefined): string {
 
 /** 会话记录里的每一个工具结果，从旧到新。 */
 function toolResultTexts(agent: Agent): string[] {
-	return agent.snapshot(sidOf(agent)).messages.filter((message) => message.role === "toolResult").map((message) => textOf(message));
+	return messagesOf(agent.snapshot(sidOf(agent))).filter((message) => message.role === "toolResult").map((message) => textOf(message));
 }
 
 /** 一次请求的 prompt 侧视图：被发给 provider 的角色，按序。 */
@@ -200,7 +200,7 @@ process.stdout.write("\na grant resumes the run and re-runs the call; a denial c
 	check("a grant is one-shot: the effective map still follows the baseline", approvalsOf(agent, sidOf(agent)).read === true);
 	check(
 		"and the model carried on in the same run",
-		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "after the grant"),
+		messagesOf(agent.snapshot(sidOf(agent))).some((message) => message.role === "assistant" && textOf(message) === "after the grant"),
 	);
 	await internalsOf(agent).close(sidOf(agent));
 }
@@ -219,7 +219,7 @@ process.stdout.write("\na grant resumes the run and re-runs the call; a denial c
 	check("the denied call is no longer waiting", !agent.hasPendingApproval(sidOf(agent), callId));
 	check(
 		"and the model answered the denial",
-		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "after the denial"),
+		messagesOf(agent.snapshot(sidOf(agent))).some((message) => message.role === "assistant" && textOf(message) === "after the denial"),
 	);
 	await internalsOf(agent).close(sidOf(agent));
 }
@@ -245,7 +245,7 @@ process.stdout.write("\ndangling gated calls no answer names are closed before t
 			fakeToolCall("read", { path: "b.txt" }, { id: "call_b" }),
 		]),
 	);
-	check("both dangling calls are derived from the ledger", agent.snapshot(sidOf(agent)).resumable === true, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
+	check("both dangling calls are derived from the ledger", resumableOf(messagesOf(agent.snapshot(sidOf(agent)))) === true, JSON.stringify(agent.snapshot(sidOf(agent)).pendingApprovals));
 
 	const prompts: { roles: string[] }[] = [];
 	fake.setResponses([
@@ -305,7 +305,7 @@ process.stdout.write("\na prompted run closes the dangling call instead of runni
 		bagOf(agent),
 		fakeAssistantMessage(fakeToolCall("dangling_fixture", { path: "a.txt" }, { id: "call_dangling" })),
 	);
-	check("the dangling call is derived from the ledger", agent.snapshot(sidOf(agent)).resumable === true);
+	check("the dangling call is derived from the ledger", resumableOf(messagesOf(agent.snapshot(sidOf(agent)))) === true);
 
 	const rolesSeen: string[] = [];
 	fake.setResponses([
@@ -398,7 +398,7 @@ process.stdout.write("\nthe recovery pass on its own: orphans closed, continues 
 			dangling,
 			recovery,
 			tools,
-			session.settings.cwd,
+			session.cwd,
 			internals.approvalsOf(session),
 			signal,
 			sessionState,
@@ -692,9 +692,9 @@ process.stdout.write("\na message steered into a recovery run is taken at the ta
 	await internalsOf(agent).settle(sidOf(agent));
 	check(
 		"the recovery run drained the mailbox and answered it",
-		agent.snapshot(sidOf(agent)).messages.some((message) => message.role === "assistant" && textOf(message) === "answered both"),
+		messagesOf(agent.snapshot(sidOf(agent))).some((message) => message.role === "assistant" && textOf(message) === "answered both"),
 	);
-	check("and the steered message is in the session once", agent.snapshot(sidOf(agent)).messages.filter((message) => message.role === "user" && textOf(message) === "and also this").length === 1);
+	check("and the steered message is in the session once", messagesOf(agent.snapshot(sidOf(agent))).filter((message) => message.role === "user" && textOf(message) === "and also this").length === 1);
 	await internalsOf(agent).close(sidOf(agent));
 }
 

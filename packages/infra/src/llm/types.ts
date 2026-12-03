@@ -29,6 +29,7 @@ export type {
 	ThinkingLevel,
 	Tool,
 	ToolCall,
+	ToolDefinition,
 	ToolResultMessage,
 	Usage,
 } from "@my-agent/domain";

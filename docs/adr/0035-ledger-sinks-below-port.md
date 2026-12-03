@@ -31,6 +31,19 @@ entry」的那一半——两文件格式、id 即地址、提交标记、prune 
 这是继 [0097](0097-message-carries-its-entry-id.md)（`messageIds`）之后同一形状里再削一条平行数组；
 「账本下沉、施加半一个家、视图整体替换袋」不变，盘上格式与版本不动。
 
+注记（2026-12-02）：本篇的**决定 1 / 2 / 3 / 4 / 5 / 6 后半 / 7 后半**由
+[0106](0106-session-entries-back-into-domain.md) 整体反转——行词汇、树与施加半回到 domain
+（`agent/types.ts` 与 `session/ledger.ts` / `branch.ts` / `title.ts`），端口改说行的语言（`load` /
+`readEntries` / `appendEntry` / `createSessionPair`），袋只剩叶子的那条链 `entries` + `leafId` +
+整份文件的 `usage`（树与历史读端口的 `readEntries`），七个记录动词与
+`moveLeaf` / `branchGraph` / `loadHistoryPage` / `forkLedger` 全删；「施加半只有一个家」这条口径不变，
+家换了地址。两文件格式、v6、id 即地址、`.json` 提交标记、配对残缺直接删、读路径不写、hold 闸住 infra、
+不落盘会话不走端口、以及本篇 2026-11-29 修订的「不做读缓存」全部原样。
+
+注记（2026-12-02）：本篇决定 2 里「端口在边界上收**绝对路径**」那一半由
+[0110](0110-session-address-belongs-to-the-implementation.md) 取代——端口方法改收 id、`storeDir` 与
+`locate` 退出端口，地址成为实现的私有知识；「端口只说文件对机械、不认识行的语义」不变。
+
 ## 背景
 
 端口化（ADR-0030）之后，`SessionRepository` 的 11 个方法在边界上传递的仍是**类型化 entry 对象**：

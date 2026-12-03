@@ -13,8 +13,11 @@ import {
 	forkRequest,
 	modelInputsRequest,
 	promptRequest,
+	sessionIdsRequest,
 	settingsPatchRequest,
 	titleRequest,
+	workspacePathRequest,
+	workspaceTitleRequest,
 } from "./requests.ts";
 import type { SessionController, SystemController } from "./sessions.ts";
 
@@ -33,7 +36,10 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 			method: "GET",
 			path: "/api/models",
 			params: {},
-			handle: (_params, _request, response) => sendJson(response, 200, controllers.systemController.getModelOptionList()),
+			// 与 PUT 同一个信封：客户端读 `models`，两个动词对同一份目录各说一种形状只会让读它的
+			// 那一侧在两处各写一次拆包。
+			handle: (_params, _request, response) =>
+				sendJson(response, 200, { models: controllers.systemController.getModelOptionList() }),
 		}),
 		route({
 			method: "GET",
@@ -86,6 +92,42 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 				),
 		}),
 		route({
+			// 工作区看到的是整台机器，不是当前项目：`/mux?scope=all` 的全局订阅与之配套。
+			method: "GET",
+			path: "/api/workspaces",
+			params: {},
+			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.getWorkspaceRegistry()),
+		}),
+		route({
+			method: "GET",
+			path: "/api/archive",
+			params: {},
+			handle: async (_params, _request, response) => sendJson(response, 200, await controllers.systemController.getArchivedWorkspaceRegistry()),
+		}),
+		route({
+			// 添加目录：登记一个已经存在的目录，不铸会话、不碰磁盘。
+			method: "POST",
+			path: "/api/workspaces",
+			params: {},
+			handle: async (_params, request, response) =>
+				sendJson(response, 201, await controllers.systemController.registerWorkspace(workspacePathRequest(await readObjectBody(request)))),
+		}),
+		route({
+			method: "PATCH",
+			path: "/api/workspaces/:id",
+			params: { id: stringParam },
+			handle: async (params, request, response) =>
+				sendJson(response, 200, controllers.systemController.renameWorkspace(params.id, workspaceTitleRequest(await readObjectBody(request)))),
+		}),
+		route({
+			// 按登记里的 id 批量要行：登记是权威，行是现算；不在盘上的 id 安静跳过。
+			method: "POST",
+			path: "/api/sessions/lookup",
+			params: {},
+			handle: async (_params, request, response) =>
+				sendJson(response, 200, await controllers.systemController.lookupSessions(sessionIdsRequest(await readObjectBody(request)))),
+		}),
+		route({
 			method: "POST",
 			// 出生证明（ADR-0021）：body 必填 `text` —— 会话与它的第一条消息在同一个请求里原子出生，
 			// 服务端在第一条消息之前完全无状态。`cwd` / `mode` / `model` / `thinkingLevel`
@@ -116,6 +158,15 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 				});
 				sendJson(response, 200, controllers.sessionController.getSessionHistory(params.id, before, limit));
 			},
+		}),
+		route({
+			// 分支图按需索取（ADR-0113）：它要整份日志，所以不随打开会话的快照下发——只有点开分支页的
+			// 客户端才付这一遍读。未知会话 404，与 history 同一条路径。
+			method: "GET",
+			path: "/api/sessions/:id/branch-graph",
+			params: { id: stringParam },
+			handle: (params, _request, response) =>
+				sendJson(response, 200, { branchGraph: controllers.sessionController.getBranchGraph(params.id) }),
 		}),
 		route({
 			method: "POST",
@@ -188,6 +239,19 @@ export function createRoutes(controllers: Controllers): ApiRoute[] {
 				const { entryId, descend } = branchRequest(await readObjectBody(request));
 				sendJson(response, 200, await controllers.sessionController.branch(params.id, entryId, descend));
 			},
+		}),
+		route({
+			// 归档只挪列表：会话文件不动，所以正在观看的流不受影响，也没有 202 的分离删除。
+			method: "POST",
+			path: "/api/sessions/:id/archive",
+			params: { id: stringParam },
+			handle: (params, _request, response) => sendJson(response, 200, controllers.systemController.archiveSession(params.id)),
+		}),
+		route({
+			method: "POST",
+			path: "/api/sessions/:id/unarchive",
+			params: { id: stringParam },
+			handle: (params, _request, response) => sendJson(response, 200, controllers.systemController.unarchiveSession(params.id)),
 		}),
 	];
 	return apiRouteList;

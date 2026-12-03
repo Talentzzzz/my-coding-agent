@@ -30,7 +30,7 @@ import { spawn } from "node:child_process";
 import { createAssistantMessageEventStream, isBusyPhase, type ModelPort } from "@my-agent/domain";
 import type { BootedServer } from "@my-agent/app";
 import type { WireClient } from "./wire/client.ts";
-import { internalsOf } from "./agent-internals.ts";
+import { internalsOf, messagesOf } from "./agent-internals.ts";
 
 // 先是临时 home，然后是它承载的环境变量，再——且仅在那之后——是 app 模块。这一行不需要 key：
 // 下面的 fake transport 从不拨打任何一行指名的端点。
@@ -137,11 +137,18 @@ try {
 	console.log(`models ${models.status} count=${body.models?.length ?? 0}`);
 
 	// 落地这件事不存在：窗口永远停在欢迎态，第一次导航是人的手势。`GET /api/sessions/current` 随
-	// `--session` 钉住一起退场，所以那个路径如今只是另一个不存在的会话 id —— 404 是它唯一的回答，
-	// 也不再有任何东西替窗口记住"该开哪一个"。本节驱动的 session 是显式创建返回的那个。
+	// `--session` 钉住一起退场，所以那个路径如今是一个路径在、动词不对的 URL —— `/api/sessions/:id`
+	// 有 PATCH 与 DELETE，`current` 只是被当成一个会话 id 匹配上，router 因此答 405 并附上允许的
+	// 动词。要紧的是 `allow` 里没有 GET：没有任何端点替窗口回答"该开哪一个"。本节驱动的 session
+	// 是显式创建返回的那个。
 	const landing = await fetch(`${bootedServer.url}/api/sessions/current`);
-	console.log(`current ${landing.status} (no landing endpoint)`);
-	check("there is no landing question", landing.status === 404, String(landing.status));
+	const landingAllow = landing.headers.get("allow") ?? "";
+	console.log(`current ${landing.status} allow=${landingAllow} (no landing endpoint)`);
+	check(
+		"there is no landing question",
+		landing.status === 405 && !landingAllow.split(/\s*,\s*/).includes("GET"),
+		`${landing.status} allow=${landingAllow}`,
+	);
 
 	const created = await request(bootedServer.url, "POST", "/api/sessions", {
 		text: "the boot conversation",
@@ -179,7 +186,7 @@ try {
 	check("the lane serves the created session", baseline.id === sessionId, `baseline=${baseline.id} opened=${sessionId}`);
 	// birth 即第一条消息（ADR-0021）：快照不再为空，它带着出生那次往返写下的一切——
 	// 出生消息、模型的回答、以及这个剧本下工具调用与其结果。
-	check("a fresh session opens with its birth exchange", baseline.messages.length > 0, String(baseline.messages.length));
+	check("a fresh session opens with its birth exchange", messagesOf(baseline).length > 0, String(messagesOf(baseline).length));
 
 	// ---------------------------------------------------------------------------------------------
 	// shutdown 的最坏情况，真实组装：一个窗口的连接正看着一个 provider 调用永远无人应答的 run。

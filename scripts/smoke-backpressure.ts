@@ -106,7 +106,7 @@ function decodeFrame(buffer: Buffer): ServerFrame {
 function payloadFrame(text: string): ServerFrame {
 	return {
 		streamId: "s",
-		item: { type: "status", usage: ZERO_USAGE, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], resumable: false, pad: text },
+		item: { type: "status", usage: ZERO_USAGE, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], pad: text },
 	} as unknown as ServerFrame;
 }
 

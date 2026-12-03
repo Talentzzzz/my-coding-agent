@@ -17,8 +17,12 @@ import {
 	type ModelConfig,
 	type SessionGroup,
 	type SessionHistory,
+	type BranchGraph,
+	type Workspace,
+	type WorkspaceRegistry,
 	InvalidDirectoryError,
 	UnknownSessionError,
+	UnknownWorkspaceError,
 } from "@my-agent/domain";
 import { httpStatus } from "../http/errors.ts";
 // listener 词汇的声明半住 ../types.ts：接口集中一份。
@@ -203,6 +207,73 @@ export class SystemController {
 	async getSessionRowListByDirectory(cwdInput?: string): Promise<{ sessions: SessionRow[] }> {
 		return { sessions: await this.agent.getSessionRowList(cwdInput ?? this.cwd) };
 	}
+
+	/**
+	 * 活动工作区登记：`workspace.json` 的形状原样交给客户端，外加对账后的成员。
+	 *
+	 * 这是窗口打开时的第一份读取：它先拿到工作区与每个工作区的 session id，再按名单向
+	 * {@link lookupSessions} 要行。服务端不在这里替客户端拼行——两步让「登记是权威、行是现算」
+	 * 在协议上就是两个事实。
+	 */
+	async getWorkspaceRegistry(): Promise<WorkspaceRegistry> {
+		return this.agent.getWorkspaceRegistry();
+	}
+
+	/** 归档登记：与活动那份同形，`sessionIds` 里是归档会话。 */
+	async getArchivedWorkspaceRegistry(): Promise<WorkspaceRegistry> {
+		return this.agent.getArchivedWorkspaceRegistry();
+	}
+
+	/**
+	 * 按名单批量取行：工作区登记里的 id 一次要回。
+	 *
+	 * 不在盘上的 id 被安静跳过（登记可能比文件旧一拍）；顺序照名单，让调用方不必自己再排。
+	 */
+	async lookupSessions(sessionIds: readonly string[]): Promise<{ sessions: SessionRow[] }> {
+		return { sessions: await this.agent.getSessionRowListByIds(sessionIds) };
+	}
+
+	/**
+	 * 把一个存在的目录登记成工作区；目录缺席是 400（与出生同一条校验，ADR-0068）。
+	 *
+	 * 应答带回新登记，让「添加目录」能立刻把新工作区排进列表，而不必等下一次全量读取。
+	 */
+	async registerWorkspace(path: string): Promise<{ workspace: Workspace }> {
+		try {
+			return { workspace: await this.agent.registerWorkspace(path) };
+		} catch (error) {
+			if (error instanceof InvalidDirectoryError) throw httpStatus.badRequest(messageOf(error));
+			throw error;
+		}
+	}
+
+	/** 工作区改名；未知 id 404，与其他未知 id 路径同一条映射。 */
+	renameWorkspace(workspaceId: string, title: string): { workspace: Workspace } {
+		try {
+			return { workspace: this.agent.renameWorkspace(workspaceId, title) };
+		} catch (error) {
+			if (error instanceof UnknownWorkspaceError) throw httpStatus.notFound(messageOf(error));
+			throw error;
+		}
+	}
+
+	/**
+	 * 归档 / 取消归档一个会话。
+	 *
+	 * 存在性由 controller 先问（`hasSession`）：归档宕在盘上没有的 id 与删除同一条 404，调用方
+	 * 不必先读整个登记。归档不碰会话文件，所以正在观看的流不受影响。
+	 */
+	archiveSession(sessionId: string): { archived: true } {
+		if (!this.agent.hasSession(sessionId)) throw new UnknownSessionError(sessionId);
+		this.agent.archiveSession(sessionId);
+		return { archived: true };
+	}
+
+	unarchiveSession(sessionId: string): { archived: false } {
+		if (!this.agent.hasSession(sessionId)) throw new UnknownSessionError(sessionId);
+		this.agent.unarchiveSession(sessionId);
+		return { archived: false };
+	}
 }
 
 /**
@@ -232,9 +303,10 @@ export class SessionController {
 	/**
 	 * 会话历史的一页：往上游翻（用户滚动到顶时）。
 	 *
-	 * `before` 是客户端已持有的最早一条消息背后的 entry id——上一页的游标，或打开时 baseline
-	 * `history` 字段给的那一个。页沿游标所在的链往链根方向走，按文件里写下的原样交付（原始链读法：
-	 * 压缩切口之前的历史照常到达）；分支由游标自己携带，请求不需要指名分支。`limit` 缺省 50。
+	 * `before` 是客户端已持有的最早一**行**的 id——上一页的游标，或打开时 baseline `history` 字段
+	 * 给的那一个。分页单位是行（ADR-0113）：页里带着状态行，客户端把它们按原始历史折成消息。页沿
+	 * 游标所在的链往链根方向走，按文件里写下的原样交付（原始链读法：压缩切口之前的历史照常到达）；
+	 * 分支由游标自己携带，请求不需要指名分支。`limit` 缺省 50。
 	 *
 	 * query 的解析与校验不在这里：路由表把 `before` / `limit` 读成值并拒绝坏参数（见 `http/query.ts`），
 	 * controller 收到的只有值。剩下的两个决定是本方法自己的——把一次读取交给编排层，以及一次失败
@@ -250,6 +322,17 @@ export class SessionController {
 			if (error instanceof Error && error.message.startsWith("Entry ")) throw httpStatus.badRequest(error.message);
 			throw error;
 		}
+	}
+
+	/**
+	 * 这个会话的分支图：主链上的 user 消息与离开它们的每条路。
+	 *
+	 * 不再随快照下发（ADR-0113）：它要整份 `.jsonl`，而打开会话的人多半从不开分支页。窗口点开分支页
+	 * 时才要这一份。未知 id 以 {@link UnknownSessionError} 拒绝——transport 应答 404，与其他会话读取
+	 * 同一条路径。
+	 */
+	getBranchGraph(sessionId: string): BranchGraph {
+		return this.agent.getBranchGraph(sessionId);
 	}
 
 	/**
@@ -332,10 +415,10 @@ export class SessionController {
 	 * 状态此刻就该与用户的意图一致（spec User Story 3），而不是等一个用户已经不关心的收尾。
 	 */
 	async remove(sessionId: string): Promise<{ removed: true }> {
-		// 存在性检查问两个事实：盘上没有（`fileAbsPathOf`），或删除正跨着闸（`isDeletingSession`
+		// 存在性检查问两个事实：盘上没有（`hasSession`），或删除正跨着闸（`isDeletingSession`
 		// ——state 可能还在盘上而 unlink 尚未落地）。两者任一都是「没有这个会话」：第二次删除是
 		// 404，靠判定而不是靠赌 unlink 的时机。
-		if (this.agent.fileAbsPathOf(sessionId) === undefined || this.agent.isDeletingSession(sessionId)) {
+		if (!this.agent.hasSession(sessionId) || this.agent.isDeletingSession(sessionId)) {
 			throw new UnknownSessionError(sessionId);
 		}
 		this.agent.endSession(sessionId);

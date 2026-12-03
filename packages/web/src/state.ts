@@ -2,6 +2,9 @@ import {
 	addUsage,
 	EMPTY_USAGE,
 	isBusyPhase,
+	nestedInstructionOf,
+	rawMessagesOf,
+	sessionViewOf,
 	type AgentSessionEvent,
 	type BranchGraph,
 	type BranchNode,
@@ -27,12 +30,13 @@ import type {
 /**
  * 分支图随 transcript 生长。
  *
- * 基线是唯一携带完整图的帧，但不是唯一长出节点的帧：追加到主链末端的 user 消息把 `main` 延长一节，
- * 而那次追加不携带基线。每条消息结束时把 transcript 里还没有落图的 user 消息接在 `main` 后面，让
- * 页面与头部条目保持最新 —— 分叉的追加不会走到这里：它先发 `branch_changed`，hub 以一份新基线作答，
- * 图整体随基线更换。item 里还没有条目 id 的被跳过，方式与快照的缺席相同。
+ * 图不再随基线到达（ADR-0113）：只有打开过分支页的窗口才持有一份（`loadBranchGraph` 按需拉取），
+ * 而它仍然会生长——追加到主链末端的 user 消息把 `main` 延长一节，而那次追加不携带图。每条消息
+ * 结束时把 transcript 里还没有落图的 user 消息接在 `main` 后面，让页面与头部条目保持最新 ——
+ * 分叉的追加不会走到这里：它先发 `branch_changed`，窗口以一份新基线作答，图随之清空、等下一次
+ * 打开分支页再取。
  *
- * 图不在场（还没有任何快照）时返回 undefined，调用方原样等待。
+ * 图不在场（还没打开过分支页）时返回 undefined，调用方原样等待。
  */
 export function growBranchGraph(graph: BranchGraph | undefined, items: Item[]): BranchGraph | undefined {
 	if (graph === undefined) return undefined;
@@ -106,8 +110,8 @@ export function initialState(): ViewState {
 		reachable: false,
 		items: [],
 		pendingEntries: [],
+		messages: [],
 		streaming: false,
-		resumable: false,
 		usage: { ...EMPTY_USAGE },
 		approvals: [],
 		queued: [],
@@ -145,13 +149,18 @@ export function applyAppearance(appearanceSettings: AppearanceSettings): void {
  */
 export function reduce(viewState: ViewState, serverMessage: ServerMessage): ViewState {
 	switch (serverMessage.type) {
-		case "baseline":
+		case "baseline": {
+			// 快照以**行**交付（ADR-0113）：窗口把这一页折成消息一次，此后只按 `message_end`
+			// 追加。system prompt 与懒加载的项目指示是账本里的行、不是对话里的一句（ADR-0108、
+			// ADR-0101），所以两只手都在这份投影里滤掉。
+			const messages = projectedMessagesOf(serverMessage.session);
 			return {
 				...viewState,
 				snapshot: serverMessage.session,
-				items: itemsFromSnapshot(serverMessage.session),
-				// 分支图随同一帧走：快照是唯一携带完整图的帧。
-				branchGraph: serverMessage.session.branchGraph,
+				items: itemsFromSnapshot(serverMessage.session, messages),
+				messages,
+				// 分支图不随快照到来：它要整份日志，只在分支页打开时单独拉（`loadBranchGraph`）。
+				branchGraph: undefined,
 				// 打开的 baseline 按链尾截页：历史分页的游标随同一帧走。全量交付（REST 读取、
 				// fork/branch 应答不经这里）没有这个字段——历史就在 items 里，无可再翻。
 				history: serverMessage.session.history,
@@ -159,7 +168,6 @@ export function reduce(viewState: ViewState, serverMessage: ServerMessage): View
 				// 快照携带它所显示的一切的 id，所以没有东西留在外面。
 				pendingEntries: [],
 				streaming: isBusyPhase(serverMessage.session.phase),
-				resumable: serverMessage.session.resumable,
 				usage: serverMessage.session.usage,
 				approvals: serverMessage.session.pendingApprovals,
 				queued: serverMessage.session.queued,
@@ -172,6 +180,7 @@ export function reduce(viewState: ViewState, serverMessage: ServerMessage): View
 				// 会话，在通道恢复的那一刻悄悄原谅了自己，这恰恰是这个通知要让它可见的失败。
 				error: viewState.error,
 			};
+		}
 		case "entry": {
 			const drained = drainEntries(viewState.items, [{ entryId: serverMessage.entryId, messageTimestamp: serverMessage.messageTimestamp }]);
 			return {
@@ -187,7 +196,6 @@ export function reduce(viewState: ViewState, serverMessage: ServerMessage): View
 				...viewState,
 				usage: serverMessage.usage,
 				streaming: isBusyPhase(serverMessage.phase),
-				resumable: serverMessage.resumable,
 				queued: serverMessage.queued,
 				approvals,
 				items: syncApprovals(viewState.items, viewState.approvals, approvals),
@@ -198,7 +206,6 @@ export function reduce(viewState: ViewState, serverMessage: ServerMessage): View
 							queued: serverMessage.queued,
 							retryAttempt: serverMessage.retryAttempt,
 							pendingApprovals: approvals,
-							resumable: serverMessage.resumable,
 						}
 					: undefined,
 			};
@@ -232,9 +239,11 @@ export function reduce(viewState: ViewState, serverMessage: ServerMessage): View
  *
  * `items` 保留。会话记录属于会话，不属于承载它的流 —— 清空它会因为连接消失而丢掉窗口画过的
  * 一切。
+ *
+ * 「继续」的可见性不在这里：它由窗口每次绘制时从 `messages` 现算（`resumableOf`，ADR-0113）。
  */
 export function reduceEnd(viewState: ViewState): ViewState {
-	return { ...viewState, approvals: [], streaming: false, resumable: false };
+	return { ...viewState, approvals: [], streaming: false };
 }
 
 /**
@@ -256,10 +265,16 @@ function applySessionEvent(viewState: ViewState, agentSessionEvent: AgentSession
 			// 用户条目在循环回显它之前先被指名，所以它的 id 在这里等待 item。
 			const drained = drainEntries(items, viewState.pendingEntries);
 			const next: ViewState = { ...viewState, items: drained.items, pendingEntries: drained.pending };
-			// 分支图随 transcript 生长：一条结束的 user 消息延长主链，而普通追加不携带基线。分叉的
-			// 追加在它的 `branch_changed` 基线里整体更换，不会走到这里。
-			if (agentSessionEvent.type === "message_end" && next.snapshot !== undefined) {
-				next.branchGraph = growBranchGraph(next.branchGraph, drained.items);
+			if (agentSessionEvent.type === "message_end") {
+				// 窗口不重建链（ADR-0113）：投影只在 baseline 做一次，此后每条落定的消息追加在
+				// `messages` 尾部——「继续」横幅就从这一份尾巴现算。system 行不进对话，与 baseline
+				// 的过滤同一个口径。
+				const message = agentSessionEvent.message;
+				if (message.role !== "system") next.messages = [...next.messages, message];
+				// 分支图随 transcript 生长：一条结束的 user 消息延长主链，而普通追加不携带基线。
+				// 图只在分支页打开过之后才在场（ADR-0113）；分叉的追加在它的 `branch_changed` 基线里
+				// 整体更换，画面回来时由按需拉取重新对齐。
+				if (next.snapshot !== undefined) next.branchGraph = growBranchGraph(next.branchGraph, drained.items);
 			}
 			return next;
 		}
@@ -383,17 +398,22 @@ function applySessionEvent(viewState: ViewState, agentSessionEvent: AgentSession
 /**
  * 把往前翻到的一页历史插到 transcript 头部。
  *
- * 页里的消息照 baseline 重放的同一批构造器折叠（{@link replayMessage}），页内调用与结果的配对
- * 因此与整段重放一致——页界恰好切在一条调用与它的结果之间的情形，结果已在上一页画成孤儿卡片，
- * 这一页补上调用，两者各画一半，诚实但不完美。页是落定的历史，重放创建的运行中卡片按 baseline
- * 的扫尾同一条规则定论。
+ * 页里是**行**（ADR-0113），按原始历史折成消息（`rawMessagesOf`，不施加切口/截短/清空）——与
+ * baseline 尾页的投影刻意不同：比尾页更早的那些状态行不在尾页里，所以尾页只画它自己的投影，更早
+ * 的历史照文件里写下的原样到达。页内调用与结果的配对因此与整段重放一致——页界恰好切在一条调用与
+ * 它的结果之间的情形，结果已在上一页画成孤儿卡片，这一页补上调用，两者各画一半，诚实但不完美。
+ * 页是落定的历史，重放创建的运行中卡片按 baseline 的扫尾同一条规则定论。
  *
- * 游标随页更新：新页最早一条的 entry id 是下一次往前翻的 `before`；服务端的 `hasMore` 是链根
- * 方向还有没有更多的唯一答案。
+ * system prompt 与懒加载的项目指示不进对话（ADR-0108、ADR-0101），与 baseline 的过滤同一个口径。
+ * 游标随页更新：新页最早一**行**的 id 是下一次往前翻的 `before`；服务端的 `hasMore` 是链根方向
+ * 还有没有更多的唯一答案。
  */
 export function prependHistoryPage(viewState: ViewState, sessionHistory: SessionHistory): ViewState {
 	let pageItemList: Item[] = [];
-	for (const message of sessionHistory.messageList) {
+	const pageMessages = rawMessagesOf(sessionHistory.entries).filter(
+		(message) => message.role !== "system" && !nestedInstructionOf(message),
+	);
+	for (const message of pageMessages) {
 		pageItemList = replayMessage(pageItemList, message);
 	}
 	if (!viewState.streaming) pageItemList = settleCards(pageItemList);
@@ -402,7 +422,7 @@ export function prependHistoryPage(viewState: ViewState, sessionHistory: Session
 		items: [...pageItemList, ...viewState.items],
 		history: {
 			hasMore: sessionHistory.hasMore,
-			oldestEntryId: sessionHistory.messageList[0]?.id ?? null,
+			oldestEntryId: sessionHistory.entries[0]?.id ?? null,
 		},
 		historyLoading: undefined,
 	};
@@ -430,9 +450,22 @@ function dropStreamingAssistant(items: Item[]): Item[] {
 	return last?.kind === "message" && last.role === "assistant" && last.streaming ? items.slice(0, -1) : items;
 }
 
-function itemsFromSnapshot(sessionSnapshot: SessionSnapshot): Item[] {
+/**
+ * 快照那一页行折成的对话消息：一次 `sessionViewOf(entries, usage)`，滤掉 system prompt 与懒加载
+ * 的项目指示（两者都是账本里的行、不是对话里的一句，ADR-0108、ADR-0101）。
+ *
+ * 这是窗口唯一一次维护链的投影（ADR-0113）：算出 `messages` 与 `items` 之后，之后的帧只按
+ * `message_end` 追加。
+ */
+function projectedMessagesOf(sessionSnapshot: SessionSnapshot): Message[] {
+	return sessionViewOf(sessionSnapshot.entries, sessionSnapshot.usage).messages.filter(
+		(message) => message.role !== "system" && !nestedInstructionOf(message),
+	);
+}
+
+function itemsFromSnapshot(sessionSnapshot: SessionSnapshot, messages: readonly Message[]): Item[] {
 	let itemList: Item[] = [];
-	for (const message of sessionSnapshot.messages) {
+	for (const message of messages) {
 		itemList = replayMessage(itemList, message);
 	}
 	// 进行中的会话会以它此刻正在写的消息作答，存储还没有它；冷读取从不携带。画出它是让一个在运行

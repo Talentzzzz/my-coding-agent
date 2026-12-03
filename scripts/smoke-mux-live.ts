@@ -78,6 +78,9 @@ const modelConfigList: ModelConfig[] = [
 	},
 ];
 
+/** 出生要带的席位：名字与 wire id 两半都由客户端给全，服务端不替它挑默认行。 */
+const SELECTION = { model: modelConfigList[0]!.name, modelId: modelConfigList[0]!.id };
+
 process.stdout.write("\n真服务器 + 真 WebSocket + 生产的 MuxClient\n");
 
 const transport = createFakeTransport({ tokensPerSecond: 400 });
@@ -96,7 +99,7 @@ try {
 	const created = await fetch(`${server.url}/api/sessions`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ text: "开场" }),
+		body: JSON.stringify({ text: "开场", ...SELECTION }),
 	});
 	check("驱动会话已创建", created.status === 201, String(created.status));
 	const { sessionId } = await created.json() as { sessionId: string };
@@ -154,7 +157,7 @@ try {
 		if (item.type === "session_row") rows.put(item.session);
 	}
 	check("行 store 拿到了这个会话", rows.get(sessionId) !== undefined, JSON.stringify(rows.getSessionRowList().map((r) => r.id)));
-	const refused = rows.loadFrom([{ cwd: root, sessions: [] }], true);
+	const refused = rows.loadFrom([], true);
 	check("通道 live 时 REST 列表被拒收", refused === false && rows.get(sessionId) !== undefined, `refused=${refused}`);
 
 	// 取消按设计是沉默的：客户端要求停止接收，所以一个回执会是它刚刚说过不要的那条流上的一帧。
@@ -227,7 +230,7 @@ try {
 		fetch(`${server.url}/api/sessions`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ cwd, text }),
+			body: JSON.stringify({ cwd, text, ...SELECTION }),
 		});
 	const querySuffix = (cwd?: string): string => (cwd === undefined ? "" : `?cwd=${encodeURIComponent(cwd)}`);
 	const restDirectories = async (cwd?: string): Promise<string[]> =>

@@ -23,8 +23,8 @@ import {
 	type ThinkingLevel,
 	type TextContent,
 	type ThinkingContent,
-	type Tool,
 	type ToolCall,
+	type ToolDefinition,
 	type ToolResultMessage,
 	type Usage,
 } from "@my-agent/domain";
@@ -109,8 +109,8 @@ export interface FakeState {
 	 * `toolCallId` 上失明。
 	 */
 	messages: Message[][];
-	/** 每个请求携带的工具，原样（`context.tools` 的实例），与 `messages` 一一对应。 */
-	tools: Tool[][];
+	/** 每个请求携带的工具定义，与 `messages` 一一对应（ADR-0108）。 */
+	toolDefinitions: ToolDefinition[][];
 	/** 每个请求的 prompt cache 保留偏好；`undefined` 即实现的缺省（`"short"`）。 */
 	cacheRetention: (CacheRetention | undefined)[];
 }
@@ -187,7 +187,7 @@ function messageToText(message: Message): string {
 }
 
 function serializeContext(context: Context): string {
-	const tools = context.tools.map((tool) => `tool:${JSON.stringify(tool)}`);
+	const tools = context.toolDefinitions.map((tool) => `tool:${JSON.stringify(tool)}`);
 	const messages = context.messages.map((message) => `${message.role}:${messageToText(message)}`);
 	return [...tools, ...messages].join("\n\n");
 }
@@ -372,7 +372,7 @@ export function createFakeTransport(fakeTransportOptions: FakeTransportOptions =
 	);
 	const maxTokenSize = Math.max(minTokenSize, fakeTransportOptions.tokenSize?.max ?? DEFAULT_MAX_TOKEN_SIZE);
 	const tokensPerSecond = fakeTransportOptions.tokensPerSecond;
-	const fakeState: FakeState = { callCount: 0, apiKeys: [], thinkingLevels: [], messages: [], tools: [], cacheRetention: [] };
+	const fakeState: FakeState = { callCount: 0, apiKeys: [], thinkingLevels: [], messages: [], toolDefinitions: [], cacheRetention: [] };
 	let pendingFakeResponseStepList: FakeResponseStep[] = [];
 
 	const resolveResponse = async (
@@ -393,9 +393,9 @@ export function createFakeTransport(fakeTransportOptions: FakeTransportOptions =
 		// 所以这是检查能看到"一个请求实际会发送什么"的唯一地方。
 		fakeState.apiKeys.push(model.apiKey);
 		fakeState.thinkingLevels.push(model.thinkingLevel ?? "off");
-		// 请求正文在交给剧本之前记下来（克隆：剧本可能改动它）；工具原样记实例，wire 自己读声明字段。
+		// 请求正文在交给剧本之前记下来（克隆：剧本可能改动它）；工具只记声明半（ADR-0108）。
 		fakeState.messages.push(structuredClone(context.messages));
-		fakeState.tools.push([...context.tools]);
+		fakeState.toolDefinitions.push(structuredClone(context.toolDefinitions));
 		fakeState.cacheRetention.push(modelPortRequestOptions?.cacheRetention);
 
 		queueMicrotask(async () => {

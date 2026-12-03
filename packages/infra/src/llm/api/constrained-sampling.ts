@@ -1,6 +1,6 @@
 // 从 pi-ai（0.99.2）vendor 而来（票 02 随机械半搬 infra）。票 02 试拆 @ts-nocheck：本文件通过
 // 仓库的严格检查，不再需要豁免——词法与流程零改动，只有文件头的这段话换了个说法。
-import type { Tool } from "../types.ts";
+import type { ToolDefinition } from "../types.ts";
 
 interface JsonSchemaObject {
 	[key: string]: unknown;
@@ -127,7 +127,7 @@ function makeJsonSchemaNodeStrict(schema: unknown, isUnsupportedKeyword?: Unsupp
 
 /** 把工具 schema 转换成 provider 受限采样所要求的 strict 子集。 */
 export function makeStrictJsonSchema(
-	schema: Tool["parameters"],
+	schema: ToolDefinition["parameters"],
 	isUnsupportedKeyword?: UnsupportedStrictSchemaKeywordCheck,
 ): Record<string, unknown> {
 	const cloned: unknown = structuredClone(schema);
@@ -141,16 +141,20 @@ export function makeStrictJsonSchema(
 	return cloned;
 }
 
-export function getJsonSchemaToolParameters(tool: Tool, strict: boolean | undefined): Tool["parameters"] {
-	return (strict === true ? makeStrictJsonSchema(tool.parameters) : tool.parameters) as Tool["parameters"];
+export function getJsonSchemaToolParameters(tool: ToolDefinition, strict: boolean | undefined): ToolDefinition["parameters"] {
+	return (strict === true ? makeStrictJsonSchema(tool.parameters) : tool.parameters) as ToolDefinition["parameters"];
 }
 
 /**
  * 决定一个 JSON-schema 工具是否以 strict 模式发送。`isUnsupportedKeyword` 让 provider 拒绝其
  * strict 模式不接受的多余关键字，于是 "prefer" 的工具回落到非 strict。
+ *
+ * 请求只携带工具的声明半（name / description / parameters，ADR-0108），锁采样配置不在其中，所以
+ * 从请求这一侧读到的永远是 undefined：strict 模式只对进程内直接持有 `Tool` 的调用方有意义。将来
+ * 要把锁采样带回线上，得先把它放回 `ToolDefinition`。
  */
 export function resolveJsonSchemaStrictSampling(
-	tool: Tool,
+	tool: ToolDefinition & { constrainedSampling?: false | { type: "json_schema"; strict: "prefer" | "require" } },
 	supportsStrictMode: boolean,
 	isUnsupportedKeyword?: UnsupportedStrictSchemaKeywordCheck,
 ): boolean | undefined {

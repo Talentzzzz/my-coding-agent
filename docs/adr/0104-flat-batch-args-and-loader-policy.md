@@ -5,6 +5,25 @@
 
 编号说明：`0103` 是落笔时的最高号，本篇取 `0104`，与相邻编号无取代关系。
 
+**2026-12-01 落地后的形状调整（决定 1 的空批判据、决定 6 的加载住址）**：引擎里那一批读成三步，
+执行与懒加载拆成两个方法；同日再细分一步，把判定与副作用分家——
+
+- `Agent.beforeExecuteToolCalls` 只判定：截断的批直接标成参数错误，其余交 `ToolManager.beforeExecuteToolCalls`
+  做整批解析、校验与审批；交回一只 `BeforeToolCallResult`（`suspended` / `hasArgumentError`），不发事件、
+  不写结果。判定段只读调用、不改它，所以调用点手里那批原样进执行段，不必随决定再传一次。
+- `Agent.executeToolCalls` 按两个标志产生副作用：截断 → `failToolCalls`，参数有错 →
+  `abortToolCallBatch`（整批作废、逐个写错误结果），否则 → `ToolManager.executeToolCalls` 整批全跑；
+  中止则一条结果都不写。`turn_end` 与「要不要再要一个响应」仍归循环。
+- `Agent.afterExecuteToolCall`（原 `loadNestedInstructionsForBatch` 整体并进来）在批之后加载项目
+  指示，带自己的两道门（`length` 截断的批、空批）；停驻的批由循环挡在执行之前。
+- `ToolManager` 的批入口从三个变成五个：`beforeExecuteToolCalls`（判定）/ `executeToolCalls`（执行）/
+  `abortToolCallBatch`（作废）分家，`failToolCalls` / `recoverPendingToolCalls` 不动；
+  `BeforeToolCallResult` 住 agent 根 `types.ts`，`PreparedToolCall` 仍留在 `manager.ts` 里不导出。
+
+判定顺序与三条短路、时机（`turn_end` 之前）、触发口径（只看 tool call、不看成败）、策略住址（目录链 /
+去重 / 候选文件名单在 `Agent`）一字未动。「`executeToolCalls` 与批是一个整体」那条理由按新形状撤回：
+现在按环序读循环——判定、执行、懒加载各一行——比按方法名找「为什么挂起的批没有加载指示」更直接。
+
 取代：
 
 - [0089](0089-tool-batch-into-tool-manager.md) **决定 2**（一只 `ToolBatchContext` 是批与会话之间的全部
@@ -101,7 +120,8 @@
   `已加载 \`C:\…\CLAUDE.md\``；[0101](0101-nested-instructions-load-on-demand.md) 决定 6 的口径是对显示
   友好的，而编排层本来就有 `cwd`。
 - **把懒加载留在 `runLoop`，只抽执行段。** 那 `executeToolCalls` 与「批」就不是一个整体：挂起位在方法
-  里、加载在方法外，读者还得回循环里找「挂起的批为什么没有加载指示」。
+  里、加载在方法外，读者还得回循环里找「挂起的批为什么没有加载指示」。（2026-12-01 形状调整后走的正
+  是这条，但加载落成自己的方法 `Agent.afterExecuteToolCall`、循环里只是顺序的两行——见文首注记。）
 - **把 `ToolEventOutlet` 换成公开类型、住 `types.ts`。** 它只是本文件三个入口的签名缩写，没有第二个
   消费者；搬进类型之家会让「唯一类型之家」多一只没人导出的类型。
 

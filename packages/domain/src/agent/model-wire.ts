@@ -2,7 +2,7 @@
 // 合法住址清单收它）。住这里的是一次请求的协议面：`Model` 纯记录与 `createModel`、`Context`、
 // 事件协议（`AssistantMessageEvent`）、`AssistantMessageEventStream` 类型与工厂、`RetrySettings`、
 // 会话的模型选择（`ModelChoice`）、档位表与端口选项族，以及消息词汇的三个纯构造器
-// （`createSystemMessage` / `getInitialSystemMessage` / `toToolDeclaration` / `getSystemMessageText`）。
+// （`createSystemMessage` / `getInitialSystemMessage` / `toToolDefinition` / `getSystemMessageText`）。
 // 它们被编排层、context 子包与 infra 的传输机械（票 02 起 llm 机械住 packages/infra/src/llm/）共同
 // 消费——被多个包消费、没有单一属主的定义归根（ADR-0033 的内核规则）。行与目录的管理词汇
 // （行 helpers、目录规则、占位行、客户端视图）住 model 子包的 rows.ts（ADR-0054）；`Model` 自此退化为纯记录：不持传输引用、没有 stream 方法，「怎么发送」
@@ -20,6 +20,7 @@ import type {
 	ThinkingLevel,
 	Tool,
 	ToolCall,
+	ToolDefinition,
 } from "./types.ts";
 import { contentText } from "./types.ts";
 
@@ -169,21 +170,31 @@ export function createAssistantMessageEventStream(): AssistantMessageEventStream
 // ============================================================================
 
 /**
- * 一次请求所带的 context：对话消息、作为显式开头消息的 system prompt、以及请求携带的工具。
- * 传输读取每个工具的声明字段、不在它们上面调用任何东西；引擎传递同样的可执行形状。
+ * 一次请求所带的 context：对话消息与请求携带的工具定义。
+ *
+ * 只有两个字段（ADR-0108）。system prompt 是 `messages` 的第一个元素——一条 `SystemMessage`，从
+ * 账本第一行读出（会话第一次运行时写进去），不再作为独立字段、也不每次从代码里重建；对话中段的
+ * system 消息原样留在数组里，支不支持那个位置归 infra 判断。
+ *
+ * `toolDefinitions` 里只有 name / description / parameters：模型需要看到的东西。执行一个调用不再
+ * 靠随请求携带的实例，而是按名字回 `ToolManager`（ADR-0108）。
+ *
+ * 运行期间同一只容器就是**运行窗口**（ADR-0081、ADR-0107）：`messages` 在运行开头由账本投影折一次，
+ * 之后只被就地改（`push` / `splice`），每一处改动同时落一行账；发出去的请求是从它拼出的另一只数组，
+ * 所以请求负载自发出之后不可变。
  */
 export interface Context {
 	messages: Message[];
-	system?: SystemMessage;
-	/** 本次请求携带的工具。空数组合法；省略字段不合法。 */
-	tools: Tool[];
+	/** 本次请求携带的工具定义。空数组合法；省略字段不合法。 */
+	toolDefinitions: ToolDefinition[];
 }
 
 /**
  * 为 prompt 构建开头的 system 消息。prompt 为空时返回 undefined，空会话记录保持为空。
  *
- * 以它造的东西命名，而不是以它运行的时刻命名：它在每次请求之前运行，而不是每个会话一次，因为
- * prompt 每次都整体重发。工具不经过这里——工具是请求参数，由 `Context.tools` 携带。
+ * 以它造的东西命名，而不是以它运行的时刻命名：它只在会话的第一次运行里运行一次（ADR-0108：拼出来
+ * 之后就作为账本第一行存着，此后从账本读），因为 prompt 跨运行保持同一份才让缓存命中。工具不经过
+ * 这里——工具是请求参数，由 `Context.toolDefinitions` 携带。
  */
 export function createSystemMessage(systemPrompt: string | undefined): SystemMessage | undefined {
 	if (systemPrompt === undefined || systemPrompt.length === 0) return undefined;
@@ -191,10 +202,8 @@ export function createSystemMessage(systemPrompt: string | undefined): SystemMes
 }
 
 /**
- * 开头的 system 消息，若会话记录以它开始——请求不带显式 `Context.system` 时传输读取的回落。
- *
- * 开头消息是 system 消息唯一可能在的地方：更晚的一条在到达传输之前就被丢弃，因为 prompt 每次
- * 请求都整体重建，而不是从对话中间打补丁。
+ * 开头的 system 消息，若运行窗口以它开始——请求不带显式 system 字段时传输读取的那一条（`Context`
+ * 自 ADR-0108 起就只剩这一处）。
  */
 export function getInitialSystemMessage(messages: readonly Message[]): SystemMessage | undefined {
 	const first = messages[0];
@@ -206,17 +215,18 @@ export function getSystemMessageText(systemMessage: SystemMessage): string {
 	return contentText(systemMessage.content);
 }
 
-/** 在做会话记录比较或持久化之前，剥掉工具上的可执行字段和纯展示字段。 */
-export function toToolDeclaration(tool: Tool): Tool {
-	// 返回类型按 vendor 原样是 `Tool`——声明半的对象在运行时只带传输读的那一半，类型上继续以
-	// `Tool` 旅行（原 `llm/utils/transcript.ts` 由 @ts-nocheck 掩盖的那一个谎言，搬家时保留原样，
-	// 让消费方与 wire 上的形状零变化）。
+/**
+ * 一个工具的声明半：请求携带的就是它（ADR-0108）。
+ *
+ * 三个字段都是模型需要看到的，`parameters` 深拷贝一份让请求与表上的实例不共享可变对象；实例上
+ * 其余字段（`execute`、`label`、`executionMode`……）是进程内的事，不进请求。
+ */
+export function toToolDefinition(tool: Tool): ToolDefinition {
 	return {
 		name: tool.name,
 		description: tool.description,
 		parameters: JSON.parse(JSON.stringify(tool.parameters)) as Tool["parameters"],
-		...(tool.constrainedSampling === undefined ? {} : { constrainedSampling: tool.constrainedSampling }),
-	} as unknown as Tool;
+	};
 }
 
 // ============================================================================
@@ -265,6 +275,12 @@ export interface AnthropicMessagesCompat {
 	allowEmptySignature?: boolean;
 	/** provider 是否支持 Anthropic 的严格工具 schema。默认：false；生成的 Anthropic 模型显式启用。 */
 	supportsStrictTools?: boolean;
+	/**
+	 * provider 是否接受对话中段的 system 消息（`messages[].role: "system"`）。默认：false——此时
+	 * wire 把那些消息的正文并按进请求开头那条 system，对话里不再出现它们。支持这个扩展的端点把
+	 * system 消息原样发在它在数组里的位置上。判定归 infra（ADR-0108）。
+	 */
+	supportsSystemMessages?: boolean;
 }
 
 /**

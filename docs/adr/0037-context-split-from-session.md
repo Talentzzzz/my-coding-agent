@@ -19,6 +19,13 @@ record 动词转私有、三个 fact 内联进 `ContextOutcome`、`Summarize` / 
 `CompactionPreparation` 消亡、子包 index 收到六个符号；摘要改走模型端口。本文的搬包、两个
 作用与「阈值从窗口现算」不动）
 
+注记（2026-12-02）：本文的**决策半 / 施加半分离**原样成立，但施加半的住址与「不落盘会话的唯一
+内存镜像」由 [0106](0106-session-entries-back-into-domain.md) 改掉——行与投影回到 domain 的
+`session/ledger.ts`，`ContextManager.prepare` 多收一个落账回调、三步只构造行，那份内存镜像退场
+（落盘与不落盘会话现在共用同一只袋、同一条投影）。「三个 record 动词转私有」随之字面退场：它们
+不再存在，写口只剩 `SessionManager.adoptEntry`；`ContextRequest.absJsonl` 与 `ContextOutcome.view`
+删除。
+
 ## 背景
 
 ADR-0031 把 `context` 子包并进 `session`，理由是两条：决策半（哪些该压）与施加半（压完长什么样）

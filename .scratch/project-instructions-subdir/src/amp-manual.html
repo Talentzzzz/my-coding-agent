@@ -1,0 +1,854 @@
+<!doctype html>
+<!-- Appearance placeholders are replaced during SSR from per-device cookies and the user's
+     account settings; see hooks.server.ts. -->
+<html
+	lang="en"
+	data-type-scale
+	data-amp-theme="theme-0"
+	data-amp-color-scheme="system"
+	data-amp-terminal-theme="app"
+	data-amp-terminal-palette="gruvbox"
+	data-amp-text-size="default"
+	data-amp-ui-sounds="on"
+	data-amp-logo-motion="on"
+	data-amp-color-filters="off"
+	
+	
+	style=""
+>
+	<head>
+		<meta charset="utf-8" />
+		<!-- Holds the first paint until the app's markup is parsed (#amp-app-rendered, the last
+		     element +layout.svelte renders), so a large page does not paint piece by piece as it
+		     arrives: the sidebar, then an empty main pane, then the transcript. The serialized
+		     page data after the markup draws nothing, so the paint does not wait for it. On a
+		     reload WebKit keeps showing the previous page meanwhile. Browsers stop blocking after
+		     their own timeout, and browsers without rel=expect paint progressively as before.
+		     hooks.server.ts leaves it out on public pages, which paint fine progressively and
+		     whose marker comes late in the HTML. -->
+		
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<!-- Scales the root font size (and therefore the rem-based AGENTS(typeScale) type
+		     scale and --spacing) with the OS/browser accessibility font-size setting on
+		     browsers that support it (Chromium on Android). iOS is unaffected: WebKit
+		     ignores this meta and tracks Dynamic Type via `font: -apple-system-body`
+		     (server/src/app.css). Do not combine with env(preferred-text-scale); the
+		     scale would apply twice. -->
+		<meta name="text-scale" content="scale" />
+		<!-- Pins the cascade layer order before any stylesheet. SvelteKit inlines small component
+		     stylesheets (inlineStyleThreshold) ahead of app.css, and one that opens with
+		     `@layer base` would otherwise rank base below theme, so theme's `--spacing` would
+		     override the iOS Dynamic Type spacing floor in base (server/src/app.css). -->
+		<style>
+			@layer properties, theme, base, components, utilities;
+
+			:root {
+				color-scheme: light dark;
+				--amp-shell-light-background-color: #fafaf8;
+				--amp-shell-dark-background-color: #0b0d0b;
+				--amp-surface-light-background-color: #f9fdf6;
+				--amp-surface-dark-background-color: #0c1516;
+			}
+
+			html[data-amp-color-scheme='light'] {
+				color-scheme: light;
+			}
+
+			html[data-amp-color-scheme='dark'] {
+				color-scheme: dark;
+			}
+
+			html[data-amp-theme='theme-1'] {
+				--amp-shell-light-background-color: #fafafa;
+				--amp-shell-dark-background-color: #0c0c0c;
+				--amp-surface-light-background-color: #fcfcfc;
+				--amp-surface-dark-background-color: #121212;
+			}
+
+			html[data-amp-theme='theme-4'] {
+				--amp-shell-light-background-color: #fcfbf6;
+				--amp-shell-dark-background-color: #090d12;
+				--amp-surface-light-background-color: #fcfbf6;
+				--amp-surface-dark-background-color: #0f161e;
+			}
+
+			html[data-amp-theme='theme-5'] {
+				--amp-shell-light-background-color: #f8fafc;
+				--amp-shell-dark-background-color: #0b121a;
+				--amp-surface-light-background-color: #f8f9fc;
+				--amp-surface-dark-background-color: #111a25;
+			}
+
+			html[data-amp-theme='theme-6'] {
+				--amp-shell-light-background-color: #ffffff;
+				--amp-shell-dark-background-color: #000000;
+				--amp-surface-light-background-color: #ffffff;
+				--amp-surface-dark-background-color: #000000;
+			}
+
+			html,
+			body {
+				background-color: var(--amp-shell-light-background-color);
+			}
+
+			body:not([data-amp-app-mounted]) .app-shell [data-slot='sidebar-trigger'],
+			.app-shell[data-app-mount-preview-loading] [data-slot='sidebar-trigger'] {
+				position: relative;
+				pointer-events: none;
+			}
+
+			/*
+			 * Subject selectors here must be a class, not a type or `:not()` selector. Blink builds
+			 * style invalidation sets from the subject's positive features; a subject with none
+			 * (`:not(.sr-only)`) or a broad tag (`svg`, ~950 on a large thread) makes the
+			 * `data-amp-app-mounted` flip recalculate style for most of the document (~650ms on a
+			 * 12k-element thread) instead of the trigger's two children (~1ms). WebKit is
+			 * unaffected either way.
+			 */
+			.app-shell [data-slot='sidebar-trigger'] > .app-mount-reveal {
+				transform: scale(1);
+				transform-origin: center;
+				opacity: 1;
+				transition:
+					transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1),
+					opacity 120ms ease-out;
+			}
+
+			body:not([data-amp-app-mounted])
+				.app-shell
+				[data-slot='sidebar-trigger']
+				> .app-mount-reveal,
+			.app-shell[data-app-mount-preview-loading]
+				[data-slot='sidebar-trigger']
+				> .app-mount-reveal {
+				transform: scale(0.4);
+				opacity: 0;
+			}
+
+			.app-shell [data-slot='sidebar-trigger']::after {
+				content: '';
+				position: absolute;
+				top: 50%;
+				left: 50%;
+				/* 62.5% of the trigger's 0.875rem icon box; matches Loader's .loader-dot scale. */
+				width: 0.546875rem;
+				height: 0.546875rem;
+				margin-top: -0.2734375rem;
+				margin-left: -0.2734375rem;
+				background: currentColor;
+				border-radius: 9999px;
+				transform: scale(0);
+				opacity: 0;
+				transition:
+					transform 120ms cubic-bezier(0.4, 0, 1, 1),
+					opacity 120ms ease-out;
+			}
+
+			body:not([data-amp-app-mounted]) .app-shell [data-slot='sidebar-trigger']::after,
+			.app-shell[data-app-mount-preview-loading] [data-slot='sidebar-trigger']::after {
+				transform: scale(1);
+				opacity: 0.65;
+				animation: amp-app-mounting-sidebar-trigger-breathe 1.2s ease-in-out infinite;
+			}
+
+			@keyframes amp-app-mounting-sidebar-trigger-breathe {
+				0%,
+				100% {
+					opacity: 0.4;
+				}
+
+				50% {
+					opacity: 0.8;
+				}
+			}
+
+			@media (prefers-reduced-motion: reduce) {
+				.app-shell [data-slot='sidebar-trigger'] > .app-mount-reveal,
+				.app-shell [data-slot='sidebar-trigger']::after {
+					transition: none;
+				}
+
+				body:not([data-amp-app-mounted]) .app-shell [data-slot='sidebar-trigger']::after,
+				.app-shell[data-app-mount-preview-loading] [data-slot='sidebar-trigger']::after {
+					animation: none;
+				}
+			}
+
+			html[data-amp-color-scheme='dark'],
+			html[data-amp-color-scheme='dark'] body {
+				background-color: var(--amp-shell-dark-background-color);
+			}
+
+			@media (prefers-color-scheme: dark) {
+				html[data-amp-color-scheme='system'],
+				html[data-amp-color-scheme='system'] body {
+					background-color: var(--amp-shell-dark-background-color);
+				}
+			}
+
+			/* macOS auxiliary windows (thread-in-own-window) paint the app surface color
+			   before hydration so the new window doesn't flash the shell background
+			   (white-ish in dark mode). The native shell sets the marker at
+			   document-start; see native-shell.ts getMacOSAuxiliaryWindow. */
+			html[data-amp-auxiliary-window],
+			html[data-amp-auxiliary-window] body {
+				background-color: var(--amp-surface-light-background-color);
+			}
+
+			/* Thread windows start with the sidebar collapsed, but the server renders the
+			   user's saved (usually expanded) sidebar state. Hide it until the client applies
+			   the per-window collapsed state so it never flashes open and closed. */
+			html[data-amp-auxiliary-window='thread']
+				body:not([data-amp-app-mounted])
+				[data-slot='sidebar'] {
+				display: none;
+			}
+
+			html[data-amp-color-scheme='dark'][data-amp-auxiliary-window],
+			html[data-amp-color-scheme='dark'][data-amp-auxiliary-window] body {
+				background-color: var(--amp-surface-dark-background-color);
+			}
+
+			@media (prefers-color-scheme: dark) {
+				html[data-amp-color-scheme='system'][data-amp-auxiliary-window],
+				html[data-amp-color-scheme='system'][data-amp-auxiliary-window] body {
+					background-color: var(--amp-surface-dark-background-color);
+				}
+			}
+		</style>
+		<link rel="manifest" href="/site.webmanifest" crossorigin="use-credentials" />
+		<!-- Keep the ?v= icon version in sync with appIconVersion in routes/site.webmanifest/+server.ts -->
+		<link rel="apple-touch-icon" href="/app-icon.png?v=4" />
+		<meta name="apple-mobile-web-app-title" content="Amp" />
+		<meta name="apple-mobile-web-app-capable" content="yes" />
+		<meta name="mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+		<!-- Captures `beforeinstallprompt` before hydration for
+		     lib/standalone/pwa-install-helper.svelte. Inline with the per-request CSP nonce,
+		     which SvelteKit only substitutes in this template, to avoid a render-blocking
+		     external script request.
+		     Cancelling the event only matters on Android, where it suppresses Chrome's automatic
+		     web app install badge in favor of our ribbon for the native app. Desktop Chrome shows its address-bar
+		     install icon regardless, and cancelling there only logs "Banner not shown:
+		     beforeinstallpromptevent.preventDefault() called" to the console. -->
+		<script nonce="dwCMJ/yKHSyZzcWVfiekAA==">
+			globalThis.addEventListener('beforeinstallprompt', (event) => {
+				if (/android/i.test(navigator.userAgent)) {
+					event.preventDefault()
+				}
+				globalThis.installPromptEvent = event
+			})
+		</script>
+		<!-- Reports the browser's time zone on every page load, signed in or not, so the server
+		     renders dates in it (VIEWER_TIME_ZONE_COOKIE in lib/viewer-time-zone.svelte.ts). -->
+		<script nonce="dwCMJ/yKHSyZzcWVfiekAA==">
+			try {
+				document.cookie = `amp-time-zone=${encodeURIComponent(
+					Intl.DateTimeFormat().resolvedOptions().timeZone,
+				)};path=/;max-age=31536000;samesite=lax`
+			} catch {
+				// Without the cookie the server renders dates in UTC.
+			}
+		</script>
+		<!-- Sets `--device-pixel` before the first paint, so blocks centered with
+		     `round(…, var(--device-pixel, 1px))` do not move half a pixel when
+		     lib/browser/device-pixel.ts takes it over after hydration. Keep the value in sync. -->
+		<script nonce="dwCMJ/yKHSyZzcWVfiekAA==">
+			document.documentElement.style.setProperty(
+				'--device-pixel',
+				`${1 / (window.devicePixelRatio || 1)}px`,
+			)
+		</script>
+		<!-- Turns on the window material (lib/app-shell/window-material.css) before the first
+		     paint in the macOS and Windows apps, which mark the root `ampNativeWindowMaterial` at
+		     document start. app-shell.svelte sets `data-amp-window-material` while the navigation
+		     rail shows, but only once hydrated, so a reload painted the server-rendered frame
+		     opaque until then. The rail's server-rendered markup stands in for that condition
+		     here; app-shell.svelte owns the attribute from hydration on. Keep the class in sync
+		     with `class:app-frame-stack-rail` there, and the marker check with
+		     `drawsNativeWindowMaterial` (lib/native-shell/native-shell.ts).
+		     AGENTS(native-first-frame) -->
+		<script nonce="dwCMJ/yKHSyZzcWVfiekAA==">
+			;(() => {
+				const root = document.documentElement
+				const marker = root.dataset.ampNativeWindowMaterial
+				if (marker !== 'v2' && (marker !== 'v1' || root.dataset.ampShell !== 'macos-v1')) {
+					return
+				}
+				const observer = new MutationObserver(() => {
+					if (document.querySelector('.app-frame-stack-rail')) {
+						observer.disconnect()
+						root.setAttribute('data-amp-window-material', '')
+					}
+				})
+				observer.observe(root, { childList: true, subtree: true })
+				document.addEventListener('DOMContentLoaded', () => observer.disconnect(), {
+					once: true,
+				})
+			})()
+		</script>
+		<!-- The only icon link: Chrome prefers any sized PNG icon over an SVG one, whatever the order,
+		     and thread pages swap this one to favicon-ready.svg and its siblings. Bump every
+		     favicon `?v=` together when any of those files change. -->
+		<link
+			rel="icon"
+			type="image/svg+xml"
+			sizes="any"
+			href="/favicon.svg?v=2"
+			data-amp-favicon
+		/>
+		<link href="/_app/immutable/entry/start.2e8cc4006c8309c6.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/10cb795b88c1513f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/dc94408719d756a0.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b35a089aedf09eed.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/6c789b39e20bd6f9.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c3744a2d79235d82.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/87ba62c21f54bd0c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3563fd9b45dce7ec.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/dea8cf5529efa177.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/0df4e987af28f48e.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8da1d528f5f8b77a.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/entry/app.da9036b3b8778414.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b3ae1baee1c106f6.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8e8847e1b0041c82.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/ac8fd8faa68181e3.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/13ab1b8b1464f12e.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9c9abc62ebee4d73.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/7ad3fae6e0c23a17.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e47d0acebca7bbbd.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/dafd7609d4fe57e6.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/7a31072788354143.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/31e3578e31f2f6a4.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8f0e4f49c8c9745d.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e27d8d48a10ff026.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/bd7f0bb3fe646adf.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/ab6edbf1218fafc9.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/46cba675f0e1035b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/dcf42a18e131343d.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/205facc45c621ce0.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b0d67ff23de78072.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/a48a449659c4304f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/86fc5c6efd97f130.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/96439ee1328c383d.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/931406c35af9e3dd.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/accfe73547c4d0e8.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9ebcef4b9c78f259.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/5bd37ce23b028087.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8c4180c2b6091953.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9321a43f20081198.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/cce471aaf7d25ec1.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3884fdfb935db7f6.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b94da6e9cbb0972c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/6ce56a3cc4627e59.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e38435be48a991b2.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8e2d6150eae3e35a.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/5773310b02d4fa3e.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3cacac432a252a49.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/a82397efbea8a079.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f2bd6cc5cbf133ec.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/nodes/0.954d2aab8cd45740.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3b8ea05cb9c2b5af.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1775ecf06f590c5b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f9652117ef184475.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/eb086900329d24ea.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b031561ec9c91243.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3d1f12611409acff.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/391e86547847480b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b9d94fe289cad4b1.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/90c617963d362e35.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f50a7e10dfc5bf22.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/6768955fc1d067fc.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e8abbb3af1dcaebf.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f3ad5aba34159066.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9a6de43638bf2712.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3254459d7ad72538.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/af42b9faff3d57f4.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3796694dd6f04e6c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/cccb781a124671ad.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1c36053b526698b3.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/19b10196f050d622.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/47f646b612b4d879.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/47613aa9293b3077.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/481eb3d92f9630b2.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/69af9aa3da07daea.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/6ee07717c374fd34.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/631ff20af34d797e.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1574159f0c3d0bc3.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1cc21e3a850246fc.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/742cb7816a602713.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/55077d93f63d1be0.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f195d0c933e84604.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/7236b1a5248db93f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/ec90501d065070ed.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e2c032364618bc7f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e6dd4dfde4c70174.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/a06c5b45650bdb42.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/2e1f03064fffbbc7.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/5cda7be008c3642e.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/668e3117fb1bed8b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e9f1a456646f7591.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/4d916e44f4d8db3f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d9d7e72d40401c56.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/bb4d353e27b368cc.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/dc172ffc84ef57ab.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c297ab947c042169.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/31f29dc59f66d2fa.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/48d0c23470a84211.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/5ce19b88e631e370.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/28c8df5a41a7d03c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/dbd6514047a37dae.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/2f2a8b7ec937af1b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e64b9df6189c05f4.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e736cd2729679c80.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/746d484df6c6c9d4.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/814967f848e80e17.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/fd14a59217c748f3.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/a18f598b06df8f47.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3d0237d98e0cb174.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d29537fc0dee5dd1.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3b7fe20fb8697d31.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/6feaccba5fad7a74.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/6f4cab6e839ddafd.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1b9733a39c879f14.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/a9890faa465b0cb8.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/16c7a2f3819b2ad3.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c3fec9aa3e2b164b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9b0d4eeb6b242e8e.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b7036fd4f2fb3348.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c881be1839ab2142.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f3f079185f037ee8.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/21486ae40da2584f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/60e31d63e496c849.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f66fd97b93f90beb.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d728d6dcb376037e.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/7760f84c57e58636.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/58c582a2cda87aa7.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/350e763011b3e7bb.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b761a0a7cff61265.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c981ff5483b86316.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e2a5d6d964d326a1.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d2a3e0efd8d2e5d2.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/64b8e93e595acf60.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c88a04c6d1ea372d.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/39f00ecf8f01c0d6.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/680895a1e399fe3a.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8df7c95e6f235df4.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/7274b0d062f7a084.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/ce5c0c82648b5c61.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d47ef0b59ceba236.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/73c4bfca5c66d600.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/94933bb211a7e66d.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9b002ca9a785909c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/4a694bd228b6a723.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9c9094c448768fce.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/448beb39200aefca.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/2fc96cca07af19b1.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/771b1a4d771acd52.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/227e846258f9ecd0.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/eb994007fd8fb2e1.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/aa7a144cc3ebad09.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/db5010d5eabbf5df.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f5c35e73ae587f22.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/124fa11eb0f1962f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1ee5b0218a8ff143.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/83c4fe587f07aa66.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e0c174ec4f1e893e.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/aa2d31b4ad5d7ecf.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/4430b3658fc9fe34.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/32eb42ef9af092f2.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c0c409ca78a17589.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/ce543a9ecc43b887.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/82c458c1102a2f7b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d1603d88ab98b188.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c731776ad2f7629a.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/7816effa6ec902cf.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/fd025690168feb3c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/473b1356f8efa61f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1f2cfec9407d7924.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/4d6db7998c9ea5f3.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/aa83f9cff51d5ec5.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/nodes/29.95d805732afba24b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/64fe038f1816b8db.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f1d1b73471d791f8.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1f960b963876bb87.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9453f998545ef08c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b0474f5c729f6cd0.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/a2ce9e5fa0e0a7ff.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/6ab7f450b19dd7da.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/e1cb7f1e5bb6f91f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/1db74813b6fe0770.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/aa10257ada4a3f36.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/303a956e3a910b14.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/52f7b9bf07b29f6a.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8aeb304fc21d1490.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/3bbe40c5bdc82c49.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8352f33d44d45638.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/44ead19d5edd00ec.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c958bdf46bc3371f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/a99000f307cfea25.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d9eba618a31275d3.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d783f078a8b486ae.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/ca14d85b8abb2c9f.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/2fbdeeb4c6309b1c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/46b7ff7e94f89762.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/f19444c8a0f343b3.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/de9160e1934a4e91.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/9fc188bd519bc157.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b6e38805e300f2c8.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/nodes/956.ca4d1999396298eb.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/a93d3f419db8592c.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/ae5758831b6d21d2.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/nodes/1.2804f50e0de2edec.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/d4158532a7cbc88b.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/c78c94bf9754f535.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/bbd14d076e00eb6a.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/8be4bd90af3dea81.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/6d307ddb4d8cd5ac.js" rel="modulepreload" fetchpriority="low">
+		<link href="/_app/immutable/chunks/b687319ea2fb9100.js" rel="modulepreload" fetchpriority="low">
+		<!--12qhfyh--><!--[-1--><!--]--> <!--[-1--><!--]--> <!--[-1--><!--]--> <!--[-1--><!--]--> <!--[-1--><!--]--> <!--[0--><meta name="description" content="Amp is a coding agent and development environment built for the frontier. Learn what Amp does, install it, and run your first agent."/><!--]--> <meta property="og:title" content="Introduction | Amp Docs"/> <!--[0--><meta property="og:description" content="Amp is a coding agent and development environment built for the frontier. Learn what Amp does, install it, and run your first agent."/><!--]--> <!--[0--><meta property="og:image" content="https://ampcode.com/og?_version=1&amp;title=Introduction&amp;groupTitle=Get+Started&amp;description=Amp+is+a+coding+agent+and+development+environment+built+for+the+frontier.+Learn+what+Amp+does%2C+install+it%2C+and+run+your+first+agent.&amp;label=Docs&amp;_template=docs&amp;sig=0419b3bf4467af06a0819623e889a1b6fc33b8ab87e2b89179ba5c200a822a83"/><meta name="twitter:image" content="https://ampcode.com/og?_version=1&amp;title=Introduction&amp;groupTitle=Get+Started&amp;description=Amp+is+a+coding+agent+and+development+environment+built+for+the+frontier.+Learn+what+Amp+does%2C+install+it%2C+and+run+your+first+agent.&amp;label=Docs&amp;_template=docs&amp;sig=0419b3bf4467af06a0819623e889a1b6fc33b8ab87e2b89179ba5c200a822a83"/><!--]--> <meta name="twitter:site" content="@ampcode"/> <link rel="alternate" type="application/rss+xml" title="Amp News RSS Feed" href="/news.rss"/> <link rel="alternate" type="application/rss+xml" title="Amp Notes RSS Feed" href="/notes.rss"/> <link rel="alternate" type="application/rss+xml" title="Raising an Agent Podcast" href="/podcast.rss"/> <link rel="dns-prefetch" href="https://static.ampcode.com"/> <!--[0--><link rel="preload" href="/fonts/TX-02-Variable.woff2" as="font" type="font/woff2" crossorigin="anonymous"/><!--]--><!----><!--173caho--><!--[0--><meta property="og:type" content="article"/><!--]--><!----><!--8e2efc--><link rel="canonical" href="https://ampcode.com/docs"/> <!--[0--><meta property="article:modified_time" content="2026-09-02"/><!--]--><!----><title>Introduction | Amp Docs</title>
+		<style>[data-sheet-drag-region]{touch-action:none}@media (pointer:coarse){[data-standard-dialog-close]>[data-slot=dialog-header]>[data-slot=dialog-title]{padding-right:2rem}}@media (prefers-reduced-motion:no-preference){[data-slot=dialog-content][data-mobile-bottom-sheet=true][data-state=open]:not([data-bottom-sheet-entered]){transform:translateY(100%)}[data-slot=dialog-content][data-mobile-bottom-sheet=true][data-state=open][data-bottom-sheet-entered]{animation:.385s cubic-bezier(.32,.72,0,1) svelte-1u36tz5-bottom-sheet-enter}[data-slot=dialog-content][data-mobile-bottom-sheet=true][data-state=closed]{animation:.24s cubic-bezier(.32,.72,0,1) both svelte-1u36tz5-bottom-sheet-exit}}@media (prefers-reduced-motion:no-preference) and (width<=767px){[data-slot=dialog-content][data-mobile-bottom-sheet=responsive][data-state=open]:not([data-bottom-sheet-entered]){transform:translateY(100%)}[data-slot=dialog-content][data-mobile-bottom-sheet=responsive][data-state=open][data-bottom-sheet-entered]{animation:.385s cubic-bezier(.32,.72,0,1) svelte-1u36tz5-bottom-sheet-enter}[data-slot=dialog-content][data-mobile-bottom-sheet=responsive][data-state=closed]{animation:.24s cubic-bezier(.32,.72,0,1) both svelte-1u36tz5-bottom-sheet-exit}}[data-slot=dialog-content][data-mobile-bottom-sheet][data-swipe-dismissed]{transform:translateY(100%);animation:none!important}[data-dialog-draggable] [data-dialog-drag-region]{cursor:default;touch-action:none}html[data-amp-mobile-keyboard=open] [data-mobile-bottom-sheet=true]{padding-bottom:0}@media (width<=767px){html[data-amp-mobile-keyboard=open] [data-mobile-bottom-sheet=responsive]{padding-bottom:0}}@keyframes svelte-1u36tz5-bottom-sheet-enter{0%{transform:translateY(100%)}}@keyframes svelte-1u36tz5-bottom-sheet-exit{to{transform:translateY(100%)}}@supports (-webkit-touch-callout:none){@media (width<=767px) and (pointer:coarse){[data-mobile-form-sheet] :is(input,textarea,select,[contenteditable]:not([contenteditable=false]),[data-textarea-mirror]){font-family:system-ui;font-size:max(1rem,16.1px)}[data-mobile-form-sheet] :is(textarea,[data-textarea-mirror]){line-height:1.375}}}
+
+[role=tooltip].svelte-821vpd{width:max-content;max-width:min(calc(100vw - 10px), var(--tooltip-max-width,450px));position:absolute;top:0;left:0}
+
+:where(.loader-indicator){vertical-align:-.125em;flex-shrink:0;justify-content:center;align-items:center;display:inline-flex}.loader-indicator.svelte-8n3amx{animation:none}.loader-animation-context.svelte-8n3amx{animation-name:none;animation-duration:1.2s;animation-play-state:running}.loader-dot.svelte-8n3amx{width:var(--loader-dot-size,62.5%);height:var(--loader-dot-size,62.5%);opacity:.55;will-change:opacity, transform;transform:scale(.76)}.loader-indicator-animated.svelte-8n3amx{animation-duration:1.2s;animation-play-state:running}.loader-animation-context.svelte-8n3amx .loader-indicator-animated:where(.svelte-8n3amx){animation-duration:inherit;animation-play-state:inherit}.loader-progress-ring.svelte-8n3amx{transition:stroke-dashoffset .3s}.loader-indicator-animated.svelte-8n3amx .animate-breathing-dot:where(.svelte-8n3amx){animation-duration:inherit;animation-play-state:inherit}@media (prefers-reduced-motion:reduce){.loader-indicator.svelte-8n3amx,.loader-indicator.svelte-8n3amx .loader-dot:where(.svelte-8n3amx){will-change:auto;animation:none}.loader-progress-ring.svelte-8n3amx{transition:none}}
+
+.docs-prompt{border-radius:.75rem;margin-block:1.5rem;position:relative;box-shadow:inset 0 0 0 1px light-dark(#5050371f,#f6fff512)}.docs-prompt+.docs-prompt{margin-block-start:.625rem}.docs-prompt-text{white-space:pre-wrap;overflow-wrap:anywhere;padding:.625rem 2.75rem .625rem .875rem;font-size:15px;line-height:1.5rem}.docs-prompt-thread{text-underline-offset:3px;margin:-.25rem .875rem .625rem;font-size:.8125rem;line-height:1.25rem;text-decoration-line:underline;display:inline-block}.docs-prompt-copy{width:1.75rem;height:1.75rem;color:inherit;opacity:.45;cursor:pointer;border-radius:.375rem;place-items:center;transition:opacity .1s,background-color .1s;display:grid;position:absolute;inset-block-start:.375rem;inset-inline-end:.375rem}.docs-prompt-copy:hover,.docs-prompt-copy:focus-visible,.docs-prompt-copy[data-copied]{opacity:1}.docs-prompt-copy:hover{background-color:color-mix(in oklab, currentColor 8%, transparent)}.docs-prompt-copy:focus-visible{outline-offset:1px;outline:1px solid}.docs-prompt-copy svg{width:1rem;height:1rem}.docs-prompt-copy[data-copied] .docs-prompt-copy-idle,.docs-prompt-copy:not([data-copied]) .docs-prompt-copy-done{display:none}
+
+.table-of-contents-link-label.svelte-10z98q0{--lens-stroke-color:currentColor;--lens-stroke-opacity:0}.table-of-contents-link-label.svelte-10z98q0:before{transition:opacity .15s}.table-of-contents-link.svelte-10z98q0:hover .table-of-contents-link-label:where(.svelte-10z98q0),.table-of-contents-link.is-active.svelte-10z98q0 .table-of-contents-link-label:where(.svelte-10z98q0){--lens-stroke-opacity:.8}@layer base{:where(.table-of-contents-link-label.svelte-10z98q0):before{box-sizing:border-box;border:0 solid var(--color-border,currentColor);margin:0;padding:0}}
+
+.install-cli-platform-tabs.svelte-m6up3s{container-type:inline-size}.platform-selector-select.svelte-m6up3s{display:none}@container (width<22rem){.platform-selector-header.svelte-m6up3s{flex-direction:column;align-items:flex-start;gap:.5rem}.platform-selector-tabs.svelte-m6up3s{display:none}.platform-selector-select.svelte-m6up3s{display:block}}
+
+/*! tailwindcss v4.3.3 | MIT License | https://tailwindcss.com */
+.docs-surface-toggle-body.svelte-680ztg img,.docs-surface-toggle-body.svelte-680ztg video,.docs-surface-toggle-body.svelte-680ztg .docs-media-stage{margin-top:calc(var(--spacing,.25rem) * 2);width:100%;margin-bottom:0}
+
+.tier-feature-list.svelte-uczfrn>.text-foreground{padding-left:1.25rem;position:relative}.tier-feature-list.svelte-uczfrn>.text-foreground:before{content:"✓";position:absolute;left:0}.pricing-card-marketing.svelte-uczfrn{background-color:color-mix(in srgb, var(--muted) 50%, var(--background))}html[data-amp-color-scheme=dark] .pricing-card-marketing.svelte-uczfrn{background-color:color-mix(in srgb, var(--muted-foreground) 5%, var(--background))}@media (prefers-color-scheme:dark){html[data-amp-color-scheme=system] .pricing-card-marketing.svelte-uczfrn{background-color:color-mix(in srgb, var(--muted-foreground) 5%, var(--background))}}.pricing-card.svelte-uczfrn{box-shadow:0 0 0 1px light-dark(#00000012,#ffffff1a),0 1px 2px light-dark(#0000000d,#0000),0 3px 8px light-dark(#0000000d,#0000)}@layer base{:where(.tier-feature-list.svelte-uczfrn)>:where(.text-foreground):before{box-sizing:border-box;border:0 solid var(--color-border,currentColor);margin:0;padding:0}}
+
+.slide-title.svelte-1kz7p3l,.slide-description.svelte-1kz7p3l,.example-image.svelte-1kz7p3l{margin-bottom:0}.slide-title.svelte-1kz7p3l{margin-top:0}
+</style>
+		<link href="/_app/immutable/assets/dialog-content.ac8c3447cd284fbc.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<link href="/_app/immutable/assets/root.e1c4cbbefec0b44e.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<link href="/_app/immutable/assets/loader.8e4d630672865114.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<link href="/_app/immutable/assets/0.8e68edec842cc0fe.css" rel="stylesheet">
+		<link href="/_app/immutable/assets/app.8b070b1fe2a0d6ce.css" rel="stylesheet">
+		<link href="/_app/immutable/assets/prompt-copy.bc19f2d5c9b59ce9.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<link href="/_app/immutable/assets/table-of-contents.6d52fe7d6a5d41dd.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<link href="/_app/immutable/assets/docs-layout.cdd7178151a2711d.css" rel="stylesheet">
+		<link href="/_app/immutable/assets/getting-started.8a590660a82782f4.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<link href="/_app/immutable/assets/plugins.67ac6cca5877efd8.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<link href="/_app/immutable/assets/tier-pricing-chart.f60042a29a9500d4.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<link href="/_app/immutable/assets/slack-integration.c9a0cbb4b648f628.css" rel="stylesheet" disabled media="(max-width: 0)">
+		<!-- The amp project's feedback widget, for staff on ampcode.com only; see
+		     lib/server/ampcode-feedback-widget.ts. -->
+		
+		<!-- Early thread-page bootstrap: runs synchronously during parse, before the transcript,
+		     on direct loads of /threads/T-… only. Inline with the per-request CSP nonce (see the
+		     install-prompt script above) rather than an external classic script, because a
+		     parser-blocking <script src> in <head> delays first paint by a full request that
+		     queues behind the page's module preloads. Client-side navigations never run this;
+		     the hydrated app owns the scroll position then. -->
+		<script nonce="dwCMJ/yKHSyZzcWVfiekAA==">
+			;(() => {
+				if (!/^\/threads\/T-/.test(location.pathname)) {
+					return
+				}
+
+				// Move server-rendered content parked outside its pane (a tab's view, the thread in a
+				// Space's thread pane) into the slot its component moves it to once hydrated, so
+				// every painted frame shows it in place. Keep in sync with
+				// lib/browser/ssr-parked-content.ts, which puts it back just before hydration.
+				const parked = new Map()
+				window.__ampSSRParked = parked
+				const placeParked = () => {
+					if (window.__ampSSRParkStopped) {
+						return
+					}
+					for (const element of document.querySelectorAll('[data-ssr-park-to]')) {
+						const key = element.getAttribute('data-ssr-park')
+						if (key === null || parked.has(key)) {
+							continue
+						}
+						const slot = document.querySelector(
+							'[data-ssr-park-slot="' +
+								CSS.escape(element.getAttribute('data-ssr-park-to')) +
+								'"]',
+						)
+						if (!slot) {
+							continue
+						}
+						const marker = document.createComment('')
+						element.replaceWith(marker)
+						slot.append(element)
+						parked.set(key, { element, marker })
+					}
+				}
+				// Created before the scroll placement's observer below, so it runs first and the
+				// moved transcripts are measured in their panes.
+				const parkObserver = new MutationObserver(placeParked)
+				parkObserver.observe(document.documentElement, { childList: true, subtree: true })
+				document.addEventListener(
+					'DOMContentLoaded',
+					() => {
+						placeParked()
+						parkObserver.disconnect()
+					},
+					{ once: true },
+				)
+
+				// #thread-page-scroll-behavior: place direct loads at the reopen position while the
+				// browser parses the transcript, so every painted frame is already there
+				// (#first-paint-at-the-right-place): the bottom when already read; otherwise the start
+				// of the last assistant message near the top, clamped to the bottom when the whole
+				// reply fits below it (#reopen-where-reader-left-off). Keep the context and clamp in
+				// sync with placeReopenPosition in thread-layout.svelte, which recomputes the same
+				// target after hydration and sets the pinning state (diverging deliberately when
+				// transcript file media below the reply's start is still loading, since the
+				// placeholder heights measured here are about to change). Transcript links (`?at=`)
+				// own the position (scrollToTranscriptLinkTargetWhenReady), so they skip the
+				// transcript placement and keep the transcript hidden until it scrolls to the target.
+				const transcriptLinkPending = new URLSearchParams(location.search).has('at')
+				if (transcriptLinkPending) {
+					document.documentElement.setAttribute('data-transcript-link-pending', '')
+				}
+				const CONTEXT_PX = 48
+				const PINNING_THRESHOLD_PX = 1
+				// The layout reads below can force an unstyled paint (FOUC) while render-blocking
+				// stylesheets are still loading. Wait for each pending stylesheet to load or error
+				// before measuring.
+				const failedStylesheetLinks = new WeakSet()
+				const onStylesheetSettled = (event) => {
+					const link = event.currentTarget
+					link.removeEventListener('load', onStylesheetSettled)
+					link.removeEventListener('error', onStylesheetSettled)
+					if (event.type === 'error') {
+						failedStylesheetLinks.add(link)
+					}
+					applyInitialScroll()
+				}
+				const deferInitialScrollForPendingStylesheets = () => {
+					const pending = Array.from(
+						document.querySelectorAll('link[rel~="stylesheet"]'),
+					).filter(
+						(link) => !link.disabled && !link.sheet && !failedStylesheetLinks.has(link),
+					)
+					for (const link of pending) {
+						link.addEventListener('load', onStylesheetSettled)
+						link.addEventListener('error', onStylesheetSettled)
+					}
+					return pending.length > 0
+				}
+				const scrollToBottom = (container) => {
+					// Give the content a whole-pixel height first, as scroll pinning does once it
+					// attaches pinned to the bottom (keep in sync with
+					// alignPinnedContentHeightToWholePixels in scroll-pinning/index.ts); otherwise
+					// its alignment margin moves every row by a fraction of a pixel at hydration.
+					const content = container.firstElementChild
+					if (
+						content instanceof HTMLElement &&
+						container.scrollHeight > container.clientHeight
+					) {
+						const zoom =
+							Number(document.documentElement.getAttribute('data-amp-page-zoom')) || 1
+						const height = content.getBoundingClientRect().height * zoom
+						const marginPx =
+							((Math.round((1 - (height - Math.floor(height))) * 64) / 64) % 1) / zoom
+						content.style.marginTop = marginPx === 0 ? '' : `${marginPx}px`
+					}
+					// scrollHeight/clientHeight are independently rounded integers. Let the browser
+					// clamp scrollHeight to the true, potentially fractional maximum instead of
+					// subtracting them.
+					container.scrollTop = container.scrollHeight
+				}
+				// True once the final placement has been applied. The stylesheet-settle callbacks
+				// above can fire long after the initial parse (SvelteKit appends route CSS links on
+				// client-side navigations, and any of them pending at a re-check keeps the chain
+				// alive), and a late re-application would clobber the position the hydrated app
+				// owns — e.g. yanking a restored reading position back to the bottom after navigating
+				// away and back.
+				let initialScrollDone = false
+				// Reveal the open thread's row in the sidebar's thread list (the row marked
+				// aria-current) once the app's markup is parsed and before the first paint, so the
+				// list does not paint at its top and then jump to the row when the hydrated sidebar
+				// reveals it. Keep the margin and math in sync with revealSidebarListItem and
+				// sidebarRevealScrollTop in routes/(app)/sidebar-reveal-row.ts, which then finds the
+				// row in place and leaves the list alone.
+				let sidebarRevealDone = false
+				const revealSidebarRow = () => {
+					if (sidebarRevealDone || !document.getElementById('amp-app-rendered')) {
+						return
+					}
+					sidebarRevealDone = true
+					const row = document.querySelector(
+						'[data-sidebar-thread-list-scroller] [data-sidebar-list-item][aria-current="page"]',
+					)
+					const scroller = row && row.closest('[data-sidebar-thread-list-scroller]')
+					if (!scroller || scroller.clientHeight === 0) {
+						return
+					}
+					const MARGIN_PX = 150
+					let rowTop = 0
+					for (
+						let element = row;
+						element instanceof HTMLElement && element !== scroller;
+						element = element.offsetParent
+					) {
+						rowTop += element.offsetTop
+					}
+					const rowHeight = row.offsetHeight
+					const scrollTop = scroller.scrollTop
+					const viewHeight = scroller.clientHeight
+					let wanted = scrollTop
+					if (rowHeight + 2 * MARGIN_PX > viewHeight) {
+						const inMiddleHalf =
+							rowTop >= scrollTop + viewHeight / 4 &&
+							rowTop + rowHeight <= scrollTop + (viewHeight * 3) / 4
+						if (!inMiddleHalf) {
+							wanted = rowTop + rowHeight / 2 - viewHeight / 2
+						}
+					} else if (rowTop - MARGIN_PX < scrollTop) {
+						wanted = rowTop - MARGIN_PX
+					} else if (rowTop + rowHeight + MARGIN_PX > scrollTop + viewHeight) {
+						wanted = rowTop + rowHeight + MARGIN_PX - viewHeight
+					}
+					scroller.scrollTop = Math.max(
+						0,
+						Math.min(wanted, scroller.scrollHeight - viewHeight),
+					)
+				}
+				const applyInitialScroll = () => {
+					if (initialScrollDone) {
+						return
+					}
+					if (deferInitialScrollForPendingStylesheets()) {
+						return
+					}
+					revealSidebarRow()
+					if (transcriptLinkPending) {
+						initialScrollDone = document.readyState !== 'loading'
+						return
+					}
+					// While parsing, keep re-placing as the transcript streams in so every painted
+					// frame is already at the target (#first-paint-at-the-right-place). Once parsing
+					// is over, this application is the last word from this script; hydration owns the
+					// position afterwards.
+					if (document.readyState !== 'loading') {
+						initialScrollDone = true
+					}
+					for (const container of document.querySelectorAll(
+						'[data-thread-transcript-initial-scroll]',
+					)) {
+						// 'assistant:<id>' targets the exact latest settled top-level assistant reply
+						// (thread-layout renders the ID); 'bottom' and '' (unread with nothing to
+						// anchor — a running or cancelled turn, or no assistant reply) open at the
+						// bottom.
+						const initialScroll = container.getAttribute(
+							'data-thread-transcript-initial-scroll',
+						)
+						if (!initialScroll || !initialScroll.startsWith('assistant:')) {
+							scrollToBottom(container)
+							continue
+						}
+						const messageID = initialScroll.slice('assistant:'.length)
+						const messageEl = container.querySelector(
+							'[data-transcript-message-role="assistant"][data-transcript-source-message-id="' +
+								CSS.escape(messageID) +
+								'"]',
+						)
+						// Anchor the enclosing entry-list row, matching latestAssistantReplyAnchorRow in
+						// thread-layout.svelte, so both load paths measure the same element.
+						const row =
+							messageEl && messageEl.closest('[data-transcript-entry-list] > *')
+						if (!row || !row.id || row.getBoundingClientRect().height <= 0) {
+							scrollToBottom(container)
+							continue
+						}
+						const maxScrollTop = Math.max(
+							0,
+							container.scrollHeight - container.clientHeight,
+						)
+						const rowTop =
+							row.getBoundingClientRect().top -
+							container.getBoundingClientRect().top +
+							container.scrollTop
+						const targetScrollTop = Math.min(
+							Math.max(0, rowTop - CONTEXT_PX),
+							maxScrollTop,
+						)
+						if (maxScrollTop - targetScrollTop <= PINNING_THRESHOLD_PX) {
+							scrollToBottom(container)
+							continue
+						}
+						container.scrollTop = targetScrollTop
+					}
+				}
+
+				const observer = new MutationObserver(applyInitialScroll)
+				observer.observe(document.documentElement, { childList: true, subtree: true })
+				document.addEventListener(
+					'DOMContentLoaded',
+					() => {
+						applyInitialScroll()
+						observer.disconnect()
+					},
+					{ once: true },
+				)
+			})()
+		</script>
+	</head>
+	<body
+		data-sveltekit-preload-data="hover"
+		data-amp-keymap-platform="linux"
+		
+	>
+		<div style="display: contents"><!--[--><!--[--><!--[0--><!--[--><!----> <!----> <!--[-1--><!--]--> <!--[-1--><!----><!--[--><!--[0--><!--[--><div class="docs-shell min-h-dvh bg-background text-foreground svelte-173caho" data-minimal-scrollbars=""><header class="sticky top-0 z-40 flex h-12 items-center border-b bg-background/95 backdrop-blur-sm"><div class="flex h-full w-auto shrink-0 items-center gap-3 px-4 md:px-6 md:w-[280px]"><!--[1--><!--[-1--><button class="ring-offset-background focus-visible:ring-ring inline-flex items-center justify-center gap-1 whitespace-nowrap font-medium focus-visible:outline-hidden focus-visible:ring-1 disabled:pointer-events-none disabled:opacity-50 data-[touch-pressed]:opacity-85 [&amp;_svg]:pointer-events-none [&amp;_svg]:stroke-[1.75px] [&amp;_svg]:shrink-0 select-none text-foreground/80 border border-transparent data-[default-ghost-icon-color]:[&amp;_svg:not([class*=&quot;text-&quot;])]:text-foreground data-[default-ghost-icon-color]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-80 pointer-fine:hover:bg-foreground/5 pointer-fine:hover:text-foreground data-[default-ghost-icon-color]:pointer-fine:hover:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 pointer-fine:active:bg-foreground/5 pointer-fine:active:text-foreground data-[default-ghost-icon-color]:pointer-fine:active:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 data-[touch-pressed]:bg-foreground/5 data-[touch-pressed]:text-foreground data-[default-ghost-icon-color]:data-[touch-pressed]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 data-[active=true]:bg-accent data-[active=true]:text-accent-foreground data-[default-ghost-icon-color]:data-[active=true]:[&amp;_svg:not([class*=&quot;text-&quot;])]:text-accent-foreground data-[default-ghost-icon-color]:data-[active=true]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 h-6.5 w-6.5 rounded-sm text-sm [&amp;_svg]:size-3.5 pointer-coarse:size-9 pointer-coarse:[&amp;_svg]:size-5 [&amp;_[data-loader]]:size-3.5 pointer-coarse:[&amp;_[data-loader]]:size-5 relative [&amp;_[data-loader]]:absolute [&amp;_[data-loader]]:inset-0 [&amp;_[data-loader]]:m-auto -ml-1 lg:hidden" type="button" data-default-ghost-icon-color="" aria-label="Open Documentation Navigation"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 5h16M4 12h16M4 19h16"></path></svg><!----> <!--[-1--><!--]--></button><!--]--><!--]--> <a href="/home" aria-label="Amp Home" class="flex items-center"><!--[-1--><svg class="h-5" viewBox="0 0 281 144" fill="currentColor" xmlns="http://www.w3.org/2000/svg"><path d="M236.014 20C260.431 20.0001 280.602 37.4115 280.603 64.7432C280.602 93.5337 260.065 114.166 233.52 114.166C224.158 114.166 215.639 112.422 208.63 108.49C202.886 105.27 198.203 100.605 194.919 94.3379L188.115 141.822L187.946 143.016H174.214L174.448 141.423L191.772 22.4941H205.372L203.937 31.3369C212.143 23.8608 223.2 20.0002 236.014 20ZM47.082 20.1543C56.4435 20.1543 65.0012 21.8991 72.0488 25.8486C77.8222 29.0831 82.5323 33.7713 85.8271 40.085L88.1201 23.6924L88.2861 22.4932H101.863L89.1611 110.633L88.9873 111.826H75.4092L76.7227 102.855C68.5854 110.456 57.3981 114.323 44.5889 114.323C20.1709 114.323 0.000167223 96.9087 0 69.5771C0.000149745 40.7854 20.54 20.1549 47.082 20.1543ZM116.234 110.636L116.061 111.827H102.485L115.351 23.6855L115.521 22.4941H129.083L116.234 110.636ZM140.673 110.636L140.499 111.827H126.924L139.789 23.6855L139.96 22.4941H153.521L140.673 110.636ZM177.958 22.4941L165.108 110.636L164.935 111.827H151.36L164.225 23.6855L164.396 22.4941H177.958ZM48.4854 31.9844C27.8638 31.985 14.0133 48.3799 14.0127 68.9521C14.0127 77.7907 16.8094 86.1771 22.3145 92.334C27.7973 98.4657 36.0631 102.493 47.2402 102.493C67.8534 102.493 81.7122 85.9487 81.7129 65.3682C81.7129 55.4076 78.2493 47.0792 72.4131 41.2441C66.5794 35.4088 58.2871 31.9844 48.4854 31.9844ZM233.362 31.8291C212.749 31.8297 198.89 48.3716 198.89 68.9521C198.89 78.9123 202.356 87.2403 208.189 93.0742C214.023 98.9107 222.315 102.336 232.116 102.336C252.738 102.335 266.589 85.9407 266.59 65.3682C266.59 56.5296 263.795 48.1424 258.29 41.9863C252.807 35.8551 244.542 31.8291 233.362 31.8291Z"></path></svg><!--]--><!----></a></div> <nav class="h-full items-center gap-1 text-sm md:flex hidden" aria-label="Main Navigation"><a href="/docs" class="flex h-full items-center border-b-2 px-3 docs-accent-border font-medium text-foreground svelte-173caho" aria-current="page">Docs</a> <a href="/chronicle" class="flex h-full items-center border-b-2 px-3 border-transparent text-muted-foreground hover:text-foreground svelte-173caho">Chronicle</a> <a href="/docs/using-amp" class="flex h-full items-center border-b-2 px-3 border-transparent text-muted-foreground hover:text-foreground svelte-173caho">Using Amp</a></nav> <div class="ml-auto flex shrink-0 items-center gap-2 px-4 lg:px-6"><!--[-1--><button class="ring-offset-background focus-visible:ring-ring inline-flex items-center justify-center gap-1 whitespace-nowrap font-medium focus-visible:outline-hidden focus-visible:ring-1 disabled:pointer-events-none disabled:opacity-50 data-[touch-pressed]:opacity-85 [&amp;_svg]:pointer-events-none [&amp;_svg]:stroke-[1.75px] [&amp;_svg]:shrink-0 select-none pointer-fine:hover:bg-foreground/5 pointer-fine:active:bg-foreground/5 data-[touch-pressed]:bg-foreground/5 border h-6.5 w-6.5 rounded-sm text-sm [&amp;_svg]:size-3.5 pointer-coarse:size-9 pointer-coarse:[&amp;_svg]:size-5 [&amp;_[data-loader]]:size-3.5 pointer-coarse:[&amp;_[data-loader]]:size-5 relative [&amp;_[data-loader]]:absolute [&amp;_[data-loader]]:inset-0 [&amp;_[data-loader]]:m-auto sm:hidden" type="button" aria-label="Search Docs"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="m21 21l-4.34-4.34"></path><circle cx="11" cy="11" r="8"></circle></g></svg><!----> <!--[-1--><!--]--></button><!--]--><!----> <!--[-1--><button class="ring-offset-background focus-visible:ring-ring items-center whitespace-nowrap rounded-sm font-medium focus-visible:outline-hidden focus-visible:ring-1 disabled:pointer-events-none disabled:opacity-50 data-[touch-pressed]:opacity-85 [&amp;_svg]:pointer-events-none [&amp;_svg]:size-4 [&amp;_svg]:stroke-[1.75px] [&amp;_svg]:shrink-0 [&amp;_[data-loader]]:size-4 select-none pointer-fine:hover:bg-foreground/5 pointer-fine:active:bg-foreground/5 data-[touch-pressed]:bg-foreground/5 border px-2.5 py-1 hidden w-44 justify-start gap-2 text-muted-foreground sm:flex" type="button"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="m21 21l-4.34-4.34"></path><circle cx="11" cy="11" r="8"></circle></g></svg><!----> <span class="flex-1 text-left font-normal">Search docs...</span> <!--[0--><span data-slot="kbd-key" class="inline-flex items-center gap-1 pointer-coarse:hidden p-px"><!--[--><!--[-1--><!--]--> <span class="inline-flex gap-1"><!--[--><kbd class="bg-transparent rounded-sm outline-none ring-1 ring-black/10 dark:ring-white/10 shadow-sm text-xs px-1 py-1 -my-0.5 text-muted-foreground" style="font-family:unset !important;"><!--[-1-->Ctrl+K<!--]--></kbd><!--]--></span><!--]--></span><!--]--><!----><!----> <!--[-1--><!--]--></button><!--]--><!----> <div class="hidden items-center sm:flex"><!--[-1--><!--[0--><a class="ring-offset-background focus-visible:ring-ring inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-sm font-medium focus-visible:outline-hidden focus-visible:ring-1 disabled:pointer-events-none disabled:opacity-50 data-[touch-pressed]:opacity-85 [&amp;_svg]:pointer-events-none [&amp;_svg]:size-4 [&amp;_svg]:stroke-[1.75px] [&amp;_svg]:shrink-0 [&amp;_[data-loader]]:size-4 select-none pointer-fine:hover:bg-foreground/5 pointer-fine:active:bg-foreground/5 data-[touch-pressed]:bg-foreground/5 border px-2.5 py-1" href="/auth/sign-in"><!---->Sign In<!----> <!--[-1--><!--]--></a><!--]--><!--]--></div></div></header> <!--[--><!--[-1--><!--]--><!----><!----><!--]--><!----> <!--[0--><!--[--><!--[--><!--[-1--><!--]--><!--]--><!----><!--]--><!----> <div class="lg:grid lg:grid-cols-[280px_minmax(0,1fr)]"><aside class="sticky top-12 hidden h-[calc(100dvh-3rem)] overflow-y-auto border-r lg:block"><nav aria-label="Documentation" class="space-y-8 px-6 py-7"><!--[--><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Get Started</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs" aria-current="page" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 font-medium text-foreground alchemy-glow inset-ring inset-ring-[light-dark(rgb(80_75_90/0.14),rgb(246_255_245/0.072))]"><span class="min-w-0 truncate">Introduction</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/model-selector" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Model Selector</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/models-and-subagents" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Models &amp; Subagents</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[0--><li><div class="relative"><a href="/docs/prompting" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 pr-9 text-foreground/85"><span class="min-w-0 truncate">Prompting</span> <!--[-1--><!--]--></a><!----> <button type="button" aria-label="Prompting Pages" aria-expanded="false" aria-controls="docs-children-prompting" class="absolute inset-y-0 -right-3 flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" aria-hidden="true" class="size-3.5 transition-transform"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></button></div> <!--[-1--><!--]--></li><!--]--><!--[-1--><li><a href="/docs/tools" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Tools</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/threads" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Threads</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[0--><li><div class="relative"><a href="/docs/projects" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 pr-9 text-foreground/85"><span class="min-w-0 truncate">Projects</span> <!--[-1--><!--]--></a><!----> <button type="button" aria-label="Projects Pages" aria-expanded="false" aria-controls="docs-children-projects" class="absolute inset-y-0 -right-3 flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" aria-hidden="true" class="size-3.5 transition-transform"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></button></div> <!--[-1--><!--]--></li><!--]--><!--[-1--><li><a href="/docs/spaces" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Spaces</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[0--><li><div class="relative"><a href="/docs/integrations" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 pr-9 text-foreground/85"><span class="min-w-0 truncate">Integrations</span> <!--[-1--><!--]--></a><!----> <button type="button" aria-label="Integrations Pages" aria-expanded="false" aria-controls="docs-children-integrations" class="absolute inset-y-0 -right-3 flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" aria-hidden="true" class="size-3.5 transition-transform"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></button></div> <!--[-1--><!--]--></li><!--]--><!--[-1--><li><a href="/docs/pricing" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Pricing</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Orbs</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs/orbs" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Overview</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/getting-started" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Getting Started</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/customizing" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Customizing Orbs</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/optimizing" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Optimizing Your Codebase</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/shipping" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Shipping Changes</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/sizes-and-costs" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Sizes &amp; Costs</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/handling-secrets" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Handling Secrets</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/files-and-attachments" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Files &amp; Attachments</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/portals" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Portals &amp; Desktop</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/mac" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">macOS Satellites</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/web-use" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Web Use</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/profiles" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Profiles</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/agent-to-agent" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Agent to Agent</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/orbs/automations" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Automations &amp; Webhooks</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[0--><li><div class="relative"><a href="/docs/orbs/self-hosted" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 pr-9 text-foreground/85"><span class="min-w-0 truncate">Self-Hosted</span> <!--[-1--><!--]--></a><!----> <button type="button" aria-label="Self-Hosted Pages" aria-expanded="false" aria-controls="docs-children-orbs-self-hosted" class="absolute inset-y-0 -right-3 flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" aria-hidden="true" class="size-3.5 transition-transform"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></button></div> <!--[-1--><!--]--></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Boxes</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs/boxes" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Overview</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Apps</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs/apps" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Overview</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/apps/mac" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">macOS</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/apps/ios" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">iPhone &amp; iPad</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/apps/android" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Android</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/apps/windows" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Windows</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/apps/linux" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Linux</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Puck</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs/puck" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Meet Puck</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/puck/slack-integration" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Slack Integration</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Collaborate</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs/collaborate/workspaces" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Workspaces</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/collaborate/multiplayer" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Multiplayer</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/collaborate/huddle" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Huddle</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Customize</h2> <ul class="space-y-0.5"><!--[--><!--[0--><li><div class="relative"><a href="/docs/customize/plugins" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 pr-9 text-foreground/85"><span class="min-w-0 truncate">Plugins</span> <!--[-1--><!--]--></a><!----> <button type="button" aria-label="Plugins Pages" aria-expanded="false" aria-controls="docs-children-customize-plugins" class="absolute inset-y-0 -right-3 flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" aria-hidden="true" class="size-3.5 transition-transform"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></button></div> <!--[-1--><!--]--></li><!--]--><!--[-1--><li><a href="/docs/customize/global-plugins-and-skills" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Global Plugins &amp; Skills</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/customize/skills" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Skills</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/customize/mcp" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">MCP</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/customize/agents-md" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">AGENTS.md</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/customize/model-routing" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Model Routing</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">CLI</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs/cli" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Getting Started</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/cli/keybindings" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Keybindings</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[0--><li><div class="relative"><a href="/docs/cli/execute-mode" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 pr-9 text-foreground/85"><span class="min-w-0 truncate">Execute Mode</span> <!--[-1--><!--]--></a><!----> <button type="button" aria-label="Execute Mode Pages" aria-expanded="false" aria-controls="docs-children-cli-execute-mode" class="absolute inset-y-0 -right-3 flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" aria-hidden="true" class="size-3.5 transition-transform"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></button></div> <!--[-1--><!--]--></li><!--]--><!--[-1--><li><a href="/docs/cli/clone" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Clone Repositories</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/cli/settings" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Configuration</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/cli/runners" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Runners</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/cli/remote-control" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Cross-Client Access</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Reference</h2> <ul class="space-y-0.5"><!--[--><!--[0--><li><div class="relative"><a href="/docs/sdk" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 pr-9 text-foreground/85"><span class="min-w-0 truncate">SDK</span> <!--[-1--><!--]--></a><!----> <button type="button" aria-label="SDK Pages" aria-expanded="false" aria-controls="docs-children-sdk" class="absolute inset-y-0 -right-3 flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" aria-hidden="true" class="size-3.5 transition-transform"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></button></div> <!--[-1--><!--]--></li><!--]--><!--[-1--><li><a href="/docs/plugin-api" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Plugin API</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/egress-ips" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Egress IPs</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[0--><li><a href="/api/external" class="-mx-3 flex items-center rounded-lg px-3 py-1 text-[15px] leading-5 text-foreground/85 hover:text-foreground">API</a></li><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Support</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs/support/getting-help" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Getting Help</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/support/reporting-bugs" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Bug Reports &amp; Diagnostics</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><section><h2 class="mb-2 text-xs font-medium tracking-wide text-muted-foreground">Enterprise</h2> <ul class="space-y-0.5"><!--[--><!--[-1--><li><a href="/docs/enterprise/mcp-registry-allowlist" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">MCP Registry Allowlist</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/enterprise/workspace-thread-visibility-controls" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Thread Visibility</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/enterprise/workspace-entitlements" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Workspace Entitlements</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/enterprise/allowed-models" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Allowed Models</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--[-1--><li><a href="/docs/enterprise/minimal-data-retention" class="flex items-center justify-between gap-2 rounded-lg py-1 text-[15px] leading-5 hover:text-foreground -mx-3 px-3 text-foreground/85"><span class="min-w-0 truncate">Minimal Data Retention</span> <!--[-1--><!--]--></a><!----></li><!--]--><!--]--> <!--[-1--><!--]--></ul></section><!--]--></nav><!----></aside> <main class="min-w-0"><div class="mx-auto grid max-w-[1020px] grid-cols-1 gap-12 px-6 pb-20 pt-8 xl:grid-cols-[minmax(0,704px)_216px]"><article class="docs-content min-w-0 svelte-173caho" data-docs-content=""><!--[0--><div class="not-prose mb-8 flex justify-end" data-docs-page-actions=""><div class="group/button-group inline-flex  [&amp;>*:first-child:not(:last-child):not(:has(+[role=separator]))]:rounded-r-none [&amp;>*:last-child:not(:first-child):not([role=separator]+*)]:rounded-l-none [&amp;>*:not(:first-child):not(:last-child):not([role=separator]):not([role=separator]+*):not(:has(+[role=separator]))]:rounded-none [&amp;>*:not(:first-child)]:-ml-px [&amp;>[role=separator]]:-ml-0.5 [&amp;>[role=separator]+*]:ml-0 [&amp;>*:focus-visible]:relative [&amp;>*:focus-visible]:z-10 overflow-hidden rounded-sm bg-background shadow-floating-control" role="group" aria-label="Page Markdown actions"><!--[-1--><button class="ring-offset-background focus-visible:ring-ring inline-flex items-center justify-center whitespace-nowrap font-medium focus-visible:outline-hidden focus-visible:ring-1 disabled:pointer-events-none disabled:opacity-50 data-[touch-pressed]:opacity-85 [&amp;_svg]:pointer-events-none [&amp;_svg]:size-4 [&amp;_svg]:stroke-[1.75px] [&amp;_svg]:shrink-0 [&amp;_[data-loader]]:size-4 select-none text-foreground/80 border-transparent data-[default-ghost-icon-color]:[&amp;_svg:not([class*=&quot;text-&quot;])]:text-foreground data-[default-ghost-icon-color]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-80 pointer-fine:hover:bg-foreground/5 pointer-fine:hover:text-foreground data-[default-ghost-icon-color]:pointer-fine:hover:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 pointer-fine:active:bg-foreground/5 pointer-fine:active:text-foreground data-[default-ghost-icon-color]:pointer-fine:active:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 data-[touch-pressed]:bg-foreground/5 data-[touch-pressed]:text-foreground data-[default-ghost-icon-color]:data-[touch-pressed]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 data-[active=true]:bg-accent data-[active=true]:text-accent-foreground data-[default-ghost-icon-color]:data-[active=true]:[&amp;_svg:not([class*=&quot;text-&quot;])]:text-accent-foreground data-[default-ghost-icon-color]:data-[active=true]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 py-1 h-7.5 gap-2 rounded-none border-0 px-3 focus-visible:ring-inset" type="button" data-default-ghost-icon-color=""><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></g></svg><!----> Copy Page<!----> <!--[-1--><!--]--></button><!--]--><!----> <div class="w-px shrink-0 self-stretch bg-border my-0 !ml-0 pointer-fine:group-hover/button-group:opacity-100" role="separator" aria-orientation="vertical"></div><!----> <!--[--><!--$s1--><!--[0--><!--[-1--><button class="ring-offset-background focus-visible:ring-ring inline-flex items-center justify-center gap-1 whitespace-nowrap font-medium focus-visible:outline-hidden focus-visible:ring-1 disabled:pointer-events-none disabled:opacity-50 data-[touch-pressed]:opacity-85 [&amp;_svg]:pointer-events-none [&amp;_svg]:size-4 [&amp;_svg]:stroke-[1.75px] [&amp;_svg]:shrink-0 [&amp;_[data-loader]]:size-4 select-none text-foreground/80 border-transparent data-[default-ghost-icon-color]:[&amp;_svg:not([class*=&quot;text-&quot;])]:text-foreground data-[default-ghost-icon-color]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-80 pointer-fine:hover:bg-foreground/5 pointer-fine:hover:text-foreground data-[default-ghost-icon-color]:pointer-fine:hover:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 pointer-fine:active:bg-foreground/5 pointer-fine:active:text-foreground data-[default-ghost-icon-color]:pointer-fine:active:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 data-[touch-pressed]:bg-foreground/5 data-[touch-pressed]:text-foreground data-[default-ghost-icon-color]:data-[touch-pressed]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 data-[active=true]:bg-accent data-[active=true]:text-accent-foreground data-[default-ghost-icon-color]:data-[active=true]:[&amp;_svg:not([class*=&quot;text-&quot;])]:text-accent-foreground data-[default-ghost-icon-color]:data-[active=true]:[&amp;_svg:not([class*=&quot;text-&quot;]):not([class*=&quot;opacity-&quot;])]:opacity-100 py-1 px-1.5 size-7.5 rounded-none border-0 focus-visible:ring-inset" type="button" data-default-ghost-icon-color="" aria-label="More page Markdown actions" id="bits-s1" aria-haspopup="menu" aria-expanded="false" data-state="closed" data-dropdown-menu-trigger=""><!----> <!--[0--><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" class="text-muted-foreground" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m6 9l6 6l6-6"></path></svg><!--]--></button><!--]--><!----><!--]--><!----><!----> <!--$s2--><!--[-1--><!--]--><!----><!----><!----><!----><!--]--><!----><!----></div><!----></div><!--]--> <!--[--><!--[-1--><!--[--><!--[--><h1>Introduction</h1> <p>Amp is a coding agent and development environment built for the frontier.</p> <ul><li><strong>Multi-Model:</strong> GPT-5.6, Claude Fable 5.2, fast models. Amp uses them all, for what each model is
+best at.</li> <li><strong>Orbs:</strong> Machines that Amp creates per thread, with your code, tools, and plugins already set
+up. Send a prompt, close your laptop, and the agent keeps working.</li> <li><strong>Everywhere:</strong> Start an orb from your iPhone, check on it from your Mac, and follow up in
+the TUI. The apps notify you when a thread is ready for your next message.</li> <li><strong>Opinionated:</strong> You’re always using the good parts of Amp. If we don’t use and love a feature,
+we kill it.</li> <li><strong>On the Frontier:</strong> Amp goes where the models take it. No backward compatibility, no legacy
+features.</li> <li><strong>Threads:</strong> You can save and share your interactions with Amp.</li></ul> <p><em>Want to go much deeper? Follow along on our <a href="/podcast">Raising an Agent podcast</a> and the <a href="/chronicle">Chronicle</a> time capsules where we share what we’re learning as we build Amp.</em></p> <video width="2560" height="1410" controls="" loop="" muted="" playsinline="" preload="metadata" data-autoplay-in-view="" aria-label="Interactive developer workspace with chat, files, terminal, and a live app preview" src="https://static.ampcode.com/docs/welcome-demo.mp4"></video> <h2 id="quickstart">Quickstart</h2> <ol class="not-prose !my-6 !list-none divide-y overflow-hidden rounded-xl border bg-background !p-0 shadow-sm"><!--[--><li class="!m-0 !p-0"><a href="/auth/sign-up" class="docs-unstyled-link group grid min-h-24 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 px-4 py-4 transition-colors hover:bg-foreground/3 sm:px-5"><span class="alchemy-glow flex size-11 shrink-0 items-center justify-center rounded-lg border font-mono text-base font-medium tabular-nums shadow-sm inset-ring inset-ring-[light-dark(rgb(80_75_90/0.14),rgb(246_255_245/0.072))]">1</span> <span class="min-w-0"><span class="flex flex-wrap items-center gap-2"><span class="font-medium tracking-tight text-foreground">Sign Up</span> <!--[-1--><!--]--></span> <span class="mt-1 block text-sm leading-5 text-muted-foreground">Create your account and sign in to Amp.</span></span> <svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" class="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></a></li><li class="!m-0 !p-0"><a href="/settings/model-routing?add=chatgpt" class="docs-unstyled-link group grid min-h-24 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 px-4 py-4 transition-colors hover:bg-foreground/3 sm:px-5"><span class="alchemy-glow flex size-11 shrink-0 items-center justify-center rounded-lg border font-mono text-base font-medium tabular-nums shadow-sm inset-ring inset-ring-[light-dark(rgb(80_75_90/0.14),rgb(246_255_245/0.072))]">2</span> <span class="min-w-0"><span class="flex flex-wrap items-center gap-2"><span class="font-medium tracking-tight text-foreground">Sign in with ChatGPT</span> <!--[0--><span class="rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">Optional</span><!--]--></span> <span class="mt-1 block text-sm leading-5 text-muted-foreground">Use your ChatGPT Plus or Pro subscription for OpenAI models in Amp.</span></span> <svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" class="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></a></li><li class="!m-0 !p-0"><a href="/projects?newProject=1" class="docs-unstyled-link group grid min-h-24 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 px-4 py-4 transition-colors hover:bg-foreground/3 sm:px-5"><span class="alchemy-glow flex size-11 shrink-0 items-center justify-center rounded-lg border font-mono text-base font-medium tabular-nums shadow-sm inset-ring inset-ring-[light-dark(rgb(80_75_90/0.14),rgb(246_255_245/0.072))]">3</span> <span class="min-w-0"><span class="flex flex-wrap items-center gap-2"><span class="font-medium tracking-tight text-foreground">Add Your Code</span> <!--[-1--><!--]--></span> <span class="mt-1 block text-sm leading-5 text-muted-foreground">Create a project from a Git repository, or start without one.</span></span> <svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" class="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></a></li><li class="!m-0 !p-0"><a href="/docs/orbs/getting-started" class="docs-unstyled-link group grid min-h-24 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 px-4 py-4 transition-colors hover:bg-foreground/3 sm:px-5"><span class="alchemy-glow flex size-11 shrink-0 items-center justify-center rounded-lg border font-mono text-base font-medium tabular-nums shadow-sm inset-ring inset-ring-[light-dark(rgb(80_75_90/0.14),rgb(246_255_245/0.072))]">4</span> <span class="min-w-0"><span class="flex flex-wrap items-center gap-2"><span class="font-medium tracking-tight text-foreground">Run an Agent in an Orb</span> <!--[-1--><!--]--></span> <span class="mt-1 block text-sm leading-5 text-muted-foreground">Give Amp a task in a fresh cloud environment with your project ready.</span></span> <svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" class="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></a></li><li class="!m-0 !p-0"><a href="/docs/apps" class="docs-unstyled-link group grid min-h-24 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 px-4 py-4 transition-colors hover:bg-foreground/3 sm:px-5"><span class="alchemy-glow flex size-11 shrink-0 items-center justify-center rounded-lg border font-mono text-base font-medium tabular-nums shadow-sm inset-ring inset-ring-[light-dark(rgb(80_75_90/0.14),rgb(246_255_245/0.072))]">5</span> <span class="min-w-0"><span class="flex flex-wrap items-center gap-2"><span class="font-medium tracking-tight text-foreground">Get the Amp Apps</span> <!--[-1--><!--]--></span> <span class="mt-1 block text-sm leading-5 text-muted-foreground">Install Amp on your Mac, Windows or Linux computer, iPhone, iPad, or Android phone to follow your agents anywhere.</span></span> <svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" class="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></a></li><li class="!m-0 !p-0"><a href="/docs/cli" class="docs-unstyled-link group grid min-h-24 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-4 px-4 py-4 transition-colors hover:bg-foreground/3 sm:px-5"><span class="alchemy-glow flex size-11 shrink-0 items-center justify-center rounded-lg border font-mono text-base font-medium tabular-nums shadow-sm inset-ring inset-ring-[light-dark(rgb(80_75_90/0.14),rgb(246_255_245/0.072))]">6</span> <span class="min-w-0"><span class="flex flex-wrap items-center gap-2"><span class="font-medium tracking-tight text-foreground">Use Amp on the CLI</span> <!--[-1--><!--]--></span> <span class="mt-1 block text-sm leading-5 text-muted-foreground">Install Amp and work with it from your terminal.</span></span> <svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" class="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></a></li><!--]--></ol><!----> <p>Prefer to watch first? The first episode of <em>Orbs from Zero</em> goes from a GitHub repository to an
+agent working in an orb:</p> <!--[0--><a href="/docs/using-amp/screencasts/orbs/get-started-in-orbs" class="docs-unstyled-link group my-6 flex flex-col overflow-hidden rounded-lg border bg-background transition-colors hover:bg-foreground/3 sm:flex-row"><div class="relative aspect-video w-full shrink-0 overflow-hidden bg-muted sm:w-44 sm:self-stretch"><img src="https://static.ampcode.com/docs/orbs-get-started-in-orbs-thumbnail-v2.jpg" alt="" class="docs-cover-image motion-safe:transition-transform motion-safe:duration-500 motion-safe:ease-out motion-safe:group-hover:scale-[1.04]" loading="lazy" decoding="async"/> <span class="absolute inset-0 flex items-center justify-center"><span class="flex size-8 items-center justify-center rounded-full bg-black/60 text-white"><svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"></path></svg><!----></span></span></div> <div class="flex min-w-0 flex-1 flex-col gap-1 px-3.5 py-3"><span class="text-xs text-muted-foreground tabular-nums">Screencast · Orbs from Zero · Episode 1 · 14:38</span> <span class="text-sm font-medium leading-5">Get Started in Orbs</span> <span class="line-clamp-2 text-[13px] leading-[18px] text-muted-foreground">Create a project from a GitHub repository, let Amp prepare it for orbs, and watch the first orb set up, run and snapshot the app.</span></div></a><!--]--><!----> <h2 id="explore">Explore</h2> <p>Amp is the same agent and the same threads everywhere. Pick where you want to work:</p> <ul><li><strong>Web.</strong> <a href="/">ampcode.com</a> needs no install. Start a thread, and Amp works in an <a href="/docs/orbs">orb</a>, a machine it creates for that thread.</li> <li><strong>Mac, Windows, Linux, iPhone, iPad, and Android.</strong> The <a href="/docs/apps">Amp apps</a> add
+notifications, dictation, and sharing from other apps.</li> <li><strong>Terminal.</strong> The <a href="/docs/cli">CLI</a> runs Amp on your own machine, in your editor’s terminal, or
+from scripts.</li></ul> <p>Then meet <a href="/docs/puck">Puck</a>, who launches and coordinates agents for you.</p><!--]--><!--]--><!--]--><!--]--><!----><!----> <nav class="mt-16 grid grid-cols-2 gap-4 border-t pt-6" aria-label="Page Navigation"><!--[-1--><!--]--> <!--[0--><a href="/docs/model-selector" class="docs-unstyled-link group col-start-2 rounded-md border p-4 text-right hover:bg-foreground/3"><span class="flex translate-x-2 items-center justify-end gap-0.5 text-xs text-muted-foreground">Next <svg viewBox="0 0 24 24" width="24" height="24" data-lucide-icon="" stroke-width="1.75" class="size-4"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m9 18l6-6l-6-6"></path></svg><!----></span> <span class="mt-1 block text-sm font-medium">Model Selector</span></a><!--]--></nav> <footer class="mt-10 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground [&amp;_a:hover]:text-foreground" data-docs-legal-footer=""><a class="docs-unstyled-link" href="/privacy-policy">Privacy Policy</a> <a class="docs-unstyled-link" href="/terms">Terms of Service</a> <!--[-1--><!--]--></footer><!----></article> <aside class="sticky top-20 hidden max-h-[calc(100dvh-6rem)] self-start overflow-y-auto xl:block"><!--[-1--><!--]--><!----></aside></div></main></div><!--]--></div><!--]--><!--]--><!--]--><!----><!----> <!----><!----><!--]--> <div class="sonner-container pointer-events-none fixed top-[max(0.875rem,var(--app-mobile-safe-area-inset-top,0px))] left-1/2 w-[calc(100%-2rem)] max-w-[32rem] -translate-x-1/2 z-100 flex flex-col items-center gap-2 svelte-a8z4tr" data-position="top-center"><!--[--><!--]--><!----></div> <div class="sonner-container pointer-events-none fixed z-100 flex flex-col gap-2 top-[max(0.875rem,var(--app-mobile-safe-area-inset-top,0px))] right-4 items-end svelte-a8z4tr" data-position="aside-top"><!--[--><!--]--><!----></div> <!--[--><!--]--><!----><!----><!----> <!--[-1--><!--]--><!----> <!--[--><!--[-1--><!--]--><!----><!----><!--]--><!----><!----> <!--[-1--><!--]--><!----> <div id="amp-app-rendered" hidden=""></div><!--]--><!--]--><!--]--><!----> <!--[-1--><!--]--><!--]-->
+			
+			<script nonce="dwCMJ/yKHSyZzcWVfiekAA==">
+				{
+					__sveltekit_9h31ks = {
+						base: "",
+						version: "1796024611918",
+						env: {PUBLIC_DEV_TUNNEL_HOSTS:void 0,PUBLIC_SLACK_APP_ID:"A09SJP9PVQU",PUBLIC_URL:void 0,PUBLIC_WEB_PUSH_VAPID_PUBLIC_KEY:"BA0BielWB9tDSsedAEuBPujSJr580MjArIQjpyjy_AsPcWQDMBhUCbZMvEjVTs9xoUul8FnE4HFQl3hIW_z9tBM"}
+					};
+
+					const element = document.currentScript.parentElement;
+
+					import("/_app/immutable/entry/start.2e8cc4006c8309c6.js").then(async (kit) => {
+						kit.init(__sveltekit_9h31ks);
+						const app = await import("/_app/immutable/entry/app.da9036b3b8778414.js");
+						kit.start(app, element, {
+							node_ids: [0, 29, 956],
+							data: [{type:"data",data:{colorScheme:"system",terminalTheme:"app",terminalPalette:"gruvbox",codeFont:{fontFamily:null,fontSize:null,lineHeight:null},textSize:"default",browserTraceparent:null,clientInfo:{secCHUA:void 0,secCHUAMobile:void 0,secCHUAPlatform:void 0,userAgent:"curl/8.22.0"},browserTracingGoogleCloudProject:null,browserTracingEnabled:false,clientErrorTelemetryEnabled:false,user:void 0,customBugReportURL:null,customBugReportLabel:null,userKeymap:{},userIsInternal:false,userWorkspace:null,dictationDisabledByWorkspace:false,threadDeletionRestrictedByWorkspace:false,viewerTimeZone:"UTC",forcedTraceId:void 0,portalDomain:"onamp.dev",attachmentOrigin:"https://ampcode.com",threadActorConfig:{baseURL:"https://default:pk_9tm4qz3zrMerdZXTlBRLRsmJIzSQIPH24meKBqiL6vVpscTvc4w1YPiBgymXf9Az@ampcode.com/actors",ampURL:"https://ampcode.com",poolName:"k8s"},sudoSession:null,viewState:{sidebarDesktopOpen:true,sidebarAwayForSpaceThread:false,sidebarThreadLayout:"multi-project",sidebarThreadSort:"last-activity",sidebarWidth:256,devmanOpen:false,devmanPanelState:{tab:"threads",selectedThread:"current",threadTab:"status"},notGenerallyAvailableRibbon:true,forceShipCelebration:false,showPWAInstallRibbonInDev:false,forceNativeAppSwitchNotice:false,devmanWidth:520,changesDiffLayout:"split",changesFilesSidebarHidden:false,fileViewerViewMode:"rendered",artifactFullWidth:false,fileTreeSidebarWidth:256,fileTreeSidebarHidden:false,spaceThreadsColumnWidth:288,spacesV2PaneWidth:null,spaceThreadsColumnHidden:false,spaceColumnShown:false,threadColorMode:"color-hash",threadWidth:"default",portalBookmarksVisible:true,collapsedSidebarGroups:[],pinnedSidebarProjects:[],expandedSidebarSubthreads:[],expandedSidebarSpaces:[],collapsedSidebarSubthreads:[],collapsedSidebarNestedSubthreads:[],expandedSpaceSubthreads:[],activityPrivateWorkspaceNoticeDismissed:false,feedDefaultStatus:"all",feedDefaultTime:"24h",feedDefaultSharing:"all",feedDefaultUser:null,feedDefaultProject:null,actorThreadsOnly:false,liveNowScope:"workspace",sidebarUnlabeledFilterHidden:false,sidebarHideRunningThreads:false,sidebarOnlyNeedsYouThreads:false,sidebarActiveWithin:"all",sidebarProjectFilter:null,sidebarAutomationFilter:null,macOSNotificationsCardShown:false,shipCelebration:true,alwaysShowMessageTimestamps:false,openViewLayout:"tabs"},sidebarExpansionsSynced:false,sidebarFiltersSynced:false,legacyViewStateImport:false,unsupportedNativeApp:null,nativeAppPlatform:null,nativeAppStorefront:null,webTracking:null,webAdPixels:null},uses:{dependencies:["data:userWorkspace"]}},{type:"data",data:{openGraphImage:"https://ampcode.com/og?_version=1&title=Introduction&groupTitle=Get+Started&description=Amp+is+a+coding+agent+and+development+environment+built+for+the+frontier.+Learn+what+Amp+does%2C+install+it%2C+and+run+your+first+agent.&label=Docs&_template=docs&sig=0419b3bf4467af06a0819623e889a1b6fc33b8ab87e2b89179ba5c200a822a83"},uses:{}},null],
+							form: null,
+							error: null
+						});
+					});
+
+					if ('serviceWorker' in navigator) {
+						const script_url = '/service-worker.js';
+						const policy = globalThis?.window?.trustedTypes?.createPolicy(
+							'sveltekit-trusted-url',
+							{ createScriptURL(url) { return url; } }
+						);
+						const sanitised = policy?.createScriptURL(script_url) ?? script_url;
+						addEventListener('load', function () {
+							navigator.serviceWorker.register(sanitised, { type: 'module' });
+						});
+					}
+				}
+			</script>
+		</div>
+		<!-- Keep this the last element in <body>. Layers appended to <body> (bits-ui portals
+		     such as menus and dialogs, toasts, drag previews) would otherwise toggle the app
+		     root's :last-child state, and WebKit then restyles the entire app subtree on every
+		     open and close (tens of ms on a long thread). With this stable tail element only
+		     the tail's state changes, which is free. -->
+		<div data-amp-body-tail hidden></div>
+	</body>
+</html>

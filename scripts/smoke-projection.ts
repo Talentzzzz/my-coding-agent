@@ -1,9 +1,9 @@
 // 行存储 smoke test：证明侧栏行存储（住在传输面的事件总线里）无需任何人在看就能回答"每个 session 正在做什么"，
-// 一行只有在关于它的东西变化时才移动，停在门口的 session 的冷行从快照标记上点亮（没有袋、
-// 没有 replay），以及新的信封类型描述了一条复用连接携带的帧。
+// 一行只有在关于它的东西变化时才移动，停在门口的 session 的冷行只说 idle、「继续」由账本尾部现算
+// （没有袋、没有 replay），以及新的信封类型描述了一条复用连接携带的帧。
 // 这里不接触任何模型，无需 provider key。
 // 运行：node scripts/smoke-projection.ts
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,14 +11,13 @@ import {
 	type Agent,
 	type SessionRow,
 	type Session,
-	type SessionRecord,
 	type ModelConfig,
 } from "@my-agent/domain";
-import { AgentFileStore, sessionRecordPath } from "@my-agent/infra";
+import { AgentFileStore } from "@my-agent/infra";
 import type { ClientFrame, ConnectionItem, ServerFrame, ServerMessage } from "@my-agent/domain";
-import { createSessionAgent, isBusyPhase } from "@my-agent/domain";
+import { createSessionAgent, isBusyPhase, resumableOf } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
-import { internalsOf, rowOf } from "./agent-internals.ts";
+import { internalsOf, messagesOf, rowOf } from "./agent-internals.ts";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-projection-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-projection--store-"));
@@ -110,7 +109,7 @@ try {
 	const spokenRow = await rowOf(agent, first);
 	check("a born session has a row", spokenRow !== undefined, String(spokenRow));
 	check("with the working directory as its cwd", spokenRow?.cwd === root, spokenRow?.cwd);
-	check("a row carries modifyTime, not only createTime", typeof spokenRow?.modifyTime === "number" && spokenRow.modifyTime > 0, String(spokenRow?.modifyTime));
+	check("a row carries the ledger's modification time", typeof spokenRow?.modifyTime === "number" && spokenRow.modifyTime > 0, String(spokenRow?.modifyTime));
 	check("and the title is the message the branch starts with", spokenRow?.title === "the conversation starts here", spokenRow?.title);
 	const groupsAtBirth = await agent.getSessionGroupList(root);
 	check(
@@ -225,7 +224,8 @@ try {
 	// 从它的 leaf fork 即可，无需再说什么。
 	const source = await agent.createAndPrompt(root, "the conversation being forked", undefined, SELECTION);
 	await settle();
-	const forked = agent.forkFrom(source, agent.snapshot(source).leafId);
+	// 位置就是快照的链尾（ADR-0112）：fork 点在当前叶子上时，最后一条消息就是它。
+	const forked = agent.forkFrom(source, messagesOf(agent.snapshot(source)).at(-1)?.id ?? null);
 	await agent.refreshRow(forked);
 	await until(() => sessionRowList.some((row) => row.id === forked));
 	const forkRow = await rowOf(agent, forked);
@@ -257,8 +257,8 @@ try {
 	agent.unsubscribe(watchOwner, afterStop);
 	// 退订的可观察面在 scripts/smoke-subscribe.ts 的帧断言里：这里不再问观看表是否清空。
 
-	process.stdout.write("a parked session's cold row lights up from the snapshot marker\n");
-	// 两个被驱动到门口然后停下的 session：袋停驻审批时就住在编排层的表里，问题悬在原地——这正是
+	process.stdout.write("a parked session's cold row stays idle; the ledger tail is what says continue\n");
+	// 一个被驱动到门口然后停下的 session：袋停驻审批时就住在编排层的表里，问题悬在原地——这正是
 	// end-restart 语义下会话留在门口的样子。门是每个 session 自己的选择，机器的设置与此无关。
 	const park = async (promptText: string): Promise<string> => {
 		const id = await agent.createAndPrompt(root, promptText, undefined, SELECTION);
@@ -268,44 +268,37 @@ try {
 			fakeAssistantMessage("done"),
 		]);
 		await agent.prompt(id, promptText);
-		if (agent.snapshot(id).pendingApprovals.length === 0) throw new Error("the session did not park, so the marker checks cannot run");
+		if (agent.snapshot(id).pendingApprovals.length === 0) throw new Error("the session did not park, so the tail checks cannot run");
 		return id;
 	};
 	const parkedId = await park("read the notes");
-	const strippedId = await park("read the notes too");
-	const statePathOf = (id: string): string => {
-		const jsonl = store.locate(id);
-		if (jsonl === undefined) throw new Error(`no session file for ${id}`);
-		return sessionRecordPath(jsonl);
-	};
-	// 兼容情形：没有该字段的快照——一个旧文件，或被手工剥掉的标记——读作不可继续，即使
-	// ledger 仍持有那个悬着的调用。
-	const strippedState = JSON.parse(await readFile(statePathOf(strippedId), "utf8")) as SessionRecord;
-	check("precondition: the second parked snapshot carries the resumable marker", strippedState.resumable === true, JSON.stringify(strippedState));
-	delete strippedState.resumable;
-	delete strippedState.pendingApproval;
-	await writeFile(statePathOf(strippedId), `${JSON.stringify(strippedState, null, "\t")}\n`, "utf8");
 
-	// 一个全新的编排层：它的表随进程而空——这正是重启的样子——停在门口的行的 `resumable` 只能
-	// 来自快照的标记；审批只属于活进程，冷行一律 idle（ADR-0070）。
+	// 一个全新的编排层：它的表随进程而空——这正是重启的样子。冷行一律 idle（审批与「可继续」都
+	// 不属于行，ADR-0113：行只说阶段）；可继续由窗口从消息尾部用同一个 `resumableOf` 现算。
 	const cold = createSessionAgent({ modelPort: fake.modelPort, agentRepository: store });
 	const coldRows = await cold.getSessionRowList(root);
 	const coldParked = coldRows.find((row) => row.id === parkedId);
 	check("the parked session's cold row is idle", coldParked?.phase === "idle", JSON.stringify(coldParked));
-	check("and offers continue", coldParked?.resumable === true, JSON.stringify(coldParked));
-	const coldStripped = coldRows.find((row) => row.id === strippedId);
-	check("a snapshot without the field reads as not resumable", coldStripped?.phase === "idle" && coldStripped?.resumable !== true, JSON.stringify(coldStripped));
+	check(
+		"and the ledger tail is what offers continue",
+		resumableOf(messagesOf(cold.snapshot(parkedId))) === true,
+		JSON.stringify(cold.snapshot(parkedId).phase),
+	);
 
-	// 重命名闭包：一个没有 host、停在门口的 session 被改名，刷新重新发布探针行——标记必须在
-	// 重读中存活，否则「可继续」会在一次改名时熄灭。
+	// 重命名闭包：一个没有 host、停在门口的 session 被改名，刷新重新发布探针行——尾部的事实必须
+	// 在重读中存活，否则「继续」会在一次改名时熄灭。
 	agent.setTitle(parkedId, "parked and renamed");
 	await cold.refreshRow(parkedId);
 	const renamed = await rowOf(cold, parkedId);
 	check("the rename reached the cold row", renamed?.title === "parked and renamed", JSON.stringify(renamed));
-	check("and the continue marker stayed", renamed?.resumable === true, JSON.stringify(renamed));
+	check(
+		"and the tail still offers continue",
+		resumableOf(messagesOf(cold.snapshot(parkedId))) === true,
+		JSON.stringify(cold.snapshot(parkedId).phase),
+	);
 
 	process.stdout.write("the envelope types describe a multiplexed connection\n");
-	const serverMessage: ServerMessage = { type: "status", usage: { ...EMPTY_USAGE, contextWindow: 100 }, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [], resumable: false };
+	const serverMessage: ServerMessage = { type: "status", usage: { ...EMPTY_USAGE, contextWindow: 100 }, phase: "running", queued: [], retryAttempt: 0, pendingApprovals: [] };
 	const onAStream: ServerFrame = { streamId: "session-a", item: serverMessage };
 	const connectionItem: ConnectionItem = { type: "heartbeat", everyMs: 5_000 };
 	const onTheConnection: ServerFrame = { streamId: null, item: connectionItem };
@@ -331,7 +324,7 @@ try {
 	agent.unsubscribeGlobal(listenOwner);
 	await cold.closeAll();
 	await agent.closeAll();
-	check("nothing is left running", [first, second, parkedId, strippedId].every((id) => !internalsOf(agent).isRunning(id)));
+	check("nothing is left running", [first, second, parkedId].every((id) => !internalsOf(agent).isRunning(id)));
 } finally {
 	// session 住在 agent home 之下、按工作目录路径作键，所以只删临时目录不够：没有这一步，
 	// 每次运行都会留下一个孤儿目录。

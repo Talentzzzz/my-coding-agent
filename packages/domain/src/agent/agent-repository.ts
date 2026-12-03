@@ -9,15 +9,12 @@
 // 全部形状都住根 types.ts（2026-11-24 起 agent 包的限界上下文只有那一份：子包的 types.ts 已并入）
 // ——端口说的是会话的语言，从它取用；`SessionLedgerView` 与 session 行/分支族现在同住那里。
 import type {
-	BranchGraph,
-	Message,
 	ProjectInstructionFile,
-	SessionAppendResult,
-	SessionHistory,
-	SessionLedgerView,
+	SessionEntry,
+	SessionEntryReceipt,
 	SessionRecord,
+	SessionRecordPatch,
 	Skill,
-	Usage,
 } from "./types.ts";
 
 /**
@@ -61,15 +58,25 @@ export class InvalidDirectoryError extends Error {
 	}
 }
 
-// ── 会话文件对的那一半（分层重构 spec §4.1；ADR-0035 起改说会话的语言）──唯一消费者是编排层自己的
+// ── 会话文件对的那一半（分层重构 spec §4.1；ADR-0106 起端口只搬行）──唯一消费者是编排层自己的
 // 会话服务（SessionManager）。同步/异步划分保今天：袋式写路径同步（引擎轮次中同步追加），发现半
 // 与 remove 异步。
 //
-// **缝的形状（ADR-0035）**：六种 entry 行、树与投影是 infra 的私有实现——domain 在边界上只见
-// 「会话视图 + 记录动词」。读一面 `load` 收会话视图（配置之外的 messages + 对齐的 id/戳 + leaf +
-// usage 事实），写一面是记录动词（`appendMessage` / `recordXxx` / `moveLeaf` / `forkLedger`），除
-// 追加快据外一律返回重投影后的视图——domain 用它整体替换袋的对齐数组，不存在两份投影逻辑互为
-// 镜像。施加半（截短/清空/切口/摘要标签）只有一个家（infra）；决策半（哪些该收缩）留守 domain。
+// **缝的形状（ADR-0106，反转了 ADR-0035 的两半）**：行词汇（{@link SessionEntry} 族）、树与施加半
+// （投影/分支/截短/清空/切口）都是 domain 的词汇，住同包的 session/。端口在边界上只见「JSONL 的行
+// 流 + 文件对机械」：读两面（`load` 交回全部行、`readEntries` 哑读全部行）、写两面（`appendEntry` /
+// `createSessionPair` 各搬行），返回的收据只说行 id 与这一行是否落在已有孩子的父行下。投影、分支图、
+// 历史分页、叶子移动都不在端口上——它们是行的纯函数；袋只持叶子的那条链（ADR-0106），所以树与历史
+// 读 `readEntries`，不读袋。
+//
+// **出生是端口的事（ADR-0111）。** 域不再持「是否落盘」「文件是否已存在」的字段，也不再在每次追加上
+// 声明诞生意图：`beginSession` 登记一个新 id，文件在端口认定该诞生的时候创建。域只交 id、行与当前
+// 快照，其余是实现的自由。
+//
+// **会话的地址只在实现里（ADR-0110）。** domain 只知道 id：它不拼路径、不持目录、不知道文件叫什么、
+// 放在哪个目录。文件对的命名与布局是实现的私有知识（infra 的扁平 store：`<storeDir>/<id>.jsonl` 装
+// *说过什么*，同 stem 的 `<id>.json` 装*是什么*），换一种存储（数据库、对象存储、不同的命名规则）只
+// 换实现，端口与全部调用方一字不动。
 //
 // **hold 契约三条**（ADR-0023 的簿记住 infra 后，进闸出闸变成端口方法的原子性承诺；domain 连闸的
 // 存在都不知道，只见拒绝与错误种类）：
@@ -81,12 +88,8 @@ export class InvalidDirectoryError extends Error {
 // 3. **load 的副作用**：load 是一次可能删除文件的读取——打不开的配对先 prune 再抛；编排层接受这个
 //    事实但不依赖其细节。
 //
-// 文件对布局契约：store 是**扁平**目录，id 就是地址——`<storeDir>/<id>.jsonl` 装*说过什么*，
-// `<storeDir>/<id>.json` 装*是什么*（诞生的提交标记，最后写）。诞生命名（`createSession` /
-// `forkFrom` 的目标半）由此在 session 子包内以 `join(storeDir, `${id}.jsonl`)` 拼出，infra 的
-// `sessionPath` 实现同一规则——两侧同源，改布局先改这份契约。
-// 会话行的盘上形状（`SessionRecord`）自 2026-11-22 类型归拢起住根 types.ts；行词汇（六种 kind）自
-// ADR-0035 起是 infra 的私有实现，domain 一概不认识。
+// 会话行的盘上形状（`SessionRecord`）自 2026-11-22 类型归拢起住根 types.ts；账本的行词汇自
+// ADR-0106 起也住那里（ADR-0035 曾把它下沉 infra）。
 
 /**
  * domain 对存储的唯一端口。一个端口读写不分（读的一半也是写的同伴——配对、提交标记、prune 都属于
@@ -95,147 +98,98 @@ export class InvalidDirectoryError extends Error {
  * `AgentFileStore` 类直接实现这一个接口；hold 闸住它的内部。
  */
 export interface AgentRepository {
-	// ── 会话文件对（ADR-0008 的两个文件就是会话本身）──
-	/**
-	 * 存放会话文件对的扁平目录，绝对路径。
-	 *
-	 * 布局契约的声明半：诞生命名与 fork 的写目标由此拼出（`join(storeDir, `${id}.jsonl`)`），实现
-	 * 侧以同一规则定位既有会话（`locate`）。目录按需创建——第一次诞生写入时由实现负责，构造时不建。
-	 */
-	readonly storeDir: string;
-
-	/** 一个 session id 指名的那条 `.jsonl` 流路径——一次存在性检查，不是一次搜索；没有配对的名字回答 `undefined`。 */
-	locate(id: string): string | undefined;
+	// ── 会话文件对（ADR-0008 的两个文件就是会话本身）──每个方法只收 id：文件在哪、叫什么、怎么配对
+	// 是实现的布局知识（ADR-0110），domain 不传路径也不问路径。
+	/** 这个 id 是否指名一个盘上的会话——一次存在性检查，不是一次搜索。 */
+	hasSession(id: string): boolean;
 
 	/** 这个会话的删除是否正跨着闸（ADR-0023 的 `closing` 在场那一拍）：读作「没有这个会话」。 */
 	isDeleting(id: string): boolean;
 
 	/**
-	 * 把一个会话的两个文件重放成会话视图：配对检查、版本拒绝、打不开的配对先 prune（契约 #2/#3）。
+	 * 把一个会话的两个文件重放成它的行流：配对检查、版本拒绝、打不开的配对先 prune（契约 #2/#3）。
 	 *
-	 * 路径可指两半中的任何一个——手里拿着 `.json` 的调用方传它，流在同一 stem 上找到。返回快照
-	 * （袋的设置半）与视图（袋的消息半）——两者由同一次读取裁决，`fill` 的原样继任。
-	 *
-	 * `at` 把叶子放在一个指定位置上读（不写盘）：`id` 是目标行，null 即「第一条之前」（空视图）；
-	 * `descend` 让实现从该行走到它子树最新的 tip。这是 `getBranchTip` 的问法——目标未知以
-	 * `Entry <id> not found` 拒绝（在 prune 的 `UnknownSessionError` 包裹之外抛出，两种失败可区分）。
+	 * 返回快照（袋的设置半）与**全部行**（文件序、原样）——两者由同一次读取裁决。行之后怎么投影、
+	 * 叶子在哪里、usage 怎么折，都是 domain 的事（ADR-0106：端口不认识行的语义）。
 	 */
-	load(
-		absPath: string,
-		at?: { id: string | null; descend?: boolean },
-	): { record: SessionRecord; view: SessionLedgerView };
+	load(id: string): { record: SessionRecord; entries: SessionEntry[] };
+
+	/**
+	 * 哑读一个会话账本的全部行：不 prune、不配对裁决、不投影（ADR-0106）。
+	 *
+	 * fork 的源半用它——今天 fork 不 prune，复用它会是行为变化；它只回答「这个会话有哪些行」，
+	 * 缺席或空文件回答空数组而不是抛错，由调用方决定空源意味着什么。
+	 */
+	readEntries(id: string): SessionEntry[];
 
 	/** `.json` 快照读半（不 prune、不进闸——读不拿锁）：身份与当前选择。打不开以普通错误拒绝，调用方决定怎么读它。 */
-	readSnapshot(absPath: string): SessionRecord;
+	readSnapshot(id: string): SessionRecord;
 
-	/** 整体重写 `.json` 快照（同目录 temp + rename——读者要么看到旧要么看到新，绝不看到撕裂的）。 */
-	writeSnapshot(absJsonl: string, sessionRecord: SessionRecord): void;
+	/**
+	 * 登记一个新会话：id 从此属于本次调用，文件由实现按自己的时机创建（ADR-0111）。
+	 *
+	 * 这是域**唯一**一句关于出生的话——它刚造出这个 id，所以不必问任何文件是否存在。实现拿它当
+	 * 「这个 id 是新的」的凭据：随后到达的写入可以创建文件，而一个从未 begin 过、盘上又没有配对的
+	 * id 的写入读作「没有这个会话」（复活守卫）。快照是登记那一刻的值，未诞生前的选择变更由随后的
+	 * `patchSnapshot` 覆盖它。
+	 */
+	beginSession(id: string, sessionRecord: SessionRecord): void;
+
+	/**
+	 * 给 `.json` 快照打一个补丁：实现读旧 record、把补丁的键合进去、原子写回（ADR-0113）。
+	 *
+	 * 这是域唯一的快照写动词。它的意义是**只陈述变动的键**：改名不必重述模型与档位，换模型不必重述
+	 * 模式指针，未知键（更年轻构建写下的）原样留在盘上。合出来的值与旧值相同时不写文件。`mode: null`
+	 * 是唯一删除写法——回到内置「默认」。对一个已登记、还没诞生的 session，合并结果更新登记值、
+	 * 文件不动（诞生写入带上它）；对未登记且盘上也没有配对的 id，以 {@link UnknownSessionError} 拒绝。
+	 *
+	 * 返回合并后的整份 record，调用方不必再读一次。
+	 */
+	patchSnapshot(id: string, patch: SessionRecordPatch): SessionRecord;
 
 	/** 删除一个 id 指名的会话：闸罩全程，先删提交标记、后删流；未知 id 以 {@link UnknownSessionError} 拒绝。 */
 	remove(id: string): Promise<void>;
 
 	/**
-	 * store 的发现冷半：readdir + 按 stem 配对 + 清除打不开的一切（未配对半边、版本不对、空流）。
-	 * 缺失或读不了的目录回答空表。
+	 * store 的发现冷半：扫描 + 配对 + 清除打不开的一切（未配对半边、版本不对、空流）。
+	 * 缺失或读不了的目录回答空表。行只带 id 与快照——路径是实现的内部形状。
 	 */
-	getSessionPairList(): Promise<{ absJsonl: string; record: SessionRecord }[]>;
+	getSessionPairList(): Promise<{ id: string; record: SessionRecord }[]>;
 
 	/**
-	 * 追加一条消息行，并让配对在它该诞生的地方诞生（**唯一诞生者**）。
+	 * 追加一行账本；配对在它该诞生的地方诞生（**唯一诞生者**，ADR-0111）。
 	 *
-	 * `request.birth` 是调用方袋上的事实（`fileCreated` 的反面）：只有它为 true 且配对缺席时才
-	 * 建对——先写行后写快照（提交标记最后写）——半途夭折的诞生留下未配对的半边，由 store 扫描
-	 * 清除。`request.record` 只在诞生那一拍被写上快照，所以诞生之前做出的选择得以存活。配对缺席而
-	 * 调用方记得自己已诞生过（一次删除完成后的陈旧袋），是复活守卫的相遇点：以
-	 * {@link UnknownSessionError} 拒绝，读作「没有这个会话」——没有这道复核，一次追加会把文件对
-	 * 造回来，被删的会话无声诈尸成半个会话。其余情况单行追加；叶子就是当前 recorded 的位置——
-	 * 追加在它之下、推进到新行。
+	 * 实现按自己的知识决定这一拍的形状，调用方只说「把这一行记在 `id` 名下」：
 	 *
-	 * **写侧**：行 JSON 的 `timestamp` 原样采用**消息体自己的** `timestamp`
-	 * （`new Date(message.timestamp).toISOString()`），实现不再生成自己的时刻，盘上一行只有一个时间。
-	 * 前提是消息自带一个**有限**的 `timestamp`——非有限值（`NaN` / `Infinity`）会让 `toISOString()`
-	 * 抛 `RangeError`，写盘以它拒绝。行的其余形状（`id` / `parentId` / 消息体）一个字节不变。
+	 * - 配对已在：单行追加。`parentId` 由实现按文件的 recorded 叶子补上，调用方交来的那一份只是候选。
+	 * - 配对缺席、但 id 经 `beginSession` 登记过：这一行若是 user / assistant / system 的**消息行**，
+	 *   就是诞生的一拍——建对（先写行后写快照，提交标记最后写；半途夭折的半边由 store 扫描清除），
+	 *   快照取**登记值**（出生值由 `beginSession` 回答，此后的选择经 `patchSnapshot` 留下）。别的种类
+	 *   不建对，文件不动，收据照常回答（调用方的袋照常推进）。
+	 * - 配对缺席、也没有登记：复活守卫的相遇点——以 {@link UnknownSessionError} 拒绝，读作「没有这个
+	 *   会话」。没有这道复核，一次陈旧追加会把文件对造回来，被删的会话无声诈尸成半个会话。一次删除
+	 *   完成后的陈旧袋走的正是这一条。
 	 *
-	 * **读侧**（`load` / `projectView`）：消息行原样交出消息体，时间就是消息自己的 `timestamp`；压缩
-	 * 摘要与懒加载指示这两类状态行没有消息体可依，取**那一行**自己的 `timestamp`。这是全仓唯一保留
-	 * 「读行时间」的地方。`usage` / 截短 / 清空 / leaf 这些记录动词从不投影成消息，它们的行时间只
-	 * 属于行自己，读侧不需要它。
-	 *
-	 * 行 id 默认取 `request.id`（domain 的候选）；与文件里任何一行撞车时 infra 重发自己的——
-	 * **收据 id 为准**，调用方的袋以收据更新。`branched` 在追加前按当前叶子已有的孩子数（含 leaf
-	 * 记录）裁决。
+	 * 行 id 默认取 `entry.id`（domain 的候选）；与文件里任何一行撞车时 infra 重发自己的——
+	 * **收据 id 为准**，调用方的袋以收据更新。`branched` 也在收据上（ADR-0106）：判据是「父行在文件里
+	 * 已有孩子（含 leaf 行）」，而这一问只有在闸内重读文件时才成立——袋只持叶子的那条链，看不出叶子
+	 * 在文件里已有孩子。没有文件可读的那一拍（诞生）答 `false`。
 	 */
-	appendMessage(
-		absJsonl: string,
-		message: Message,
-		request: { id: string; record: SessionRecord; birth: boolean },
-	): SessionAppendResult;
+	appendEntry(id: string, entry: SessionEntry): SessionEntryReceipt;
 
 	/**
-	 * 记录一个压缩检查点：`firstKeptId` 之前的一切被 `summary` 替换。`firstKeptId` 为 null 表示不
-	 * 保留任何更早的条目，检查点自指。返回重投影后的视图——切口已在其中，袋整体替换。
-	 */
-	recordCompaction(
-		absJsonl: string,
-		record: { summary: string; firstKeptId: string | null; tokensBefore: number; usage?: Usage },
-	): SessionLedgerView;
-
-	/** 记录 tool call 参数被截短：指名的行保住文件里的位置，在视图里失去参数的重正文。返回重投影后的视图。 */
-	recordTrimmedArgs(absJsonl: string, record: { ids: readonly string[]; tokensBefore: number }): SessionLedgerView;
-
-	/** 记录 tool result 被清空：指名的行保住文件里的位置，在视图里失去正文。返回重投影后的视图。 */
-	recordClearedResults(absJsonl: string, record: { ids: readonly string[]; tokensBefore: number }): SessionLedgerView;
-
-	/** 记录不拥有消息行的模型开销，归因于 `operation`。零 usage 的记录由调用方自行跳过。返回重投影后的视图。 */
-	recordUsage(absJsonl: string, record: { operation: string; model: string; usage: Usage }): SessionLedgerView;
-
-	/**
-	 * 把叶子移到 `id`（null 即「第一条之前」），位置真的改变时写一条 leaf 记录——记录以它所离开的
-	 * 叶子为孩子，不推进叶子；树位置说的是追加发生在哪，叶子说的是对话去了哪。`descend` 让实现从
-	 * `id` 走到它子树最新的 tip（回退的手势一半：落到一条工作线的尽头）。已在位置不写。
+	 * 把给定的一批行写成一对新文件（`wx`、快照最后写）——fork 的写目标半。
 	 *
-	 * 目标未知以 `Entry <id> not found` 拒绝；返回重投影后的视图（`leafId` 是移动后的位置）。
+	 * 行原样写入，保留源写入的 id 与 parent 链接；调用方拼好的快照随之落盘。行从哪来、为什么是这
+	 * 一批、新会话叫什么 id，是调用方（domain 的 fork）的事；文件放在哪儿是实现的。
 	 */
-	moveLeaf(absJsonl: string, id: string | null, descend?: boolean): SessionLedgerView;
+	createSessionPair(id: string, entries: readonly SessionEntry[], sessionRecord: SessionRecord): void;
 
 	/**
-	 * 历史分页的一页：`before` 行的祖先链上、**严格在它之前**的消息行，按链序旧→新取最靠近
-	 * `before` 的 `limit` 条（{@link SessionHistory}）。
-	 *
-	 * 这是**原始链**读法，与 `load` 的投影视图不同：压缩切口、清空的 tool result、截短的参数都不
-	 * 施加——每条消息按文件里写下的原样交付，切口之前的历史也照常到达。翻页的游标就是
-	 * `before`（上一页最早一条的行 id），它自己落在哪条链上，页就沿哪条链走——分支由游标携带，
-	 * 不需要单独指名。`hasMore` 说明朝链根方向还有没有更多消息。
-	 *
-	 * `before` 未指名任何行以 `Entry <id> not found` 拒绝（与 `moveLeaf` 同一措辞）；消息与 id
-	 * 逐位对齐，每一项都是真实行 id——原始历史里没有投影才有的 null 位。
+	 * 账本流自己的文件修改时间，毫秒——侧栏冷行的活动时间就取它（与资源管理器同一问法，不读内容）。
+	 * 文件此刻不存在时以原错误拒绝，调用方决定怎么读它。
 	 */
-	loadHistoryPage(
-		absJsonl: string,
-		options: { before: string; limit: number },
-	): SessionHistory;
-
-	/**
-	 * 日志的分支图（{@link BranchGraph}）：主 list 是活跃链（`leafId` 定位）上的 user 消息，
-	 * `branches` 是离开它的每条路，挂载点指名主链或另一条分支上的节点。遍及**每一条**行而不只是
-	 * 活跃链的——树是对话的属性，不是叶子当前位置的属性：挪动 leaf 不改变图的形状，只改变哪条路
-	 * 平铺成主 list。一个孩子只有当消息经它可达时才算延续；assistant 与状态行被折叠进边里。
-	 */
-	branchGraph(absJsonl: string): BranchGraph;
-
-	/**
-	 * 把源的分支（`atId` 结尾的链，null 即整份日志）复制成一个写在 `target` 的新会话：被复制的行
-	 * 保留源写入的 id 与 parent 链接，快照用调用方拼好的 `state`。源半是哑读（不走 prune 编排——
-	 * 今天 fork 不 prune）；空源与未知 id 的两条报错文案由实现拼出（它自己读源的快照）。两文件在
-	 * 返回前同步写完、快照最后写。
-	 */
-	forkLedger(source: string, target: string, atId: string | null, sessionRecord: SessionRecord): void;
-
-	/**
-	 * 账本流（`.jsonl`）自己的文件修改时间，毫秒——侧栏冷行的活动时间就取它（与资源管理器同一
-	 * 问法，不读内容）。文件此刻不存在时以原错误拒绝，调用方决定怎么读它。
-	 */
-	mtimeOf(absJsonl: string): number;
+	mtimeOf(id: string): number;
 
 	// ── home JSON 文件族（分层重构 spec §4.2）──三个设置簇同形：会话簇（`sessions.json`，两条队列
 	// 的全局默认模式）、模型簇（`models.json` 的行 + 默认模型 + retry，ADR-0028 修正）与工具簇
@@ -286,15 +240,6 @@ export interface AgentRepository {
 	 * 文件不在、不是普通文件、超过懒加载的单文件字节上限或正文为空时回答 `undefined`；内容已 trim。
 	 */
 	readInstruction(absPath: string): Promise<string | undefined>;
-
-	/**
-	 * 写一行懒加载的项目指示记录（账本的第七种行），返回重投影后的视图。
-	 *
-	 * `absPath` 是去重键，`text` 是已经带好 `<system-reminder>` 外框的正文——外框由 domain 的
-	 * `InstructionsManager.instructionAt` 拼好，实现不认识那个标签，只把 `text` 变成一条没有行 id 的
-	 * user 消息。行挂在当前叶子之下并推进叶子，与其余状态行同形；投影之后它落在触发它的工具结果之后。
-	 */
-	recordInstructionLoaded(absJsonl: string, record: { absPath: string; text: string }): SessionLedgerView;
 
 	// ── skill 的收集（ADR-0042）──两级作用域（全局住 home、项目级沿工作目录向上），位置约定与
 	// 文件名住 `skill/manager.ts` 的约定常量，实现按那两行拼路径。返回的是**已按名字去重**的表——同名时

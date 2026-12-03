@@ -5,6 +5,10 @@
 取代：[ADR-0013](0013-table-holds-live-half-only.md) 的第三条驻留理由（「没有未落盘的袋」，见文末修订）
 取代者：无
 
+注记（2026-12-02）：本篇的 `fileAbsPathOf` 由
+[0110](0110-session-address-belongs-to-the-implementation.md) 换成 `hasSession(id): boolean`——
+「未出生的袋按 id 找不到」这条读法不变，只是不再交出一个路径。
+
 ## 背景
 
 「会话随第一条消息才落盘」（[ADR-0008](0008-session-two-file-format.md)）在服务端留下了一个中间态：

@@ -18,9 +18,9 @@ import { Router } from "@my-agent/trigger";
 import { createServer } from "@my-agent/trigger";
 import { createFakeTransport, fakeAssistantMessage, type FakeTransport } from "./fake-transport.ts";
 import { connect, until, type WireClient } from "./wire/client.ts";
-import type { Agent, SessionPhase, SessionRow, SessionSnapshot, ModelConfig } from "@my-agent/domain";
+import type { Agent, SessionRow, SessionSnapshot, ModelConfig } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
-import { internalsOf } from "./agent-internals.ts";
+import { internalsOf, messagesOf } from "./agent-internals.ts";
 
 let failures = 0;
 
@@ -48,16 +48,8 @@ async function prompt(base: string, sessionId: string, text: string): Promise<nu
 	return (await request(base, "POST", `/api/sessions/${encodeURIComponent(sessionId)}/messages`, { text })).status;
 }
 
-/** 这些检查会读的快照部分。 */
-interface ReadSession {
-	id: string;
-	leafId: string | null;
-	phase: SessionPhase;
-	messages: { id?: string }[];
-	branchGraph: { main: unknown[]; branches: unknown[] };
-}
-
-async function readSession(agent: Agent, sessionId: string): Promise<ReadSession | undefined> {
+/** 这些检查要读的快照：冷读的整份会话状态（`messages` 由 `messagesOf` 现折）。 */
+async function readSession(agent: Agent, sessionId: string): Promise<SessionSnapshot | undefined> {
 	return agent.snapshotOf(sessionId);
 }
 
@@ -312,8 +304,8 @@ try {
 	);
 	check(
 		"and it says what the session looks like now, not what it looked like before",
-		fresh !== undefined && stored !== undefined && fresh.session.messages.length === stored.messages.length,
-		`baseline=${fresh?.session.messages.length} stored=${stored?.messages.length}`,
+		fresh !== undefined && stored !== undefined && messagesOf(fresh.session).length === messagesOf(stored).length,
+		`baseline=${fresh === undefined ? "none" : messagesOf(fresh.session).length} stored=${stored === undefined ? "none" : messagesOf(stored).length}`,
 	);
 
 	// ---------------------------------------------------------------------------------------------
@@ -329,7 +321,7 @@ try {
 	check("it settled", await settleRun(rig.agent, laneId));
 
 	const before = await readSession(rig.agent, laneId);
-	const branchEntry = before?.messages.find((message) => typeof message.id === "string")?.id;
+	const branchEntry = before === undefined ? undefined : messagesOf(before).find((message) => typeof message.id === "string")?.id;
 	check("the session has a message entry to branch at", branchEntry !== undefined);
 	if (branchEntry !== undefined && before !== undefined) {
 		const baselinesAt = baselinesOn(wireClient, laneId);
@@ -345,7 +337,12 @@ try {
 			grew && baselinesOn(wireClient, laneId) === baselinesAt + 1,
 			`${baselinesAt} -> ${baselinesOn(wireClient, laneId)}`,
 		);
-		check("and the move is inside it", changed?.session.leafId === branchEntry, JSON.stringify(changed?.session.leafId));
+		// 位置不再由事件自己带着（ADR-0112）：落点就是这份新快照的链尾。
+		check(
+			"and the move is inside it",
+			changed !== undefined && messagesOf(changed.session).at(-1)?.id === branchEntry,
+			JSON.stringify(changed === undefined ? undefined : messagesOf(changed.session).at(-1)?.id),
+		);
 	}
 
 	// 这条车道在会话没有被谁「使用着」的情况下继续活着——观看从来不是簿记，这是新契约值得写下

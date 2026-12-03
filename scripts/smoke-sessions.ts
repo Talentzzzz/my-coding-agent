@@ -18,6 +18,7 @@ import {
 	createSessionAgent,
 	createToolManager,
 	fillSession,
+	leafIdOf,
 	ModelManager,
 	openAgent,
 	readSessionSnapshot,
@@ -27,8 +28,8 @@ import {
 	type SessionSnapshot,
 	type Session,
 } from "@my-agent/domain";
-import { AgentFileStore, setRemoveGate } from "@my-agent/infra";
-import { internalsOf } from "./agent-internals.ts";
+import { AgentFileStore, sessionTranscriptPath, setRemoveGate } from "@my-agent/infra";
+import { internalsOf, messagesOf } from "./agent-internals.ts";
 // removeGate 测试缝随 hold 闸迁 infra（ADR-0023 修订），从 @my-agent/infra 取——同一句包名 import
 // 在 Windows 上解析出大小写不同的盘符 URL 也不会造出第二个模块实例（infra 的缝挂实现自己的表上）。
 
@@ -39,6 +40,11 @@ const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-sessions-store-"));
 const settingsDefaults = new AgentFileStore({ home: join(root, "agent-home-defaults"), storeDir: storeRoot });
 /** The ledger's operations are the service's methods, so a script holds one to call them on. */
 const store = new SessionManager({ agentRepository: settingsDefaults });
+/**
+ * 一个袋此刻的会话视图：消息、usage、标题回落都由 `entries` 与 `leafId` 现算（ADR-0106），
+ * 袋上不再有第二份，所以脚本每次要用就现取一份。
+ */
+const viewOf = (session: Session) => store.viewOf(session);
 let failures = 0;
 
 function check(label: string, condition: boolean, detail = ""): void {
@@ -102,15 +108,15 @@ function ids(entries: readonly (string | null | undefined)[]): string {
 
 /** The entry ids riding on a session's messages, in branch order. */
 function entryIdsOf(session: Session): (string | undefined)[] {
-	return session.messages.map((message) => message.id);
+	return viewOf(session).messages.map((message) => message.id);
 }
 
 /** The messages of a session's current branch, which is what a provider would be sent. */
-function messagesOf(session: Session): Message[] {
-	return session.messages;
+function branchMessagesOf(session: Session): Message[] {
+	return viewOf(session).messages;
 }
 
-/** The ledger's raw lines, in file order — row-level facts are read off the JSONL itself (ADR-0035). */
+/** The ledger's raw lines, in file order — row-level facts are read off the JSONL itself (ADR-0106). */
 function ledgerLines(jsonlPath: string): { id: string; parentId: string | null; type: string }[] {
 	return readFileSync(jsonlPath, "utf8")
 		.split("\n")
@@ -118,11 +124,9 @@ function ledgerLines(jsonlPath: string): { id: string; parentId: string | null; 
 		.map((line) => JSON.parse(line) as { id: string; parentId: string | null; type: string });
 }
 
-/** Replay the stored file for a session id, the way a later process would. */
+/** Replay the stored session for an id, the way a later process would. */
 function openFile(id: string): Session {
-	const path = store.getSessionFilePathById(id);
-	if (path === undefined) throw new Error(`no session file for ${id}`);
-	return fillSession(path, settingsDefaults);
+	return fillSession(id, settingsDefaults);
 }
 
 /** The snapshot path of a session: same stem as the `.jsonl` stream, `.json` for the `.json` file. */
@@ -166,9 +170,10 @@ function bagOf(agent: Agent, id: string): Session {
 
 /** The id of a session's first user entry — the birth message's entry under ADR-0021. */
 function birthEntryId(session: Session): string {
-	const index = session.messages.findIndex((message) => message.role === "user");
+	const messages = viewOf(session).messages;
+	const index = messages.findIndex((message) => message.role === "user");
 	if (index < 0) throw new Error("no user entry in the ledger");
-	return session.messages[index]?.id ?? "";
+	return messages[index]?.id ?? "";
 }
 
 /** Poll until `ready` holds, and report whether it did, so no test guesses at a reap's timing. */
@@ -277,7 +282,7 @@ try {
 	process.stdout.write("the JSONL file is what survives\n");
 	check(
 		"and it still carries the session",
-		JSON.stringify(agent.snapshot(landing).messages).includes("survives the reap"),
+		JSON.stringify(messagesOf(agent.snapshot(landing))).includes("survives the reap"),
 	);
 	await agent.closeAll();
 
@@ -289,7 +294,7 @@ try {
 	// the birth message's own entry is the one the fork below hangs from, and everything after it is
 	// seeded the ordinary way.
 	const parentId = await agent.createAndPrompt(root, "first", undefined, BIRTH_SELECTION);
-	const parentFile = agent.fileAbsPathOf(parentId) ?? "";
+	const parentFile = sessionTranscriptPath(parentId, storeRoot);
 	const entryOne = birthEntryId(bagOf(agent, parentId));
 	sessionsOf(agent).appendMessage(bagOf(agent, parentId), userMessage("second"));
 
@@ -297,16 +302,18 @@ try {
 	// Read the file the fork wrote, before a session opens over it and records its own model.
 	const forkedFile = openFile(forkedId);
 	const parentBag = bagOf(agent, parentId);
-	// The branch the fork copied, as the bag answers it: the prefix through the fork point (ADR-0035
-	// 之后树导航住 infra，分支的前缀由对齐的消息行 id 作答)。
-	const branchPrefix = parentBag.messages
-		.slice(0, parentBag.messages.findIndex((message) => message.id === entryOne) + 1)
+	// The branch the fork copied, as the bag answers it: the prefix through the fork point (ADR-0106
+	// 之后树导航住 domain 的 session/branch.ts，分支的前缀由视图的消息行 id 作答）。
+	const parentMessages = viewOf(parentBag).messages;
+	const systemEntryId = parentMessages[0]?.role === "system" ? parentMessages[0]?.id : undefined;
+	const branchPrefix = parentMessages
+		.slice(0, parentMessages.findIndex((message) => message.id === entryOne) + 1)
 		.map((message) => message.id);
 	check("the fork is a new session id", forkedId !== parentId, `${forkedId} vs ${parentId}`);
 	check(
 		"it holds the prefix through that message",
-		messagesOf(forkedFile).length === 1 && JSON.stringify(messagesOf(forkedFile)).includes("first"),
-		`${messagesOf(forkedFile).length} messages`,
+		branchMessagesOf(forkedFile).length === 2 && JSON.stringify(branchMessagesOf(forkedFile)).includes("first"),
+		`${branchMessagesOf(forkedFile).length} messages`,
 	);
 	check(
 		"with the same entry ids",
@@ -315,10 +322,10 @@ try {
 	);
 	check(
 		"and the message entry ids line up",
-		JSON.stringify(entryIdsOf(forkedFile)) === JSON.stringify([entryOne]),
+		JSON.stringify(entryIdsOf(forkedFile)) === JSON.stringify([systemEntryId, entryOne]),
 		JSON.stringify(entryIdsOf(forkedFile)),
 	);
-	check("its leaf is that entry's id", forkedFile.leafId === entryOne, String(forkedFile.leafId));
+	check("its leaf is that entry's id", leafIdOf(forkedFile) === entryOne, String(leafIdOf(forkedFile)));
 	check(
 		"the source keeps the entries the fork did not take",
 		ledgerLines(parentFile).filter((line) => line.parentId === entryOne).length === 1,
@@ -326,51 +333,52 @@ try {
 	);
 
 	process.stdout.write("forking without an entry copies the whole log\n");
-	const whole = fillSession(store.forkFrom(parentFile, null).sessionFileAbsPath, settingsDefaults);
+	const wholeId = store.forkFrom(parentId, null);
+	const whole = fillSession(wholeId, settingsDefaults);
 	check("every entry came with it", ids(entryIdsOf(whole)) === ids(entryIdsOf(parentBag)));
-	check("and the session matches", messagesOf(whole).length === messagesOf(bagOf(agent, parentId)).length);
-	check("its leaf is the source's leaf", whole.leafId === bagOf(agent, parentId).leafId);
+	check("and the session matches", branchMessagesOf(whole).length === branchMessagesOf(bagOf(agent, parentId)).length);
+	check("its leaf is the source's leaf", leafIdOf(whole) === leafIdOf(bagOf(agent, parentId)));
 
 	process.stdout.write("forking leaves the source alone\n");
 	const before = await readFile(parentFile, "utf8");
-	const leafBefore = bagOf(agent, parentId).leafId;
+	const leafBefore = leafIdOf(bagOf(agent, parentId));
 	const secondFork = openFile(agent.forkFrom(parentId, entryOne));
-	check("the source keeps its own leaf", bagOf(agent, parentId).leafId === leafBefore);
+	check("the source keeps its own leaf", leafIdOf(bagOf(agent, parentId)) === leafBefore);
 	check("its file is byte-identical afterwards", (await readFile(parentFile, "utf8")) === before);
 	check("nothing was assembled by any of the forks", !internalsOf(agent).hasSessionState(parentId), String(internalsOf(agent).hasSessionState(parentId)));
 
 	process.stdout.write("a fork and its parent run side by side\n");
-	const forkBefore = JSON.stringify(messagesOf(bagOf(agent, forkedId)));
-	const forkLeaf = bagOf(agent, forkedId).leafId;
+	const forkBefore = JSON.stringify(branchMessagesOf(bagOf(agent, forkedId)));
+	const forkLeaf = leafIdOf(bagOf(agent, forkedId));
 	sessionsOf(agent).appendMessage(bagOf(agent, parentId), userMessage("only the parent"));
 	check(
 		"appending to the parent leaves the fork's session alone",
-		JSON.stringify(messagesOf(bagOf(agent, forkedId))) === forkBefore,
+		JSON.stringify(branchMessagesOf(bagOf(agent, forkedId))) === forkBefore,
 	);
-	check("and the fork's leaf did not move", bagOf(agent, forkedId).leafId === forkLeaf);
-	const parentBefore = JSON.stringify(messagesOf(bagOf(agent, parentId)));
+	check("and the fork's leaf did not move", leafIdOf(bagOf(agent, forkedId)) === forkLeaf);
+	const parentBefore = JSON.stringify(branchMessagesOf(bagOf(agent, parentId)));
 	sessionsOf(agent).appendMessage(bagOf(agent, forkedId), userMessage("only the fork"));
 	check(
 		"appending to the fork leaves the parent's session alone",
-		JSON.stringify(messagesOf(bagOf(agent, parentId))) === parentBefore,
+		JSON.stringify(branchMessagesOf(bagOf(agent, parentId))) === parentBefore,
 	);
 
 	process.stdout.write("reopening a fork restores its state\n");
-	const leafAtClose = bagOf(agent, forkedId).leafId;
-	const messagesAtClose = messagesOf(bagOf(agent, forkedId)).length;
+	const leafAtClose = leafIdOf(bagOf(agent, forkedId));
+	const messagesAtClose = branchMessagesOf(bagOf(agent, forkedId)).length;
 	const reread = openFile(forkedId);
-	check("and the same leaf", reread.leafId === leafAtClose, `${reread.leafId} vs ${leafAtClose}`);
+	check("and the same leaf", leafIdOf(reread) === leafAtClose, `${leafIdOf(reread)} vs ${leafAtClose}`);
 	// Counted before the release: the drop takes the bag with it, so what the file kept is compared
 	// against what the session had when it was still held.
-	check("with the messages it had", messagesOf(reread).length === messagesAtClose, `${messagesOf(reread).length} vs ${messagesAtClose}`);
+	check("with the messages it had", branchMessagesOf(reread).length === messagesAtClose, `${branchMessagesOf(reread).length} vs ${messagesAtClose}`);
 
 	process.stdout.write("forking a session nobody is watching\n");
 	const onDisk = openFile(forkedId);
-	const cold = agent.forkFrom(forkedId, onDisk.leafId);
+	const cold = agent.forkFrom(forkedId, leafIdOf(onDisk));
 	check("an on-disk session forks too", cold !== forkedId && cold !== parentId, cold);
 	check("it is not running until someone holds it", !internalsOf(agent).hasSessionState(cold), String(internalsOf(agent).hasSessionState(cold)));
 	const coldFile = openFile(cold);
-	check("its branch ends where it was told to", coldFile.leafId === onDisk.leafId);
+	check("its branch ends where it was told to", leafIdOf(coldFile) === leafIdOf(onDisk));
 	check("the other fork is a session of its own", secondFork.sessionId !== forkedId && secondFork.sessionId !== cold);
 
 	process.stdout.write("a listing treats a fork like any session\n");
@@ -424,7 +432,7 @@ try {
 	// that changes nothing leaving the file exactly as it was.
 	{
 		const metaId = await agent.createAndPrompt(root, "重写的会话", undefined, BIRTH_SELECTION);
-		const jsonlPath = bagOf(agent, metaId).sessionFileAbsPath!;
+		const jsonlPath = sessionTranscriptPath(metaId, storeRoot);
 		const jsonPath = snapshotPathOf(jsonlPath);
 		const logBefore = await readFile(jsonlPath, "utf8");
 		check("the snapshot sits beside the stream it commits", existsSync(jsonPath));
@@ -462,7 +470,7 @@ try {
 
 		// The restore seam: a reopen is fillSession, and the recorded answers come back whole — the
 		// same parts the snapshot path a window reads is built from.
-		const restored = fillSession(jsonlPath, settingsDefaults);
+		const restored = fillSession(metaId, settingsDefaults);
 		check(
 			"a reopen restores the model and level",
 			JSON.stringify(store.getRecordedSettings(restored)) ===
@@ -480,8 +488,9 @@ try {
 		// replay could restore.
 		const carryId = agent.forkFrom(metaId, null);
 		const carryFile = openFile(carryId);
-		const carryJson = snapshotPathOf(carryFile.sessionFileAbsPath!);
-		check("a fork is two files on disk", existsSync(carryJson) && existsSync(carryFile.sessionFileAbsPath!));
+		const carryJsonl = sessionTranscriptPath(carryId, storeRoot);
+		const carryJson = snapshotPathOf(carryJsonl);
+		check("a fork is two files on disk", existsSync(carryJson) && existsSync(carryJsonl));
 		const carryState = store.getState(carryFile);
 		check(
 			"the fork's snapshot carries the source's current values",
@@ -497,7 +506,7 @@ try {
 	process.stdout.write("an unknown id fails instead of quietly starting one\n");
 	// hold 的存在性校验随簿记退场（票 03）：id 是否有所指现在是 Manager 的地址解析。facade 的
 	// 窄读对无所指的 id 回答「没有」——不拼装、不出生。
-	check("an unknown id resolves to no file", agent.fileAbsPathOf("0123456789abcdef") === undefined);
+	check("an unknown id resolves to no session", !agent.hasSession("0123456789abcdef"));
 	check("and nothing entered the registry", !internalsOf(agent).hasSessionState("0123456789abcdef"), String(internalsOf(agent).hasSessionState("0123456789abcdef")));
 
 	process.stdout.write("the settings files name the tools a session that never chose opens on\n");
@@ -528,17 +537,19 @@ try {
 		// 活会话的袋在第一条消息后作废：有文件就读，还没有就返回出生时的那只（它仍是 live 半上唯一
 		// 的一份，ADR-0013）。重放走本 rig 自己的 store——会话落在这里，不在全局 store。
 		const replayed = (): Session => {
-			const path = settingsStore.locate(sessionId);
-			return path === undefined ? session : fillSession(path, settingsStore);
+			return settingsStore.hasSession(sessionId) ? fillSession(sessionId, settingsStore) : session;
 		};
-		const resolvedOf = (): string[] =>
-			resolveSettings(
-				replayed(),
+		const resolvedOf = (): string[] => {
+			const current = replayed();
+			return resolveSettings(
+				settingsSessions.recordOf(current),
+				current.entries,
 				settingsTools.toolDefaults(),
 				{ rows: new ModelManager({ agentRepository: settingsStore }).getModelConfigList() },
 				settingsSessions.sessionDefaults(),
 				known,
 			).tools;
+		};
 
 		const cold = await readSessionSnapshot(options);
 		check("a session with no entry reports the default seat", cold.mode === undefined, cold.mode);
@@ -546,7 +557,7 @@ try {
 		const agent = await openAgent(options);
 		try {
 			// The one message the branch test below can rewind to with nothing recorded after it.
-			const firstEntry = store.appendMessage(session, userMessage("before any choice")).id;
+			const firstEntry = settingsSessions.appendMessage(session, userMessage("before any choice")).id;
 
 			check(
 				"the default view resolves the configured set",
@@ -571,7 +582,7 @@ try {
 			agent.applyConfig(sessionId, { mode: "reader" });
 			// The cold read takes a bag, and the one the assembly handed over stopped being current
 			// the moment the session was born: a cold read of a spoken session is a replay (ADR-0013).
-			const recold = await readSessionSnapshot({ ...options, session: fillSession(session.sessionFileAbsPath ?? "", settingsDefaults) });
+			const recold = await readSessionSnapshot({ ...options, session: fillSession(session.sessionId, settingsStore) });
 			check(
 				"the cold read answers the seat exactly as the live snapshot does",
 				recold.mode === agent.snapshot(sessionId).mode,
@@ -599,9 +610,11 @@ try {
 
 		const firstRead = await readCold(http.agent, readId);
 		check("a cold read answers 200", firstRead.status === 200, `status=${firstRead.status}`);
-		// Birth writes two entries (the user message and the failed run's error message), and the append
-	// above adds the third — each birth is +2 against the ledger under ADR-0021.
-	check("the cold session is not empty", (firstRead.session?.messages.length ?? 0) === 3, `${firstRead.session?.messages.length} messages`);
+		// Birth writes three ledger entries (the system prompt row from ADR-0108, the user message and the
+	// failed run's error message), and the append above adds the fourth. The projection the client makes
+	// leaves the system row out (it is not a turn), so three messages remain.
+	const coldMessages = firstRead.session === undefined ? [] : messagesOf(firstRead.session);
+	check("the cold session is not empty", coldMessages.length === 3, `${coldMessages.length} messages`);
 		// This is the whole phase: a read never runs the session — the read is also the window's
 		// decision about whether to attach a stream, and a snapshot that reports `idle` is
 		// one the window renders without opening one.
@@ -621,10 +634,9 @@ try {
 		const liveSnapshot = http.agent.snapshot(readId);
 
 		// Everything the session file can answer must be identical; only what a loop answers may differ.
-	const fromLog = [
-		"messages",
-		"branchGraph",
-		"leafId",
+		// 快照交的是行（ADR-0113），所以比对的是 `entries`，不是窗口折出来的消息。
+		const fromLog = [
+			"entries",
 			"title",
 			"model",
 			"thinkingLevel",
@@ -801,7 +813,7 @@ try {
 			check("a second delete is a 404 too", second.status === 404, `status=${second.status}`);
 			// 文件对在闸内异步落盘：第二次删除已是 404（它不再撞闸等待），收尾的 rm 可能仍在途——
 			// 最终断言轮询到它落地为止，不赌调度器的时机。
-			check("and the file is really gone", await until(() => store.getSessionFilePathById(victim) === undefined));
+			check("and the file is really gone", await until(() => !store.hasSession(victim)));
 		}
 	} finally {
 		await http.close();
@@ -815,29 +827,30 @@ try {
 		const statelessRoot = await mkdtemp(join(tmpdir(), "my-agent-stateless-"));
 		try {
 			const s = store.createSession(statelessRoot);
-			check("a fresh state has a path but no file yet", s.sessionFileAbsPath !== undefined && !existsSync(s.sessionFileAbsPath));
+			const sFile = sessionTranscriptPath(s.sessionId, storeRoot);
+			check("a fresh session has no file yet", !existsSync(sFile));
 			const one = store.appendMessage(s, userMessage("stateless first")).id;
 			store.appendMessage(s, userMessage("stateless second"));
-			check("the first message created the file", s.sessionFileAbsPath !== undefined && existsSync(s.sessionFileAbsPath));
-			check("and the context follows the leaf", s.messages.length === 2);
+			check("the first message created the file", existsSync(sFile));
+			check("and the context follows the leaf", viewOf(s).messages.length === 2);
 
-			const replayed = fillSession(s.sessionFileAbsPath!, settingsDefaults);
+			const replayed = fillSession(s.sessionId, settingsDefaults);
 			check(
 				"a replay lands on the same leaf",
-				replayed.leafId === s.leafId,
-				`${replayed.leafId} vs ${s.leafId}`,
+				leafIdOf(replayed) === leafIdOf(s),
+				`${leafIdOf(replayed)} vs ${leafIdOf(s)}`,
 			);
 			check(
 				"and rebuilds the same session",
-				JSON.stringify(replayed.messages) === JSON.stringify(s.messages),
+				JSON.stringify(viewOf(replayed).messages) === JSON.stringify(viewOf(s).messages),
 			);
 			check("and the same title", store.getTitle(replayed) === store.getTitle(s));
 
 			store.branch(replayed, one);
-			check("a stateless branch moves the leaf", replayed.leafId === one, String(replayed.leafId));
-			check("while the state appended to stays put", s.leafId !== one, String(s.leafId));
-			const rebranched = fillSession(s.sessionFileAbsPath!, settingsDefaults);
-			check("the branch move is replayed from the file", rebranched.leafId === one, String(rebranched.leafId));
+			check("a stateless branch moves the leaf", leafIdOf(replayed) === one, String(leafIdOf(replayed)));
+			check("while the state appended to stays put", leafIdOf(s) !== one, String(leafIdOf(s)));
+			const rebranched = fillSession(s.sessionId, settingsDefaults);
+			check("the branch move is replayed from the file", leafIdOf(rebranched) === one, String(leafIdOf(rebranched)));
 
 			// The service's open: one replay per call, no registration, the caller drops the bag. Two
 			// opens answer two bags on purpose — there is no cache to reuse, and anything that needed
@@ -846,14 +859,14 @@ try {
 			const cold = service.open(s.sessionId);
 			check(
 				"the service and the stateless form agree",
-				JSON.stringify(cold.messages) === JSON.stringify(replayed.messages),
+				JSON.stringify(viewOf(cold).messages) === JSON.stringify(viewOf(replayed).messages),
 			);
 			store.appendMessage(cold, userMessage("written through the cold session"));
-			const throughCold = fillSession(s.sessionFileAbsPath!, settingsDefaults);
+			const throughCold = fillSession(s.sessionId, settingsDefaults);
 			check(
 				"a write through the cold session reaches the file",
-				throughCold.leafId === cold.leafId &&
-					JSON.stringify(throughCold.messages) === JSON.stringify(cold.messages),
+				leafIdOf(throughCold) === leafIdOf(cold) &&
+					JSON.stringify(viewOf(throughCold).messages) === JSON.stringify(viewOf(cold).messages),
 			);
 			let refused = false;
 			try {
@@ -876,20 +889,19 @@ try {
 		store.appendMessage(gateSession, userMessage("born under the gate"));
 		const gateId = gateSession.sessionId;
 
-		// 两次进闸解析出同一个文件键：两次 open 给出同一条 `.jsonl` 路径，经其中一只袋写入，从另
-		// 一次重放里读得回来——同一条目，就是同一把钥匙。
+		// 两次 open 重放的是同一个 id：两条袋各自现读文件，没有缓存可复用——同一条目，就是同一把钥匙。
 		const first = store.open(gateId);
 		const second = store.open(gateId);
 		check(
-			"two opens answer the same file",
-			first.sessionFileAbsPath !== undefined && first.sessionFileAbsPath === second.sessionFileAbsPath,
-			`${first.sessionFileAbsPath} vs ${second.sessionFileAbsPath}`,
+			"two opens answer the same session",
+			first.sessionId === gateId && second.sessionId === gateId,
+			`${first.sessionId} vs ${second.sessionId}`,
 		);
 		store.appendMessage(second, userMessage("written through the second open"));
 		const reread = store.open(gateId);
 		check(
 			"and a write through one open reaches what both name",
-			readFileSync(gateSession.sessionFileAbsPath ?? "", "utf8").includes("written through the second open"),
+			readFileSync(sessionTranscriptPath(gateSession.sessionId, storeRoot), "utf8").includes("written through the second open"),
 		);
 
 		// 无所指 id 在进闸之前就被拒绝：id → 文件的解析发生在闸前，解析不出就没有可保护的东西。
@@ -922,12 +934,12 @@ try {
 				// 中间态的形状（票 04）：rm 刻意先删 `.json`（诞生的提交标记）后删 `.jsonl`（流），所以
 				// 闸中此刻看到的正是半途夭折的诞生——提交标记已走、流还在，对一切查 state 的读者读作
 				// 「没有这个会话」。
-				const midJsonl = victim.sessionFileAbsPath!;
+				const midJsonl = sessionTranscriptPath(victim.sessionId, storeRoot);
 				check(
 					"the commit marker goes first, the stream waits in the middle",
 					!existsSync(snapshotPathOf(midJsonl)) && existsSync(midJsonl),
 				);
-				check("and the id reads as missing mid-removal", store.getSessionFilePathById(gateId) === undefined);
+				check("and the id reads as missing mid-removal", !store.hasSession(gateId));
 				let titleRefusal: unknown;
 				try {
 					store.setTitle(victim, "闸内的名字");
@@ -954,7 +966,7 @@ try {
 				await removing;
 				setRemoveGate(undefined);
 			}
-			check("the removal finished once the gate let go", store.getSessionFilePathById(gateId) === undefined);
+			check("the removal finished once the gate let go", !store.hasSession(gateId));
 			check(
 				"and no file of the session survived",
 				readdirSync(storeRoot).every((name) => !name.startsWith(gateId)),
@@ -1003,7 +1015,7 @@ try {
 				await removing;
 				setRemoveGate(undefined);
 			}
-			check("the deletion finished once the gate let go", store.getSessionFilePathById(collideId) === undefined);
+			check("the deletion finished once the gate let go", !store.hasSession(collideId));
 			// 复活守卫（主发现）：闸条目退场后撞不到 closing，写入被标记复核挡住——两个写法各验一次，
 			// 因为它们复活的是不同的半边（appendFileSync 造流，state 重写造快照）。
 			let lateAppendRefusal: unknown;
@@ -1053,7 +1065,7 @@ try {
 			const lenient = store.createSession(root);
 			store.setTitle(lenient, "闸外的名字");
 			store.setModel(lenient, "row-a", "model-a");
-			check("an unborn bag takes choices with no file to protect", !existsSync(lenient.sessionFileAbsPath!));
+			check("an unborn bag takes choices with no file to protect", !existsSync(sessionTranscriptPath(lenient.sessionId, storeRoot)));
 			store.appendMessage(lenient, userMessage("the birth"));
 			const lenientId = lenient.sessionId;
 			for (let cycle = 0; cycle < 3; cycle++) {
@@ -1065,7 +1077,8 @@ try {
 				store.getTitle(settled) === "闸外的名字" && store.getState(settled).model?.name === "row-a",
 				JSON.stringify(store.getState(settled)),
 			);
-			check("and every gate cycle landed in the one file", ledgerLines(settled.sessionFileAbsPath ?? "").length === 4, String(ledgerLines(settled.sessionFileAbsPath ?? "").length));
+			const settledFile = sessionTranscriptPath(settled.sessionId, storeRoot);
+			check("and every gate cycle landed in the one file", ledgerLines(settledFile).length === 4, String(ledgerLines(settledFile).length));
 		}
 	}
 
@@ -1118,7 +1131,7 @@ try {
 
 		const running = agent.prompt(id, "删除动手时我还在流式", { model: "anthropic" });
 		check("the run reaches the transport gate", await until(() => gate.held()));
-		check("and the file pair exists while it streams", store.getSessionFilePathById(id) !== undefined);
+		check("and the file pair exists while it streams", store.hasSession(id));
 
 		const removed = await agent.deleteSessionBySessionId(id).then(
 			() => true,
@@ -1133,7 +1146,7 @@ try {
 		check("the aborted run has settled", await until(() => !internalsOf(agent).isRunning(id)));
 		void running.catch(() => undefined);
 		check("the table no longer holds the live half", entryOf(agent, id) === undefined);
-		check("the file pair is gone", store.getSessionFilePathById(id) === undefined);
+		check("the file pair is gone", !store.hasSession(id));
 		check(
 			"and no file of the session survived on disk",
 			readdirSync(storeRoot).every((name) => !name.startsWith(id)),
@@ -1181,7 +1194,7 @@ try {
 			await writeFile(`${aloneStem}.jsonl`, `${entries.join("\n")}\n`, "utf8");
 			let refused = false;
 			try {
-				fillSession(`${aloneStem}.jsonl`, settingsDefaults);
+				fillSession("2026-01-01T00-00-03-000Z_alone", settingsDefaults);
 			} catch {
 				refused = true;
 			}

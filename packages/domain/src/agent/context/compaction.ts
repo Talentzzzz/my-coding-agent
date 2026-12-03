@@ -1,8 +1,8 @@
 // 压缩的决策半（2026-11-22 自 session 包拆回 context 包，ADR-0037；ADR-0031 曾把它并进 session）：
 // 触发计算、候选选择、token 估算与摘要产出。编排半（触发序列、记账、发事件）在 ContextManager
-// （manager.ts——记账经 AgentRepository 落 entry）与 Agent 的事件出口；施加半（记录施加到视图上
-// 长什么样）随账本下沉 infra——记录动词返回重投影后的视图，施加只有一个家。检查点标签
-// `compactionSummaryOf` 住根 types.ts 共享内核（infra、context、session 三处消费）。
+// （manager.ts——构造检查点行、经 `prepare` 的回调交回编排层落账）与 Agent 的事件出口；施加半（记录
+// 施加到视图上长什么样）住 session/ledger.ts（ADR-0106）。检查点标签 `compactionSummaryOf` 住根
+// types.ts 共享内核（session、context 两处消费）。
 import {
 	compactionSummaryOf,
 	contentText,
@@ -113,8 +113,16 @@ export function prepareCompaction(messages: readonly Message[]): CompactionPrepa
 	// 压缩已经是 context 里最新的东西；它之后没有可以折入的。
 	if (last !== undefined && compactionSummaryOf(last) !== undefined) return undefined;
 
-	const boundaryStart = messages.length > 0 && compactionSummaryOf(messages[0]!) !== undefined ? 1 : 0;
-	const previousSummary = boundaryStart === 1 ? compactionSummaryOf(messages[0]!) : undefined;
+	// 窗口的第一个元素是 system prompt（ADR-0108），所以「对话的开头」在它之后；上一份检查点也住在
+	// 那里，是 system 之后的第一条。
+	const systemPrefix = messages[0]?.role === "system" ? 1 : 0;
+	const conversationStart = messages[systemPrefix];
+	const boundaryStart =
+		conversationStart !== undefined && compactionSummaryOf(conversationStart) !== undefined
+			? systemPrefix + 1
+			: systemPrefix;
+	const previousSummary =
+		boundaryStart === systemPrefix + 1 ? compactionSummaryOf(conversationStart!) : undefined;
 
 	const cutIndex = findCutPoint(messages, boundaryStart);
 	const firstKeptId = cutIndex === undefined ? undefined : messages[cutIndex]?.id;
@@ -163,8 +171,8 @@ function findCutPoint(messages: readonly Message[], startIndex: number): number 
  * 收干）。预算、失败判别与「不写记录」的纪律逐字节不变；`cacheRetention` 不再传——省略即实现的缺省
  * （`"short"`），与引擎请求一致。校验通过之后摘要正文装进检查点（ADR-0100 的四块 + 续传），并对
  * 「没变小」设闸门：估算不小于压缩前就抛错，由编排层收成 `compaction_failed`。这里什么都不写：调用方
- * 把结果交给 `ContextManager.recordCompaction`，这让盘上的账本成为所发生之事的唯一记录，袋的对齐数组
- * 由记录动词返回的视图整体替换（ADR-0035）。
+ * 把结果交给 `ContextManager.prepare` 的阶梯，由阶梯构造检查点行、经回调交回编排层落进账本
+ * （ADR-0106），这让盘上的账本成为所发生之事的唯一记录。
  */
 export async function compact(
 	prefix: RequestPrefix,
@@ -180,12 +188,13 @@ export async function compact(
 	// 递入的是运行冻结的那只，密钥、端点、窗口与档位已随它旅行，这里不再从配置行现造。
 	const summaryModel = model;
 	const context: Context = {
-		// 与引擎的装配同形：骨架在前，账本投影出的消息在后（去掉 system——它已经由骨架带着，且
-		// 开头的 system 消息是唯一的那一条），指令是最后一条 user 消息。
+		// 与引擎的装配同形：前缀（窗口首条的 system 消息与项目指示）在前，账本投影出的消息在后，
+		// 指令是最后一条 user 消息。`requestMessagesOf` 只去掉前缀已经携带的那条开头 system，对话中段
+		// 的 system 消息原样保留、由 wire 按模型兼容性处理（ADR-0108）。
 		messages: [...requestMessagesOf(prefix.messages, messages), instructionMessage(preparation)],
-		// 本次运行声明过的工具数组，原样交给端口（与引擎同形）：wire 从实例上读声明字段，削声明是
-		// infra 侧的事，所以两条请求的字节相同（ADR-0100）。
-		tools: [...prefix.tools],
+		// 本次运行声明过的工具定义，原样交给端口（与引擎同形）：模型只看到 name / description /
+		// parameters，两条请求的字节相同（ADR-0100、ADR-0108）。
+		toolDefinitions: [...prefix.toolDefinitions],
 	};
 	const response = await modelPort
 		.request(summaryModel, context, {

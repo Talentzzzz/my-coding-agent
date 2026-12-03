@@ -16,7 +16,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAssistantMessageEventStream, type ModelPort, type Message } from "@my-agent/domain";
+import { createAssistantMessageEventStream, resumableOf, type Message, type ModelPort } from "@my-agent/domain";
 import { createFakeTransport, fakeAssistantMessage, fakeToolCall } from "./fake-transport.ts";
 import {
 	SessionManager,
@@ -28,7 +28,7 @@ import {
 	type Session,
 } from "@my-agent/domain";
 import { AgentFileStore } from "@my-agent/infra";
-import { internalsOf } from "./agent-internals.ts";
+import { internalsOf, messagesOf } from "./agent-internals.ts";
 
 const root = await mkdtemp(join(tmpdir(), "my-agent-approval-queue-"));
 const storeRoot = await mkdtemp(join(tmpdir(), "my-agent-approval-queue--store-"));
@@ -65,12 +65,12 @@ function textOf(message: Message): string {
 }
 
 /** 会话记录的平面列表形式，让排序断言可以是一次下标比较。 */
-function messagesOf(agent: Agent): Message[] {
-	return agent.snapshot(sidOf(agent)).messages;
+function sessionMessagesOf(agent: Agent): Message[] {
+	return messagesOf(agent.snapshot(sidOf(agent)));
 }
 
 function indexOfText(agent: Agent, role: Message["role"], text: string): number {
-	return messagesOf(agent).findIndex((message) => message.role === role && textOf(message).includes(text));
+	return sessionMessagesOf(agent).findIndex((message) => message.role === role && textOf(message).includes(text));
 }
 
 /**
@@ -205,7 +205,7 @@ process.stdout.write("\na message queued before the gate survives the park and i
 	check(
 		"and it was not written to the session behind the run's back",
 		indexOfText(agent, "user", "and also this") === -1,
-		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
+		JSON.stringify(sessionMessagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
 
 	await agent.respondApproval(sidOf(agent), agent.snapshot(sidOf(agent)).pendingApprovals[0]?.toolCallId ?? "", true);
@@ -214,11 +214,11 @@ process.stdout.write("\na message queued before the gate survives the park and i
 	check(
 		"the recovery run drained it and the model answered it",
 		indexOfText(agent, "assistant", "answered the queued message") !== -1,
-		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
+		JSON.stringify(sessionMessagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
 	check(
 		"it reached the session once",
-		messagesOf(agent).filter((message) => message.role === "user" && textOf(message) === "and also this").length === 1,
+		sessionMessagesOf(agent).filter((message) => message.role === "user" && textOf(message) === "and also this").length === 1,
 	);
 	check(
 		"and it landed after the tool result, which is the only place a provider accepts it",
@@ -256,12 +256,12 @@ process.stdout.write("\nan abandoned approval drops what was queued, and settle 
 	await internalsOf(agent).settle(sidOf(agent));
 
 	check("the stop no longer closes the call", agent.snapshot(sidOf(agent)).pendingApprovals.length === 0);
-	check("the ledger keeps it as resumable", agent.snapshot(sidOf(agent)).resumable === true);
+	check("the ledger keeps it as resumable", resumableOf(messagesOf(agent.snapshot(sidOf(agent)))) === true);
 	check("the queued message went with the run nobody resumed", agent.snapshot(sidOf(agent)).queued.length === 0, String(agent.snapshot(sidOf(agent)).queued.length));
 	check(
 		"and nothing was written for it",
 		indexOfText(agent, "user", "and also this") === -1,
-		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
+		JSON.stringify(sessionMessagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
 
 	// 「继续」不发用户消息，让尾部的悬空调用重新过闸门：审批再次出现，拒绝之后会话照常可用。
@@ -279,7 +279,7 @@ process.stdout.write("\nan abandoned approval drops what was queued, and settle 
 	check(
 		"the session still runs after the stop",
 		indexOfText(agent, "assistant", "still works") !== -1,
-		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
+		JSON.stringify(sessionMessagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
 	await internalsOf(agent).close(sidOf(agent));
 }
@@ -343,12 +343,12 @@ process.stdout.write("\nopening the gate on a parked run does not leave settle w
 	check(
 		"and the tool result landed",
 		indexOfText(agent, "toolResult", "notes.txt") !== -1,
-		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
+		JSON.stringify(sessionMessagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
 	check(
 		"the model answered the queued message",
 		indexOfText(agent, "assistant", "answered the queued message") !== -1,
-		JSON.stringify(messagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
+		JSON.stringify(sessionMessagesOf(agent).map((message) => `${message.role}:${textOf(message).slice(0, 20)}`)),
 	);
 	await internalsOf(agent).close(sidOf(agent));
 }
